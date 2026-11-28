@@ -37,7 +37,20 @@ inherit rpm myspell-r2
 
 DESCRIPTION="Hungarian dictionaries for myspell/hunspell"
 HOMEPAGE="http://magyarispell.sourceforge.net/"
-SRC_URI="https://downloadarchive.documentfoundation.org/libreoffice/old/${LO_VER}/rpm/x86_64/LibreOffice_${LO_VER}_Linux_x86-64_rpm_langpack_hu.tar.gz"
+# old/ is the only permanent location, but it 302-redirects by region and a single
+# broken mirror then fails the fetch (tdf.c3sl.ufpr.br 404'd this file on
+# 2026-11-28). While the release is current, stable/ carries the same bytes under
+# the X.Y.Z name (SHA512 checked against the Manifest), so it is a fallback renamed
+# to the same distfile; ftp.fau.de is listed directly so one redirector outage is
+# not enough to break the fetch either.
+LO_BASE="$(ver_cut 1-3 "${LO_VER}")"
+LO_DIST="LibreOffice_${LO_VER}_Linux_x86-64_rpm_langpack_hu.tar.gz"
+LO_STABLE="stable/${LO_BASE}/rpm/x86_64/LibreOffice_${LO_BASE}_Linux_x86-64_rpm_langpack_hu.tar.gz"
+SRC_URI="
+	https://downloadarchive.documentfoundation.org/libreoffice/old/${LO_VER}/rpm/x86_64/${LO_DIST}
+	https://download.documentfoundation.org/libreoffice/${LO_STABLE} -> ${LO_DIST}
+	https://ftp.fau.de/tdf/libreoffice/${LO_STABLE} -> ${LO_DIST}
+"
 
 LICENSE="GPL-3 GPL-2 LGPL-2.1 MPL-1.1"
 SLOT="0"
