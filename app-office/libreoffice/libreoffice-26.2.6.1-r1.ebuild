@@ -120,6 +120,8 @@ REQUIRED_USE="${PYTHON_REQUIRED_USE}
 
 RESTRICT="!test? ( test )"
 
+# dev-libs/md4c: --with-system-libs makes configure require it ("md4c.h not
+# found"); it was only ever present through dev-qt/qtbase (lab build, 2026-11-28).
 COMMON_DEPEND="${PYTHON_DEPS}
 	app-arch/unzip
 	app-arch/zip
@@ -158,6 +160,7 @@ COMMON_DEPEND="${PYTHON_DEPS}
 	dev-libs/librevenge
 	dev-libs/libxml2:=
 	dev-libs/libxslt
+	dev-libs/md4c
 	dev-libs/nspr
 	dev-libs/nss
 	>=dev-libs/redland-1.0.16
