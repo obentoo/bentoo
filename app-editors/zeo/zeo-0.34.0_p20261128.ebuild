@@ -1576,7 +1576,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="46375fbf64574f01dc08fd2d2998aa7bbb7f0377"
+EGIT_COMMIT="0f009536a0262b3c0e1e10d25ad87162bab43a7f"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1711,13 +1711,15 @@ KEYWORDS="~amd64"
 # neovim only serves the vim tests, so it needs test.
 IUSE="+X +ai-jail +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 	+claude-code-ide +devtools-bridge +devtools-panel +epic +extensions-cli inspector
-	+mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
+	+kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
 	+voice +wayland"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
 # from the X and wayland flags this overlay adds (see the IUSE tag). ::gentoo
 # exposes neither, so it has nothing to constrain. ai-jail? requires the agent
 # it wraps, and the group 0057 is generated on top of (devtools-bridge's 0052).
 # devtools-bridge? requires the group 0052 is generated on top of.
+# kyomei? requires ai-jail: 0218 delivers the account to jails only, and the
+# kyomei group (0218, 0219) is generated on top of ai-jail's.
 # browser-extension? requires devtools-bridge: the browser reaches Zeo through
 # 0052's bridge socket, and 0058 is generated on top of it.
 # devtools-panel? requires browser-extension: 0063 extends 0058's session code
@@ -1731,6 +1733,7 @@ REQUIRED_USE="
 	|| ( X wayland )
 	neovim? ( test )
 	ai-jail? ( claude-agent-acp-plus devtools-bridge )
+	kyomei? ( ai-jail )
 	browser-extension? ( devtools-bridge )
 	devtools-panel? ( browser-extension )
 	devtools-bridge? ( claude-agent-acp-plus )
@@ -1806,6 +1809,7 @@ RDEPEND="
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
 	ai-jail? ( >=sys-apps/ai-jail-3.5.0-r5 )
+	kyomei? ( app-crypt/kyomei )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
 	claude-code-ide? ( dev-util/claude-code )
@@ -2503,10 +2507,20 @@ src_prepare() {
 			# own program in a private dir, the state root leaves /var/tmp, Zeo starts the jails'
 			# ssh-agent, Stop escalates to SIGKILL. On 0215.
 			"${FILESDIR}/0217-agent-sandbox-agent-ui-agent-servers-fixes-from-the-0-31-0-security-review.patch"
-			# 0218 (Zeo next §6.65): a jail logs in with a kyomei account -- kyomei writes an
-			# access-token-only credential into the project's claude/ before each start. kyomei
-			# is optional (app-crypt/kyomei): with no account chosen nothing changes. On 0217.
+		)
+	fi
+
+	# kyomei's Claude accounts for the jails (Zeo next §6.65, §6.70): its own group
+	# since 2026-11-28, on top of ai-jail's, which REQUIRED_USE ties it to.
+	# 0218: a jail logs in with a kyomei account -- kyomei writes an access-token-only
+	# credential into the project's claude/ before each start; with no account chosen
+	# nothing changes. On 0217.
+	# 0219: the Claude Accounts (kyomei) page -- connect, renew, remove, the default
+	# account -- listed only when kyomei is found. On 0218.
+	if use kyomei; then
+		PATCHES+=(
 			"${FILESDIR}/0218-agent-sandbox-settings-ui-a-jail-logs-in-with-a-kyomei-account.patch"
+			"${FILESDIR}/0219-agent-sandbox-settings-ui-a-claude-accounts-kyomei-page-manages-the-accounts.patch"
 		)
 	fi
 
@@ -2910,10 +2924,12 @@ pkg_postinst() {
 		elog "agent panel shows whether the thread you are looking at is jailed."
 		elog "A hand-written \"ai-jail\" entry in agent_servers keeps working, shown as"
 		elog "jailed by its own command."
+	fi
+	if use kyomei; then
 		elog ""
-		elog "To skip the login per project, keep the account in app-crypt/kyomei"
-		elog "(kyomei add --alias main) and pick it on the same page, under Claude"
-		elog "account: each start then gets an access token only (patch 0218)."
+		elog "To skip the login per project, connect the account on Settings -> AI ->"
+		elog "Claude Accounts (kyomei) and make it the default, or pick one per project"
+		elog "on the Agent Sandbox page: each start then gets an access token only."
 	fi
 
 	if use browser-extension; then
