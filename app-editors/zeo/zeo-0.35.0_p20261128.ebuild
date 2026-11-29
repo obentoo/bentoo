@@ -2935,10 +2935,8 @@ pkg_postinst() {
 	if use browser-extension; then
 		elog ""
 		elog "The browser sidebar (zeo-browser) talks to this Zeo through"
-		elog "/usr/libexec/zeo-browser-host, installed with its Chrome, Chromium and"
-		elog "Firefox host manifests. Firefox loads the add-on, installed by"
-		elog "www-plugins/zeo-browser, from the system scope;"
-		elog "on Chrome or Chromium build and load it yourself:"
+		elog "/usr/libexec/zeo-browser-host, installed with its Chrome and Chromium"
+		elog "host manifests. Build the extension and load it unpacked:"
 		elog ""
 		elog "    cd zeo-browser && npm ci && npm run build"
 		elog "    chrome://extensions -> Developer mode -> Load unpacked -> dist/chrome"
