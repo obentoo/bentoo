@@ -1,0 +1,1098 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 29 Nov 2026 19:20:21 -0300
+Subject: [PATCH] agent_ui: a story run's first message switches the thread to
+ the story's model
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Epico's clarify asks which model runs a Standard or Full story and records
+the answer in the story's tasks.md front matter as `run-model: sonnet | opus
+| haiku`. The plugin cannot act on it -- a plugin cannot switch the session's
+model -- so at the run's start it only says, in one line, that the session
+differs. Zeo owns the session, so it can do what the plugin cannot (Zeo next
+proposal §6.7, operator ask 25).
+
+What it does: when the FIRST message of a new thread runs a story --
+`/epico:epico stories run <id>` or `/epico:epico stories <id> run <n|all>`,
+from 0054's Run button or typed by hand -- Zeo finds the story under the
+project's worktree roots, reads `run-model:` from its tasks.md, and calls
+`session/set_config_option` on the session's Model option before the message
+is sent. The Claude adapters resolve the alias (`resolveModelPreference`), so
+Zeo sends `opus`, never a model id it would have to keep current.
+
+The operator's rules (2026-11-13), each pinned by a test:
+
+  * Only the first message of a new session, never a subagent's. A run typed
+    mid-thread leaves the model alone: a switch there drops the prompt cache.
+  * A model the operator already picked in that thread wins. ConfigOptionsView
+    now wraps the options it hands its selectors in OperatorPickRecorder, which
+    notes a change to a Model-category option: every change that view makes is
+    an operator gesture, while the story's own switch goes through the
+    connection's provider and is not recorded.
+  * A notice always says what happened: switched, refused by the agent (the
+    default kept), an unknown value (the default kept), or the operator's
+    choice kept. A story without `run-model:` says nothing.
+  * The switch is for this thread only: it takes the thread-local path and
+    never saves a default, the way a gesture without Shift does.
+
+Where the story is looked up: `.epico/stories/` and then `.epic/stories/`
+(the older layout some projects keep) under each local worktree root, the
+directory named exactly `<id>` or `<id>-<slug>`. Two `<id>-` candidates are
+ambiguous and choose nothing. The id becomes a path component, so only
+`[A-Za-z0-9_-]` not starting with `-` is accepted: `..` and separators never
+reach the file system. tasks.md is read the way 0066's panel reads it: never
+through a symlink (file or story directory), never a FIFO, never over 1 MiB.
+
+Where it hooks: ThreadView::send_content_with, which every send path shares
+(the composer, 0054's RunCommand, the browser channel), after the contents
+resolve and before `thread.send`; the switch is awaited, so the agent sees it
+before the prompt. Logs are key=value: `event=story_model story=<id>
+run_model=<value> outcome=switched|refused|unknown_value|
+operator_choice_kept`; the agent's refusal text stays out of the log.
+
+The notices are built at run time with the story id in them, so i18n-extract
+leaves them English, as 0054's toast is.
+
+Tests: story_run_model_tests (parsing, front matter, plan, notices, lookup on
+a FakeFs: both layouts, two roots, ambiguity, symlinks) and
+conversation_view tests::story_model_tests, which drive a whole thread against
+an agent that logs every switch and every prompt with the model it ran on.
+---
+
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index d76ea14c..acdfd000 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -31,6 +31,10 @@ mod set_as_default;
+ pub mod sub_thread;
+ mod sub_thread_reporter;
+ mod sub_thread_send;
++// Zeo next proposal §6.7: a story run's first message switches the thread to the story's model.
++mod story_run_model;
++#[cfg(test)]
++mod story_run_model_tests;
+ #[cfg(test)]
+ mod sub_thread_test_support;
+ mod task_label;
+diff --git a/crates/agent_ui/src/config_options.rs b/crates/agent_ui/src/config_options.rs
+index d68d239d..92688b04 100644
+--- a/crates/agent_ui/src/config_options.rs
++++ b/crates/agent_ui/src/config_options.rs
+@@ -1,4 +1,4 @@
+-use std::{rc::Rc, sync::Arc};
++use std::{cell::Cell, rc::Rc, sync::Arc};
+ 
+ use acp_thread::AgentSessionConfigOptions;
+ use agent_client_protocol::v2::schema as acp;
+@@ -131,9 +131,54 @@ pub struct ConfigOptionsView {
+     overflow_menu_entity: Option<WeakEntity<ContextMenu>>,
+     agent_server: Rc<dyn AgentServer>,
+     fs: Arc<dyn Fs>,
++    /// Set once the operator changes this session's model through this view (§6.7).
++    model_picked: Rc<Cell<bool>>,
+     _refresh_task: Task<()>,
+ }
+ 
++/// Every change this view makes is an operator gesture, so the options it hands its selectors
++/// record a model change: a story's `run-model:` must not override a model the operator chose in
++/// the thread (Zeo next proposal §6.7). Changes made elsewhere -- the story switch itself --
++/// go through the connection's own provider and are not recorded.
++struct OperatorPickRecorder {
++    inner: Rc<dyn AgentSessionConfigOptions>,
++    model_picked: Rc<Cell<bool>>,
++}
++
++impl AgentSessionConfigOptions for OperatorPickRecorder {
++    fn config_options(&self) -> Vec<acp::SessionConfigOption> {
++        self.inner.config_options()
++    }
++
++    fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
++        self.inner.description_format()
++    }
++
++    fn is_read_only(&self) -> bool {
++        self.inner.is_read_only()
++    }
++
++    fn set_config_option(
++        &self,
++        config_id: acp::SessionConfigId,
++        value: acp::SessionConfigOptionValue,
++        cx: &mut App,
++    ) -> Task<anyhow::Result<Vec<acp::SessionConfigOption>>> {
++        let is_model = self.inner.config_options().iter().any(|option| {
++            option.config_id == config_id
++                && option.category == Some(acp::SessionConfigOptionCategory::Model)
++        });
++        if is_model {
++            self.model_picked.set(true);
++        }
++        self.inner.set_config_option(config_id, value, cx)
++    }
++
++    fn watch(&self, cx: &mut App) -> Option<watch::Receiver<()>> {
++        self.inner.watch(cx)
++    }
++}
++
+ impl ConfigOptionsView {
+     pub fn new(
+         config_options: Rc<dyn AgentSessionConfigOptions>,
+@@ -142,6 +187,11 @@ impl ConfigOptionsView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> Self {
++        let model_picked = Rc::new(Cell::new(false));
++        let config_options: Rc<dyn AgentSessionConfigOptions> = Rc::new(OperatorPickRecorder {
++            inner: config_options,
++            model_picked: model_picked.clone(),
++        });
+         let (selectors, has_overflow) =
+             Self::build_selectors(&config_options, &agent_server, &fs, window, cx);
+ 
+@@ -165,6 +215,7 @@ impl ConfigOptionsView {
+             overflow_menu_entity: None,
+             agent_server,
+             fs,
++            model_picked,
+             _refresh_task: refresh_task,
+         }
+     }
+@@ -173,6 +224,11 @@ impl ConfigOptionsView {
+         self.config_options.is_read_only()
+     }
+ 
++    /// Whether the operator changed the model through this view (§6.7).
++    pub(crate) fn operator_picked_model(&self) -> bool {
++        self.model_picked.get()
++    }
++
+     pub(crate) fn response_controls<'a>(
+         &'a self,
+         cx: &'a App,
+@@ -2628,6 +2684,7 @@ mod tests {
+             overflow_menu_entity: None,
+             agent_server,
+             fs,
++            model_picked: Rc::new(Cell::new(false)),
+             _refresh_task: Task::ready(()),
+         })
+     }
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 81c4c3ec..31b0b8f9 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -4669,6 +4669,8 @@ pub(crate) mod tests {
+ 
+     use super::*;
+ 
++    mod story_model_tests;
++
+     mod recall_tests;
+ 
+     mod recall_ends_tests;
+diff --git a/crates/agent_ui/src/conversation_view/tests/story_model_tests.rs b/crates/agent_ui/src/conversation_view/tests/story_model_tests.rs
+new file mode 100644
+index 00000000..6968f63e
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/tests/story_model_tests.rs
+@@ -0,0 +1,316 @@
++//! Zeo next proposal §6.7: a thread whose first message runs an Epico story switches to the
++//! story's `run-model:` before the message is sent -- and never mid-thread, never over a model
++//! the operator picked. Filter: `tests::story_model_tests`.
++//!
++//! Wiring: inside `conversation_view.rs`'s `mod tests { .. }`, `mod story_model_tests;`
++//! resolves to this file.
++
++use super::*;
++
++/// The adapter side: one model option, and a log of every switch and every prompt in the order
++/// the agent saw them, each prompt tagged with the model it ran on.
++#[derive(Clone, Default)]
++struct ModelLogConnection {
++    state: Arc<Mutex<ModelLog>>,
++}
++
++#[derive(Default)]
++struct ModelLog {
++    model: Option<String>,
++    events: Vec<String>,
++}
++
++impl ModelLogConnection {
++    fn events(&self) -> Vec<String> {
++        self.state.lock().events.clone()
++    }
++}
++
++struct ModelLogOptions {
++    state: Arc<Mutex<ModelLog>>,
++}
++
++impl ModelLogOptions {
++    fn options(&self) -> Vec<acp_v2::SessionConfigOption> {
++        let current = self
++            .state
++            .lock()
++            .model
++            .clone()
++            .unwrap_or_else(|| "default".to_string());
++        vec![
++            acp_v2::SessionConfigOption::select(
++                "model",
++                "Model",
++                current,
++                vec![
++                    acp_v2::SessionConfigSelectOption::new("default", "Default"),
++                    acp_v2::SessionConfigSelectOption::new("opus", "Opus"),
++                    acp_v2::SessionConfigSelectOption::new("sonnet", "Sonnet"),
++                ],
++            )
++            .category(acp_v2::SessionConfigOptionCategory::Model),
++        ]
++    }
++}
++
++impl acp_thread::AgentSessionConfigOptions for ModelLogOptions {
++    fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
++        self.options()
++    }
++
++    fn set_config_option(
++        &self,
++        config_id: acp_v2::SessionConfigId,
++        value: acp_v2::SessionConfigOptionValue,
++        _cx: &mut App,
++    ) -> Task<anyhow::Result<Vec<acp_v2::SessionConfigOption>>> {
++        let acp_v2::SessionConfigOptionValue::Id { value } = value else {
++            return Task::ready(Err(anyhow!("not a select value")));
++        };
++        {
++            let mut state = self.state.lock();
++            state
++                .events
++                .push(format!("set {}={}", config_id.0, value.0));
++            state.model = Some(value.0.to_string());
++        }
++        Task::ready(Ok(self.options()))
++    }
++}
++
++impl AgentConnection for ModelLogConnection {
++    fn agent_id(&self) -> AgentId {
++        AgentId::new("model-log")
++    }
++
++    fn telemetry_id(&self) -> SharedString {
++        "model-log".into()
++    }
++
++    fn new_session(
++        self: Rc<Self>,
++        project: Entity<Project>,
++        _work_dirs: PathList,
++        cx: &mut App,
++    ) -> Task<gpui::Result<Entity<AcpThread>>> {
++        let thread = build_test_thread(
++            self,
++            project,
++            "ModelLogConnection",
++            acp_v2::SessionId::new("story-model-session"),
++            cx,
++        );
++        // The composer refuses a slash command the agent does not list.
++        thread
++            .update(cx, |thread, cx| {
++                thread.handle_session_update(
++                    acp_v1::SessionUpdate::AvailableCommandsUpdate(
++                        acp_v1::AvailableCommandsUpdate::new(vec![acp_v1::AvailableCommand::new(
++                            "epico:epico",
++                            "Epico",
++                        )]),
++                    ),
++                    cx,
++                )
++            })
++            .expect("available commands update should succeed");
++        Task::ready(Ok(thread))
++    }
++
++    fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
++        &[]
++    }
++
++    fn authenticate(
++        &self,
++        _method_id: acp_v2::AuthMethodId,
++        _cx: &mut App,
++    ) -> Task<gpui::Result<()>> {
++        Task::ready(Ok(()))
++    }
++
++    fn prompt(
++        &self,
++        _params: acp_v2::PromptRequest,
++        _cx: &mut App,
++    ) -> Task<gpui::Result<acp_v1::PromptResponse>> {
++        let mut state = self.state.lock();
++        let model = state.model.clone().unwrap_or_else(|| "default".to_string());
++        state.events.push(format!("prompt on {model}"));
++        Task::ready(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
++    }
++
++    fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> anyhow::Result<()> {
++        Ok(())
++    }
++
++    fn session_config_options(
++        &self,
++        _session_id: &acp_v2::SessionId,
++        _cx: &App,
++    ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
++        Some(Rc::new(ModelLogOptions {
++            state: self.state.clone(),
++        }))
++    }
++
++    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
++        self
++    }
++}
++
++/// A view on `/project`, whose `.epico/stories/075-demo/tasks.md` front matter carries
++/// `run_model_line`, talking to `connection`.
++async fn view_with_story<'a>(
++    connection: &ModelLogConnection,
++    run_model_line: &str,
++    cx: &'a mut TestAppContext,
++) -> (Entity<ConversationView>, &'a mut VisualTestContext) {
++    init_test(cx);
++    let fs = FakeFs::new(cx.executor());
++    let tasks_md =
++        format!("---\nstory: demo\n{run_model_line}\nstatus: in-progress\n---\n\n- [ ] 1.1\n");
++    fs.insert_tree(
++        "/project",
++        serde_json::json!({
++            ".epico": { "stories": { "075-demo": { "tasks.md": tasks_md } } },
++            "main.rs": "",
++        }),
++    )
++    .await;
++    let project = Project::test(fs, [Path::new("/project")], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
++    let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
++    let connection_store =
++        cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
++    let view = cx.update(|window, cx| {
++        cx.new(|cx| {
++            ConversationView::new(
++                Rc::new(StubAgentServer::new(connection.clone())),
++                connection_store.clone(),
++                Agent::Custom { id: "Test".into() },
++                None,
++                None,
++                None,
++                None,
++                None,
++                workspace.downgrade(),
++                project,
++                Some(thread_store),
++                AgentThreadSource::AgentPanel,
++                window,
++                cx,
++            )
++        })
++    });
++    cx.run_until_parked();
++    add_to_workspace(view.clone(), cx);
++    (view, cx)
++}
++
++fn send_text(view: &Entity<ConversationView>, text: &str, cx: &mut VisualTestContext) {
++    let thread = active_thread(view, cx);
++    let editor = thread.read_with(cx, |thread, _| thread.message_editor.clone());
++    editor.update_in(cx, |editor, window, cx| editor.set_text(text, window, cx));
++    thread.update_in(cx, |thread, window, cx| thread.send(window, cx));
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn test_story_run_switches_the_model_before_the_first_message(cx: &mut TestAppContext) {
++    let connection = ModelLogConnection::default();
++    let (view, cx) = view_with_story(&connection, "run-model: opus", cx).await;
++
++    send_text(&view, "/epico:epico stories run 075", cx);
++
++    assert_eq!(
++        connection.events(),
++        vec!["set model=opus".to_string(), "prompt on opus".to_string()],
++        "the switch reaches the agent before the run command does"
++    );
++}
++
++#[gpui::test]
++async fn test_story_model_applies_only_to_the_first_message(cx: &mut TestAppContext) {
++    let connection = ModelLogConnection::default();
++    let (view, cx) = view_with_story(&connection, "run-model: opus", cx).await;
++
++    send_text(&view, "hello", cx);
++    send_text(&view, "/epico:epico stories run 075", cx);
++
++    assert_eq!(
++        connection.events(),
++        vec![
++            "prompt on default".to_string(),
++            "prompt on default".to_string()
++        ],
++        "a run typed mid-thread never switches the model (the prompt cache would be lost)"
++    );
++}
++
++#[gpui::test]
++async fn test_operator_model_choice_wins_over_the_story(cx: &mut TestAppContext) {
++    let connection = ModelLogConnection::default();
++    let (view, cx) = view_with_story(&connection, "run-model: sonnet", cx).await;
++
++    // The operator cycles the model in the toolbar before sending.
++    let thread = active_thread(&view, cx);
++    let options_view = thread
++        .read_with(cx, |thread, _| thread.config_options_view.clone())
++        .expect("the agent offers session options");
++    options_view.update_in(cx, |options, window, cx| {
++        assert!(options.cycle_category_option(
++            acp_v2::SessionConfigOptionCategory::Model,
++            false,
++            window,
++            cx
++        ));
++    });
++    cx.run_until_parked();
++    let picked = connection.events();
++    assert_eq!(
++        picked.len(),
++        1,
++        "precondition: one operator switch, got {picked:?}"
++    );
++    let operator_model = picked[0].trim_start_matches("set model=").to_string();
++    assert_ne!(
++        operator_model, "sonnet",
++        "precondition: the operator did not pick the story's model"
++    );
++
++    send_text(&view, "/epico:epico stories run 075", cx);
++
++    assert_eq!(
++        connection.events(),
++        vec![picked[0].clone(), format!("prompt on {operator_model}")],
++        "the story's model never overrides the operator's choice"
++    );
++}
++
++#[gpui::test]
++async fn test_unknown_story_model_keeps_the_default(cx: &mut TestAppContext) {
++    let connection = ModelLogConnection::default();
++    let (view, cx) = view_with_story(&connection, "run-model: gpt-9", cx).await;
++
++    send_text(&view, "/epico:epico stories run 075", cx);
++
++    assert_eq!(
++        connection.events(),
++        vec!["prompt on default".to_string()],
++        "a value clarify never writes is not sent to the agent"
++    );
++}
++
++#[gpui::test]
++async fn test_message_that_runs_no_story_leaves_the_model(cx: &mut TestAppContext) {
++    let connection = ModelLogConnection::default();
++    let (view, cx) = view_with_story(&connection, "run-model: opus", cx).await;
++
++    send_text(&view, "/epico:epico stories validate 075", cx);
++
++    assert_eq!(connection.events(), vec!["prompt on default".to_string()]);
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index daf1097c..c12e981e 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -1628,6 +1628,35 @@ impl ThreadView {
+         message_editor.update(cx, |message_editor, cx| message_editor.contents(expand, cx))
+     }
+ 
++    /// What a story run needs to switch this thread's model before its first message (§6.7):
++    /// the session's options, whether the operator already changed the model through the
++    /// toolbar, and the project's worktree roots, where the stories live. `None` when the agent
++    /// offers no session options.
++    fn story_model_context(&self, cx: &App) -> Option<crate::story_run_model::StoryModelContext> {
++        let thread = self.thread.read(cx);
++        let config_options = thread
++            .connection()
++            .session_config_options(thread.session_id(), cx)?;
++        let operator_picked_model = self
++            .config_options_view
++            .as_ref()
++            .is_some_and(|view| view.read(cx).operator_picked_model());
++        let project = self.project.upgrade()?;
++        let project = project.read(cx);
++        let roots = project
++            .visible_worktrees(cx)
++            .filter(|worktree| worktree.read(cx).is_local())
++            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
++            .collect();
++        Some(crate::story_run_model::StoryModelContext {
++            config_options,
++            operator_picked_model,
++            fs: project.fs().clone(),
++            roots,
++            workspace: self.workspace.clone(),
++        })
++    }
++
+     pub fn current_model_id(&self, cx: &App) -> Option<String> {
+         let selector = self.model_selector.as_ref()?;
+         let model = selector.read(cx).active_model(cx)?;
+@@ -2551,6 +2580,10 @@ impl ThreadView {
+         let agent_telemetry_id = self.thread.read(cx).connection().telemetry_id();
+         let is_first_message = self.thread.read(cx).entries().is_empty();
+         let thread = self.thread.downgrade();
++        // §6.7: only a new session's first message, never a subagent's, may take a story's model.
++        let story_model = (is_first_message && parent_session_id.is_none())
++            .then(|| self.story_model_context(cx))
++            .flatten();
+ 
+         self.is_loading_contents = true;
+ 
+@@ -2570,6 +2603,12 @@ impl ThreadView {
+                 return Ok(());
+             };
+ 
++            if let Some(story_model) = story_model
++                && let Some(acp_v2::ContentBlock::Text(first)) = contents.first()
++            {
++                crate::story_run_model::apply_story_model(story_model, &first.text, cx).await;
++            }
++
+             let uses_reported_activity =
+                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
+             let generation = this.update(cx, |this, cx| {
+diff --git a/crates/agent_ui/src/story_run_model.rs b/crates/agent_ui/src/story_run_model.rs
+new file mode 100644
+index 00000000..8925e7a6
+--- /dev/null
++++ b/crates/agent_ui/src/story_run_model.rs
+@@ -0,0 +1,280 @@
++//! The story chooses the model (Zeo next proposal §6.7, operator ask 25).
++//!
++//! Epico's clarify asks which model runs a Standard or Full story and writes the answer to the
++//! story's `tasks.md` front matter as `run-model: sonnet | opus | haiku` (plugin 0.28.0,
++//! references/clarify.md). The plugin cannot switch the session's model -- it only says so at
++//! the run's start -- but Zeo owns the session, so a thread whose FIRST message runs a story
++//! (`/epico:epico stories run NNN`, from 0054's Run button or typed) is switched to that model
++//! before the message is sent.
++//!
++//! The operator's rules (2026-11-13): only the first message of a new session, never mid-thread
++//! (a switch there drops the prompt cache); a model the operator already picked in that thread
++//! wins; and a notice always says what happened. The switch is for this thread only and is never
++//! saved as the agent's default.
++
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::sync::Arc;
++
++use acp_thread::AgentSessionConfigOptions;
++use agent_client_protocol::v2::schema as acp;
++use fs::Fs;
++use futures::StreamExt as _;
++use gpui::{AsyncWindowContext, WeakEntity};
++use workspace::Workspace;
++
++/// The values clarify writes (plugin 0.28.0, references/tasks.md). They are also the aliases the
++/// Claude adapters resolve in `session/set_config_option` (`resolveModelPreference`).
++const EPICO_RUN_MODELS: [&str; 3] = ["sonnet", "opus", "haiku"];
++
++/// The command names a story run is typed under: the plugin's own, its bare skill name, and the
++/// pre-0.20 `epic` plugin (some projects still keep the older `.epic/` layout).
++const RUN_COMMAND_NAMES: [&str; 4] = ["epico:epico", "epico", "epic:epic", "epic"];
++
++/// Where each layout keeps its stories, tried in this order under every worktree root.
++const STORY_AREAS: [&str; 2] = [".epico/stories", ".epic/stories"];
++
++/// A tasks.md larger than this is not read: the same ceiling 0066's panel applies.
++const TASKS_MD_MAX_BYTES: u64 = 1024 * 1024;
++
++/// The story a message runs: the id in `/epico:epico stories run <id>` or in the per-sub-task
++/// form `/epico:epico stories <id> run <n|all>`, read from the message's first line. `None` for
++/// any other message. The id becomes a path component, so only `[A-Za-z0-9_-]` is accepted and
++/// it may not start with `-` (a flag) -- `..` and separators never reach the file system.
++pub(crate) fn story_run_id(message: &str) -> Option<&str> {
++    let line = message.lines().next()?.trim();
++    let mut words = line.split_whitespace();
++    let name = words.next()?.strip_prefix('/')?;
++    if !RUN_COMMAND_NAMES.contains(&name) || words.next()? != "stories" {
++        return None;
++    }
++    let (first, second) = (words.next()?, words.next()?);
++    let id = match (first, second) {
++        ("run", id) => id,
++        (id, "run") => id,
++        _ => return None,
++    };
++    is_story_id(id).then_some(id)
++}
++
++fn is_story_id(id: &str) -> bool {
++    !id.is_empty()
++        && !id.starts_with('-')
++        && id
++            .chars()
++            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
++}
++
++/// `run-model:` from a tasks.md front matter -- the block between a leading `---` line and the
++/// next one -- trimmed and unquoted. `None` when there is no front matter, no such key, or an
++/// empty value: the story chose nothing and the session keeps its model.
++pub(crate) fn front_matter_run_model(tasks_md: &str) -> Option<&str> {
++    let mut lines = tasks_md
++        .strip_prefix('\u{feff}')
++        .unwrap_or(tasks_md)
++        .lines();
++    if lines.next()?.trim_end() != "---" {
++        return None;
++    }
++    for line in lines {
++        if line.trim_end() == "---" {
++            return None;
++        }
++        if let Some(value) = line.strip_prefix("run-model:") {
++            let value = value.trim();
++            let value = value
++                .strip_prefix('"')
++                .and_then(|v| v.strip_suffix('"'))
++                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
++                .unwrap_or(value)
++                .trim();
++            return (!value.is_empty()).then_some(value);
++        }
++    }
++    None
++}
++
++/// What the first message does with the story's `run-model:`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum StoryModelPlan {
++    /// Switch this thread to the model before sending.
++    Switch(&'static str),
++    /// A value clarify never writes: the default is kept.
++    Unknown(String),
++    /// The operator changed the model in this thread before sending: their choice stands.
++    OperatorChose(&'static str),
++}
++
++pub(crate) fn plan_story_model(run_model: &str, operator_picked_model: bool) -> StoryModelPlan {
++    let known = EPICO_RUN_MODELS
++        .into_iter()
++        .find(|known| known.eq_ignore_ascii_case(run_model));
++    match (known, operator_picked_model) {
++        (None, _) => StoryModelPlan::Unknown(run_model.to_string()),
++        (Some(model), true) => StoryModelPlan::OperatorChose(model),
++        (Some(model), false) => StoryModelPlan::Switch(model),
++    }
++}
++
++/// The one line the operator reads after the plan ran; `failed` carries the agent's refusal.
++pub(crate) fn story_model_notice(
++    story: &str,
++    plan: &StoryModelPlan,
++    failed: Option<&str>,
++) -> String {
++    match (plan, failed) {
++        (StoryModelPlan::Switch(model), None) => {
++            format!("Story {story} runs on {model}: this thread was switched to it.")
++        }
++        (StoryModelPlan::Switch(model), Some(reason)) => format!(
++            "Story {story} asks for {model}, but the agent refused it ({reason}); the default model was kept."
++        ),
++        (StoryModelPlan::Unknown(value), _) => format!(
++            "Story {story} asks for model \"{value}\", which is not one of sonnet, opus or haiku; the default model was kept."
++        ),
++        (StoryModelPlan::OperatorChose(model), _) => {
++            format!("Story {story} asks for {model}; the model you chose in this thread was kept.")
++        }
++    }
++}
++
++/// The story directory `id` names under `area`: the directory called exactly `id`, else the one
++/// whose name is `id-<slug>` (a run names a story by its number). Two candidates are ambiguous
++/// and answer `None`, as does a symlinked directory, which 0066's panel never follows either.
++async fn story_dir(fs: &dyn Fs, area: &Path, id: &str) -> Option<PathBuf> {
++    let mut listing = fs.read_dir(area).await.ok()?;
++    let prefix = format!("{id}-");
++    let mut candidates = Vec::new();
++    while let Some(Ok(path)) = listing.next().await {
++        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
++            continue;
++        };
++        if name != id && !name.starts_with(&prefix) {
++            continue;
++        }
++        match fs.metadata(&path).await {
++            Ok(Some(metadata)) if metadata.is_dir && !metadata.is_symlink => {}
++            _ => continue,
++        }
++        if name == id {
++            return Some(path);
++        }
++        candidates.push(path);
++    }
++    if candidates.len() > 1 {
++        log::warn!("event=story_model_skipped reason=ambiguous_story story={id}");
++        return None;
++    }
++    candidates.pop()
++}
++
++/// The story's `tasks.md`, read the way 0066 reads it: never through a symlink, never a FIFO,
++/// never past [`TASKS_MD_MAX_BYTES`].
++async fn read_tasks_md(fs: &dyn Fs, story_dir: &Path) -> Option<String> {
++    let path = story_dir.join("tasks.md");
++    match fs.metadata(&path).await {
++        Ok(Some(metadata))
++            if !metadata.is_symlink
++                && !metadata.is_dir
++                && !metadata.is_fifo
++                && metadata.len <= TASKS_MD_MAX_BYTES => {}
++        _ => return None,
++    }
++    fs.load(&path).await.ok()
++}
++
++/// The `run-model:` of story `id` in the first worktree root that holds it.
++pub(crate) async fn story_run_model(
++    fs: Arc<dyn Fs>,
++    roots: &[PathBuf],
++    id: &str,
++) -> Option<String> {
++    for root in roots {
++        for area in STORY_AREAS {
++            let Some(dir) = story_dir(fs.as_ref(), &root.join(area), id).await else {
++                continue;
++            };
++            let tasks_md = read_tasks_md(fs.as_ref(), &dir).await?;
++            return front_matter_run_model(&tasks_md).map(str::to_string);
++        }
++    }
++    None
++}
++
++/// What a thread's first send needs to apply a story's model, captured before the send's task
++/// starts, so the task holds no borrow of the thread view.
++pub(crate) struct StoryModelContext {
++    pub(crate) config_options: Rc<dyn AgentSessionConfigOptions>,
++    pub(crate) operator_picked_model: bool,
++    pub(crate) fs: Arc<dyn Fs>,
++    pub(crate) roots: Vec<PathBuf>,
++    pub(crate) workspace: WeakEntity<Workspace>,
++}
++
++/// Runs before the first message of a thread is sent. Does nothing unless the message runs a
++/// story that sets `run-model:` and the agent offers a model option; otherwise it applies the
++/// plan, waits for the agent's answer, and shows the notice. Never fails the send: a refused
++/// switch keeps the default and says so.
++pub(crate) async fn apply_story_model(
++    story_cx: StoryModelContext,
++    first_text: &str,
++    cx: &mut AsyncWindowContext,
++) {
++    let Some(id) = story_run_id(first_text) else {
++        return;
++    };
++    let Some(model_option) = story_cx
++        .config_options
++        .config_options()
++        .into_iter()
++        .find(|option| {
++            option.category == Some(acp::SessionConfigOptionCategory::Model)
++                && matches!(option.kind, acp::SessionConfigKind::Select(_))
++        })
++    else {
++        log::debug!("event=story_model_skipped reason=no_model_option story={id}");
++        return;
++    };
++    let Some(run_model) = story_run_model(story_cx.fs.clone(), &story_cx.roots, id).await else {
++        log::debug!("event=story_model_skipped reason=no_run_model story={id}");
++        return;
++    };
++    let plan = plan_story_model(&run_model, story_cx.operator_picked_model);
++    let failed = match &plan {
++        StoryModelPlan::Switch(_) if story_cx.config_options.is_read_only() => {
++            Some("its options are read-only".to_string())
++        }
++        StoryModelPlan::Switch(model) => {
++            let config_options = story_cx.config_options.clone();
++            let config_id = model_option.config_id.clone();
++            let value = acp::SessionConfigOptionValue::id(acp::SessionConfigValueId::new(*model));
++            match cx.update(|_, cx| config_options.set_config_option(config_id, value, cx)) {
++                Ok(task) => task.await.err().map(|error| format!("{error:#}")),
++                Err(error) => Some(format!("{error:#}")),
++            }
++        }
++        _ => None,
++    };
++    let outcome = match (&plan, &failed) {
++        (StoryModelPlan::Switch(_), None) => "switched",
++        (StoryModelPlan::Switch(_), Some(_)) => "refused",
++        (StoryModelPlan::Unknown(_), _) => "unknown_value",
++        (StoryModelPlan::OperatorChose(_), _) => "operator_choice_kept",
++    };
++    // The story id and the model are not secrets; the agent's refusal text stays out of the log.
++    log::info!("event=story_model story={id} run_model={run_model} outcome={outcome}");
++    let notice = story_model_notice(id, &plan, failed.as_deref());
++    struct StoryModelToast;
++    story_cx
++        .workspace
++        .update(cx, |workspace, cx| {
++            workspace.show_toast(
++                workspace::Toast::new(
++                    workspace::notifications::NotificationId::unique::<StoryModelToast>(),
++                    notice,
++                ),
++                cx,
++            );
++        })
++        .ok();
++}
+diff --git a/crates/agent_ui/src/story_run_model_tests.rs b/crates/agent_ui/src/story_run_model_tests.rs
+new file mode 100644
+index 00000000..f4c34c1a
+--- /dev/null
++++ b/crates/agent_ui/src/story_run_model_tests.rs
+@@ -0,0 +1,224 @@
++//! Zeo next proposal §6.7: the pure half of a story choosing its thread's model -- which
++//! messages run a story, what a tasks.md front matter says, and what the first send does with
++//! it. Filter: `story_run_model_tests`.
++
++use std::path::PathBuf;
++use std::sync::Arc;
++
++use fs::{FakeFs, Fs};
++use gpui::TestAppContext;
++
++use crate::story_run_model::{
++    StoryModelPlan, front_matter_run_model, plan_story_model, story_model_notice, story_run_id,
++    story_run_model,
++};
++
++#[test]
++fn run_commands_name_their_story() {
++    for (message, id) in [
++        ("/epico:epico stories run 075", "075"),
++        ("  /epico:epico   stories run 075 --step  ", "075"),
++        (
++            "/epico:epico stories run 075-zeo-devtools\nplease",
++            "075-zeo-devtools",
++        ),
++        ("/epico:epico stories 075 run 3", "075"),
++        ("/epico:epico stories 075 run all", "075"),
++        ("/epico stories run 12", "12"),
++        ("/epic:epic stories run 014", "014"),
++    ] {
++        assert_eq!(story_run_id(message), Some(id), "{message:?}");
++    }
++}
++
++#[test]
++fn other_messages_run_no_story() {
++    for message in [
++        "",
++        "run story 075",
++        "/epico:epico stories validate 075",
++        "/epico:epico stories refine 075",
++        "/epico:epico stories run",
++        "/epico:epico run 075",
++        "/other:other stories run 075",
++        "please /epico:epico stories run 075",
++        "hello\n/epico:epico stories run 075",
++    ] {
++        assert_eq!(story_run_id(message), None, "{message:?}");
++    }
++}
++
++#[test]
++fn a_story_id_never_becomes_a_path_outside_the_stories() {
++    for message in [
++        "/epico:epico stories run ../075",
++        "/epico:epico stories run 075/..",
++        "/epico:epico stories run /etc",
++        "/epico:epico stories run --all",
++        "/epico:epico stories run 07.5",
++    ] {
++        assert_eq!(story_run_id(message), None, "{message:?}");
++    }
++}
++
++#[test]
++fn run_model_comes_from_the_front_matter_only() {
++    let cases = [
++        ("---\nstory: x\nrun-model: opus\n---\n", Some("opus")),
++        ("---\r\nrun-model: sonnet\r\n---\r\n", Some("sonnet")),
++        ("\u{feff}---\nrun-model: haiku\n---\n", Some("haiku")),
++        ("---\nrun-model: \"opus\"\n---\n", Some("opus")),
++        ("---\nrun-model: 'opus'\n---\n", Some("opus")),
++        ("---\nrun-model:\n---\n", None),
++        ("---\nstory: x\n---\nrun-model: opus\n", None),
++        ("story: x\nrun-model: opus\n", None),
++        ("---\n  run-model: opus\n---\n", None),
++        ("", None),
++    ];
++    for (tasks_md, expected) in cases {
++        assert_eq!(front_matter_run_model(tasks_md), expected, "{tasks_md:?}");
++    }
++}
++
++#[test]
++fn the_plan_follows_the_operators_rules() {
++    assert_eq!(
++        plan_story_model("opus", false),
++        StoryModelPlan::Switch("opus")
++    );
++    assert_eq!(
++        plan_story_model("Sonnet", false),
++        StoryModelPlan::Switch("sonnet")
++    );
++    assert_eq!(
++        plan_story_model("opus", true),
++        StoryModelPlan::OperatorChose("opus")
++    );
++    assert_eq!(
++        plan_story_model("gpt-9", false),
++        StoryModelPlan::Unknown("gpt-9".to_string())
++    );
++    assert_eq!(
++        plan_story_model("gpt-9", true),
++        StoryModelPlan::Unknown("gpt-9".to_string())
++    );
++}
++
++#[test]
++fn every_outcome_says_what_happened() {
++    let switched = story_model_notice("075", &StoryModelPlan::Switch("opus"), None);
++    assert!(switched.contains("075") && switched.contains("opus") && switched.contains("switched"));
++    let refused = story_model_notice(
++        "075",
++        &StoryModelPlan::Switch("opus"),
++        Some("no such model"),
++    );
++    assert!(refused.contains("refused") && refused.contains("default model was kept"));
++    let unknown = story_model_notice("075", &StoryModelPlan::Unknown("gpt-9".into()), None);
++    assert!(unknown.contains("\"gpt-9\"") && unknown.contains("default model was kept"));
++    let kept = story_model_notice("075", &StoryModelPlan::OperatorChose("opus"), None);
++    assert!(kept.contains("the model you chose in this thread was kept"));
++}
++
++async fn fake_fs(cx: &TestAppContext, tree: serde_json::Value) -> Arc<dyn Fs> {
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/root", tree).await;
++    fs
++}
++
++fn roots() -> Vec<PathBuf> {
++    vec![PathBuf::from("/root/a"), PathBuf::from("/root/b")]
++}
++
++const OPUS: &str = "---\nrun-model: opus\n---\n";
++
++#[gpui::test]
++async fn finds_the_story_by_number_in_either_layout_and_root(cx: &mut TestAppContext) {
++    let fs = fake_fs(
++        cx,
++        serde_json::json!({
++            "a": { ".epico": { "stories": { "001-first": { "tasks.md": "---\n---\n" } } } },
++            "b": {
++                ".epic": { "stories": { "075-old-layout": { "tasks.md": OPUS } } },
++                ".epico": { "stories": { "076": { "tasks.md": "---\nrun-model: haiku\n---\n" } } },
++            },
++        }),
++    )
++    .await;
++    assert_eq!(
++        story_run_model(fs.clone(), &roots(), "075")
++            .await
++            .as_deref(),
++        Some("opus")
++    );
++    assert_eq!(
++        story_run_model(fs.clone(), &roots(), "076")
++            .await
++            .as_deref(),
++        Some("haiku")
++    );
++    assert_eq!(
++        story_run_model(fs.clone(), &roots(), "001").await,
++        None,
++        "no run-model"
++    );
++    assert_eq!(
++        story_run_model(fs.clone(), &roots(), "999").await,
++        None,
++        "no such story"
++    );
++    assert_eq!(
++        story_run_model(fs, &roots(), "075-old-layout")
++            .await
++            .as_deref(),
++        Some("opus"),
++        "the full directory name, as 0066's panel sends it"
++    );
++}
++
++#[gpui::test]
++async fn an_ambiguous_number_chooses_nothing(cx: &mut TestAppContext) {
++    let fs = fake_fs(
++        cx,
++        serde_json::json!({
++            "a": { ".epico": { "stories": {
++                "075-one": { "tasks.md": OPUS },
++                "075-two": { "tasks.md": "---\nrun-model: haiku\n---\n" },
++                "0750-other": { "tasks.md": OPUS },
++            } } },
++        }),
++    )
++    .await;
++    assert_eq!(story_run_model(fs.clone(), &roots(), "075").await, None);
++    assert_eq!(
++        story_run_model(fs, &roots(), "0750").await.as_deref(),
++        Some("opus"),
++        "`075-` is the prefix, so 0750 is not a 075 candidate"
++    );
++}
++
++#[gpui::test]
++async fn a_symlinked_story_or_tasks_file_is_never_read(cx: &mut TestAppContext) {
++    let fake = FakeFs::new(cx.executor());
++    fake.insert_tree(
++        "/root",
++        serde_json::json!({
++            "elsewhere": { "tasks.md": OPUS },
++            "a": { ".epico": { "stories": { "080-real": {} } } },
++        }),
++    )
++    .await;
++    fake.insert_symlink(
++        "/root/a/.epico/stories/075-linked",
++        PathBuf::from("/root/elsewhere"),
++    )
++    .await;
++    fake.insert_symlink(
++        "/root/a/.epico/stories/080-real/tasks.md",
++        PathBuf::from("/root/elsewhere/tasks.md"),
++    )
++    .await;
++    let fs: Arc<dyn Fs> = fake;
++    assert_eq!(story_run_model(fs.clone(), &roots(), "075").await, None);
++    assert_eq!(story_run_model(fs, &roots(), "080").await, None);
++}

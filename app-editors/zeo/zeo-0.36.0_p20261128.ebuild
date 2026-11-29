@@ -2413,6 +2413,9 @@ src_prepare() {
 			# 0216: a list name is typed whole (0069's field joins the sidebar's key context),
 			# and the minimized question bar counts questions, not cards (0082). On 0214.
 			"${FILESDIR}/0216-sidebar-agent-ui-a-list-name-is-typed-whole-the-question-bar-counts-questions.patch"
+			# 0220 (§6.7): a thread whose first message runs an Epico story switches to the
+			# story's run-model: before sending; never mid-thread, never over the operator's pick.
+			"${FILESDIR}/0220-agent-ui-a-story-run-s-first-message-switches-the-thread-to-the-story-s-model.patch"
 		)
 	fi
 
