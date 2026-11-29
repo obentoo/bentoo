@@ -6,6 +6,10 @@ EAPI=8
 # Based on ::gentoo's 5.9.0-r1 ebuild, bumped to 5.10.0; python3_15 added.
 # The glibc-2.42 termio patch is upstream in 5.10.0 and is dropped (as in
 # ::gentoo's rr-9999); dependencies (capnproto, zlib, zstd) are unchanged.
+# ::gentoo's own 5.10.0 lists python3_15 since 2026-11; this copy stays for
+# the OpenRC init script it installs (files/rr-zen_workaround.initd, the
+# counterpart of rr-zen_workaround.service), which ::gentoo does not ship.
+# No BENTOO-DIVERGENCE tag covers it: src_install is not a metadata axis.
 # BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT.
 # BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT.
 # BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT.
