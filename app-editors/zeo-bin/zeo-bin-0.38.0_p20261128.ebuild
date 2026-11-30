@@ -42,11 +42,10 @@ KEYWORDS="-* ~amd64"
 # terminals, and for ai-jail (patches 0057, 0141, 0144, 0146, 0150, 0152, 0158, 0159, 0160, 0161, 0163,
 # 0165, 0168; in the binary since 0.19.2) the sandbox the agents are started in, which needs ai-jail 3.5.0-r5:
 # agent_sandbox.mask_host is on by default since 0.22.0 (0158), and refused without --mask-host.
-# kyomei: the prebuilt binary always carries the Claude Accounts (kyomei) page (0219), listed
-# only when kyomei is found, so the flag only installs the program; it requires ai-jail
-# because the accounts are delivered to jailed projects only.
+# kyomei: the prebuilt binary always carries the Claude Accounts (kyomei) page (0219) and,
+# since 0.38.0, delivers an account to every project, jailed or not (0223), so the flag only
+# installs the program and needs no other flag.
 IUSE="+ai-jail +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
-REQUIRED_USE="kyomei? ( ai-jail )"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
 
