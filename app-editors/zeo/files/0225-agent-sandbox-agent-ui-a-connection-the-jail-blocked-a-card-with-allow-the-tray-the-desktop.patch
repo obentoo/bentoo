@@ -1,0 +1,1472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 30 Nov 2026 17:23:51 -0300
+Subject: [PATCH] agent_sandbox, agent_ui: a connection the jail blocked -- a
+ card with Allow, the tray, the desktop
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Batch 3 of the 2026-11-29 proposal (operator ask 16), second of its three patches; on 0224's
+jail log. Decisions of 2026-11-30: the desktop notification fires only while the thread is out
+of view; Allow writes the host, with its port when the port is not 443 or 80; every channel is
+on by default.
+
+What changes for the operator:
+
+  * Zeo follows each jail's egress log (0224's --egress-log) every 2 s and reads ai-jail's
+    `deny` lines -- version 1 only, never guessed at; a deny with no host (a client that sent
+    nothing readable) is skipped, there is nothing to allow.
+  * Denials are grouped by host and port: the first one notifies at once, the rest within
+    60 s are counted and go out together when the minute ends, so a client retrying in a loop
+    raises one notice a minute. Each notice is one `blocked` line in the jail log.
+  * In the thread, beside the lock (agent_sandbox.notify.thread): "Blocked example.com:443"
+    ("… (3×)" once repeated), ai-jail's reason on hover, Allow for This Project and Ignore.
+    Allow adds `example.com` -- or `example.com:8443`, when the installed ai-jail takes
+    `--allow-host HOST[:PORT]`, probed at the click; an older one gets the host -- to the
+    project's own `allow_hosts` (confirm::allow_project_host, once however often pressed). That
+    is a settings drift, so the restart notice of 0171 offers the restart that lets the jail
+    reach it. Ignore takes the host off the card and silences it for the rest of the launch;
+    its denials are still journaled. Both are journaled (`host_allowed`, `host_ignored`).
+  * Out of view only -- in view, the card says it:
+      - zeo-systray (agent_sandbox.notify.tray): a `jail` datagram -- the tray's new JailNotice,
+        zeo-systray >= 0.6.0 -- carrying the session, the folder, the host, port, count and
+        reason; pinned by jail_notice.json, byte-identical in both repositories. An older daemon
+        discards it as a malformed datagram; no daemon is a silent no-op, as for 0038.
+      - the desktop (agent_sandbox.notify.desktop): ConversationView::show_notification, the
+        notification Zed already shows when an agent waits -- its notify_when_agent_waiting
+        setting (primary screen, all screens, never) and its out-of-view test apply unchanged.
+
+How: crate::egress_watch -- parse_denial, BlockGrouper (pure, time passed in), LineTail (an
+append-only reader that keeps a half-written line, starts over on a shorter file, and reads at
+most 1 MiB a poll), watch_egress (started by custom.rs beside set_run_logs, ending with the
+launch) and allow_entry. LaunchRegistry keeps each launch's BlockedHost list (latest last,
+eight at most, a counter to tell news apart) and its ignored hosts, beside 0224's run logs and
+cleared with the launch. ConversationView observes the registry for the two out-of-view
+channels; ThreadView renders the card. tasks_card::tray::send takes any Serialize now, so both
+datagrams share the sender. Strings in all nine catalogs (agent-jail-blocked*).
+
+Tests: egress_watch_tests (only a version-1 deny with a host counts, a burst is one notice and
+its rest goes out when the window ends, hosts and ports apart, the tail keeps a half line and
+restarts on a new file, the Allow entry, the card list counts and orders, an ignored host stays
+quiet while an allowed one may return, the list ends with the launch), confirm_tests (Allow adds
+the entry once, to that project only) and agent_jail_blocked_tests (the datagram equals the
+shared fixture, a folderless thread is "Zeo", a hostile host is capped at 256 characters, the
+label counts repeats).
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index e0670102..68906f1c 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -11,6 +11,7 @@ pub mod confirm;
+ pub mod control;
+ pub mod cpu_reserve;
+ pub mod disk_watch;
++pub mod egress_watch;
+ pub mod git_reach;
+ pub mod host_view;
+ pub mod jail_hostname;
+@@ -57,6 +58,8 @@ mod command_tests;
+ #[cfg(test)]
+ mod confirm_tests;
+ #[cfg(test)]
++mod egress_watch_tests;
++#[cfg(test)]
+ mod git_reach_tests;
+ #[cfg(test)]
+ mod host_view_launch_tests;
+diff --git a/crates/agent_sandbox/src/confirm.rs b/crates/agent_sandbox/src/confirm.rs
+index bb3c9a2c..5b9979d5 100644
+--- a/crates/agent_sandbox/src/confirm.rs
++++ b/crates/agent_sandbox/src/confirm.rs
+@@ -282,6 +282,57 @@ pub fn set_project_grow(root: &Path, grow: bool, cx: &mut App) -> Task<bool> {
+     })
+ }
+ 
++/// Adds `entry` to the project's own `allow_hosts` (batch 3, 0225: a blocked-connection card's
++/// Allow for This Project). Nothing changes when the project already lists it. Like every
++/// `allow_hosts` change it is part of the settings fingerprint, so the running agent shows the
++/// restart notice (0171) and the jail reaches the host after its restart.
++pub fn allow_project_host(root: &Path, entry: String, cx: &mut App) -> Task<bool> {
++    let Some(root_text) = root.to_str().map(str::to_string) else {
++        refuse_non_utf8_root(root, cx);
++        return Task::ready(false);
++    };
++    let root = root.to_path_buf();
++    cx.spawn(async move |cx| {
++        let keys: Vec<String> = cx.update(|cx| {
++            AgentSandboxSettings::get_global(cx)
++                .projects
++                .keys()
++                .cloned()
++                .collect()
++        });
++        let resolved = cx
++            .background_executor()
++            .spawn(async move {
++                resolve_project_key(keys.iter().map(String::as_str), &root).map(PathBuf::from)
++            })
++            .await;
++        let fallback = format!("agent_sandbox.projects[{root_text}].allow_hosts");
++        save(
++            cx,
++            move |content| {
++                let projects = content
++                    .agent_sandbox
++                    .get_or_insert_default()
++                    .projects
++                    .get_or_insert_default();
++                let key = target_project_key(projects.keys(), &root_text, resolved.as_deref());
++                let label = format!("agent_sandbox.projects[{key}].allow_hosts");
++                let hosts = projects
++                    .entry(key)
++                    .or_default()
++                    .allow_hosts
++                    .get_or_insert_default();
++                if !hosts.contains(&entry) {
++                    hosts.push(entry);
++                }
++                label
++            },
++            fallback,
++        )
++        .await
++    })
++}
++
+ /// Sets `agent_sandbox.state_root` (0.37.0, the page's Change Folder): the folder each jailed
+ /// project's own state folder lives under. A project already started keeps its folder until it
+ /// restarts, and its login stays in the old one.
+diff --git a/crates/agent_sandbox/src/confirm_tests.rs b/crates/agent_sandbox/src/confirm_tests.rs
+index b0ec4f92..a783227c 100644
+--- a/crates/agent_sandbox/src/confirm_tests.rs
++++ b/crates/agent_sandbox/src/confirm_tests.rs
+@@ -234,3 +234,33 @@ async fn confirm_forget_text_and_answers(cx: &mut TestAppContext) {
+         assert_eq!(task.await, expected, "{button}");
+     }
+ }
++
++// --- batch 3, 0225: Allow for This Project ---------------------------------------------------------
++
++#[gpui::test]
++async fn allow_project_host_adds_the_entry_once_to_that_project_only(cx: &mut TestAppContext) {
++    let fs = init(both_on(), cx).await;
++    for _ in 0..2 {
++        let task = cx.update(|cx| {
++            crate::confirm::allow_project_host(Path::new(ROOT), "example.com:8443".into(), cx)
++        });
++        assert!(task.await, "saved");
++        cx.run_until_parked();
++    }
++    let file = file_json(&fs).await;
++    assert_eq!(
++        file["agent_sandbox"]["projects"][ROOT]["allow_hosts"],
++        json!(["example.com:8443"]),
++        "added once, however often Allow is pressed"
++    );
++    assert_eq!(
++        file["agent_sandbox"]["projects"][OTHER].get("allow_hosts"),
++        None,
++        "the other project is left alone"
++    );
++    assert_eq!(
++        file["agent_sandbox"].get("allow_hosts"),
++        None,
++        "the defaults are left alone"
++    );
++}
+diff --git a/crates/agent_sandbox/src/egress_watch.rs b/crates/agent_sandbox/src/egress_watch.rs
+new file mode 100644
+index 00000000..f3e3b394
+--- /dev/null
++++ b/crates/agent_sandbox/src/egress_watch.rs
+@@ -0,0 +1,263 @@
++//! Blocked connections (batch 3, ask 16): Zeo follows each jail's `--egress-log` (0224) and turns
++//! ai-jail's `deny` lines into notices -- a card in the thread, a tray datagram, a desktop
++//! notification -- grouped by host and port so a client retrying in a loop raises one notice a
++//! minute, not one per attempt.
++//!
++//! The line format is ai-jail's (`egress_log.rs`, version 1): `v`, `ts`, `run_id`, `host`,
++//! `port`, `verdict`, `reason`, byte counts and a duration. Only the host, port, verdict and
++//! reason are read; a line of another version is skipped, never guessed at.
++
++use std::collections::HashMap;
++use std::io::{self, Read as _, Seek as _, SeekFrom};
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++use gpui::{App, AppContext as _};
++use serde::Deserialize;
++
++use crate::jail_log::{self, JailEvent};
++use crate::launch::{LaunchId, LaunchRegistry};
++
++/// How often the egress log is read.
++pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
++/// The window one host and port raise at most one notice in.
++pub const GROUP_WINDOW_SECS: u64 = 60;
++/// The egress line version this reader understands.
++const EGRESS_LINE_VERSION: u64 = 1;
++/// The most bytes one poll reads, so a flood cannot stall the reader: the rest is read next time.
++const MAX_READ_BYTES: usize = 1 << 20;
++
++/// One `deny` line of the egress log.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Denial {
++    pub host: String,
++    pub port: u16,
++    pub reason: String,
++}
++
++#[derive(Deserialize)]
++struct EgressLine {
++    v: u64,
++    host: Option<String>,
++    port: Option<u16>,
++    verdict: String,
++    reason: String,
++}
++
++/// The denial in one egress line, or `None` for any other line: an allowed or errored
++/// connection, a line of another version, a deny with no host (a client that sent nothing
++/// readable), or a line that is not JSON.
++pub fn parse_denial(line: &str) -> Option<Denial> {
++    let line: EgressLine = serde_json::from_str(line).ok()?;
++    if line.v != EGRESS_LINE_VERSION || line.verdict != "deny" {
++        return None;
++    }
++    Some(Denial {
++        host: line.host?,
++        port: line.port?,
++        reason: line.reason,
++    })
++}
++
++/// A group of denials of one host and port, ready to notify.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct BlockedNotice {
++    pub host: String,
++    pub port: u16,
++    /// Connections refused since the previous notice for this host and port.
++    pub count: u32,
++    /// ai-jail's reason for the latest of them.
++    pub reason: String,
++}
++
++#[derive(Default)]
++struct HostGroup {
++    /// When the last notice for this host went out, in the grouper's seconds.
++    notified_at: u64,
++    /// Denials seen since then, not yet notified.
++    pending: u32,
++    reason: String,
++}
++
++/// Groups denials by host and port: the first denial of a host raises a notice at once; later
++/// ones within [`GROUP_WINDOW_SECS`] are counted and go out together when the window ends.
++/// Time comes in as seconds from any fixed origin, so the grouper is pure.
++#[derive(Default)]
++pub struct BlockGrouper {
++    groups: HashMap<(String, u16), HostGroup>,
++}
++
++impl BlockGrouper {
++    /// Takes `denials` seen at `now` and returns the notices due: new hosts, and hosts whose
++    /// window has ended with denials pending.
++    pub fn observe(&mut self, now: u64, denials: Vec<Denial>) -> Vec<BlockedNotice> {
++        let mut due = Vec::new();
++        for denial in denials {
++            let key = (denial.host, denial.port);
++            match self.groups.get_mut(&key) {
++                Some(group) => {
++                    group.pending = group.pending.saturating_add(1);
++                    group.reason = denial.reason;
++                }
++                None => {
++                    due.push(BlockedNotice {
++                        host: key.0.clone(),
++                        port: key.1,
++                        count: 1,
++                        reason: denial.reason.clone(),
++                    });
++                    self.groups.insert(
++                        key,
++                        HostGroup {
++                            notified_at: now,
++                            pending: 0,
++                            reason: denial.reason,
++                        },
++                    );
++                }
++            }
++        }
++        // A host met for the first time in this batch is due already; the rest of its batch is
++        // pending and waits for the window like any later denial.
++        for ((host, port), group) in &mut self.groups {
++            let window_over = now.saturating_sub(group.notified_at) >= GROUP_WINDOW_SECS;
++            if window_over && group.pending > 0 {
++                due.push(BlockedNotice {
++                    host: host.clone(),
++                    port: *port,
++                    count: group.pending,
++                    reason: group.reason.clone(),
++                });
++                group.pending = 0;
++                group.notified_at = now;
++            }
++        }
++        due.sort_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
++        due
++    }
++}
++
++/// Reads an append-only file from where the last read stopped, a line at a time. A line still
++/// being written (no newline yet) is kept for the next read.
++#[derive(Default)]
++pub struct LineTail {
++    offset: u64,
++    partial: String,
++}
++
++impl LineTail {
++    /// The complete lines appended to `path` since the last call. A file that does not exist
++    /// yet has no lines; a file that shrank (replaced) is read again from its start.
++    pub fn read_new(&mut self, path: &Path) -> io::Result<Vec<String>> {
++        let mut file = match std::fs::File::open(path) {
++            Ok(file) => file,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
++            Err(error) => return Err(error),
++        };
++        let len = file.metadata()?.len();
++        if len < self.offset {
++            self.offset = 0;
++            self.partial.clear();
++        }
++        file.seek(SeekFrom::Start(self.offset))?;
++        let mut bytes = Vec::new();
++        let read = file.take(MAX_READ_BYTES as u64).read_to_end(&mut bytes)?;
++        self.offset += read as u64;
++        self.partial.push_str(&String::from_utf8_lossy(&bytes));
++        let mut lines: Vec<String> = Vec::new();
++        while let Some(end) = self.partial.find('\n') {
++            let line: String = self.partial.drain(..=end).collect();
++            lines.push(line.trim_end_matches('\n').to_string());
++        }
++        Ok(lines)
++    }
++}
++
++/// Follows launch `id`'s egress log at `path` until the launch ends: every [`POLL_INTERVAL`] it
++/// reads the new lines, groups the denials, and hands each notice to the registry
++/// ([`LaunchRegistry::push_blocked`]) and the jail log.
++pub fn watch_egress(id: LaunchId, path: PathBuf, cx: &mut App) {
++    cx.spawn(async move |cx| {
++        let mut tail = LineTail::default();
++        let mut grouper = BlockGrouper::default();
++        let started = std::time::Instant::now();
++        loop {
++            cx.background_executor().timer(POLL_INTERVAL).await;
++            if cx.update(|cx| LaunchRegistry::launch(id, cx)).is_none() {
++                return;
++            }
++            let read_path = path.clone();
++            let (lines, tail_back) = cx
++                .background_spawn(async move {
++                    let lines = tail.read_new(&read_path);
++                    (lines, tail)
++                })
++                .await;
++            tail = tail_back;
++            let lines = match lines {
++                Ok(lines) => lines,
++                Err(error) => {
++                    log::warn!(
++                        "agent_sandbox event=egress_watch_read_failed path={} error={error}",
++                        path.display()
++                    );
++                    continue;
++                }
++            };
++            let denials = lines.iter().filter_map(|line| parse_denial(line)).collect();
++            let notices = grouper.observe(started.elapsed().as_secs(), denials);
++            if notices.is_empty() {
++                continue;
++            }
++            cx.update(|cx| {
++                for notice in notices {
++                    log::info!(
++                        "agent_sandbox event=egress_blocked host={} port={} count={} reason={}",
++                        log_word(&notice.host),
++                        notice.port,
++                        notice.count,
++                        log_word(&notice.reason)
++                    );
++                    if let Some(record) = LaunchRegistry::launch(id, cx) {
++                        jail_log::record(
++                            &record.project_root,
++                            JailEvent::Blocked {
++                                host: notice.host.clone(),
++                                port: notice.port,
++                                count: notice.count,
++                                reason: notice.reason.clone(),
++                            },
++                            cx,
++                        );
++                    }
++                    LaunchRegistry::push_blocked(id, notice, cx);
++                }
++            });
++        }
++    })
++    .detach();
++}
++
++/// A host or reason as one `key=value` log word: a hostile name cannot forge a field.
++fn log_word(text: &str) -> String {
++    text.chars()
++        .map(|c| {
++            if c.is_whitespace() || c == '=' || c.is_control() {
++                '_'
++            } else {
++                c
++            }
++        })
++        .collect()
++}
++
++/// What "Allow for This Project" writes for `host` and `port` (operator, 2026-11-30): the host
++/// alone for the web's own ports, 443 and 80, and `host:port` for any other when the installed
++/// ai-jail accepts `--allow-host HOST[:PORT]`; an older ai-jail gets the host, which opens it.
++pub fn allow_entry(host: &str, port: u16, host_ports: bool) -> String {
++    if matches!(port, 443 | 80) || !host_ports {
++        host.to_string()
++    } else {
++        format!("{host}:{port}")
++    }
++}
+diff --git a/crates/agent_sandbox/src/egress_watch_tests.rs b/crates/agent_sandbox/src/egress_watch_tests.rs
+new file mode 100644
+index 00000000..dc6ffc90
+--- /dev/null
++++ b/crates/agent_sandbox/src/egress_watch_tests.rs
+@@ -0,0 +1,248 @@
++// Batch 3, 0225 (ask 16): blocked connections read back from ai-jail's egress log -- the line
++// parser, the per-host-and-minute grouping, the tail reader, the Allow entry and the registry's
++// card list. Filter: `egress_watch_tests`.
++
++use std::io::Write as _;
++use std::path::PathBuf;
++
++use gpui::TestAppContext;
++use project::agent_server_store::AgentId;
++
++use crate::egress_watch::{
++    BlockGrouper, BlockedNotice, Denial, GROUP_WINDOW_SECS, LineTail, allow_entry, parse_denial,
++};
++use crate::launch::{LaunchRecord, LaunchRegistry, MemoryPort, Reason};
++
++/// A line exactly as ai-jail's egress_log.rs writes it (version 1, ten fields).
++fn line(host: &str, port: u16, verdict: &str, reason: &str) -> String {
++    serde_json::json!({
++        "v": 1,
++        "ts": "2026-11-30T14:05:09Z",
++        "run_id": "r1",
++        "host": host,
++        "port": port,
++        "verdict": verdict,
++        "reason": reason,
++        "bytes_up": 0,
++        "bytes_down": 0,
++        "duration_ms": 1,
++    })
++    .to_string()
++}
++
++fn denial(host: &str, port: u16) -> Denial {
++    Denial {
++        host: host.into(),
++        port,
++        reason: "not-in-allowlist".into(),
++    }
++}
++
++#[test]
++fn only_a_version_one_deny_with_a_host_is_a_denial() {
++    assert_eq!(
++        parse_denial(&line("example.com", 443, "deny", "not-in-allowlist")),
++        Some(denial("example.com", 443))
++    );
++    assert_eq!(
++        parse_denial(&line("example.com", 443, "allow", "in-allowlist")),
++        None
++    );
++    assert_eq!(
++        parse_denial(&line("down.example", 8443, "error", "upstream-unreachable")),
++        None
++    );
++    let null_host =
++        r#"{"v":1,"host":null,"port":null,"verdict":"deny","reason":"client-read-failed"}"#;
++    assert_eq!(parse_denial(null_host), None, "nothing to allow");
++    let future = line("example.com", 443, "deny", "x").replace("\"v\":1", "\"v\":2");
++    assert_eq!(
++        parse_denial(&future),
++        None,
++        "another version is never guessed at"
++    );
++    assert_eq!(parse_denial("not json"), None);
++}
++
++#[test]
++fn the_first_denial_notifies_at_once_and_a_burst_waits_for_the_window() {
++    let mut grouper = BlockGrouper::default();
++    let burst = vec![denial("example.com", 443); 5];
++    assert_eq!(
++        grouper.observe(0, burst),
++        [BlockedNotice {
++            host: "example.com".into(),
++            port: 443,
++            count: 1,
++            reason: "not-in-allowlist".into(),
++        }],
++        "one notice for the burst"
++    );
++    assert!(
++        grouper
++            .observe(10, vec![denial("example.com", 443)])
++            .is_empty()
++    );
++    assert!(
++        grouper.observe(30, Vec::new()).is_empty(),
++        "still in the window"
++    );
++    let flushed = grouper.observe(GROUP_WINDOW_SECS, Vec::new());
++    assert_eq!(flushed.len(), 1);
++    assert_eq!(
++        flushed[0].count, 5,
++        "the four left of the burst and the one after"
++    );
++    assert!(
++        grouper
++            .observe(GROUP_WINDOW_SECS + 2, Vec::new())
++            .is_empty(),
++        "nothing pending, nothing due"
++    );
++}
++
++#[test]
++fn hosts_and_ports_are_grouped_apart() {
++    let mut grouper = BlockGrouper::default();
++    let due = grouper.observe(
++        0,
++        vec![
++            denial("b.example", 443),
++            denial("a.example", 443),
++            denial("a.example", 8443),
++        ],
++    );
++    let keys: Vec<(String, u16)> = due.into_iter().map(|n| (n.host, n.port)).collect();
++    assert_eq!(
++        keys,
++        [
++            ("a.example".to_string(), 443),
++            ("a.example".to_string(), 8443),
++            ("b.example".to_string(), 443),
++        ]
++    );
++}
++
++#[test]
++fn the_tail_keeps_a_half_written_line_and_restarts_on_a_new_file() {
++    let tmp = tempfile::tempdir().unwrap();
++    let path = tmp.path().join("egress.jsonl");
++    let mut tail = LineTail::default();
++    assert!(tail.read_new(&path).unwrap().is_empty(), "no file yet");
++
++    let mut file = std::fs::File::create(&path).unwrap();
++    write!(file, "one\ntw").unwrap();
++    assert_eq!(tail.read_new(&path).unwrap(), ["one"]);
++    write!(file, "o\nthree\n").unwrap();
++    assert_eq!(tail.read_new(&path).unwrap(), ["two", "three"]);
++    assert!(tail.read_new(&path).unwrap().is_empty());
++
++    std::fs::write(&path, "fresh\n").unwrap();
++    assert_eq!(
++        tail.read_new(&path).unwrap(),
++        ["fresh"],
++        "a shorter file is read again"
++    );
++}
++
++#[test]
++fn allow_writes_the_host_and_the_port_only_when_it_is_unusual() {
++    assert_eq!(allow_entry("example.com", 443, true), "example.com");
++    assert_eq!(allow_entry("example.com", 80, true), "example.com");
++    assert_eq!(allow_entry("example.com", 8443, true), "example.com:8443");
++    assert_eq!(
++        allow_entry("example.com", 8443, false),
++        "example.com",
++        "an ai-jail without HOST:PORT would read the port as part of the name"
++    );
++}
++
++fn running() -> LaunchRecord {
++    LaunchRecord {
++        agent_id: AgentId::new("Test"),
++        project_root: PathBuf::from("/w/app"),
++        reason: Reason::On,
++        ai_jail_version: Some(semver::Version::parse("3.7.1").expect("version")),
++        ai_jail_path: None,
++        rw_maps: Vec::new(),
++        allow_hosts: Vec::new(),
++        forward_ports: Vec::new(),
++        memory_port: MemoryPort::Off,
++        settings_fingerprint: 0,
++        memory_fingerprint: 0,
++        settings_key: None,
++        jail_pid: Some(4242),
++        paused: false,
++        claude_config_dir: None,
++        login_program: None,
++        ai_jail_missing: false,
++    }
++}
++
++fn notice(host: &str, count: u32) -> BlockedNotice {
++    BlockedNotice {
++        host: host.into(),
++        port: 443,
++        count,
++        reason: "not-in-allowlist".into(),
++    }
++}
++
++#[gpui::test]
++fn the_card_list_counts_a_host_and_keeps_the_latest_last(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let id = LaunchRegistry::register(running(), cx);
++        LaunchRegistry::push_blocked(id, notice("a.example", 1), cx);
++        LaunchRegistry::push_blocked(id, notice("b.example", 2), cx);
++        LaunchRegistry::push_blocked(id, notice("a.example", 3), cx);
++        let blocked = LaunchRegistry::blocked(id, cx);
++        assert_eq!(blocked.len(), 2);
++        assert_eq!(
++            blocked[1].host, "a.example",
++            "the host notified last is last"
++        );
++        assert_eq!(blocked[1].count, 4, "counts add up");
++        assert!(
++            blocked[1].seq > blocked[0].seq,
++            "a reader can tell news apart"
++        );
++    });
++}
++
++#[gpui::test]
++fn an_ignored_host_raises_no_notice_and_an_allowed_one_may_return(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let id = LaunchRegistry::register(running(), cx);
++        LaunchRegistry::push_blocked(id, notice("a.example", 1), cx);
++        LaunchRegistry::push_blocked(id, notice("b.example", 1), cx);
++        LaunchRegistry::dismiss_blocked(id, "a.example", 443, true, cx);
++        LaunchRegistry::dismiss_blocked(id, "b.example", 443, false, cx);
++        assert!(LaunchRegistry::blocked(id, cx).is_empty());
++        LaunchRegistry::push_blocked(id, notice("a.example", 1), cx);
++        LaunchRegistry::push_blocked(id, notice("b.example", 1), cx);
++        let hosts: Vec<String> = LaunchRegistry::blocked(id, cx)
++            .into_iter()
++            .map(|blocked| blocked.host)
++            .collect();
++        assert_eq!(
++            hosts,
++            ["b.example"],
++            "ignored stays quiet; allowed is listed again until the restart applies it"
++        );
++    });
++}
++
++#[gpui::test]
++fn the_card_list_ends_with_the_launch(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let id = LaunchRegistry::register(running(), cx);
++        LaunchRegistry::push_blocked(id, notice("a.example", 1), cx);
++        LaunchRegistry::remove_launch(id, cx);
++        assert!(LaunchRegistry::blocked(id, cx).is_empty());
++        LaunchRegistry::push_blocked(id, notice("a.example", 1), cx);
++        assert!(
++            LaunchRegistry::blocked(id, cx).is_empty(),
++            "a launch that ended takes no notice"
++        );
++    });
++}
+diff --git a/crates/agent_sandbox/src/jail_log.rs b/crates/agent_sandbox/src/jail_log.rs
+index f7bef531..933b4c29 100644
+--- a/crates/agent_sandbox/src/jail_log.rs
++++ b/crates/agent_sandbox/src/jail_log.rs
+@@ -148,6 +148,23 @@ pub enum JailEvent {
+     RunLogsSkipped {
+         reason: &'static str,
+     },
++    /// The jail's egress proxy refused `count` connections to `host:port` (0225); one line per
++    /// notice, so a client retrying in a loop writes one line a minute.
++    Blocked {
++        host: String,
++        port: u16,
++        count: u32,
++        reason: String,
++    },
++    /// The operator allowed `entry` for the project from a blocked-connection card (0225).
++    HostAllowed {
++        entry: String,
++    },
++    /// The operator ignored `host:port` for the rest of this launch (0225).
++    HostIgnored {
++        host: String,
++        port: u16,
++    },
+ }
+ 
+ impl JailEvent {
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 87fbd220..b0c30af9 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -1698,8 +1698,33 @@ pub struct LaunchRegistry {
+     notices: HashMap<LaunchId, JailNotice>,
+     /// Where each live jailed launch's ai-jail reports go (batch 3); removed with the launch.
+     run_logs: HashMap<LaunchId, crate::jail_log::RunLogs>,
++    /// The hosts each live launch's jail blocked (batch 3, 0225), latest notice last, until the
++    /// operator allows or ignores them; removed with the launch.
++    blocked: HashMap<LaunchId, Vec<BlockedHost>>,
++    /// The hosts the operator chose to ignore for each live launch: later denials are journaled
++    /// but raise no notice.
++    ignored_hosts: HashMap<LaunchId, Vec<(String, u16)>>,
++    /// Counts every notice pushed, so a reader can tell a new one from one it has seen.
++    blocked_seq: u64,
+ }
+ 
++/// A host and port a live jail refused (batch 3), as the thread's card shows it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct BlockedHost {
++    pub host: String,
++    pub port: u16,
++    /// Connections refused so far.
++    pub count: u32,
++    /// ai-jail's reason for the latest of them.
++    pub reason: String,
++    /// The registry's notice counter when this host was last notified: a channel that saw a
++    /// smaller one has news.
++    pub seq: u64,
++}
++
++/// The most blocked hosts kept per launch; the oldest goes first.
++const MAX_BLOCKED_HOSTS: usize = 8;
++
+ /// What the watchdog last did about a limit of a live jail (0.37.0), for the thread to show.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum JailNotice {
+@@ -1804,6 +1829,72 @@ impl LaunchRegistry {
+         cx.try_global::<Self>()?.run_logs.get(&id).cloned()
+     }
+ 
++    /// Records a blocked-connection notice for launch `id` (0225): a host already listed has its
++    /// count raised and becomes the latest; one the operator ignored is left out.
++    pub fn push_blocked(id: LaunchId, notice: crate::egress_watch::BlockedNotice, cx: &mut App) {
++        if !cx.has_global::<Self>() {
++            return;
++        }
++        let registry = cx.global_mut::<Self>();
++        if !registry.launches.iter().any(|(launch, _)| *launch == id) {
++            return;
++        }
++        let key = (notice.host.clone(), notice.port);
++        if registry
++            .ignored_hosts
++            .get(&id)
++            .is_some_and(|ignored| ignored.contains(&key))
++        {
++            return;
++        }
++        registry.blocked_seq += 1;
++        let seq = registry.blocked_seq;
++        let hosts = registry.blocked.entry(id).or_default();
++        let count = match hosts
++            .iter()
++            .position(|blocked| blocked.host == notice.host && blocked.port == notice.port)
++        {
++            Some(at) => hosts.remove(at).count.saturating_add(notice.count),
++            None => notice.count,
++        };
++        hosts.push(BlockedHost {
++            host: notice.host,
++            port: notice.port,
++            count,
++            reason: notice.reason,
++            seq,
++        });
++        if hosts.len() > MAX_BLOCKED_HOSTS {
++            hosts.remove(0);
++        }
++    }
++
++    /// The hosts launch `id`'s jail blocked, latest last.
++    pub fn blocked(id: LaunchId, cx: &App) -> Vec<BlockedHost> {
++        cx.try_global::<Self>()
++            .and_then(|registry| registry.blocked.get(&id).cloned())
++            .unwrap_or_default()
++    }
++
++    /// Takes `host:port` off launch `id`'s card: the operator allowed it (`ignore` false) or
++    /// ignored it, in which case its later denials raise no notice for this launch.
++    pub fn dismiss_blocked(id: LaunchId, host: &str, port: u16, ignore: bool, cx: &mut App) {
++        if !cx.has_global::<Self>() {
++            return;
++        }
++        let registry = cx.global_mut::<Self>();
++        if let Some(hosts) = registry.blocked.get_mut(&id) {
++            hosts.retain(|blocked| blocked.host != host || blocked.port != port);
++        }
++        if ignore && registry.launches.iter().any(|(launch, _)| *launch == id) {
++            let ignored = registry.ignored_hosts.entry(id).or_default();
++            let key = (host.to_string(), port);
++            if !ignored.contains(&key) {
++                ignored.push(key);
++            }
++        }
++    }
++
+     /// The project root of the live launch whose ai-jail process is `pid`.
+     pub fn root_for_pid(pid: u32, cx: &App) -> Option<PathBuf> {
+         cx.try_global::<Self>()?
+@@ -1939,6 +2030,8 @@ impl LaunchRegistry {
+                 }
+             }
+             registry.run_logs.remove(&id);
++            registry.blocked.remove(&id);
++            registry.ignored_hosts.remove(&id);
+             registry.launches.retain(|(launch, _)| *launch != id);
+             registry.cpu_reservations.remove(&id);
+             registry.operator_paused.retain(|launch| *launch != id);
+diff --git a/crates/agent_servers/src/custom.rs b/crates/agent_servers/src/custom.rs
+index 4b899f56..f4a0aa0e 100644
+--- a/crates/agent_servers/src/custom.rs
++++ b/crates/agent_servers/src/custom.rs
+@@ -344,7 +344,10 @@ impl AgentServer for CustomAgentServer {
+                 }
+                 // Batch 3: the egress log the blocked connections are read back from.
+                 if let Some(run_logs) = run_logs {
++                    // 0225: the denials in it become the thread's blocked-connection notices.
++                    let egress_log = run_logs.egress_log.clone();
+                     LaunchRegistry::set_run_logs(launch_id, run_logs, cx);
++                    agent_sandbox::egress_watch::watch_egress(launch_id, egress_log, cx);
+                 }
+                 launch_id
+             });
+diff --git a/crates/agent_ui/src/agent_jail_blocked.rs b/crates/agent_ui/src/agent_jail_blocked.rs
+new file mode 100644
+index 00000000..c4836fe5
+--- /dev/null
++++ b/crates/agent_ui/src/agent_jail_blocked.rs
+@@ -0,0 +1,204 @@
++//! Blocked connections in the thread (batch 3, 0225): the card beside the lock -- "Blocked
++//! example.com:443" with Allow for This Project and Ignore -- and the two channels that reach the
++//! operator when the thread is out of view, zeo-systray's `jail` datagram and the desktop
++//! notification.
++
++use std::path::Path;
++
++use agent_sandbox::launch::BlockedHost;
++use gpui::{AnyElement, App, Window};
++use serde::Serialize;
++use ui::{Tooltip, prelude::*};
++use zeo_i18n::t;
++
++/// What `project` reads when the thread has no work directory -- the tray's own fallback.
++const NO_PROJECT: &str = "Zeo";
++
++/// One `jail` datagram, serialised as one JSON object: exactly zeo-systray's `JailNotice`
++/// (0.6.0), pinned by the fixture both repositories test against. A path, a project label, the
++/// host and port, a count and ai-jail's reason word -- nothing the agent wrote.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub(crate) struct JailNoticeDatagram {
++    jail: &'static str,
++    session_id: String,
++    cwd: String,
++    project: String,
++    host: String,
++    port: u16,
++    count: u32,
++    reason: String,
++}
++
++/// The longest host or reason a datagram carries, in characters: the daemon reads a datagram
++/// into a 64 KiB buffer, and a host comes from the agent's own request.
++const MAX_FIELD_CHARS: usize = 256;
++
++fn capped(text: &str) -> String {
++    text.chars().take(MAX_FIELD_CHARS).collect()
++}
++
++/// The datagram for `blocked`, in the thread of session `session_id` working in `work_dir`.
++pub(crate) fn jail_datagram(
++    blocked: &BlockedHost,
++    session_id: &str,
++    work_dir: Option<&Path>,
++) -> JailNoticeDatagram {
++    let (cwd, project) = match work_dir {
++        Some(dir) => {
++            let cwd = dir.to_string_lossy().into_owned();
++            let project = dir
++                .file_name()
++                .map(|name| name.to_string_lossy().into_owned())
++                .unwrap_or_else(|| cwd.clone());
++            (cwd, project)
++        }
++        None => (String::new(), NO_PROJECT.to_string()),
++    };
++    JailNoticeDatagram {
++        jail: "blocked",
++        session_id: session_id.to_string(),
++        cwd,
++        project,
++        host: capped(&blocked.host),
++        port: blocked.port,
++        count: blocked.count,
++        reason: capped(&blocked.reason),
++    }
++}
++
++/// Sends `datagram` to zeo-systray off the UI thread; an absent daemon is a silent no-op, as for
++/// the task outcomes (0038).
++pub(crate) fn send_jail_datagram(datagram: JailNoticeDatagram, cx: &App) {
++    cx.background_spawn(async move {
++        if let Err(error) = crate::tasks_card::tray::send(&datagram) {
++            log::debug!(
++                "agent_sandbox event=jail_tray_send_failed host_chars={} error={error}",
++                datagram.host.chars().count()
++            );
++        }
++    })
++    .detach();
++}
++
++/// "Blocked example.com:443", with the count once there was more than one attempt.
++pub(crate) fn blocked_label(blocked: &BlockedHost) -> String {
++    let target = format!("{}:{}", blocked.host, blocked.port);
++    if blocked.count > 1 {
++        t!(
++            "agent-jail-blocked-many",
++            target = target,
++            count = blocked.count
++        )
++    } else {
++        t!("agent-jail-blocked", target = target)
++    }
++}
++
++/// The card beside the lock for the latest blocked host: its label (ai-jail's reason on hover),
++/// Allow for This Project, and Ignore.
++pub(crate) fn render_blocked_card(
++    blocked: &BlockedHost,
++    on_allow: Box<dyn Fn(&mut Window, &mut App)>,
++    on_ignore: Box<dyn Fn(&mut Window, &mut App)>,
++) -> AnyElement {
++    h_flex()
++        .id("agent-jail-blocked")
++        .debug_selector(|| "agent-jail-blocked".into())
++        .gap_1()
++        .child(
++            Icon::new(IconName::Warning)
++                .size(IconSize::XSmall)
++                .color(Color::Warning),
++        )
++        .child(
++            div()
++                .id("agent-jail-blocked-label")
++                .tooltip(Tooltip::text(t!(
++                    "agent-jail-blocked.tooltip",
++                    reason = blocked.reason.clone()
++                )))
++                .child(
++                    Label::new(blocked_label(blocked))
++                        .size(LabelSize::Small)
++                        .color(Color::Warning),
++                ),
++        )
++        .child(
++            Button::new("agent-jail-blocked-allow", t!("agent-jail-blocked-allow"))
++                .label_size(LabelSize::Small)
++                .style(ButtonStyle::Outlined)
++                .tooltip(Tooltip::text(t!("agent-jail-blocked-allow.tooltip")))
++                .on_click(move |_, window, cx| on_allow(window, cx)),
++        )
++        .child(
++            IconButton::new("agent-jail-blocked-ignore", IconName::Close)
++                .icon_size(IconSize::XSmall)
++                .icon_color(Color::Muted)
++                .tooltip(Tooltip::text(t!("agent-jail-blocked-ignore")))
++                .on_click(move |_, window, cx| on_ignore(window, cx)),
++        )
++        .into_any_element()
++}
++
++/// Allow for This Project: adds the host -- with its port when that is not 443 or 80 and the
++/// installed ai-jail takes `HOST:PORT` -- to the project's `allow_hosts`, then takes it off the
++/// card. The settings change makes the running agent drift, so the restart notice (0171) offers
++/// the restart that lets the jail reach the host.
++pub(crate) fn allow_blocked(
++    launch_id: agent_sandbox::launch::LaunchId,
++    root: std::path::PathBuf,
++    ai_jail: Option<std::path::PathBuf>,
++    host: String,
++    port: u16,
++    cx: &mut App,
++) {
++    cx.spawn(async move |cx| {
++        let executor = cx.background_executor().clone();
++        let host_ports = match &ai_jail {
++            Some(path) => agent_sandbox::probe::probe(path, &executor)
++                .await
++                .is_ok_and(|binary| binary.supports_host_ports),
++            None => false,
++        };
++        let entry = agent_sandbox::egress_watch::allow_entry(&host, port, host_ports);
++        let saved = cx
++            .update(|cx| agent_sandbox::confirm::allow_project_host(&root, entry.clone(), cx))
++            .await;
++        if !saved {
++            return;
++        }
++        log::info!("agent_sandbox event=blocked_host_allowed port={port}");
++        cx.update(|cx| {
++            agent_sandbox::LaunchRegistry::dismiss_blocked(launch_id, &host, port, false, cx);
++            agent_sandbox::jail_log::record(
++                &root,
++                agent_sandbox::jail_log::JailEvent::HostAllowed { entry },
++                cx,
++            );
++        });
++    })
++    .detach();
++}
++
++/// Ignore: takes the host off the card, and its later denials in this launch raise no notice.
++pub(crate) fn ignore_blocked(
++    launch_id: agent_sandbox::launch::LaunchId,
++    root: &Path,
++    host: &str,
++    port: u16,
++    cx: &mut App,
++) {
++    agent_sandbox::LaunchRegistry::dismiss_blocked(launch_id, host, port, true, cx);
++    agent_sandbox::jail_log::record(
++        root,
++        agent_sandbox::jail_log::JailEvent::HostIgnored {
++            host: host.to_string(),
++            port,
++        },
++        cx,
++    );
++}
++
++#[cfg(test)]
++#[path = "agent_jail_blocked_tests.rs"]
++mod agent_jail_blocked_tests;
+diff --git a/crates/agent_ui/src/agent_jail_blocked_tests.rs b/crates/agent_ui/src/agent_jail_blocked_tests.rs
+new file mode 100644
+index 00000000..ce7ddb7e
+--- /dev/null
++++ b/crates/agent_ui/src/agent_jail_blocked_tests.rs
+@@ -0,0 +1,61 @@
++// Batch 3, 0225: the blocked-connection card's text and the tray datagram, against the contract
++// fixture zeo-systray 0.6.0 parses. Filter: `agent_jail_blocked_tests`.
++
++use std::path::Path;
++
++use agent_sandbox::launch::BlockedHost;
++
++use super::{blocked_label, jail_datagram};
++
++/// The shared contract fixture: a byte-identical copy of
++/// `zeo-systray/tests/fixtures/jail-notice.json`, which zeo-systray parses.
++const JAIL_NOTICE_FIXTURE: &str = include_str!("tasks_card/test_data/jail_notice.json");
++
++fn blocked(host: &str, port: u16, count: u32) -> BlockedHost {
++    BlockedHost {
++        host: host.into(),
++        port,
++        count,
++        reason: "not-in-allowlist".into(),
++        seq: 1,
++    }
++}
++
++#[test]
++fn the_datagram_is_exactly_the_tray_contract() {
++    let datagram = jail_datagram(
++        &blocked("example.com", 443, 3),
++        "sess-039",
++        Some(Path::new("/home/user/zed-patches")),
++    );
++    let wire = serde_json::to_value(&datagram).expect("serialises");
++    let fixture: serde_json::Value = serde_json::from_str(JAIL_NOTICE_FIXTURE).expect("fixture");
++    assert_eq!(wire, fixture);
++}
++
++#[test]
++fn a_thread_without_a_folder_is_labelled_zeo() {
++    let wire =
++        serde_json::to_value(jail_datagram(&blocked("example.com", 443, 1), "", None)).unwrap();
++    assert_eq!(wire["project"], "Zeo");
++    assert_eq!(wire["cwd"], "");
++}
++
++#[test]
++fn a_hostile_host_is_capped_before_the_daemon_buffer() {
++    let long = "a".repeat(100_000);
++    let wire = serde_json::to_value(jail_datagram(&blocked(&long, 443, 1), "s", None)).unwrap();
++    assert_eq!(wire["host"].as_str().unwrap().chars().count(), 256);
++}
++
++#[test]
++fn the_label_names_the_target_and_counts_repeats() {
++    let once = blocked_label(&blocked("example.com", 443, 1));
++    assert!(once.contains("example.com:443"), "{once}");
++    assert!(!once.contains('×'), "{once}");
++    let many = blocked_label(&blocked("example.com", 8443, 3));
++    assert!(
++        many.contains("example.com:8443") && many.contains('3'),
++        "{many}"
++    );
++}
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index c15afea2..a411b19b 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -1,6 +1,7 @@
+ mod agent_configuration;
+ pub mod agent_connection_store;
+ mod agent_diff;
++mod agent_jail_blocked;
+ mod agent_jail_login;
+ pub mod agent_jail_quick_modal;
+ mod agent_jail_restart;
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 456cda5f..f5ac6421 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -1209,6 +1209,8 @@ impl ConversationView {
+ 
+         subscriptions.extend(crate::sub_thread::observe_sub_thread_stores(cx));
+         subscriptions.push(Self::observe_settings_restart(window, cx));
++        // 0225: a connection the jail blocked reaches the tray and the desktop.
++        subscriptions.push(Self::observe_jail_blocked(window, cx));
+ 
+         cx.on_release(|this, cx| {
+             this.request_elicitation_form_states.clear();
+@@ -1361,6 +1363,58 @@ impl ConversationView {
+         self.reset(window, cx);
+     }
+ 
++    /// The out-of-view channels of a blocked connection (batch 3, 0225): for each host the
++    /// registry notified since the last look, a `jail` datagram to zeo-systray and a desktop
++    /// notification -- each when its `agent_sandbox.notify` switch is on, and only while this
++    /// thread is out of view (operator, 2026-11-30): in view, the card beside the lock says it.
++    fn observe_jail_blocked(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
++        let last_seq = std::cell::Cell::new(0_u64);
++        cx.observe_global_in::<agent_sandbox::LaunchRegistry>(window, move |this, window, cx| {
++            let Some(root) = agent_sandbox::launch::project_root(&this.project, cx) else {
++                return;
++            };
++            let Some((launch_id, _)) =
++                agent_sandbox::LaunchRegistry::get_with_id(&this.agent.agent_id(), &root, cx)
++            else {
++                return;
++            };
++            let fresh: Vec<_> = agent_sandbox::LaunchRegistry::blocked(launch_id, cx)
++                .into_iter()
++                .filter(|blocked| blocked.seq > last_seq.get())
++                .collect();
++            let Some(newest) = fresh.iter().map(|blocked| blocked.seq).max() else {
++                return;
++            };
++            last_seq.set(newest);
++            if this.agent_status_visible(window, cx) {
++                return;
++            }
++            let notify = agent_sandbox::AgentSandboxSettings::get_global(cx).notify;
++            if notify.tray {
++                let session_id = this
++                    .root_session_id
++                    .as_ref()
++                    .map(|session| session.to_string())
++                    .unwrap_or_default();
++                for blocked in &fresh {
++                    crate::agent_jail_blocked::send_jail_datagram(
++                        crate::agent_jail_blocked::jail_datagram(blocked, &session_id, Some(&root)),
++                        cx,
++                    );
++                }
++            }
++            if notify.desktop
++                && let Some(latest) = fresh.last()
++            {
++                let caption = crate::agent_jail_blocked::blocked_label(latest);
++                // The notification updates this view, which is mid-update here.
++                cx.defer_in(window, move |this, window, cx| {
++                    this.show_notification(caption, IconName::Warning, window, cx);
++                });
++            }
++        })
++    }
++
+     /// Restarts this thread's agent when the Agent Sandbox page asks for it (operator ask 9 of
+     /// 2026-11-23) and the agent runs on settings older than now. It goes the lock click's way, so
+     /// a turn in progress asks first. Only requests made after this view exists count.
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index d651048b..09c6197d 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -7358,9 +7358,46 @@ impl ThreadView {
+                     )
+                 })
+         });
++        // 0225: the latest connection the jail blocked, with Allow for This Project and Ignore.
++        let blocked_card = launch_id
++            .filter(|_| {
++                agent_sandbox::AgentSandboxSettings::get_global(cx)
++                    .notify
++                    .thread
++            })
++            .and_then(|launch_id| {
++                let blocked = agent_sandbox::LaunchRegistry::blocked(launch_id, cx).pop()?;
++                let (allow_root, ignore_root) = (root.clone(), root.clone());
++                let ai_jail = record.ai_jail_path.clone();
++                let (allow_host, ignore_host) = (blocked.host.clone(), blocked.host.clone());
++                let port = blocked.port;
++                Some(crate::agent_jail_blocked::render_blocked_card(
++                    &blocked,
++                    Box::new(move |_window, cx| {
++                        crate::agent_jail_blocked::allow_blocked(
++                            launch_id,
++                            allow_root.clone(),
++                            ai_jail.clone(),
++                            allow_host.clone(),
++                            port,
++                            cx,
++                        );
++                    }),
++                    Box::new(move |_window, cx| {
++                        crate::agent_jail_blocked::ignore_blocked(
++                            launch_id,
++                            &ignore_root,
++                            &ignore_host,
++                            port,
++                            cx,
++                        );
++                    }),
++                ))
++            });
+         Some(
+             h_flex()
+                 .gap_1()
++                .children(blocked_card)
+                 .children(notice_label)
+                 .children(paused_controls)
+                 .children(shared_label)
+diff --git a/crates/agent_ui/src/tasks_card.rs b/crates/agent_ui/src/tasks_card.rs
+index dac66146..326ac347 100644
+--- a/crates/agent_ui/src/tasks_card.rs
++++ b/crates/agent_ui/src/tasks_card.rs
+@@ -49,7 +49,8 @@ pub use merge::SUBAGENT_TASK_ID_PREFIX;
+ mod sub_thread_row;
+ pub mod task_log;
+ pub use sub_thread_row::SubThreadRow;
+-mod tray;
++// 0225: the jail notice reuses the sender.
++pub(crate) mod tray;
+ 
+ #[cfg(test)]
+ mod test_helpers;
+diff --git a/crates/agent_ui/src/tasks_card/test_data/jail_notice.json b/crates/agent_ui/src/tasks_card/test_data/jail_notice.json
+new file mode 100644
+index 00000000..03451c9c
+--- /dev/null
++++ b/crates/agent_ui/src/tasks_card/test_data/jail_notice.json
+@@ -0,0 +1,10 @@
++{
++  "jail": "blocked",
++  "session_id": "sess-039",
++  "cwd": "/home/user/zed-patches",
++  "project": "zed-patches",
++  "host": "example.com",
++  "port": 443,
++  "count": 3,
++  "reason": "not-in-allowlist"
++}
+diff --git a/crates/agent_ui/src/tasks_card/tray.rs b/crates/agent_ui/src/tasks_card/tray.rs
+index 906ecdd9..0a2bd3a1 100644
+--- a/crates/agent_ui/src/tasks_card/tray.rs
++++ b/crates/agent_ui/src/tasks_card/tray.rs
+@@ -176,7 +176,7 @@ fn duration_millis(duration: Duration) -> u64 {
+ /// absent socket, a refused send or a full queue — `WouldBlock`, since the socket
+ /// is non-blocking — is an `Err` for the caller to drop.
+ #[cfg(unix)]
+-pub(crate) fn send(datagram: &TaskOutcomeDatagram) -> io::Result<()> {
++pub(crate) fn send(datagram: &impl Serialize) -> io::Result<()> {
+     let Some(path) = socket_path() else {
+         return Ok(());
+     };
+@@ -191,7 +191,7 @@ pub(crate) fn send(datagram: &TaskOutcomeDatagram) -> io::Result<()> {
+ /// Off Unix there is no `zeo-systray` to tell: it is a StatusNotifierItem over
+ /// D-Bus, so Windows and macOS builds send nothing and report success.
+ #[cfg(not(unix))]
+-pub(crate) fn send(_datagram: &TaskOutcomeDatagram) -> io::Result<()> {
++pub(crate) fn send(_datagram: &impl Serialize) -> io::Result<()> {
+     Ok(())
+ }
+ 
+diff --git a/crates/zeo_i18n/locales/de/agent-jail.ftl b/crates/zeo_i18n/locales/de/agent-jail.ftl
+index 3aa28a5c..4998adff 100644
+--- a/crates/zeo_i18n/locales/de/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/de/agent-jail.ftl
+@@ -170,3 +170,11 @@ agent-jail-limit-disk-grew = Speicherkontingent auf { $size } erhöht
+ agent-jail-limit-memory-grew = Arbeitsspeicherlimit auf { $size } erhöht
+     .tooltip = Wachsen ist aktiv, daher hat Zeo dem Jail 4 GB mehr Arbeitsspeicher gegeben, statt ihn anzuhalten.
+ agent-jail-limit-dismiss = Ausblenden
++
++# Batch 3 (0.39.0): eine Verbindung, die das Jail blockiert hat.
++agent-jail-blocked = Blockiert: { $target }
++    .tooltip = Der Egress-Proxy des Jails hat diese Verbindung abgelehnt ({ $reason }). Für dieses Projekt erlauben fügt den Host zu den erlaubten Hosts dieses Projekts hinzu; der Agent startet neu, um ihn zu erreichen.
++agent-jail-blocked-many = Blockiert: { $target } ({ $count }×)
++agent-jail-blocked-allow = Für dieses Projekt erlauben
++    .tooltip = Fügt den Host zu den erlaubten Hosts dieses Projekts hinzu, mit seinem Port, außer bei 443 oder 80. Starte den Agenten neu, um es anzuwenden.
++agent-jail-blocked-ignore = Ignorieren, bis der Agent neu startet
+diff --git a/crates/zeo_i18n/locales/en-US/agent-jail.ftl b/crates/zeo_i18n/locales/en-US/agent-jail.ftl
+index 7c779338..3d4f4c5d 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-jail.ftl
+@@ -190,3 +190,11 @@ agent-jail-limit-disk-grew = Disk quota raised to { $size }
+ agent-jail-limit-memory-grew = Memory limit raised to { $size }
+     .tooltip = Grow is on, so Zeo gave the jail 4 GB more memory instead of pausing it.
+ agent-jail-limit-dismiss = Dismiss
++
++# Batch 3 (0.39.0): a connection the jail blocked.
++agent-jail-blocked = Blocked { $target }
++    .tooltip = The jail's egress proxy refused this connection ({ $reason }). Allow for This Project adds the host to this project's allowed hosts; the agent restarts to reach it.
++agent-jail-blocked-many = Blocked { $target } ({ $count }×)
++agent-jail-blocked-allow = Allow for This Project
++    .tooltip = Adds the host to this project's allowed hosts, with its port unless it is 443 or 80. Restart the agent to apply.
++agent-jail-blocked-ignore = Ignore until the agent restarts
+diff --git a/crates/zeo_i18n/locales/es/agent-jail.ftl b/crates/zeo_i18n/locales/es/agent-jail.ftl
+index aa1d6353..c17696b7 100644
+--- a/crates/zeo_i18n/locales/es/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/es/agent-jail.ftl
+@@ -169,3 +169,11 @@ agent-jail-limit-disk-grew = Cuota de disco ampliada a { $size }
+ agent-jail-limit-memory-grew = Límite de memoria ampliado a { $size }
+     .tooltip = Con Crecer activado, Zeo le dio al jail 4 GB más de memoria en lugar de pausarlo.
+ agent-jail-limit-dismiss = Descartar
++
++# Lote 3 (0.39.0): una conexión que el jail bloqueó.
++agent-jail-blocked = Bloqueado: { $target }
++    .tooltip = El proxy de salida del jail rechazó esta conexión ({ $reason }). Permitir en este proyecto añade el host a los hosts permitidos de este proyecto; el agente se reinicia para alcanzarlo.
++agent-jail-blocked-many = Bloqueado: { $target } ({ $count }×)
++agent-jail-blocked-allow = Permitir en este proyecto
++    .tooltip = Añade el host a los hosts permitidos de este proyecto, con su puerto salvo que sea 443 u 80. Reinicia el agente para aplicarlo.
++agent-jail-blocked-ignore = Ignorar hasta que el agente se reinicie
+diff --git a/crates/zeo_i18n/locales/fr/agent-jail.ftl b/crates/zeo_i18n/locales/fr/agent-jail.ftl
+index 48156848..ae739668 100644
+--- a/crates/zeo_i18n/locales/fr/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-jail.ftl
+@@ -162,3 +162,11 @@ agent-jail-limit-disk-grew = Quota disque porté à { $size }
+ agent-jail-limit-memory-grew = Limite de mémoire portée à { $size }
+     .tooltip = Croissance étant activée, Zeo a donné 4 Go de mémoire de plus au jail au lieu de le mettre en pause.
+ agent-jail-limit-dismiss = Ignorer
++
++# Lot 3 (0.39.0) : une connexion bloquée par le jail.
++agent-jail-blocked = Bloqué : { $target }
++    .tooltip = Le proxy de sortie du jail a refusé cette connexion ({ $reason }). Autoriser pour ce projet ajoute l'hôte aux hôtes autorisés de ce projet ; l'agent redémarre pour l'atteindre.
++agent-jail-blocked-many = Bloqué : { $target } ({ $count }×)
++agent-jail-blocked-allow = Autoriser pour ce projet
++    .tooltip = Ajoute l'hôte aux hôtes autorisés de ce projet, avec son port sauf s'il s'agit de 443 ou 80. Redémarrez l'agent pour appliquer.
++agent-jail-blocked-ignore = Ignorer jusqu'au redémarrage de l'agent
+diff --git a/crates/zeo_i18n/locales/it/agent-jail.ftl b/crates/zeo_i18n/locales/it/agent-jail.ftl
+index cbc27f9a..fc612149 100644
+--- a/crates/zeo_i18n/locales/it/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/it/agent-jail.ftl
+@@ -162,3 +162,11 @@ agent-jail-limit-disk-grew = Quota disco portata a { $size }
+ agent-jail-limit-memory-grew = Limite di memoria portato a { $size }
+     .tooltip = Con Crescita attiva, Zeo ha dato al jail 4 GB di memoria in più invece di metterlo in pausa.
+ agent-jail-limit-dismiss = Ignora
++
++# Lotto 3 (0.39.0): una connessione bloccata dal jail.
++agent-jail-blocked = Bloccato: { $target }
++    .tooltip = Il proxy in uscita del jail ha rifiutato questa connessione ({ $reason }). Consenti per questo progetto aggiunge l'host agli host consentiti di questo progetto; l'agente si riavvia per raggiungerlo.
++agent-jail-blocked-many = Bloccato: { $target } ({ $count }×)
++agent-jail-blocked-allow = Consenti per questo progetto
++    .tooltip = Aggiunge l'host agli host consentiti di questo progetto, con la sua porta se non è 443 o 80. Riavvia l'agente per applicare.
++agent-jail-blocked-ignore = Ignora finché l'agente non si riavvia
+diff --git a/crates/zeo_i18n/locales/ja/agent-jail.ftl b/crates/zeo_i18n/locales/ja/agent-jail.ftl
+index 35ee1889..5b91fdc6 100644
+--- a/crates/zeo_i18n/locales/ja/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-jail.ftl
+@@ -168,3 +168,11 @@ agent-jail-limit-disk-grew = ディスク容量の上限を { $size } に引き
+ agent-jail-limit-memory-grew = メモリ上限を { $size } に引き上げました
+     .tooltip = 「拡張」が有効なため、Zeo は jail を一時停止せずにメモリを 4 GB 追加しました。
+ agent-jail-limit-dismiss = 閉じる
++
++# バッチ 3 (0.39.0): jail がブロックした接続。
++agent-jail-blocked = ブロック: { $target }
++    .tooltip = jail の外向きプロキシがこの接続を拒否しました（{ $reason }）。「このプロジェクトで許可」はホストをこのプロジェクトの許可ホストに追加します。エージェントは再起動後にそのホストへ接続できます。
++agent-jail-blocked-many = ブロック: { $target }（{ $count } 回）
++agent-jail-blocked-allow = このプロジェクトで許可
++    .tooltip = ホストをこのプロジェクトの許可ホストに追加します。ポートが 443 または 80 以外ならポートも含めます。適用するにはエージェントを再起動してください。
++agent-jail-blocked-ignore = エージェントの再起動まで無視
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl b/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
+index 12a3d754..11ff7d25 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
+@@ -187,3 +187,11 @@ agent-jail-limit-disk-grew = Cota de disco aumentada para { $size }
+ agent-jail-limit-memory-grew = Limite de memória aumentado para { $size }
+     .tooltip = Com Crescer ligado, o Zeo deu mais 4 GB de memória ao jail em vez de pausá-lo.
+ agent-jail-limit-dismiss = Dispensar
++
++# Lote 3 (0.39.0): uma conexão que o jail bloqueou.
++agent-jail-blocked = Bloqueado { $target }
++    .tooltip = O proxy de saída do jail recusou esta conexão ({ $reason }). Permitir neste projeto adiciona o host aos hosts permitidos deste projeto; o agente reinicia para alcançá-lo.
++agent-jail-blocked-many = Bloqueado { $target } ({ $count }×)
++agent-jail-blocked-allow = Permitir neste projeto
++    .tooltip = Adiciona o host aos hosts permitidos deste projeto, com a porta quando ela não é 443 nem 80. Reinicie o agente para aplicar.
++agent-jail-blocked-ignore = Ignorar até o agente reiniciar
+diff --git a/crates/zeo_i18n/locales/ru/agent-jail.ftl b/crates/zeo_i18n/locales/ru/agent-jail.ftl
+index a17ecd1a..678a18c2 100644
+--- a/crates/zeo_i18n/locales/ru/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-jail.ftl
+@@ -164,3 +164,11 @@ agent-jail-limit-disk-grew = Дисковая квота увеличена до
+ agent-jail-limit-memory-grew = Лимит памяти увеличен до { $size }
+     .tooltip = Рост включён, поэтому Zeo выделил jail ещё 4 ГБ памяти вместо паузы.
+ agent-jail-limit-dismiss = Скрыть
++
++# Пакет 3 (0.39.0): соединение, заблокированное jail.
++agent-jail-blocked = Заблокировано: { $target }
++    .tooltip = Прокси исходящих соединений jail отклонил это соединение ({ $reason }). «Разрешить для этого проекта» добавляет хост в разрешённые хосты проекта; агент перезапускается, чтобы получить к нему доступ.
++agent-jail-blocked-many = Заблокировано: { $target } ({ $count }×)
++agent-jail-blocked-allow = Разрешить для этого проекта
++    .tooltip = Добавляет хост в разрешённые хосты этого проекта, с портом, если это не 443 и не 80. Перезапустите агента, чтобы применить.
++agent-jail-blocked-ignore = Игнорировать до перезапуска агента
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl b/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
+index 3342fffa..a8c440ad 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
+@@ -184,3 +184,11 @@ agent-jail-limit-disk-grew = 磁盘配额已提高到 { $size }
+ agent-jail-limit-memory-grew = 内存限制已提高到 { $size }
+     .tooltip = 由于已开启“增长”，Zeo 为 jail 增加了 4 GB 内存，而不是暂停它。
+ agent-jail-limit-dismiss = 关闭
++
++# 批次 3 (0.39.0)：jail 拦截的连接。
++agent-jail-blocked = 已拦截：{ $target }
++    .tooltip = jail 的出站代理拒绝了此连接（{ $reason }）。“在此项目中允许”会把该主机加入此项目的允许主机；代理重启后即可访问它。
++agent-jail-blocked-many = 已拦截：{ $target }（{ $count } 次）
++agent-jail-blocked-allow = 在此项目中允许
++    .tooltip = 将该主机加入此项目的允许主机；端口不是 443 或 80 时一并加入端口。重启代理后生效。
++agent-jail-blocked-ignore = 在代理重启前忽略

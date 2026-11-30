@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 30 Nov 2026 17:28:56 -0300
+Subject: [PATCH] agent_ui: a file the jail probably refused -- a hint under
+ the tool call
+
+Batch 3 of the 2026-11-29 proposal (operator ask 17), last of its three patches; on 0224's
+`agent_sandbox.notify.file_heuristic` (on by default, operator 2026-11-30).
+
+What changes for the operator: a tool call of a jailed agent that failed with "Permission
+denied" (EACCES) or "Read-only file system" (EROFS) gets a line under its card -- "Probably
+blocked by the jail" -- whose tooltip quotes the error, says what the jail lets the agent write
+and read, and points at the Agent Sandbox page to add a folder.
+
+Only probable, and the label says so. Without root nothing tells a jail's refusal from any
+other: a path outside the jail's mounts does not exist in it at all (ENOENT, which a missing file
+anywhere also gives, so it is never marked), Landlock reports its denials only to the kernel
+audit log, and a file can be read-only or forbidden for reasons of its own (proposal, batch 3,
+item 6).
+
+How: crate::agent_jail_file_hint. A call is searched only when it failed -- its status, or one
+of its terminals exiting non-zero or by a signal -- so a long successful output costs nothing on
+each frame; then its terminals' kept output, its text content (never a diff's or a terminal's
+whole rendering) and every string of its raw output, whatever the JSON shape. Read-only wins
+when both appear: a write to a read-only map is the commoner jail refusal. Only for a launch the
+jail runs (Reason::On), read from the registry. One `.children()` in render_any_tool_call, so
+terminal, generic and edit cards all get it. Strings in all nine catalogs (agent-jail-file-hint).
+
+Tests: agent_jail_file_hint_tests (EACCES and EROFS by name and by message, ENOENT and other
+failures never marked, read-only wins, every string of a raw output searched).
+---
+
+diff --git a/crates/agent_ui/src/agent_jail_file_hint.rs b/crates/agent_ui/src/agent_jail_file_hint.rs
+new file mode 100644
+index 00000000..28110cf0
+--- /dev/null
++++ b/crates/agent_ui/src/agent_jail_file_hint.rs
+@@ -0,0 +1,166 @@
++//! Files the jail probably refused (batch 3, 0226, ask 17): a tool call of a jailed agent that
++//! failed with "Permission denied" (EACCES) or "Read-only file system" (EROFS) gets a "Probably
++//! blocked by the jail" line under its card.
++//!
++//! Only probable, and the label says so. Without root nothing can tell a jail's refusal from any
++//! other: a path outside the jail's mounts does not exist there at all (ENOENT, which this never
++//! marks), Landlock reports its denials only to the kernel audit log, and a file can be
++//! read-only or forbidden for reasons of its own.
++
++use acp_thread::{ToolCall, ToolCallContent, ToolCallStatus};
++use gpui::{AnyElement, App};
++use ui::{Tooltip, prelude::*};
++use zeo_i18n::t;
++
++/// Which refusal a tool's output names.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum JailRefusal {
++    /// EACCES: "Permission denied".
++    PermissionDenied,
++    /// EROFS: "Read-only file system".
++    ReadOnly,
++}
++
++impl JailRefusal {
++    /// The error as the tool printed it, for the tooltip.
++    fn error_text(self) -> &'static str {
++        match self {
++            Self::PermissionDenied => "Permission denied", // i18n: not text -- strerror(EACCES), as tools print it
++            Self::ReadOnly => "Read-only file system",
++        }
++    }
++}
++
++/// The refusal the first of `texts` names, if any. Read-only is checked first: a write to a
++/// read-only map is the commoner jail refusal, and a text naming both names it as well.
++pub(crate) fn find_refusal<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<JailRefusal> {
++    let mut found = None;
++    for text in texts {
++        if text.contains("Read-only file system") || text.contains("EROFS") {
++            return Some(JailRefusal::ReadOnly);
++        }
++        // i18n: not text -- strerror(EACCES), as tools print it
++        if text.contains("Permission denied") || text.contains("EACCES") {
++            found = Some(JailRefusal::PermissionDenied);
++        }
++    }
++    found
++}
++
++/// Every string in `value`, depth first: a tool's raw output is JSON of any shape.
++fn json_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
++    match value {
++        serde_json::Value::String(text) => out.push(text),
++        serde_json::Value::Array(items) => {
++            for item in items {
++                json_strings(item, out);
++            }
++        }
++        serde_json::Value::Object(fields) => {
++            for item in fields.values() {
++                json_strings(item, out);
++            }
++        }
++        _ => {}
++    }
++}
++
++/// Whether `tool_call` failed: its status says so, or one of its terminals exited non-zero or by
++/// a signal. Only a failed call is searched, so a long successful output costs nothing.
++fn failed(tool_call: &ToolCall, cx: &App) -> bool {
++    tool_call.status() == ToolCallStatus::Failed
++        || tool_call.terminals().any(|terminal| {
++            terminal.read(cx).output().is_some_and(|output| {
++                output.exit_status.exit_code.is_some_and(|code| code != 0)
++                    || output.exit_status.signal.is_some()
++            })
++        })
++}
++
++/// The refusal a failed `tool_call` names in its output, if any.
++pub(crate) fn tool_call_refusal(tool_call: &ToolCall, cx: &App) -> Option<JailRefusal> {
++    if !failed(tool_call, cx) {
++        return None;
++    }
++    let terminal_outputs: Vec<String> = tool_call
++        .terminals()
++        .filter_map(|terminal| Some(terminal.read(cx).output()?.content.clone()))
++        .collect();
++    // Text only: a diff's or a terminal's whole rendering would be read on every frame.
++    let content: Vec<String> = tool_call
++        .content()
++        .iter()
++        .filter(|content| {
++            matches!(
++                content,
++                ToolCallContent::Text { .. }
++                    | ToolCallContent::ContentBlock { .. }
++                    | ToolCallContent::Other { .. }
++            )
++        })
++        .map(|content| content.to_markdown(cx))
++        .collect();
++    let mut raw = Vec::new();
++    if let Some(output) = &tool_call.raw_output {
++        json_strings(output, &mut raw);
++    }
++    find_refusal(
++        terminal_outputs
++            .iter()
++            .chain(content.iter())
++            .map(String::as_str)
++            .chain(raw),
++    )
++}
++
++/// The line under the card: a warning icon, "Probably blocked by the jail", and on hover the
++/// error and where the jail can be widened.
++pub(crate) fn render_file_hint(refusal: JailRefusal) -> AnyElement {
++    h_flex()
++        .id("agent-jail-file-hint")
++        .debug_selector(|| "agent-jail-file-hint".into())
++        .mx_5()
++        .gap_1()
++        .tooltip(Tooltip::text(t!(
++            "agent-jail-file-hint.tooltip",
++            error = refusal.error_text()
++        )))
++        .child(
++            Icon::new(IconName::Warning)
++                .size(IconSize::XSmall)
++                .color(Color::Warning),
++        )
++        .child(
++            Label::new(t!("agent-jail-file-hint"))
++                .size(LabelSize::XSmall)
++                .color(Color::Muted),
++        )
++        .into_any_element()
++}
++
++/// The hint for `tool_call` in a thread of `agent_id` on `project`: only for a jailed agent, with
++/// `agent_sandbox.notify.file_heuristic` on, and a failed call naming EACCES or EROFS.
++pub(crate) fn file_hint_for(
++    tool_call: &ToolCall,
++    agent_id: &project::AgentId,
++    project: &gpui::Entity<project::Project>,
++    cx: &App,
++) -> Option<AnyElement> {
++    use settings::Settings as _;
++    if !agent_sandbox::AgentSandboxSettings::get_global(cx)
++        .notify
++        .file_heuristic
++    {
++        return None;
++    }
++    let root = agent_sandbox::launch::project_root(project, cx)?;
++    let record = agent_sandbox::LaunchRegistry::get(agent_id, &root, cx)?;
++    if record.reason != agent_sandbox::launch::Reason::On {
++        return None;
++    }
++    tool_call_refusal(tool_call, cx).map(render_file_hint)
++}
++
++#[cfg(test)]
++#[path = "agent_jail_file_hint_tests.rs"]
++mod agent_jail_file_hint_tests;
+diff --git a/crates/agent_ui/src/agent_jail_file_hint_tests.rs b/crates/agent_ui/src/agent_jail_file_hint_tests.rs
+new file mode 100644
+index 00000000..ed0f8731
+--- /dev/null
++++ b/crates/agent_ui/src/agent_jail_file_hint_tests.rs
+@@ -0,0 +1,58 @@
++// Batch 3, 0226 (ask 17): which tool outputs read as a file the jail probably refused. Filter:
++// `agent_jail_file_hint_tests`.
++
++use serde_json::json;
++
++use super::{JailRefusal, find_refusal, json_strings};
++
++#[test]
++fn eacces_and_erofs_are_found_by_name_or_by_message() {
++    assert_eq!(
++        find_refusal(["cat: /etc/shadow: Permission denied"]),
++        Some(JailRefusal::PermissionDenied)
++    );
++    assert_eq!(
++        find_refusal(["Error: EACCES: permission denied, open '/x'"]),
++        Some(JailRefusal::PermissionDenied)
++    );
++    assert_eq!(
++        find_refusal(["touch: cannot touch '/usr/x': Read-only file system"]),
++        Some(JailRefusal::ReadOnly)
++    );
++    assert_eq!(
++        find_refusal(["Error: EROFS: read-only file system, mkdir '/opt/y'"]),
++        Some(JailRefusal::ReadOnly)
++    );
++}
++
++#[test]
++fn a_missing_path_or_another_failure_is_never_marked() {
++    // Outside the jail's mounts a path does not exist at all: that is ENOENT, which a missing
++    // file outside any jail also gives, so it is never claimed for the jail.
++    assert_eq!(
++        find_refusal(["ls: cannot access '/srv': No such file or directory"]),
++        None
++    );
++    assert_eq!(find_refusal(["error[E0425]: cannot find value `x`"]), None);
++    assert_eq!(find_refusal(Vec::<&str>::new()), None);
++}
++
++#[test]
++fn read_only_wins_when_a_later_text_names_it() {
++    assert_eq!(
++        find_refusal(["Permission denied", "Read-only file system"]),
++        Some(JailRefusal::ReadOnly)
++    );
++}
++
++#[test]
++fn every_string_of_a_raw_output_is_searched() {
++    let raw = json!({
++        "type": "error",
++        "content": [{ "text": "ok so far" }, { "text": "open /root/x: Permission denied" }],
++        "code": 13,
++    });
++    let mut texts = Vec::new();
++    json_strings(&raw, &mut texts);
++    assert_eq!(find_refusal(texts), Some(JailRefusal::PermissionDenied));
++}
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index a411b19b..e797b7ce 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -2,6 +2,7 @@ mod agent_configuration;
+ pub mod agent_connection_store;
+ mod agent_diff;
+ mod agent_jail_blocked;
++mod agent_jail_file_hint;
+ mod agent_jail_login;
+ pub mod agent_jail_quick_modal;
+ mod agent_jail_restart;
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 09c6197d..c3a3ac4f 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -11988,6 +11988,10 @@ impl ThreadView {
+                     ))
+                 }
+             })
++            // 0226: a failed call that names EACCES or EROFS in a jailed thread.
++            .children(self.project.upgrade().and_then(|project| {
++                crate::agent_jail_file_hint::file_hint_for(tool_call, &self.agent_id, &project, cx)
++            }))
+     }
+ 
+     fn render_tool_call(
+diff --git a/crates/zeo_i18n/locales/de/agent-jail.ftl b/crates/zeo_i18n/locales/de/agent-jail.ftl
+index 4998adff..80db9ff4 100644
+--- a/crates/zeo_i18n/locales/de/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/de/agent-jail.ftl
+@@ -178,3 +178,7 @@ agent-jail-blocked-many = Blockiert: { $target } ({ $count }×)
+ agent-jail-blocked-allow = Für dieses Projekt erlauben
+     .tooltip = Fügt den Host zu den erlaubten Hosts dieses Projekts hinzu, mit seinem Port, außer bei 443 oder 80. Starte den Agenten neu, um es anzuwenden.
+ agent-jail-blocked-ignore = Ignorieren, bis der Agent neu startet
++
++# Batch 3 (0.39.0): eine Datei, die das Jail wahrscheinlich verweigert hat.
++agent-jail-file-hint = Wahrscheinlich vom Jail blockiert
++    .tooltip = Dieses Werkzeug schlug mit "{ $error }" fehl. Im Jail schreibt der Agent nur in das Projekt und dessen beschreibbare Ordner und liest nur, was eingebunden ist. Braucht er diesen Pfad, füge den Ordner auf der Seite Agent Sandbox hinzu. Nur wahrscheinlich: Der Kernel sagt nicht, welche Regel eine Datei verweigert hat.
+diff --git a/crates/zeo_i18n/locales/en-US/agent-jail.ftl b/crates/zeo_i18n/locales/en-US/agent-jail.ftl
+index 3d4f4c5d..154d62d2 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-jail.ftl
+@@ -198,3 +198,7 @@ agent-jail-blocked-many = Blocked { $target } ({ $count }×)
+ agent-jail-blocked-allow = Allow for This Project
+     .tooltip = Adds the host to this project's allowed hosts, with its port unless it is 443 or 80. Restart the agent to apply.
+ agent-jail-blocked-ignore = Ignore until the agent restarts
++
++# Batch 3 (0.39.0): a file the jail probably refused.
++agent-jail-file-hint = Probably blocked by the jail
++    .tooltip = This tool failed with "{ $error }". In the jail the agent writes only to the project and its writable folders, and reads only what is mapped into it. If it needs this path, add the folder on the Agent Sandbox page. Only probable: the kernel does not say which rule refused a file.
+diff --git a/crates/zeo_i18n/locales/es/agent-jail.ftl b/crates/zeo_i18n/locales/es/agent-jail.ftl
+index c17696b7..fb63b4b0 100644
+--- a/crates/zeo_i18n/locales/es/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/es/agent-jail.ftl
+@@ -177,3 +177,7 @@ agent-jail-blocked-many = Bloqueado: { $target } ({ $count }×)
+ agent-jail-blocked-allow = Permitir en este proyecto
+     .tooltip = Añade el host a los hosts permitidos de este proyecto, con su puerto salvo que sea 443 u 80. Reinicia el agente para aplicarlo.
+ agent-jail-blocked-ignore = Ignorar hasta que el agente se reinicie
++
++# Lote 3 (0.39.0): un archivo que el jail probablemente rechazó.
++agent-jail-file-hint = Probablemente bloqueado por el jail
++    .tooltip = Esta herramienta falló con "{ $error }". En el jail el agente solo escribe en el proyecto y sus carpetas con escritura, y solo lee lo que está montado. Si necesita esta ruta, añade la carpeta en la página Agent Sandbox. Solo probable: el kernel no dice qué regla rechazó un archivo.
+diff --git a/crates/zeo_i18n/locales/fr/agent-jail.ftl b/crates/zeo_i18n/locales/fr/agent-jail.ftl
+index ae739668..cfbc8a58 100644
+--- a/crates/zeo_i18n/locales/fr/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-jail.ftl
+@@ -170,3 +170,7 @@ agent-jail-blocked-many = Bloqué : { $target } ({ $count }×)
+ agent-jail-blocked-allow = Autoriser pour ce projet
+     .tooltip = Ajoute l'hôte aux hôtes autorisés de ce projet, avec son port sauf s'il s'agit de 443 ou 80. Redémarrez l'agent pour appliquer.
+ agent-jail-blocked-ignore = Ignorer jusqu'au redémarrage de l'agent
++
++# Lot 3 (0.39.0) : un fichier probablement refusé par le jail.
++agent-jail-file-hint = Probablement bloqué par le jail
++    .tooltip = Cet outil a échoué avec "{ $error }". Dans le jail, l'agent n'écrit que dans le projet et ses dossiers inscriptibles, et ne lit que ce qui y est monté. S'il a besoin de ce chemin, ajoutez le dossier sur la page Agent Sandbox. Seulement probable : le noyau ne dit pas quelle règle a refusé un fichier.
+diff --git a/crates/zeo_i18n/locales/it/agent-jail.ftl b/crates/zeo_i18n/locales/it/agent-jail.ftl
+index fc612149..8686d20b 100644
+--- a/crates/zeo_i18n/locales/it/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/it/agent-jail.ftl
+@@ -170,3 +170,7 @@ agent-jail-blocked-many = Bloccato: { $target } ({ $count }×)
+ agent-jail-blocked-allow = Consenti per questo progetto
+     .tooltip = Aggiunge l'host agli host consentiti di questo progetto, con la sua porta se non è 443 o 80. Riavvia l'agente per applicare.
+ agent-jail-blocked-ignore = Ignora finché l'agente non si riavvia
++
++# Lotto 3 (0.39.0): un file che il jail ha probabilmente rifiutato.
++agent-jail-file-hint = Probabilmente bloccato dal jail
++    .tooltip = Questo strumento è fallito con "{ $error }". Nel jail l'agente scrive solo nel progetto e nelle sue cartelle scrivibili, e legge solo ciò che vi è montato. Se gli serve questo percorso, aggiungi la cartella nella pagina Agent Sandbox. Solo probabile: il kernel non dice quale regola ha rifiutato un file.
+diff --git a/crates/zeo_i18n/locales/ja/agent-jail.ftl b/crates/zeo_i18n/locales/ja/agent-jail.ftl
+index 5b91fdc6..6301a8b9 100644
+--- a/crates/zeo_i18n/locales/ja/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-jail.ftl
+@@ -176,3 +176,7 @@ agent-jail-blocked-many = ブロック: { $target }（{ $count } 回）
+ agent-jail-blocked-allow = このプロジェクトで許可
+     .tooltip = ホストをこのプロジェクトの許可ホストに追加します。ポートが 443 または 80 以外ならポートも含めます。適用するにはエージェントを再起動してください。
+ agent-jail-blocked-ignore = エージェントの再起動まで無視
++
++# バッチ 3 (0.39.0): jail がおそらく拒否したファイル。
++agent-jail-file-hint = おそらく jail によるブロック
++    .tooltip = このツールは "{ $error }" で失敗しました。jail の中でエージェントが書き込めるのはプロジェクトとその書き込み可能フォルダーだけで、読めるのはマップされたものだけです。このパスが必要なら、Agent Sandbox ページでフォルダーを追加してください。あくまで推定です。どのルールがファイルを拒否したかはカーネルが教えてくれません。
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl b/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
+index 11ff7d25..6acce04d 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
+@@ -195,3 +195,7 @@ agent-jail-blocked-many = Bloqueado { $target } ({ $count }×)
+ agent-jail-blocked-allow = Permitir neste projeto
+     .tooltip = Adiciona o host aos hosts permitidos deste projeto, com a porta quando ela não é 443 nem 80. Reinicie o agente para aplicar.
+ agent-jail-blocked-ignore = Ignorar até o agente reiniciar
++
++# Lote 3 (0.39.0): um arquivo que o jail provavelmente recusou.
++agent-jail-file-hint = Provavelmente bloqueado pelo jail
++    .tooltip = Esta ferramenta falhou com "{ $error }". No jail o agente só grava no projeto e nas pastas graváveis dele, e só lê o que está mapeado. Se ele precisa deste caminho, adicione a pasta na página do Agent Sandbox. Só provável: o kernel não diz qual regra recusou um arquivo.
+diff --git a/crates/zeo_i18n/locales/ru/agent-jail.ftl b/crates/zeo_i18n/locales/ru/agent-jail.ftl
+index 678a18c2..5d57e732 100644
+--- a/crates/zeo_i18n/locales/ru/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-jail.ftl
+@@ -172,3 +172,7 @@ agent-jail-blocked-many = Заблокировано: { $target } ({ $count }×)
+ agent-jail-blocked-allow = Разрешить для этого проекта
+     .tooltip = Добавляет хост в разрешённые хосты этого проекта, с портом, если это не 443 и не 80. Перезапустите агента, чтобы применить.
+ agent-jail-blocked-ignore = Игнорировать до перезапуска агента
++
++# Пакет 3 (0.39.0): файл, который jail, вероятно, отклонил.
++agent-jail-file-hint = Вероятно, заблокировано jail
++    .tooltip = Инструмент завершился ошибкой "{ $error }". В jail агент пишет только в проект и его папки с правом записи и читает только то, что в него смонтировано. Если ему нужен этот путь, добавьте папку на странице Agent Sandbox. Только вероятно: ядро не сообщает, какое правило отклонило файл.
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl b/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
+index a8c440ad..7c17049f 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
+@@ -192,3 +192,7 @@ agent-jail-blocked-many = 已拦截：{ $target }（{ $count } 次）
+ agent-jail-blocked-allow = 在此项目中允许
+     .tooltip = 将该主机加入此项目的允许主机；端口不是 443 或 80 时一并加入端口。重启代理后生效。
+ agent-jail-blocked-ignore = 在代理重启前忽略
++
++# 批次 3 (0.39.0)：jail 可能拒绝的文件。
++agent-jail-file-hint = 可能被 jail 拦截
++    .tooltip = 此工具因 "{ $error }" 失败。在 jail 中，代理只能写入项目及其可写文件夹，只能读取映射进来的内容。如果它需要此路径，请在 Agent Sandbox 页面添加该文件夹。只是可能：内核不会说明是哪条规则拒绝了文件。

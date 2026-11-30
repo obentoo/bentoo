@@ -2516,6 +2516,14 @@ src_prepare() {
 			# limits.grow, the memory limit pauses the jail (MemoryMax at the ceiling), read-only folders
 			# and the page's pickers for them and the state root. On 0141/0165.
 			"${FILESDIR}/0221-agent-sandbox-agent-ui-jail-limits-by-default-grow-mode-the-memory-limit-pauses-the-jail.patch"
+			# 0224-0226 (0.39.0, batch 3): a jail log per project outside every jail (Zeo's
+			# journal, ai-jail's --egress-log and --run-summary), a card for a connection the
+			# jail blocked (Allow for This Project, Ignore; zeo-systray >= 0.6.0 and the desktop
+			# while out of view), and "Probably blocked by the jail" under an EACCES/EROFS
+			# tool call. On 0221.
+			"${FILESDIR}/0224-agent-sandbox-settings-ui-a-jail-log-per-project-zeo-s-journal-and-ai-jail-s-reports.patch"
+			"${FILESDIR}/0225-agent-sandbox-agent-ui-a-connection-the-jail-blocked-a-card-with-allow-the-tray-the-desktop.patch"
+			"${FILESDIR}/0226-agent-ui-a-file-the-jail-probably-refused-a-hint-under-the-tool-call.patch"
 		)
 	fi
 
