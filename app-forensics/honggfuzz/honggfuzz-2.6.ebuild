@@ -23,6 +23,7 @@ RDEPEND="
 
 DEPEND="${RDEPEND}
 	elibc_musl? ( sys-libs/queue-standalone )"
+BDEPEND="virtual/pkgconfig"
 
 DOCS=(
 	CHANGELOG
@@ -31,7 +32,7 @@ DOCS=(
 	README.md
 )
 
-# BENTOO-DIVERGENCE: PATCHES - one extra local patch on top of ::gentoo's.
+# BENTOO-DIVERGENCE: PATCHES - two extra local patches on top of ::gentoo's.
 # honggfuzz 2.6 does not build against binutils 2.47: it picks the pre-2.29
 # disassembler() prototype because its feature probe looks for
 # FOR_EACH_DISASSEMBLER_OPTION, a macro current dis-asm.h no longer defines,
@@ -39,9 +40,12 @@ DOCS=(
 # tagged release is 2.6 and the only activity since is the rolling "oss-fuzz"
 # tag from 2024-07, so the fix has nowhere to go but here. Drop this patch if
 # ::gentoo ever carries an equivalent.
+# The libunwind patch links through pkg-config: libunwind >= 1.10 dropped the
+# libunwind-generic.so symlink the Makefile names directly.
 PATCHES=(
 	"${FILESDIR}"/${PN}-2.6-no-werror.patch
 	"${FILESDIR}"/${PN}-bfd-bool.patch
+	"${FILESDIR}"/${PN}-2.6-libunwind-pkgconfig.patch
 )
 
 pkg_pretend() {
@@ -52,7 +56,7 @@ pkg_pretend() {
 
 src_prepare() {
 	default
-	tc-export AR CC
+	tc-export AR CC PKG_CONFIG
 	export CFLAGS
 	export LDFLAGS
 }
