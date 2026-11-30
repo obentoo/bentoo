@@ -1718,8 +1718,9 @@ IUSE="+X +ai-jail +browser-extension +claude-agent-acp-plus +claude-agent-acp-tu
 # exposes neither, so it has nothing to constrain. ai-jail? requires the agent
 # it wraps, and the group 0057 is generated on top of (devtools-bridge's 0052).
 # devtools-bridge? requires the group 0052 is generated on top of.
-# kyomei? requires ai-jail: 0218 delivers the account to jails only, and the
-# kyomei group (0218, 0219) is generated on top of ai-jail's.
+# kyomei? requires claude-agent-acp-plus: its group (0223, 0219) is generated on
+# top of that one and applies with or without ai-jail's (since 0.38.0); the jail's
+# side, 0218, is applied only when both kyomei and ai-jail are on.
 # browser-extension? requires devtools-bridge: the browser reaches Zeo through
 # 0052's bridge socket, and 0058 is generated on top of it.
 # devtools-panel? requires browser-extension: 0063 extends 0058's session code
@@ -1733,7 +1734,7 @@ REQUIRED_USE="
 	|| ( X wayland )
 	neovim? ( test )
 	ai-jail? ( claude-agent-acp-plus devtools-bridge )
-	kyomei? ( ai-jail )
+	kyomei? ( claude-agent-acp-plus )
 	browser-extension? ( devtools-bridge )
 	devtools-panel? ( browser-extension )
 	devtools-bridge? ( claude-agent-acp-plus )
@@ -2416,6 +2417,7 @@ src_prepare() {
 			# 0220 (§6.7): a thread whose first message runs an Epico story switches to the
 			# story's run-model: before sending; never mid-thread, never over the operator's pick.
 			"${FILESDIR}/0220-agent-ui-a-story-run-s-first-message-switches-the-thread-to-the-story-s-model.patch"
+			"${FILESDIR}/0222-agent-ui-agent-tasks-panel-one-task-tag-that-follows-the-execution.patch"
 		)
 	fi
 
@@ -2517,17 +2519,25 @@ src_prepare() {
 		)
 	fi
 
-	# kyomei's Claude accounts for the jails (Zeo next §6.65, §6.70): its own group
-	# since 2026-11-28, on top of ai-jail's, which REQUIRED_USE ties it to.
-	# 0218: a jail logs in with a kyomei account -- kyomei writes an access-token-only
-	# credential into the project's claude/ before each start; with no account chosen
-	# nothing changes. On 0217.
+	# kyomei's Claude accounts (Zeo next §6.65, §6.70) for every project, jailed or
+	# not, since 0.38.0. The group applies with or without ai-jail's.
+	# 0223: the zeo_kyomei crate -- claude_accounts, an unjailed agent's own seeded
+	# config dir with the account delivered into it, the account in the agent menu.
 	# 0219: the Claude Accounts (kyomei) page -- connect, renew, remove, the default
-	# account -- listed only when kyomei is found. On 0218.
+	# account -- listed only when kyomei is found. On 0223.
 	if use kyomei; then
 		PATCHES+=(
-			"${FILESDIR}/0218-agent-sandbox-settings-ui-a-jail-logs-in-with-a-kyomei-account.patch"
+			"${FILESDIR}/0223-zeo-kyomei-claude-accounts-from-kyomei-for-every-project-jailed-or-not.patch"
 			"${FILESDIR}/0219-agent-sandbox-settings-ui-a-claude-accounts-kyomei-page-manages-the-accounts.patch"
+		)
+	fi
+
+	# The jail's side of kyomei: only with both flags.
+	# 0218: a jail logs in with the project's kyomei account -- claude_accounts first,
+	# the older agent_sandbox.account fields after. On 0219.
+	if use kyomei && use ai-jail; then
+		PATCHES+=(
+			"${FILESDIR}/0218-agent-sandbox-settings-ui-a-jail-logs-in-with-a-kyomei-account.patch"
 		)
 	fi
 
