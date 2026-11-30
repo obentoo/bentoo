@@ -2511,9 +2511,9 @@ src_prepare() {
 			# ssh-agent, Stop escalates to SIGKILL. On 0215.
 			"${FILESDIR}/0217-agent-sandbox-agent-ui-agent-servers-fixes-from-the-0-31-0-security-review.patch"
 			# 0221 (0.37.0): a 10G disk quota by default over everything the jail writes,
-			# limits.grow, memory.high at the limit with MemoryMax at the ceiling, read-only folders
+			# limits.grow, the memory limit pauses the jail (MemoryMax at the ceiling), read-only folders
 			# and the page's pickers for them and the state root. On 0141/0165.
-			"${FILESDIR}/0221-agent-sandbox-agent-ui-jail-limits-by-default-grow-mode-memory-slows-instead-of-killing.patch"
+			"${FILESDIR}/0221-agent-sandbox-agent-ui-jail-limits-by-default-grow-mode-the-memory-limit-pauses-the-jail.patch"
 		)
 	fi
 
