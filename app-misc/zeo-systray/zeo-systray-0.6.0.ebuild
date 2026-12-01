@@ -130,7 +130,8 @@ SRC_URI="
 
 # License for the package itself, then the dependent crate licenses as
 # resolved by pycargoebuild.
-LICENSE="MIT"
+# Apache-2.0 since 0.6.0: upstream relicensed from MIT after 0.5.0.
+LICENSE="Apache-2.0"
 # Dependent crate licenses
 LICENSE+=" MIT Unicode-3.0 Unlicense"
 SLOT="0"
