@@ -39,13 +39,15 @@ KEYWORDS="-* ~amd64"
 # integration patches are compiled in either way, and these decide whether what
 # they talk to is pulled in -- the two ACP adapters, for claude-code-ide
 # (patch 0002) the claude CLI that connects to the IDE server in Zeo-spawned
-# terminals, and for ai-jail (patches 0057, 0141, 0144, 0146, 0150, 0152, 0158, 0159, 0160, 0161, 0163,
-# 0165, 0168; in the binary since 0.19.2) the sandbox the agents are started in, which needs ai-jail 3.5.0-r5:
+# terminals, and for kekkai (patches 0057, 0141, 0144, 0146, 0150, 0152, 0158, 0159, 0160, 0161, 0163,
+# 0165, 0168, 0235; in the binary since 0.19.2) the sandbox the agents are started in -- sys-apps/kekkai,
+# or the ai-jail >= 3.5.0-r5 it replaces, which Zeo still runs for one release (0235). The flag was
+# named ai-jail until 0.40.0 (operator, 2026-12-01).
 # agent_sandbox.mask_host is on by default since 0.22.0 (0158), and refused without --mask-host.
 # kyomei: the prebuilt binary always carries the Claude Accounts (kyomei) page (0219) and,
 # since 0.38.0, delivers an account to every project, jailed or not (0223), so the flag only
 # installs the program and needs no other flag.
-IUSE="+ai-jail +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
+IUSE="+kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
 
@@ -74,7 +76,7 @@ RDEPEND="
 		media-fonts/noto
 		media-fonts/ubuntu-font-family
 	)
-	ai-jail? ( >=sys-apps/ai-jail-3.5.0-r5 )
+	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( app-crypt/kyomei )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	voice? ( app-accessibility/whisper-models[base] )
@@ -114,6 +116,21 @@ src_install() {
 
 pkg_postinst() {
 	xdg_pkg_postinst
+
+	# 0.40.0 renamed USE ai-jail to kekkai, with the sandbox (operator, 2026-12-01).
+	local v
+	for v in ${REPLACING_VERSIONS}; do
+		if ver_test "${v}" -lt 0.40.0; then
+			elog ""
+			elog "The sandbox is called kekkai now (formerly ai-jail), and so is its USE"
+			elog "flag: if your package.use sets ai-jail (or -ai-jail) for app-editors/zeo-bin,"
+			elog "write kekkai (or -kekkai) instead. sys-apps/kekkai replaces"
+			elog "sys-apps/ai-jail; Zeo still runs ai-jail when kekkai is not installed."
+			elog "The setting agent_sandbox.ai_jail_path is now agent_sandbox.kekkai_path;"
+			elog "the old key is still read."
+			break
+		fi
+	done
 
 	elog "Zeo (binary) installed. Launch with: zeo"
 
