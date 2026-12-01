@@ -244,6 +244,12 @@ PATCHES+=(
 	"${FILESDIR}"/ai-jail-secret-scope.patch
 )
 
+# Maps: a read-only --map nested directly inside a --rw-map stays read-only
+# instead of the writable parent being dropped; deeper, missing or symlinked
+# children still refuse the parent. Written against ai-jail (an upstream
+# candidate). -r1 also adds a trust-store test to ai-jail-secret-https.patch.
+PATCHES+=( "${FILESDIR}"/ai-jail-nested-ro-maps.patch )
+
 # kekkai's own: under --mask-host, /sys as a tmpfs with an allow-list instead of
 # the host's whole sysfs, /proc/{modules,devices,misc} emptied and /proc/driver
 # hidden, and --kernel-release. Written against ai-jail (an upstream candidate),
