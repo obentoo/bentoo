@@ -1499,8 +1499,8 @@ declare -A GIT_CRATES=(
 	[livekit-runtime]='https://github.com/zed-industries/livekit-rust-sdks;fbda05eb278b4a7c5be8fc9b2a92e9b62e732236;livekit-rust-sdks-%commit%/livekit-runtime'
 	[livekit]='https://github.com/zed-industries/livekit-rust-sdks;fbda05eb278b4a7c5be8fc9b2a92e9b62e732236;livekit-rust-sdks-%commit%/livekit'
 	[lsp-types]='https://github.com/zed-industries/lsp-types;82d7fc66ebdfabcfeb26ba16bbed9f3d26211fc3;lsp-types-%commit%'
-	[naga-types]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/naga-types'
-	[naga]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/naga'
+	[naga-types]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/naga-types'
+	[naga]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/naga'
 	[notify-types]='https://github.com/zed-industries/notify;d842f16b2716bd60f09caf3ae3a894237ab38f54;notify-%commit%/notify-types'
 	[notify]='https://github.com/zed-industries/notify;d842f16b2716bd60f09caf3ae3a894237ab38f54;notify-%commit%/notify'
 	[nvim-rs]='https://github.com/KillTheMule/nvim-rs;764dd270c642f77f10f3e19d05cc178a6cbe69f3;nvim-rs-%commit%'
@@ -1548,17 +1548,17 @@ declare -A GIT_CRATES=(
 	[wasm_thread]='https://github.com/zed-industries/wasm_thread;0cf96c7708dfb97ccf3da50347e25edcf75d6937;wasm_thread-%commit%'
 	[webrtc-sys-build]='https://github.com/zed-industries/livekit-rust-sdks;fbda05eb278b4a7c5be8fc9b2a92e9b62e732236;livekit-rust-sdks-%commit%/webrtc-sys/build'
 	[webrtc-sys]='https://github.com/zed-industries/livekit-rust-sdks;fbda05eb278b4a7c5be8fc9b2a92e9b62e732236;livekit-rust-sdks-%commit%/webrtc-sys'
-	[wgpu-core-deps-apple]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-core/platform-deps/apple'
-	[wgpu-core-deps-emscripten]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-core/platform-deps/emscripten'
-	[wgpu-core-deps-linux-android-bsd]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-core/platform-deps/linux-android-bsd'
-	[wgpu-core-deps-wasm]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-core/platform-deps/wasm'
-	[wgpu-core-deps-windows]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-core/platform-deps/windows'
-	[wgpu-core]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-core'
-	[wgpu-hal]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-hal'
-	[wgpu-naga-bridge]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-naga-bridge'
-	[wgpu-sync]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-sync'
-	[wgpu-types]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu-types'
-	[wgpu]='https://github.com/gfx-rs/wgpu;cddb2f5d80dc0009b2ef6767635140cacf90a007;wgpu-%commit%/wgpu'
+	[wgpu-core-deps-apple]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-core/platform-deps/apple'
+	[wgpu-core-deps-emscripten]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-core/platform-deps/emscripten'
+	[wgpu-core-deps-linux-android-bsd]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-core/platform-deps/linux-android-bsd'
+	[wgpu-core-deps-wasm]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-core/platform-deps/wasm'
+	[wgpu-core-deps-windows]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-core/platform-deps/windows'
+	[wgpu-core]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-core'
+	[wgpu-hal]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-hal'
+	[wgpu-naga-bridge]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-naga-bridge'
+	[wgpu-sync]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-sync'
+	[wgpu-types]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu-types'
+	[wgpu]='https://github.com/gfx-rs/wgpu;40f4aac8ab1a6c7830f869a4eefd643322a897d5;wgpu-%commit%/wgpu'
 	[windows-capture]='https://github.com/zed-industries/windows-capture;f0d6c1b6691db75461b732f6d5ff56eed002eeb9;windows-capture-%commit%'
 	[wprcontrol]='https://github.com/zed-industries/wprcontrol;cd811f7d744f65291e13131b1d907fda63ed91a1;wprcontrol-%commit%'
 	[xim-ctext]='https://github.com/zed-industries/xim-rs;16f35a2c881b815a2b6cdfd6687988e84f8447d8;xim-rs-%commit%/xim-ctext'
@@ -1576,7 +1576,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="0f009536a0262b3c0e1e10d25ad87162bab43a7f"
+EGIT_COMMIT="9a1128236c49bf49e3e866be655f129838ab6e7c"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1684,16 +1684,18 @@ KEYWORDS="~amd64"
 # app-accessibility/whisper-models[base], so the default model is on disk and
 # Zeo never has to download it.
 #
-# ai-jail was added on 2026-10-03, carried over from app-editors/zed when that
-# package stopped being part of this chain: it pulls in sys-apps/ai-jail, a
-# sandbox for AI coding agents. Since story 043 it also applies patch 0057, the
-# Agent Sandbox: a per-project switch in Settings -> AI -> Agent Sandbox
-# (ai-jail) that starts the Claude adapters through ai-jail with a generated
-# command, a jail icon in the agent panel and an ai-memory section. On by default
-# since 0.19.2 (operator, 2026-11-22), as in the Linux prebuilt builds: compiling it
-# in turns nothing on -- agent_sandbox.enabled stays false until a project's lock
-# is switched on, and without ai-jail installed the lock is disabled and says
-# what to install. Windows leaves the group out (series `# @platform: linux`).
+# kekkai was added on 2026-10-03 as USE ai-jail, carried over from app-editors/zed
+# when that package stopped being part of this chain, and renamed with the sandbox
+# in 0.40.0 (operator, 2026-12-01; pkg_postinst tells an upgrade). It pulls in
+# sys-apps/kekkai (or the ai-jail it replaces), a sandbox for AI coding agents.
+# Since story 043 it also applies patch 0057, the Agent Sandbox: a per-project
+# switch in Settings -> AI -> Agent Sandbox (kekkai) that starts the Claude
+# adapters through kekkai with a generated command, a jail icon in the agent panel
+# and an ai-memory section. On by default since 0.19.2 (operator, 2026-11-22), as
+# in the Linux prebuilt builds: compiling it in turns nothing on --
+# agent_sandbox.enabled stays false until a project's lock is switched on, and
+# without kekkai installed the lock is disabled and says what to install. Windows
+# leaves the group out (series `# @platform: linux`).
 #
 # inspector is the GPUI UI inspector.
 #
@@ -1709,18 +1711,18 @@ KEYWORDS="~amd64"
 # telemetry keeps Zed's usage reports (to api.zed.dev); without it the defaults
 # `telemetry.diagnostics` and `telemetry.metrics` are false.
 # neovim only serves the vim tests, so it needs test.
-IUSE="+X +ai-jail +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
+IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 	+claude-code-ide +devtools-bridge +devtools-panel +epic +extensions-cli inspector
-	+kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
+	+kekkai +kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
 	+voice +wayland"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
 # from the X and wayland flags this overlay adds (see the IUSE tag). ::gentoo
-# exposes neither, so it has nothing to constrain. ai-jail? requires the agent
+# exposes neither, so it has nothing to constrain. kekkai? requires the agent
 # it wraps, and the group 0057 is generated on top of (devtools-bridge's 0052).
 # devtools-bridge? requires the group 0052 is generated on top of.
 # kyomei? requires claude-agent-acp-plus: its group (0223, 0219) is generated on
-# top of that one and applies with or without ai-jail's (since 0.38.0); the jail's
-# side, 0218, is applied only when both kyomei and ai-jail are on.
+# top of that one and applies with or without kekkai's (since 0.38.0); the jail's
+# side, 0218, is applied only when both kyomei and kekkai are on.
 # browser-extension? requires devtools-bridge: the browser reaches Zeo through
 # 0052's bridge socket, and 0058 is generated on top of it.
 # devtools-panel? requires browser-extension: 0063 extends 0058's session code
@@ -1733,7 +1735,7 @@ IUSE="+X +ai-jail +browser-extension +claude-agent-acp-plus +claude-agent-acp-tu
 REQUIRED_USE="
 	|| ( X wayland )
 	neovim? ( test )
-	ai-jail? ( claude-agent-acp-plus devtools-bridge )
+	kekkai? ( claude-agent-acp-plus devtools-bridge )
 	kyomei? ( claude-agent-acp-plus )
 	browser-extension? ( devtools-bridge )
 	devtools-panel? ( browser-extension )
@@ -1787,8 +1789,8 @@ DEPEND="
 	)
 "
 # BENTOO-DIVERGENCE: RDEPEND - dbus as above, plus dev-util/claude-agent-acp-plus
-# and -tui, which exist only in this overlay, the ai-jail sandbox in either
-# of its two packagings, and app-accessibility/whisper-models for voice: the
+# and -tui, which exist only in this overlay, the kekkai sandbox (or ai-jail,
+# its former name), and app-accessibility/whisper-models for voice: the
 # speech model 0067 reads from /usr/share/whisper-models before it would
 # download one.
 # claude-agent-acp-plus >= 0.24.0: the first release that sends the
@@ -1800,16 +1802,18 @@ DEPEND="
 # (2026-10-01) rather than by a file collision with zed or zed-bin: zeo owns
 # /usr/bin/zeo, /usr/libexec/zeo-editor and dev.zeo.Zeo.*, which neither
 # installs. zeo-bin installs those same paths, so that one is a real collision.
-# ai-jail: 0141 (§6.54) passes --memory/--cpu-quota/--max-tasks and --state-root, which
+# kekkai: 0141 (§6.54) passes --memory/--cpu-quota/--max-tasks and --state-root, which
 # ai-jail 3.5.0-r1 adds as patches on upstream; ai-jail-bin is upstream's build and has
 # neither, so with it every jailed start would be refused (the limits default on).
 # -r2: 0158 turns the host view on by default, and its --mask-host is 3.5.0-r2's.
+# 0235 (0.40.0): the sandbox is kekkai now (Zeo runs `kekkai`, then `ai-jail` for one
+# release); either satisfies USE kekkai, named ai-jail until 0.40.0.
 RDEPEND="
 	${DEPEND}
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
-	ai-jail? ( >=sys-apps/ai-jail-3.5.0-r5 )
+	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( app-crypt/kyomei )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
@@ -2434,10 +2438,10 @@ src_prepare() {
 	fi
 
 	# 0057 (story 043): the Agent Sandbox -- Claude adapters of a project whose
-	# switch is on start through ai-jail with a command Zeo generates, or not at
+	# switch is on start through kekkai with a command Zeo generates, or not at
 	# all. Its own group, after devtools-bridge and before test; 0050/0051 apply on
 	# top of it unchanged.
-	if use ai-jail; then
+	if use kekkai; then
 		PATCHES+=( "${FILESDIR}/0057-agent-sandbox-settings.patch" )
 		# 0141 (proposal §6.54): jail limits, a state folder and login per project, the
 		# disk-quota pause and the Stop button. Needs ai-jail >= 3.5.0-r1 (RDEPEND).
@@ -2524,11 +2528,33 @@ src_prepare() {
 			"${FILESDIR}/0224-agent-sandbox-settings-ui-a-jail-log-per-project-zeo-s-journal-and-ai-jail-s-reports.patch"
 			"${FILESDIR}/0225-agent-sandbox-agent-ui-a-connection-the-jail-blocked-a-card-with-allow-the-tray-the-desktop.patch"
 			"${FILESDIR}/0226-agent-ui-a-file-the-jail-probably-refused-a-hint-under-the-tool-call.patch"
+			# 0227 (0.40.0): a click on blank space of the Agent Sandbox or Agent Memory page keeps
+			# the scroll -- the page roots prevent the press reaching upstream's NonFocusableHandle. On 0057.
+			"${FILESDIR}/0227-settings-ui-a-click-on-the-jail-pages-blank-space-keeps-their-scroll.patch"
+			# 0228 (0.40.0): Hide the Kernel (syscall_view) and Hide the System Config (minimal_etc) on by
+			# default, skipped on an ai-jail without them; agent_sandbox.projects.<key>.gpu passes --gpu. On 0227.
+			"${FILESDIR}/0228-agent-sandbox-settings-ui-hide-the-kernel-and-the-system-config-by-default-a-gpu-per-project.patch"
+			# 0229 (0.40.0): capabilities.agents -- the host's ~/.claude/agents (Plus's Agent option) mapped
+			# read-only and linked into the jail's config dir; off by default. On 0228.
+			"${FILESDIR}/0229-agent-sandbox-settings-ui-a-jail-can-get-the-host-s-custom-agents.patch"
+			# 0230 (0.40.0): SecretsVaultForm -- the Secrets page's listing and form as one entity, shown inline
+			# under "Add a Secret" in the Agent Sandbox page's Secrets block, an example row, Open Secrets Page. On 0229.
+			"${FILESDIR}/0230-settings-ui-a-secret-is-added-from-the-agent-sandbox-page-too.patch"
+			# 0235 (0.40.0): the sandbox is kekkai -- looked up first, ai-jail after for one release (WARN);
+			# both version lines and scope names; --kernel-release for agent_sandbox.kernel_release; the tool
+			# named kekkai in the nine locales: the page, its texts, the scope errors, the settings docs;
+			# agent_sandbox.kekkai_path (ai_jail_path still read); this USE flag and group, ai-jail until
+			# 0.40.0. On 0230.
+			"${FILESDIR}/0235-agent-sandbox-settings-ui-zeo-runs-kekkai-and-ai-jail-for-one-release.patch"
+			# 0236 (0.40.0): the operator's read-only folders (agent_sandbox.ro_maps) stay mapped with Skills
+			# off -- since 0221 they were chained into the skills' maps and a project without skills dropped
+			# both. On 0235.
+			"${FILESDIR}/0236-agent-sandbox-the-operators-read-only-folders-stay-mapped-with-skills-off.patch"
 		)
 	fi
 
 	# kyomei's Claude accounts (Zeo next §6.65, §6.70) for every project, jailed or
-	# not, since 0.38.0. The group applies with or without ai-jail's.
+	# not, since 0.38.0. The group applies with or without kekkai's.
 	# 0223: the zeo_kyomei crate -- claude_accounts, an unjailed agent's own seeded
 	# config dir with the account delivered into it, the account in the agent menu.
 	# 0219: the Claude Accounts (kyomei) page -- connect, renew, remove, the default
@@ -2543,7 +2569,7 @@ src_prepare() {
 	# The jail's side of kyomei: only with both flags.
 	# 0218: a jail logs in with the project's kyomei account -- claude_accounts first,
 	# the older agent_sandbox.account fields after. On 0219.
-	if use kyomei && use ai-jail; then
+	if use kyomei && use kekkai; then
 		PATCHES+=(
 			"${FILESDIR}/0218-agent-sandbox-settings-ui-a-jail-logs-in-with-a-kyomei-account.patch"
 		)
@@ -2551,7 +2577,7 @@ src_prepare() {
 
 	# 0058 (story 045): the browser sidebar -- zeo-browser reads and drives the
 	# same agent thread through zeo-browser-host and a v2 session protocol on
-	# 0052's bridge socket, after an Allow in Zeo. Its own group, after ai-jail and
+	# 0052's bridge socket, after an Allow in Zeo. Its own group, after kekkai and
 	# before test; it applies with or without 0057, and 0050/0051 on top of it.
 	# 0084 (Zeo 0.9.0): the browser's cancel is answered once the cancellation
 	# resolved, not before it. Right after 0058, whose handler it changes; 0063
@@ -2920,6 +2946,21 @@ src_test () {
 pkg_postinst() {
 	xdg_pkg_postinst
 
+	# 0.40.0 renamed USE ai-jail to kekkai, with the sandbox (operator, 2026-12-01).
+	local v
+	for v in ${REPLACING_VERSIONS}; do
+		if ver_test "${v}" -lt 0.40.0; then
+			elog ""
+			elog "The sandbox is called kekkai now (formerly ai-jail), and so is its USE"
+			elog "flag: if your package.use sets ai-jail (or -ai-jail) for app-editors/zeo,"
+			elog "write kekkai (or -kekkai) instead. sys-apps/kekkai replaces"
+			elog "sys-apps/ai-jail; Zeo still runs ai-jail when kekkai is not installed."
+			elog "The setting agent_sandbox.ai_jail_path is now agent_sandbox.kekkai_path;"
+			elog "the old key is still read."
+			break
+		fi
+	done
+
 	if use claude-agent-acp-plus; then
 		elog ""
 		elog "Claude Agent (Plus) is available in Zeo's agent panel by default and runs"
@@ -2934,9 +2975,9 @@ pkg_postinst() {
 		elog "entry is needed."
 	fi
 
-	if use ai-jail; then
+	if use kekkai; then
 		elog ""
-		elog "Zeo can start the Claude adapters inside ai-jail: writable project,"
+		elog "Zeo can start the Claude adapters inside kekkai: writable project,"
 		elog "read-only .git and .zed, network limited to the allowed hosts, and none"
 		elog "of your ~/.claude visible. The jail keeps its own Claude state in a"
 		elog "separate directory, so log in once, outside the sandbox:"
@@ -2944,11 +2985,11 @@ pkg_postinst() {
 		elog "    install -d -m 700 ~/.claude-jailed"
 		elog "    CLAUDE_CONFIG_DIR=~/.claude-jailed claude    # then: /login"
 		elog ""
-		elog "Then turn it on per project in Settings -> AI -> Agent Sandbox (ai-jail),"
+		elog "Then turn it on per project in Settings -> AI -> Agent Sandbox (kekkai),"
 		elog "or with the palette command 'agent sandbox: toggle'. The lock icon in the"
 		elog "agent panel shows whether the thread you are looking at is jailed."
-		elog "A hand-written \"ai-jail\" entry in agent_servers keeps working, shown as"
-		elog "jailed by its own command."
+		elog "A hand-written \"kekkai\" or \"ai-jail\" entry in agent_servers keeps working,"
+		elog "shown as jailed by its own command."
 	fi
 	if use kyomei; then
 		elog ""

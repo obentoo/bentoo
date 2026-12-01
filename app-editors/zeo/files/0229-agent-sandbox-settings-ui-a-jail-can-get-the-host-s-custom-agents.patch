@@ -1,0 +1,828 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 1 Dec 2026 02:18:32 -0300
+Subject: [PATCH] agent_sandbox, settings_ui: a jail can get the host's custom
+ agents
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Operator, 2026-12-01 ("agent persona"): Claude Agent (Plus) offers an "Agent"
+option listing the custom agents Claude Code loads from
+`$CLAUDE_CONFIG_DIR/agents` -- `~/.claude/agents` outside a jail. A jailed
+agent runs with a config dir of its own (the project's state folder's
+`claude/`, 0141/§6.54), so the option listed nothing there.
+
+`agent_sandbox.projects.<key>.capabilities.agents: Option<bool>` (and the
+default `agent_sandbox.capabilities.agents`, false in default.json and in
+`SandboxCapabilities::default`) gives a project's jail the host's agents,
+mirroring how Zeo's skills reach it since 0146 (`skill_maps`): the new `agent_maps`
+module maps `~/.claude/agents` read-only at its own path and makes an `agents`
+symlink to it in the jail's config dir, so Claude Code follows the link and
+finds the folder at the same path inside the jail as outside. Nothing is
+copied: an agent edited on the host is current at the next session, and the
+jail cannot change it.
+
+Off by default: an agent definition is a prompt plus a tool list, which a
+project should opt into, unlike the skills (read-only text, on since 0.20.0).
+
+- On: the map is added (apart from the skills' `ro_maps`, so a project with
+  skills off still gets its agents) and the symlink made, or kept.
+- Off: no map, and the symlink is removed -- but only a symlink pointing at the
+  host's folder. A real `agents` entry in the jail's config dir (one the jailed
+  agent made itself), or a link of someone else's, is never replaced or
+  removed; with the capability on, the launch logs `outcome=own_entry` and the
+  jail keeps its own.
+- A host without `~/.claude/agents` maps and links nothing.
+- A link that cannot be made refuses nothing (as a missing skills folder
+  refuses nothing): `event=agents_link_failed`, WARN. Every other outcome but
+  "off" is one INFO line, `event=agents_link outcome=...`.
+
+A "Custom Agents" switch sits under Skills in the page's Capabilities block,
+wrapped in the page's reveal-on-focus and listed in the Tab walk's TAB_ORDER.
+Strings in all nine locales.
+
+Restart semantics: `agents_for_key` enters `settings_fingerprint` -- the map
+and the link are made at start -- so a change is drift and the page shows
+0171's restart notice with its Restart Agent button.
+
+Tests: `agent_maps` (map only when on and present, never inside a config dir
+mapped writable; link on, keep, take back when off; never touch the jail's own
+entry or someone else's link; no host folder links nothing) and
+`agent_maps_launch` (a jailed start with a fake home: off by default -> no
+`--map`, no link; turning it on is drift, then `--map ~/.claude/agents` once and
+the link; off again -> no map, link gone).
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index fe9cfc1..39f3b6d 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -3236,7 +3236,10 @@
+       // server Zeo runs reaches the jail through Zeo's own copy (MCP over ACP).
+       "mcp_servers": [],
+       // Zeo's skills, as plugins mapped read-only.
+-      "skills": true
++      "skills": true,
++      // Your custom agents (~/.claude/agents, Claude Agent (Plus)'s "Agent" option), mapped
++      // read-only into the jail's own Claude config dir.
++      "agents": false
+     },
+     // The jail log, in ~/.local/state/zeo/jail-log/<project>/, outside every jail: Zeo's
+     // journal (starts, stops, pauses, limits, restarts, settings keys -- never values) and
+diff --git a/crates/agent_sandbox/src/agent_maps.rs b/crates/agent_sandbox/src/agent_maps.rs
+new file mode 100644
+index 0000000..90ea1d2
+--- /dev/null
++++ b/crates/agent_sandbox/src/agent_maps.rs
+@@ -0,0 +1,115 @@
++//! The host's custom agents inside the jail (0.40.0, `capabilities.agents`; operator,
++//! 2026-12-01: "agent persona").
++//!
++//! Claude Agent (Plus) offers an "Agent" option listing the custom agents Claude Code loads from
++//! `$CLAUDE_CONFIG_DIR/agents`, which is `~/.claude/agents` outside a jail. A jailed agent runs
++//! with a config dir of its own (the project's state folder's `claude/`, §6.54), so the list was
++//! empty there. As for Zeo's skills (`skill_maps`), the host folder is mapped read-only at its own
++//! path, and the jail's config dir gets an `agents` symlink to it: Claude Code follows the link
++//! and finds the folder at the same path inside as outside.
++//!
++//! Nothing is copied, so an agent edited on the host is current at the next session, and the jail
++//! cannot change it. A real `agents` folder in the jail's config dir -- one the jailed agent made
++//! itself -- is never replaced: the link is skipped and the launch says so.
++
++use std::io;
++use std::path::{Path, PathBuf};
++
++/// The host's custom agents: `~/.claude/agents`.
++pub fn host_agents_dir(home: &Path) -> PathBuf {
++    home.join(".claude").join("agents")
++}
++
++/// What [`link_agents`] did to the jail's config dir.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum AgentsLink {
++    /// The `agents` symlink was made.
++    Linked,
++    /// The symlink was already there, pointing at the host's folder.
++    AlreadyLinked,
++    /// The jail's config dir has an `agents` entry of its own; it was left alone.
++    OwnEntry,
++    /// The host has no `~/.claude/agents` folder: nothing to show.
++    NoHostAgents,
++    /// Off, and the symlink this module made was removed, so the agents leave the jail.
++    Unlinked,
++    /// Off, and there was no symlink of this module's to remove.
++    Off,
++}
++
++impl AgentsLink {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Linked => "linked",
++            Self::AlreadyLinked => "already_linked",
++            Self::OwnEntry => "own_entry",
++            Self::NoHostAgents => "no_host_agents",
++            Self::Unlinked => "unlinked",
++            Self::Off => "off",
++        }
++    }
++}
++
++/// The read-only map a jail needs for the host's agents: the host folder, when `on` and it is a
++/// folder, and when it is not inside the jail's config dir already (a `claude_config_dir` of
++/// `~/.claude` maps it writable with the rest).
++pub fn agent_maps(
++    on: bool,
++    host_agents: &Path,
++    claude_dir: &Path,
++    is_dir: impl Fn(&Path) -> bool,
++) -> Vec<PathBuf> {
++    if on && is_dir(host_agents) && !host_agents.starts_with(claude_dir) {
++        vec![host_agents.to_path_buf()]
++    } else {
++        Vec::new()
++    }
++}
++
++/// Makes, keeps or removes the `agents` symlink in the jail's config dir `claude_dir`. Only a
++/// symlink to `host_agents` is ever removed; any other entry is the jail's own.
++pub fn link_agents(claude_dir: &Path, host_agents: &Path, on: bool) -> io::Result<AgentsLink> {
++    let link = claude_dir.join("agents");
++    let ours = match std::fs::symlink_metadata(&link) {
++        Ok(metadata) if metadata.file_type().is_symlink() => {
++            Some(std::fs::read_link(&link)? == host_agents)
++        }
++        Ok(_) => Some(false),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
++        Err(error) => return Err(error),
++    };
++    if !on {
++        if ours == Some(true) {
++            std::fs::remove_file(&link)?;
++            return Ok(AgentsLink::Unlinked);
++        }
++        return Ok(AgentsLink::Off);
++    }
++    if host_agents.starts_with(claude_dir) {
++        return Ok(AgentsLink::OwnEntry);
++    }
++    match ours {
++        Some(true) => Ok(AgentsLink::AlreadyLinked),
++        Some(false) => Ok(AgentsLink::OwnEntry),
++        None if !host_agents.is_dir() => Ok(AgentsLink::NoHostAgents),
++        None => {
++            symlink_dir(host_agents, &link)?;
++            Ok(AgentsLink::Linked)
++        }
++    }
++}
++
++#[cfg(unix)]
++fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
++    std::os::unix::fs::symlink(target, link)
++}
++
++// The jail exists on Linux only; elsewhere there is no jail to link into.
++#[cfg(not(unix))]
++fn symlink_dir(_: &Path, _: &Path) -> io::Result<()> {
++    Err(io::Error::from(io::ErrorKind::Unsupported))
++}
++
++#[cfg(test)]
++#[path = "agent_maps_tests.rs"]
++mod agent_maps_tests;
+diff --git a/crates/agent_sandbox/src/agent_maps_launch_tests.rs b/crates/agent_sandbox/src/agent_maps_launch_tests.rs
+new file mode 100644
+index 0000000..4fce670
+--- /dev/null
++++ b/crates/agent_sandbox/src/agent_maps_launch_tests.rs
+@@ -0,0 +1,98 @@
++// 0.40.0: a jailed start with `capabilities.agents` maps the host's `~/.claude/agents` read-only
++// and links it into the jail's config dir; without it, neither. Filter: `agent_maps_launch`.
++
++use std::path::{Path, PathBuf};
++
++use gpui::TestAppContext;
++use project::agent_registry_store::ZEO_PLUS_AGENT_ID;
++use project::agent_server_store::AgentId;
++use serde_json::{Value, json};
++use settings::Settings as _;
++
++use crate::AgentSandboxSettings;
++use crate::launch::{LaunchDecision, LaunchEnv, decide_in, drifted};
++use crate::launch_tests::*;
++
++const HELP: &str = "case \"$1\" in --help) printf '    --state-root <DIR>  State on disk\\n' ;; *) echo 'ai-jail 3.5.0' ;; esac";
++
++fn home_env(home: &Path) -> LaunchEnv {
++    LaunchEnv {
++        home: home.to_path_buf(),
++        config_dir: home.join(".config/zeo"),
++        hostname_secret: home.join(".local/share/zeo/agent_sandbox/hostname.key"),
++        runtime_dir: None,
++    }
++}
++
++fn settings(f: &Fixture, capabilities: Value) -> Value {
++    let mut value = sandbox(
++        f,
++        true,
++        json!({ "capabilities": capabilities }),
++        memory_off(),
++    );
++    value["agent_sandbox"]["state_root"] = json!(f.base.join("state"));
++    value
++}
++
++async fn start(f: &Fixture, home: &Path, cx: &mut TestAppContext) -> LaunchDecision {
++    let project = project(f, cx).await;
++    let mut async_cx = cx.to_async();
++    decide_in(
++        AgentId::new(ZEO_PLUS_AGENT_ID),
++        &project,
++        agent_cmd("/usr/bin/claude-agent-acp-plus"),
++        &Default::default(),
++        home_env(home),
++        &mut async_cx,
++    )
++    .await
++}
++
++/// The fixture's home, holding one custom agent.
++fn home_with_agents(f: &Fixture) -> (PathBuf, PathBuf) {
++    let home = f.base.join("home");
++    std::fs::create_dir_all(home.join(".config/zeo")).expect("config dir");
++    let agents = home.join(".claude/agents");
++    std::fs::create_dir_all(&agents).expect("agents");
++    std::fs::write(agents.join("reviewer.md"), "---\nname: reviewer\n---\n").expect("agent");
++    (home, agents)
++}
++
++#[gpui::test]
++async fn agent_maps_launch_maps_and_links_the_agents_only_when_on(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 3.5.0");
++    write_script(&f.ai_jail, HELP);
++    let (home, agents) = home_with_agents(&f);
++
++    set_user_settings(settings(&f, json!({})), cx);
++    let (record, cmd) = jailed(start(&f, &home, cx).await);
++    let agents_text = agents.display().to_string();
++    assert_eq!(count(&cmd.args, "--map", &agents_text), 0, "off by default");
++    let claude_dir = record
++        .claude_config_dir
++        .clone()
++        .expect("the jail's config dir");
++    assert!(claude_dir.join("agents").symlink_metadata().is_err());
++
++    set_user_settings(settings(&f, json!({ "agents": true })), cx);
++    assert!(
++        cx.update(|cx| drifted(&record, AgentSandboxSettings::get_global(cx))),
++        "turning the agents on asks for a restart"
++    );
++    let (_, cmd) = jailed(start(&f, &home, cx).await);
++    assert_eq!(count(&cmd.args, "--map", &agents_text), 1, "{:?}", cmd.args);
++    assert_eq!(
++        std::fs::read_link(claude_dir.join("agents")).expect("the link"),
++        agents
++    );
++
++    set_user_settings(settings(&f, json!({ "agents": false })), cx);
++    let (_, cmd) = jailed(start(&f, &home, cx).await);
++    assert_eq!(count(&cmd.args, "--map", &agents_text), 0);
++    assert!(
++        claude_dir.join("agents").symlink_metadata().is_err(),
++        "turned off, the link is taken back"
++    );
++}
+diff --git a/crates/agent_sandbox/src/agent_maps_tests.rs b/crates/agent_sandbox/src/agent_maps_tests.rs
+new file mode 100644
+index 0000000..dabc328
+--- /dev/null
++++ b/crates/agent_sandbox/src/agent_maps_tests.rs
+@@ -0,0 +1,117 @@
++// 0.40.0: the host's custom agents in a jail (`capabilities.agents`). Filter: `agent_maps`.
++//
++// Hostile halves: wrongly EXPOSE -- off maps nothing and takes back the link it made; wrongly
++// CLOBBER -- an `agents` entry the jail made itself is never replaced or removed.
++
++use std::path::{Path, PathBuf};
++
++use super::{AgentsLink, agent_maps, host_agents_dir, link_agents};
++
++struct Dirs {
++    _tmp: tempfile::TempDir,
++    host_agents: PathBuf,
++    claude_dir: PathBuf,
++}
++
++fn dirs() -> Dirs {
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let home = tmp.path().join("home");
++    let host_agents = host_agents_dir(&home);
++    std::fs::create_dir_all(&host_agents).expect("host agents");
++    std::fs::write(
++        host_agents.join("reviewer.md"),
++        "---\nname: reviewer\n---\n",
++    )
++    .expect("agent");
++    let claude_dir = tmp.path().join("state/app-0011/claude");
++    std::fs::create_dir_all(&claude_dir).expect("jail config dir");
++    Dirs {
++        _tmp: tmp,
++        host_agents,
++        claude_dir,
++    }
++}
++
++#[test]
++fn agent_maps_map_the_host_folder_only_when_on_and_present() {
++    let host = Path::new("/h/u/.claude/agents");
++    let jail = Path::new("/s/app/claude");
++    assert_eq!(
++        agent_maps(true, host, jail, |_| true),
++        vec![PathBuf::from("/h/u/.claude/agents")]
++    );
++    assert!(agent_maps(false, host, jail, |_| true).is_empty(), "off");
++    assert!(
++        agent_maps(true, host, jail, |_| false).is_empty(),
++        "no folder"
++    );
++    assert!(
++        agent_maps(true, host, Path::new("/h/u/.claude"), |_| true).is_empty(),
++        "already inside a config dir mapped writable"
++    );
++}
++
++#[test]
++fn agent_maps_link_on_then_off_takes_it_back() {
++    let d = dirs();
++    let link = d.claude_dir.join("agents");
++    assert_eq!(
++        link_agents(&d.claude_dir, &d.host_agents, true).unwrap(),
++        AgentsLink::Linked
++    );
++    assert_eq!(std::fs::read_link(&link).unwrap(), d.host_agents);
++    assert!(link.join("reviewer.md").is_file(), "the agent is reachable");
++    assert_eq!(
++        link_agents(&d.claude_dir, &d.host_agents, true).unwrap(),
++        AgentsLink::AlreadyLinked
++    );
++    assert_eq!(
++        link_agents(&d.claude_dir, &d.host_agents, false).unwrap(),
++        AgentsLink::Unlinked
++    );
++    assert!(link.symlink_metadata().is_err(), "off leaves no link");
++    assert!(
++        d.host_agents.join("reviewer.md").is_file(),
++        "the host's agents are untouched"
++    );
++    assert_eq!(
++        link_agents(&d.claude_dir, &d.host_agents, false).unwrap(),
++        AgentsLink::Off
++    );
++}
++
++#[test]
++fn agent_maps_never_replace_the_jails_own_agents() {
++    let d = dirs();
++    let own = d.claude_dir.join("agents");
++    std::fs::create_dir_all(&own).unwrap();
++    std::fs::write(own.join("mine.md"), "x").unwrap();
++    for on in [true, false] {
++        let outcome = link_agents(&d.claude_dir, &d.host_agents, on).unwrap();
++        assert!(
++            matches!(outcome, AgentsLink::OwnEntry | AgentsLink::Off),
++            "on={on}: {outcome:?}"
++        );
++        assert!(own.join("mine.md").is_file(), "on={on}: kept");
++    }
++    let elsewhere = d.claude_dir.join("elsewhere");
++    std::fs::remove_dir_all(&own).unwrap();
++    std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
++    assert_eq!(
++        link_agents(&d.claude_dir, &d.host_agents, false).unwrap(),
++        AgentsLink::Off,
++        "a link of someone else's is not taken back"
++    );
++    assert_eq!(std::fs::read_link(&own).unwrap(), elsewhere);
++}
++
++#[test]
++fn agent_maps_without_host_agents_link_nothing() {
++    let d = dirs();
++    std::fs::remove_dir_all(&d.host_agents).unwrap();
++    assert_eq!(
++        link_agents(&d.claude_dir, &d.host_agents, true).unwrap(),
++        AgentsLink::NoHostAgents
++    );
++    assert!(d.claude_dir.join("agents").symlink_metadata().is_err());
++}
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 6b30dc1..3016b29 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -5,6 +5,7 @@
+ //! memory off. [`init`] also watches each local project's settings file and logs one warning
+ //! when it carries either key, so the ignored key does not go unnoticed.
+ 
++pub mod agent_maps;
+ pub mod capabilities;
+ pub mod command;
+ pub mod confirm;
+@@ -53,6 +54,8 @@ pub fn init(cx: &mut App) {
+     git_reach::init(cx);
+ }
+ 
++#[cfg(test)]
++mod agent_maps_launch_tests;
+ #[cfg(test)]
+ mod command_tests;
+ #[cfg(test)]
+diff --git a/crates/agent_sandbox/src/capabilities.rs b/crates/agent_sandbox/src/capabilities.rs
+index 9224b38..ad09470 100644
+--- a/crates/agent_sandbox/src/capabilities.rs
++++ b/crates/agent_sandbox/src/capabilities.rs
+@@ -353,6 +353,17 @@ pub fn reset_project_skills(root: &Path, cx: &mut App) -> Task<bool> {
+     write_project(root, "capabilities.skills", |own, _| own.skills = None, cx)
+ }
+ 
++/// Sets the project's `capabilities.agents` (the host's custom agents in its jail, 0.40.0); a
++/// restart applies it.
++pub fn set_project_agents(root: &Path, on: bool, cx: &mut App) -> Task<bool> {
++    write_project(
++        root,
++        "capabilities.agents",
++        move |own, _| own.agents = Some(on),
++        cx,
++    )
++}
++
+ /// Sets the project's `claude_ai_connectors`; a restart applies it.
+ pub fn set_project_connectors(root: &Path, on: bool, cx: &mut App) -> Task<bool> {
+     let write =
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 9d58da3..f3d7e15 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -20,6 +20,7 @@ use semver::Version;
+ use settings::Settings as _;
+ use zeo_i18n::t;
+ 
++use crate::agent_maps;
+ use crate::command::{
+     JailInputs, NO_PROXY_CARRIER, generate, keep_loopback_off_proxy, loopback_no_proxy,
+ };
+@@ -701,6 +702,9 @@ struct Checked {
+     host_args: Vec<String>,
+     /// Zeo's skills, mapped read-only (§6.69 step 2).
+     ro_maps: Vec<PathBuf>,
++    /// The host's custom agents, mapped read-only (0.40.0, `agent_maps`); apart from `ro_maps`,
++    /// which a project without skills drops.
++    agent_ro_maps: Vec<PathBuf>,
+     /// The cores this jail reserves, already in `limit_args` as `--cpus` (§6.63).
+     cpu_reservation: Option<CpuReservation>,
+     rw_maps: Vec<PathBuf>,
+@@ -756,6 +760,8 @@ impl LocalLaunch {
+             self.sandbox.minimal_etc_set_by_project(key.as_deref()),
+         );
+         let gpu = self.sandbox.gpu_for_key(key.as_deref());
++        // 0.40.0: the host's custom agents, linked into the jail's config dir (`agent_maps`).
++        let agents = self.sandbox.agents_for_key(key.as_deref());
+         // A synthetic host view must agree with the cores the jail runs on, so it reserves them.
+         let reserve_cpus = mask_host || self.sandbox.reserve_cpus_for_key(key.as_deref());
+         let connectors = self.sandbox.claude_ai_connectors_for_key(key.as_deref());
+@@ -771,7 +777,7 @@ impl LocalLaunch {
+                 (syscall_view, minimal_etc),
+                 layer_required,
+                 reserve_cpus,
+-                gpu,
++                (gpu, agents),
+             )
+             .await
+         {
+@@ -835,6 +841,7 @@ impl LocalLaunch {
+         } else {
+             Vec::new()
+         };
++        ro_maps.extend(checked.agent_ro_maps.iter().cloned());
+         if let Some((_, folder)) = &checked.ssh_agent {
+             ro_maps.push(folder.clone());
+         }
+@@ -965,7 +972,7 @@ impl LocalLaunch {
+         (syscall_view, minimal_etc): (bool, bool),
+         (syscall_view_required, minimal_etc_required): (bool, bool),
+         reserve_cpus: bool,
+-        gpu: bool,
++        (gpu, agents): (bool, bool),
+     ) -> Result<Checked, Box<(LaunchCause, Option<Version>)>> {
+         let no_version = |cause| Box::new((cause, None));
+         // One scan of the protected folders per launch: every check below shares it.
+@@ -1121,6 +1128,24 @@ impl LocalLaunch {
+             }
+         };
+ 
++        // 0.40.0: link (or take back) the host's custom agents in the jail's config dir. A link
++        // that cannot be made leaves the jail without them, which the log says; it refuses
++        // nothing, as a missing skill folder refuses nothing.
++        let host_agents = agent_maps::host_agents_dir(&self.env.home);
++        match agent_maps::link_agents(&claude_dir, &host_agents, agents) {
++            Ok(agent_maps::AgentsLink::Off) => {}
++            Ok(outcome) => log::info!(
++                "agent_sandbox event=agents_link outcome={}",
++                outcome.as_str()
++            ),
++            Err(error) => log::warn!(
++                "agent_sandbox event=agents_link_failed dir={:?} error={:?}",
++                claude_dir.display().to_string(),
++                error.to_string()
++            ),
++        }
++        let agent_ro_maps = agent_maps::agent_maps(agents, &host_agents, &claude_dir, Path::is_dir);
++
+         let mut rw_maps: Vec<PathBuf> = Vec::with_capacity(policy.rw_maps.len());
+         for raw in &policy.rw_maps {
+             let map = validate::validate_rw_map_with(raw, &set)
+@@ -1241,6 +1266,7 @@ impl LocalLaunch {
+                     .chain(operator_ro_maps)
+                     .collect()
+             },
++            agent_ro_maps,
+             cpu_reservation,
+             rw_maps,
+             allow_hosts,
+@@ -1545,6 +1571,8 @@ fn settings_fingerprint(
+     // The skills' maps are made at start; the MCP list is read at each session/new, so a change
+     // to it applies to the next thread without a restart and is left out.
+     sandbox.skills_for_key(key).hash(&mut hasher);
++    // 0.40.0: so is the agents' link and map.
++    sandbox.agents_for_key(key).hash(&mut hasher);
+     // §6.53 step 3: the secrets are read at start; §6.9: so is the agent's socket.
+     sandbox.secrets_for_key(key).hash(&mut hasher);
+     sandbox.ssh_agent_socket.hash(&mut hasher);
+diff --git a/crates/agent_sandbox/src/settings.rs b/crates/agent_sandbox/src/settings.rs
+index 977190a..faeb7a2 100644
+--- a/crates/agent_sandbox/src/settings.rs
++++ b/crates/agent_sandbox/src/settings.rs
+@@ -224,6 +224,9 @@ pub struct SandboxCapabilities {
+     /// Zeo's MCP servers, by name. Empty: none.
+     pub mcp_servers: Vec<String>,
+     pub skills: bool,
++    /// The host's custom agents, `~/.claude/agents` (0.40.0, `agent_maps`). Default: `false`:
++    /// an agent definition is a prompt and a tool list, which a project should opt into.
++    pub agents: bool,
+     /// Vault secrets, by `secret://` reference (§6.53 step 3). Empty: none.
+     pub secrets: Vec<String>,
+ }
+@@ -233,6 +236,7 @@ impl Default for SandboxCapabilities {
+         Self {
+             mcp_servers: Vec::new(),
+             skills: true,
++            agents: false,
+             secrets: Vec::new(),
+         }
+     }
+@@ -243,6 +247,7 @@ impl Default for SandboxCapabilities {
+ pub struct ProjectCapabilities {
+     pub mcp_servers: Option<Vec<String>>,
+     pub skills: Option<bool>,
++    pub agents: Option<bool>,
+     pub secrets: Option<Vec<String>>,
+ }
+ 
+@@ -393,6 +398,14 @@ impl AgentSandboxSettings {
+             .unwrap_or(self.capabilities.skills)
+     }
+ 
++    /// Whether the jail of the project under `key` gets the host's custom agents (0.40.0): the
++    /// project's choice, else the default (off).
++    pub fn agents_for_key(&self, key: Option<&str>) -> bool {
++        self.own_capabilities(key)
++            .and_then(|own| own.agents)
++            .unwrap_or(self.capabilities.agents)
++    }
++
+     /// Whether the project under `key` sets its own `skills` rather than the default.
+     pub fn skills_set_for_key(&self, key: Option<&str>) -> bool {
+         self.own_capabilities(key)
+@@ -546,6 +559,7 @@ impl Settings for AgentSandboxSettings {
+                 SandboxCapabilities {
+                     mcp_servers: content.mcp_servers.unwrap_or(defaults.mcp_servers),
+                     skills: content.skills.unwrap_or(defaults.skills),
++                    agents: content.agents.unwrap_or(defaults.agents),
+                     secrets: content.secrets.unwrap_or(defaults.secrets),
+                 }
+             },
+@@ -603,6 +617,7 @@ impl Settings for AgentSandboxSettings {
+                             .map(|own| ProjectCapabilities {
+                                 mcp_servers: own.mcp_servers,
+                                 skills: own.skills,
++                                agents: own.agents,
+                                 secrets: own.secrets,
+                             })
+                             .unwrap_or_default(),
+diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
+index 4db5111..7eec3ab 100644
+--- a/crates/settings_content/src/settings_content.rs
++++ b/crates/settings_content/src/settings_content.rs
+@@ -591,6 +591,12 @@ pub struct AgentSandboxCapabilitiesContent {
+     ///
+     /// Default: true
+     pub skills: Option<bool>,
++    /// Whether the jailed agent gets your custom agents (`~/.claude/agents`, the "Agent" option of
++    /// Claude Agent (Plus)), mapped read-only. A jail has a Claude config dir of its own, so
++    /// without this they are not there.
++    ///
++    /// Default: false
++    pub agents: Option<bool>,
+     /// Secrets from Zeo's vault the jailed agent receives, as `secret://SERVICE/ACCOUNT`
+     /// references. Each must declare its jail use on the Secrets page (a variable and the hosts
+     /// it is for): the agent sees the variable set to a placeholder, and ai-jail's egress proxy
+diff --git a/crates/settings_ui/src/pages/agent_jail_capabilities.rs b/crates/settings_ui/src/pages/agent_jail_capabilities.rs
+index 225fc7c..b38b0b5 100644
+--- a/crates/settings_ui/src/pages/agent_jail_capabilities.rs
++++ b/crates/settings_ui/src/pages/agent_jail_capabilities.rs
+@@ -13,7 +13,7 @@ use std::sync::Arc;
+ use agent_sandbox::AgentSandboxSettings;
+ use agent_sandbox::capabilities::{
+     SecretSite, reset_project_mcp_servers, reset_project_skills, secret_sites_of,
+-    set_project_connectors, set_project_mcp_server, set_project_skills,
++    set_project_agents, set_project_connectors, set_project_mcp_server, set_project_skills,
+ };
+ use std::cell::RefCell;
+ 
+@@ -246,6 +246,21 @@ pub(crate) fn render_capabilities(
+         },
+     )
+     .tab_index(0);
++    // 0.40.0: the host's custom agents (Claude Agent (Plus)'s "Agent" option), right under the
++    // skills, which they resemble: text the agent reads, mapped read-only.
++    let agents = SwitchField::new(
++        "agent-jail-agents",
++        Some(t!("agent-sandbox-agents")),
++        Some(t!("agent-sandbox-agents.note").into()),
++        sandbox.agents_for_key(key),
++        {
++            let root = root.to_path_buf();
++            move |toggle, _, cx| {
++                set_project_agents(&root, *toggle == ToggleState::Selected, cx).detach();
++            }
++        },
++    )
++    .tab_index(0);
+     let connectors = SwitchField::new(
+         "agent-jail-connectors",
+         Some(t!("agent-sandbox-connectors")),
+@@ -329,6 +344,13 @@ pub(crate) fn render_capabilities(
+             cx,
+         ))
+         .child(skills_source)
++        .child(reveal(
++            state,
++            "agent-jail-agents",
++            scroll_handle,
++            agents,
++            cx,
++        ))
+         .child(
+             v_flex()
+                 .gap_0p5()
+diff --git a/crates/settings_ui/src/pages/agent_jail_page_tests.rs b/crates/settings_ui/src/pages/agent_jail_page_tests.rs
+index 2f48da1..3eb994e 100644
+--- a/crates/settings_ui/src/pages/agent_jail_page_tests.rs
++++ b/crates/settings_ui/src/pages/agent_jail_page_tests.rs
+@@ -728,7 +728,7 @@ mod page {
+     /// The controls Tab walks through, in page order, with the selectors their bounds are
+     /// recorded under: the switches, the list inputs, the Capabilities switches, Copy Command, the
+     /// Memory switch, Refresh and one Forget per recent page of the fake ai-memory.
+-    const TAB_ORDER: [&str; 19] = [
++    const TAB_ORDER: [&str; 20] = [
+         "agent-jail-project-enabled",
+         // Operator ask of 2026-11-23 (item 12): writable folders are chosen, never typed.
+         "agent-jail-rw-map-choose",
+@@ -739,6 +739,8 @@ mod page {
+         // connectors.
+         "agent-jail-mcp-zeo-lsp",
+         "agent-jail-skills",
++        // 0.40.0: the host's custom agents, under the skills.
++        "agent-jail-agents",
+         "agent-jail-connectors",
+         "agent-jail-copy-command",
+         "agent-jail-default-enabled",
+diff --git a/crates/zeo_i18n/locales/de/agent-sandbox.ftl b/crates/zeo_i18n/locales/de/agent-sandbox.ftl
+index 1018f80..503aa63 100644
+--- a/crates/zeo_i18n/locales/de/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/de/agent-sandbox.ftl
+@@ -120,6 +120,8 @@ agent-sandbox-mcp-not-configured = In diesem Projekt nicht konfiguriert
+ agent-sandbox-skills = Skills
+     .note = Zeos Skills (~/.agents/skills und .agents/skills dieses Projekts) als Plugins, schreibgeschützt eingebunden. Starten Sie den Agenten neu, um die Änderung anzuwenden.
+     .reset = Standard für Skills verwenden
++agent-sandbox-agents = Eigene Agenten
++    .note = Ihre eigenen Agenten (~/.claude/agents), die die Agent-Option von Claude Agent (Plus) auflistet, schreibgeschützt in die eigene Claude-Konfiguration dieses Jails eingebunden. Ausgeschaltet sieht der Agent im Jail keinen davon. Starten Sie den Agenten neu, um die Änderung anzuwenden.
+ agent-sandbox-plugins = Claude-Code-Plugins
+     .note = Zeo hat noch keinen Plugin-Store, daher bekommt das Jail kein Claude-Code-Plugin: ~/.claude/plugins des Hosts wird nicht eingebunden. Zeos Skills erreichen es als Plugins, siehe oben.
+ agent-sandbox-connectors = claude.ai-Connectors
+diff --git a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+index 0551696..9507c66 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+@@ -134,6 +134,8 @@ agent-sandbox-mcp-not-configured = Not configured in this project
+ agent-sandbox-skills = Skills
+     .note = Zeo's skills (~/.agents/skills and this project's .agents/skills) as plugins, mapped read-only. Restart the agent to apply.
+     .reset = Use the default for skills
++agent-sandbox-agents = Custom Agents
++    .note = Your custom agents (~/.claude/agents), the ones Claude Agent (Plus)'s Agent option lists, mapped read-only into this jail's own Claude config. Off, the jailed agent sees none. Restart the agent to apply.
+ agent-sandbox-plugins = Claude Code Plugins
+     .note = Zeo has no plugin store yet, so the jail gets no Claude Code plugin: the host's ~/.claude/plugins is not mapped. Zeo's skills reach it as plugins, above.
+ agent-sandbox-connectors = claude.ai Connectors
+diff --git a/crates/zeo_i18n/locales/es/agent-sandbox.ftl b/crates/zeo_i18n/locales/es/agent-sandbox.ftl
+index 9d8968b..0c6fd7b 100644
+--- a/crates/zeo_i18n/locales/es/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/es/agent-sandbox.ftl
+@@ -119,6 +119,8 @@ agent-sandbox-mcp-not-configured = No configurado en este proyecto
+ agent-sandbox-skills = Skills
+     .note = Las skills de Zeo (~/.agents/skills y .agents/skills de este proyecto) como plugins, montadas en modo de solo lectura. Reinicia el agente para aplicar los cambios.
+     .reset = Usar el valor predeterminado para las skills
++agent-sandbox-agents = Agentes personalizados
++    .note = Tus agentes personalizados (~/.claude/agents), los que lista la opción Agente de Claude Agent (Plus), montados en modo de solo lectura en la configuración de Claude propia de este jail. Desactivado, el agente del jail no ve ninguno. Reinicia el agente para aplicar los cambios.
+ agent-sandbox-plugins = Plugins de Claude Code
+     .note = Zeo aún no tiene una tienda de plugins, por lo que el jail no recibe ningún plugin de Claude Code: ~/.claude/plugins del host no se monta. Las skills de Zeo le llegan como plugins, más arriba.
+ agent-sandbox-connectors = Conectores de claude.ai
+diff --git a/crates/zeo_i18n/locales/fr/agent-sandbox.ftl b/crates/zeo_i18n/locales/fr/agent-sandbox.ftl
+index 81ad2a7..ccbac06 100644
+--- a/crates/zeo_i18n/locales/fr/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-sandbox.ftl
+@@ -113,6 +113,8 @@ agent-sandbox-mcp-not-configured = Non configuré dans ce projet
+ agent-sandbox-skills = Skills
+     .note = Les skills de Zeo (~/.agents/skills et .agents/skills de ce projet) sous forme de plugins, montés en lecture seule. Redémarrez l'agent pour appliquer.
+     .reset = Utiliser la valeur par défaut pour les skills
++agent-sandbox-agents = Agents personnalisés
++    .note = Vos agents personnalisés (~/.claude/agents), ceux que liste l'option Agent de Claude Agent (Plus), montés en lecture seule dans la configuration Claude propre à ce jail. Désactivé, l'agent du jail n'en voit aucun. Redémarrez l'agent pour appliquer.
+ agent-sandbox-plugins = Plugins Claude Code
+     .note = Zeo n'a pas encore de catalogue de plugins, le jail ne reçoit donc aucun plugin Claude Code : le ~/.claude/plugins de l'hôte n'est pas monté. Les skills de Zeo y arrivent sous forme de plugins, ci-dessus.
+ agent-sandbox-connectors = Connecteurs claude.ai
+diff --git a/crates/zeo_i18n/locales/it/agent-sandbox.ftl b/crates/zeo_i18n/locales/it/agent-sandbox.ftl
+index 4efbc26..252f227 100644
+--- a/crates/zeo_i18n/locales/it/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/it/agent-sandbox.ftl
+@@ -113,6 +113,8 @@ agent-sandbox-mcp-not-configured = Non configurato in questo progetto
+ agent-sandbox-skills = Skill
+     .note = Le skill di Zeo (~/.agents/skills e .agents/skills di questo progetto) come plugin, mappate in sola lettura. Riavvia l'agente per applicare.
+     .reset = Usa il valore predefinito per le skill
++agent-sandbox-agents = Agenti personalizzati
++    .note = I tuoi agenti personalizzati (~/.claude/agents), quelli elencati dall'opzione Agente di Claude Agent (Plus), mappati in sola lettura nella configurazione Claude propria di questo jail. Se disattivato, l'agente nel jail non ne vede nessuno. Riavvia l'agente per applicare.
+ agent-sandbox-plugins = Plugin di Claude Code
+     .note = Zeo non ha ancora uno store di plugin, quindi il jail non riceve alcun plugin di Claude Code: ~/.claude/plugins dell'host non è mappata. Le skill di Zeo vi arrivano come plugin, vedi sopra.
+ agent-sandbox-connectors = Connettori claude.ai
+diff --git a/crates/zeo_i18n/locales/ja/agent-sandbox.ftl b/crates/zeo_i18n/locales/ja/agent-sandbox.ftl
+index 6b48c4a..e31b6cb 100644
+--- a/crates/zeo_i18n/locales/ja/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-sandbox.ftl
+@@ -119,6 +119,8 @@ agent-sandbox-mcp-not-configured = このプロジェクトでは設定されて
+ agent-sandbox-skills = スキル
+     .note = Zeo のスキル (~/.agents/skills とこのプロジェクトの .agents/skills) をプラグインとして読み取り専用でマッピングします。適用するにはエージェントを再起動してください。
+     .reset = スキルの既定値を使用
++agent-sandbox-agents = カスタムエージェント
++    .note = Claude Agent (Plus) の「エージェント」オプションに表示されるカスタムエージェント (~/.claude/agents) を、この jail 専用の Claude 設定に読み取り専用でマッピングします。オフの場合、jail 内のエージェントには表示されません。適用するにはエージェントを再起動してください。
+ agent-sandbox-plugins = Claude Code プラグイン
+     .note = Zeo にはまだプラグインストアがないため、jail には Claude Code プラグインが渡されません (ホストの ~/.claude/plugins はマッピングされません)。Zeo のスキルは上記のとおりプラグインとして渡されます。
+ agent-sandbox-connectors = claude.ai コネクター
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+index 05d10e2..815c7d4 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+@@ -134,6 +134,8 @@ agent-sandbox-mcp-not-configured = Não configurado neste projeto
+ agent-sandbox-skills = Skills
+     .note = As skills do Zeo (~/.agents/skills e o .agents/skills deste projeto) como plugins, mapeadas somente leitura. Reinicie o agente para aplicar.
+     .reset = Usar o padrão de skills
++agent-sandbox-agents = Agentes personalizados
++    .note = Seus agentes personalizados (~/.claude/agents), os que a opção Agente do Claude Agent (Plus) lista, mapeados somente leitura na config do Claude própria deste jail. Desligado, o agente no jail não vê nenhum. Reinicie o agente para aplicar.
+ agent-sandbox-plugins = Plugins do Claude Code
+     .note = O Zeo ainda não tem loja de plugins, então o jail não recebe nenhum plugin do Claude Code: o ~/.claude/plugins do host não é mapeado. As skills do Zeo chegam a ele como plugins, acima.
+ agent-sandbox-connectors = Conectores do claude.ai
+diff --git a/crates/zeo_i18n/locales/ru/agent-sandbox.ftl b/crates/zeo_i18n/locales/ru/agent-sandbox.ftl
+index 3423e11..f1bc2a6 100644
+--- a/crates/zeo_i18n/locales/ru/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-sandbox.ftl
+@@ -113,6 +113,8 @@ agent-sandbox-mcp-not-configured = Не настроен в этом проек
+ agent-sandbox-skills = Skills
+     .note = Skills Zeo (~/.agents/skills и .agents/skills этого проекта) в виде плагинов, подключенные только для чтения. Перезапустите агента, чтобы применить.
+     .reset = Использовать skills по умолчанию
++agent-sandbox-agents = Свои агенты
++    .note = Ваши собственные агенты (~/.claude/agents), которые показывает опция «Агент» в Claude Agent (Plus), подключенные только для чтения в собственную конфигурацию Claude этого jail. Если выключено, агент в jail их не видит. Перезапустите агента, чтобы применить.
+ agent-sandbox-plugins = Плагины Claude Code
+     .note = У Zeo пока нет магазина плагинов, поэтому jail не получает ни одного плагина Claude Code: ~/.claude/plugins хоста не подключается. Skills Zeo попадают в него как плагины, см. выше.
+ agent-sandbox-connectors = Коннекторы claude.ai
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl b/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl
+index 8deb685..60c7e2e 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl
+@@ -133,6 +133,8 @@ agent-sandbox-mcp-not-configured = 未在此项目中配置
+ agent-sandbox-skills = 技能
+     .note = Zeo的技能（~/.agents/skills和此项目的.agents/skills）以插件形式只读映射。重启智能体以应用。
+     .reset = 对技能使用默认值
++agent-sandbox-agents = 自定义智能体
++    .note = 你的自定义智能体（~/.claude/agents，即Claude Agent (Plus)的“智能体”选项列出的那些），以只读方式映射到此jail自己的Claude配置中。关闭时，jail中的智能体看不到它们。重启智能体以应用。
+ agent-sandbox-plugins = Claude Code插件
+     .note = Zeo尚无插件商店，因此jail不会获得任何Claude Code插件：主机的~/.claude/plugins未被映射。Zeo的技能则以插件形式提供给它，见上文。
+ agent-sandbox-connectors = claude.ai连接器

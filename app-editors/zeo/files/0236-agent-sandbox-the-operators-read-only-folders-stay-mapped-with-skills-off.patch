@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 1 Dec 2026 13:31:43 -0300
+Subject: [PATCH] agent_sandbox: the operator's read-only folders stay mapped
+ with Skills off
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pre-existing since 0221 (Zeo 0.37.0, tree commit 87a8eae, "jail limits by
+default, grow mode, the memory limit pauses the jail"), found and decided by
+the operator on 2026-12-01.
+
+0221 added the operator's read-only folders (`agent_sandbox.ro_maps`, the
+page's Read-Only Folders) and checked them like the writable ones, but handed
+them to the start chained into `Checked::ro_maps`, the field that until then
+held only Zeo's skill maps (§6.69 step 2: the skill-plugin root and
+~/.agents/skills). The start keeps that field only when the project has
+Skills on (§6.64 step 2):
+
+    let mut ro_maps = if skills { checked.ro_maps.clone() } else { Vec::new() };
+
+So a project with Skills off lost both: its skills, as intended, and every
+read-only folder the operator had added, silently. What users saw: a folder
+listed on the Agent Sandbox page as read-only was simply absent inside the
+jail -- "No such file or directory" from the agent -- with no refusal, no
+warning and no journal line, and turning Skills back on made it reappear. Failing closed (less access than asked for), so not a leak, but a
+setting that did nothing.
+
+The fix carries the operator's folders in their own field,
+`Checked::operator_ro_maps`, as 0229 already does for the host's custom
+agents (`agent_ro_maps`), and the start appends them whatever Skills says:
+skill maps (only with Skills on), then the operator's folders, then the
+agents', then the ssh-agent folder -- the order the argv had before with
+Skills on, so a project with Skills on starts exactly as it did. The jail
+log's inside-a-mount check reads that same list, so it now sees these folders
+with Skills off too.
+
+Tests (`operator_ro_maps_tests`, filter `operator_ro_maps`): Skills off with
+one read-only folder still maps it (`--map`, never `--rw-map`); Skills on maps
+both the folder and ~/.agents/skills; Skills off leaves the skill maps out.
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index c2b16e8..0a7d58f 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -93,6 +93,8 @@ mod minimal_etc_tests;
+ #[cfg(test)]
+ mod operator_pause_tests;
+ #[cfg(test)]
++mod operator_ro_maps_tests;
++#[cfg(test)]
+ mod probe_tests;
+ #[cfg(test)]
+ mod restart_request_tests;
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index d36fbc8..7c33435 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -705,8 +705,11 @@ struct Checked {
+     limit_args: Vec<String>,
+     /// The host masks for the paths this machine has (§6.63).
+     host_args: Vec<String>,
+-    /// Zeo's skills, mapped read-only (§6.69 step 2).
++    /// Zeo's skills, mapped read-only (§6.69 step 2); a project without skills drops them.
+     ro_maps: Vec<PathBuf>,
++    /// The operator's read-only folders (0.37.0), checked; apart from `ro_maps` since 0.40.0,
++    /// because chained into it they went with the skills: a project with Skills off lost them.
++    operator_ro_maps: Vec<PathBuf>,
+     /// The host's custom agents, mapped read-only (0.40.0, `agent_maps`); apart from `ro_maps`,
+     /// which a project without skills drops.
+     agent_ro_maps: Vec<PathBuf>,
+@@ -851,6 +854,8 @@ impl LocalLaunch {
+         } else {
+             Vec::new()
+         };
++        // Whatever Skills says: the operator named these folders for this jail (0.40.0).
++        ro_maps.extend(checked.operator_ro_maps.iter().cloned());
+         ro_maps.extend(checked.agent_ro_maps.iter().cloned());
+         if let Some((_, folder)) = &checked.ssh_agent {
+             ro_maps.push(folder.clone());
+@@ -1278,10 +1283,8 @@ impl LocalLaunch {
+                     );
+                 }
+                 skill_maps::skill_maps(&self.env.home, paths::data_dir(), Path::is_dir)
+-                    .into_iter()
+-                    .chain(operator_ro_maps)
+-                    .collect()
+             },
++            operator_ro_maps,
+             agent_ro_maps,
+             cpu_reservation,
+             rw_maps,
+diff --git a/crates/agent_sandbox/src/operator_ro_maps_tests.rs b/crates/agent_sandbox/src/operator_ro_maps_tests.rs
+new file mode 100644
+index 0000000..aef5a51
+--- /dev/null
++++ b/crates/agent_sandbox/src/operator_ro_maps_tests.rs
+@@ -0,0 +1,96 @@
++// 0.40.0: the operator's read-only folders reach the jail whatever the project's Skills say.
++// Since 0.37.0 they were chained into the skills' maps, and a project with Skills off dropped
++// both. Filter: `operator_ro_maps`.
++
++use std::path::{Path, PathBuf};
++
++use gpui::TestAppContext;
++use project::agent_registry_store::ZEO_PLUS_AGENT_ID;
++use project::agent_server_store::AgentId;
++use serde_json::{Value, json};
++
++use crate::launch::{LaunchDecision, LaunchEnv, decide_in};
++use crate::launch_tests::*;
++
++const HELP: &str = "case \"$1\" in --help) printf '    --state-root <DIR>  State on disk\\n' ;; *) echo 'ai-jail 3.5.0' ;; esac";
++
++/// The fixture's home, holding the user's skills folder (`~/.agents/skills`, a skill map).
++fn home_with_skills(f: &Fixture) -> (PathBuf, PathBuf) {
++    let home = f.base.join("home");
++    std::fs::create_dir_all(home.join(".config/zeo")).expect("config dir");
++    let skills = home.join(".agents/skills");
++    std::fs::create_dir_all(&skills).expect("skills");
++    (home, skills)
++}
++
++/// Sandbox settings with one read-only folder and the project's Skills set to `skills`.
++fn settings(f: &Fixture, shared: &Path, skills: bool) -> Value {
++    let mut value = sandbox(
++        f,
++        true,
++        json!({ "capabilities": { "skills": skills } }),
++        memory_off(),
++    );
++    value["agent_sandbox"]["state_root"] = json!(f.base.join("state"));
++    value["agent_sandbox"]["ro_maps"] = json!([shared]);
++    value
++}
++
++/// The `--map` counts of the operator's folder and of the skills folder, for Skills `skills`.
++async fn map_counts(skills: bool, cx: &mut TestAppContext) -> (usize, usize) {
++    init(cx);
++    let f = fixture("ai-jail 3.5.0");
++    write_script(&f.ai_jail, HELP);
++    let (home, skills_dir) = home_with_skills(&f);
++    let shared = f.base.join("shared");
++    std::fs::create_dir_all(&shared).expect("shared");
++    set_user_settings(settings(&f, &shared, skills), cx);
++
++    let project = project(&f, cx).await;
++    let mut async_cx = cx.to_async();
++    let decision: LaunchDecision = decide_in(
++        AgentId::new(ZEO_PLUS_AGENT_ID),
++        &project,
++        agent_cmd("/usr/bin/claude-agent-acp-plus"),
++        &Default::default(),
++        LaunchEnv {
++            home: home.clone(),
++            config_dir: home.join(".config/zeo"),
++            hostname_secret: home.join(".local/share/zeo/agent_sandbox/hostname.key"),
++            runtime_dir: None,
++        },
++        &mut async_cx,
++    )
++    .await;
++    let (_, cmd) = jailed(decision);
++    let shared_text = shared.canonicalize().expect("shared").display().to_string();
++    let skills_text = skills_dir.display().to_string();
++    assert_eq!(
++        count(&cmd.args, "--rw-map", &shared_text),
++        0,
++        "{:?}",
++        cmd.args
++    );
++    (
++        count(&cmd.args, "--map", &shared_text),
++        count(&cmd.args, "--map", &skills_text),
++    )
++}
++
++#[gpui::test]
++async fn operator_ro_maps_survive_skills_off(cx: &mut TestAppContext) {
++    let (shared, _) = map_counts(false, cx).await;
++    assert_eq!(shared, 1, "the operator's folder is mapped with Skills off");
++}
++
++#[gpui::test]
++async fn operator_ro_maps_and_skill_maps_both_with_skills_on(cx: &mut TestAppContext) {
++    let (shared, skills) = map_counts(true, cx).await;
++    assert_eq!((shared, skills), (1, 1), "both maps with Skills on");
++}
++
++#[gpui::test]
++async fn operator_ro_maps_skills_off_leaves_out_the_skill_maps(cx: &mut TestAppContext) {
++    let (_, skills) = map_counts(false, cx).await;
++    assert_eq!(skills, 0, "Skills off: no skill map");
++}
