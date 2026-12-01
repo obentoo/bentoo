@@ -1976,6 +1976,11 @@ src_prepare() {
 		"${FILESDIR}/0202-zeo-i18n-simplified-chinese-zh-cn-zed-s-strings-and-zeo-s-own-screens.patch"
 		# 0203: the Language page marks a translation no native speaker has reviewed.
 		"${FILESDIR}/0203-zeo-i18n-the-language-page-marks-machine-translated-languages.patch"
+		# 0237/0238 (0.41.0): one Claude folder per project, jailed or not (claude_home) -- asked
+		# once, never overwriting; the launch hook moves here from 0223. Ungrouped: the jail and
+		# the accounts each register with it.
+		"${FILESDIR}/0237-claude-home-one-claude-folder-per-project-jailed-or-not.patch"
+		"${FILESDIR}/0238-agent-ui-the-claude-folder-s-questions-history-diverged-copies-claude-folder.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2550,6 +2555,8 @@ src_prepare() {
 			# off -- since 0221 they were chained into the skills' maps and a project without skills dropped
 			# both. On 0235.
 			"${FILESDIR}/0236-agent-sandbox-the-operators-read-only-folders-stay-mapped-with-skills-off.patch"
+			# 0239 (0.41.0): the jail runs with the project's Claude folder; ~/.claude-jailed retired.
+			"${FILESDIR}/0239-agent-sandbox-agent-ui-a-jail-runs-with-the-project-s-claude-folder.patch"
 		)
 	fi
 
@@ -2563,6 +2570,8 @@ src_prepare() {
 		PATCHES+=(
 			"${FILESDIR}/0223-zeo-kyomei-claude-accounts-from-kyomei-for-every-project-jailed-or-not.patch"
 			"${FILESDIR}/0219-agent-sandbox-settings-ui-a-claude-accounts-kyomei-page-manages-the-accounts.patch"
+			# 0240 (0.41.0): the account is delivered into the project's Claude folder.
+			"${FILESDIR}/0240-zeo-kyomei-an-account-is-delivered-into-the-project-s-claude-folder.patch"
 		)
 	fi
 
