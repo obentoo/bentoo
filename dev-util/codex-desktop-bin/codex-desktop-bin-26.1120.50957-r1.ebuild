@@ -40,9 +40,13 @@ KEYWORDS="-* ~amd64"
 IUSE="apparmor egl wayland"
 RESTRICT="bindist mirror strip"
 
+# app-crypt/tpm2-tss: resources/native/remote-control-device-key.node links
+# libtss2-esys, libtss2-mu and libtss2-tcti-device (TPM-bound remote-control
+# key); upstream's Debian Depends lists the same three libraries.
 RDEPEND="
 	app-accessibility/at-spi2-core:2
 	app-arch/xz-utils
+	app-crypt/tpm2-tss
 	app-misc/ca-certificates
 	dev-libs/expat
 	dev-libs/glib:2
