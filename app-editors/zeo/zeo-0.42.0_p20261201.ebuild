@@ -71,6 +71,7 @@ CRATES="
 	async-std@1.13.2
 	async-stream-impl@0.3.6
 	async-stream@0.3.6
+	async-tar@0.7.0
 	async-trait@0.1.89
 	async-tungstenite@0.33.0
 	async_zip@0.0.18
@@ -377,7 +378,6 @@ CRATES="
 	fearless_simd@0.4.1
 	ff@0.14.0
 	filedescriptor@0.8.3
-	filetime@0.2.29
 	find-msvc-tools@0.1.11
 	fixedbitset@0.5.7
 	flatbuffers@25.12.19
@@ -918,7 +918,7 @@ CRATES="
 	read-fonts@0.37.0
 	read-fonts@0.41.0
 	redox_syscall@0.5.18
-	redox_syscall@0.7.5
+	redox_syscall@0.9.5
 	redox_users@0.5.2
 	ref-cast-impl@1.0.25
 	ref-cast@1.0.25
@@ -1484,7 +1484,6 @@ declare -A GIT_CRATES=(
 	[alacritty_terminal]='https://github.com/zed-industries/alacritty;4c129667ce56611becdc82de6e28218c80e2e88f;alacritty-%commit%/alacritty_terminal'
 	[async-pipe]='https://github.com/zed-industries/async-pipe-rs;82d00a04211cf4e1236029aa03e6b6ce2a74c553;async-pipe-rs-%commit%'
 	[async-process]='https://github.com/zed-industries/async-process;0b6d6713570af61806e1e5cb40e0f757cb93fd9d;async-process-%commit%'
-	[async-tar]='https://github.com/zed-industries/async-tar;bd3ad6f89df9a9da7a8535958756d6bf465936a0;async-tar-%commit%'
 	[async-task]='https://github.com/smol-rs/async-task;41fd3359c75e221bd8b187a8ee361aa309c1714c;async-task-%commit%'
 	[calloop]='https://github.com/zed-industries/calloop;3759371fee14c40066d64777e2a36b6ffcc22590;calloop-%commit%'
 	[cpal]='https://github.com/RustAudio/cpal;e1612d5d98152f8dc2a62e1b51ef7cbf4f7f26b7;cpal-%commit%'
@@ -1576,7 +1575,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="9a1128236c49bf49e3e866be655f129838ab6e7c"
+EGIT_COMMIT="e09d1f018fca98faff8e8eb3c8beddf9d29e2231"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1981,6 +1980,13 @@ src_prepare() {
 		# the accounts each register with it.
 		"${FILESDIR}/0237-claude-home-one-claude-folder-per-project-jailed-or-not.patch"
 		"${FILESDIR}/0238-agent-ui-the-claude-folder-s-questions-history-diverged-copies-claude-folder.patch"
+		# 0241 (0.42.0): no test reads the operator's other-channel databases.
+		"${FILESDIR}/0241-agent-ui-tests-never-read-the-operators-channel-databases.patch"
+		# 0242/0243 (0.42.0): every project asked before its first start, Migrate only with history,
+		# one shared source for instructions, skills, agents, plugins, settings and MCP servers; the
+		# question as three verbs and a jail switch, older folders offered for removal.
+		"${FILESDIR}/0242-claude-home-every-project-asked-history-by-cwd-one-shared-source.patch"
+		"${FILESDIR}/0243-agent-ui-the-claude-folder-question-verbs-a-jail-switch-older-folders.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2557,6 +2563,8 @@ src_prepare() {
 			"${FILESDIR}/0236-agent-sandbox-the-operators-read-only-folders-stay-mapped-with-skills-off.patch"
 			# 0239 (0.41.0): the jail runs with the project's Claude folder; ~/.claude-jailed retired.
 			"${FILESDIR}/0239-agent-sandbox-agent-ui-a-jail-runs-with-the-project-s-claude-folder.patch"
+			# 0244 (0.42.0): the shared Claude config read-only in the jail; the question's jail switch.
+			"${FILESDIR}/0244-agent-sandbox-a-jail-reads-the-shared-claude-config-and-saves-the-switch.patch"
 		)
 	fi
 
@@ -2572,6 +2580,8 @@ src_prepare() {
 			"${FILESDIR}/0219-agent-sandbox-settings-ui-a-claude-accounts-kyomei-page-manages-the-accounts.patch"
 			# 0240 (0.41.0): the account is delivered into the project's Claude folder.
 			"${FILESDIR}/0240-zeo-kyomei-an-account-is-delivered-into-the-project-s-claude-folder.patch"
+			# 0245 (0.42.0): the project's Claude folder is not seeded with copies.
+			"${FILESDIR}/0245-zeo-kyomei-a-project-s-claude-folder-is-not-seeded-with-copies.patch"
 		)
 	fi
 

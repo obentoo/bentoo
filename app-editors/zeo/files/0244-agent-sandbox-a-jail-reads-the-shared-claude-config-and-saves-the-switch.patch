@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 2 Dec 2026 05:24:03 -0300
+Subject: [PATCH] agent_sandbox: a jail reads the shared Claude config and
+ saves the switch
+
+Zeo 0.42.0, kekkai group, on 0239 and 0242.
+
+Shared config, read-only. 0242 links a project's Claude folder to the host
+config's CLAUDE.md, rules, skills, agents, commands and settings.json, and
+points CLAUDE_CODE_PLUGIN_CACHE_DIR at the host's plugins folder. Inside a
+jail those targets must exist at the same paths: `shared_ro_maps` maps each
+of them that exists read-only (probe P7-D: Claude Code loads every plugin
+and agent from a read-only plugins folder, only failing its DEBUG-level
+`.in_use` markers). Never the host config dir itself, so the operator's
+.credentials.json stays out, and read-only, so a jailed agent cannot
+plant a hook or an MCP command that would run unjailed later. skills/ goes
+with the project's Skills switch, agents/ with 0229's capability (whose
+link_agents keeps deciding it); a target already under a writable map is
+left to it. The variable reaches the jail as every configured name does.
+
+The question's jail switch. `claude_folder::init` registers it with
+claude_home: "now" is `effective_enabled(root)` -- the global default for a
+new project -- and "save" writes agent_sandbox.projects[root].enabled
+(`confirm::save_project_enabled`, the quick switch's write without its
+prompt, since the operator just answered) and waits until the settings a
+start reads say so (`wait_for_jail_setting`, 10 s, the quick switch's
+wait). The claude_home step runs before the sandbox's decision in
+agent_servers' custom.rs, so a project switched on is jailed from its very
+first start; a save that does not land refuses the start instead.
+
+Tests (shared_maps_launch): the shared entries mapped read-only, the
+config dir and the login never, skills dropped with Skills off; the first
+start of a project answered with the switch on -- default off -- is jailed
+in its Claude folder; a setting that never lands refuses after the wait.
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index e009705..f5315fe 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -6,8 +6,8 @@
+ //! when it carries either key, so the ignored key does not go unnoticed.
+ 
+ pub mod agent_maps;
+-mod claude_folder;
+ pub mod capabilities;
++mod claude_folder;
+ pub mod command;
+ pub mod confirm;
+ pub mod control;
+@@ -109,6 +109,8 @@ mod scope_tests;
+ #[cfg(test)]
+ mod settings_tests;
+ #[cfg(test)]
++mod shared_maps_launch_tests;
++#[cfg(test)]
+ mod test_log_capture;
+ #[cfg(test)]
+ mod validate_tests;
+diff --git a/crates/agent_sandbox/src/claude_folder.rs b/crates/agent_sandbox/src/claude_folder.rs
+index bbbc039..fa59f02 100644
+--- a/crates/agent_sandbox/src/claude_folder.rs
++++ b/crates/agent_sandbox/src/claude_folder.rs
+@@ -3,10 +3,13 @@
+ //! config dirs jails used before are taken into the folder.
+ 
+ use std::path::{Path, PathBuf};
++use std::time::Duration;
+ 
++use anyhow::{Result, anyhow};
+ use claude_home::{ClaudeHome, LegacySource, NativeBlock};
+-use gpui::App;
+-use settings::Settings as _;
++use futures::{FutureExt as _, StreamExt as _, channel::mpsc};
++use gpui::{App, AsyncApp};
++use settings::{Settings as _, SettingsStore};
+ 
+ use crate::AgentSandboxSettings;
+ use crate::launch::project_state_dir;
+@@ -19,6 +22,10 @@ const SHARED_JAIL_DIR: &str = ".claude-jailed";
+ /// "migrate its sessions, back it up, then delete it").
+ const SHARED_JAIL_BACKUPS: &str = "backups";
+ const SHARED_JAIL_BACKUP_PREFIX: &str = "claude-jailed-";
++/// How long the question's jail switch waits for its saved setting to be the one a start reads:
++/// the settings file is written, then read back by the file watcher (the quick switch waits the
++/// same way, `agent_jail_quick_modal`).
++pub(crate) const JAIL_SWITCH_LANDS_WITHIN: Duration = Duration::from_secs(10);
+ 
+ pub(crate) fn init(cx: &mut App) {
+     ClaudeHome::add_claim(
+@@ -29,6 +36,16 @@ pub(crate) fn init(cx: &mut App) {
+         },
+         cx,
+     );
++    // Zeo 0.42.0: the Claude folder question carries a "Run in a jail" switch, answered before
++    // the project's first start; it starts where the project stands now (`effective_enabled`, the
++    // global default for a project with no entry) and is saved before that start (project
++    // 00009, 2026-12-01, ran its first thread unjailed -- `reason=off` -- because the agent
++    // started before any jail decision existed).
++    ClaudeHome::set_jail_switch(
++        |root, cx| AgentSandboxSettings::get_global(cx).effective_enabled(root),
++        |root, on, cx| save_jail_switch(root, on, cx).boxed_local(),
++        cx,
++    );
+     ClaudeHome::add_legacy(
+         |root, cx| {
+             legacy_dirs(
+@@ -50,6 +67,59 @@ pub(crate) fn init(cx: &mut App) {
+     }
+ }
+ 
++/// Saves the question's jail switch for `root` and resolves once the sandbox settings read it:
++/// the start that waits on the question is decided right after, by those settings.
++pub(crate) async fn save_jail_switch(root: PathBuf, on: bool, mut cx: AsyncApp) -> Result<()> {
++    let saved = cx.update(|cx| crate::confirm::save_project_enabled(&root, on, cx));
++    if !saved.await {
++        return Err(anyhow!(
++            "the sandbox setting of {} was not saved",
++            root.display()
++        ));
++    }
++    wait_for_jail_setting(&root, on, JAIL_SWITCH_LANDS_WITHIN, &mut cx).await
++}
++
++/// Resolves once `agent_sandbox` runs `root` jailed (`on`) or not, as the next start reads it; an
++/// error after `within`, so a start asked to be jailed is refused rather than run unjailed.
++pub(crate) async fn wait_for_jail_setting(
++    root: &Path,
++    on: bool,
++    within: Duration,
++    cx: &mut AsyncApp,
++) -> Result<()> {
++    let (landed_tx, mut landed) = mpsc::unbounded::<()>();
++    let _watch = cx.update(|cx| {
++        cx.observe_global::<SettingsStore>(move |_| {
++            landed_tx.unbounded_send(()).ok();
++        })
++    });
++    let mut deadline = cx.background_executor().timer(within).fuse();
++    loop {
++        if cx.update(|cx| AgentSandboxSettings::get_global(cx).effective_enabled(root)) == on {
++            log::info!(
++                "{}",
++                serde_json::json!({
++                    "event": "claude_home_jail_switch_saved",
++                    "root": root.display().to_string(),
++                    "jailed": on,
++                })
++            );
++            return Ok(());
++        }
++        futures::select_biased! {
++            _ = landed.next() => {}
++            _ = deadline => {
++                return Err(anyhow!(
++                    "the sandbox setting of {} was saved but not read back within {} s",
++                    root.display(),
++                    within.as_secs()
++                ));
++            }
++        }
++    }
++}
++
+ /// The config dirs a jail of `root` used before 0.41.0: the state folder's `claude/`, the
+ /// configured shared dir, and the shared dir's backups.
+ pub(crate) fn legacy_dirs(
+diff --git a/crates/agent_sandbox/src/confirm.rs b/crates/agent_sandbox/src/confirm.rs
+index 5b9979d..b3d62c7 100644
+--- a/crates/agent_sandbox/src/confirm.rs
++++ b/crates/agent_sandbox/src/confirm.rs
+@@ -153,40 +153,61 @@ pub fn set_project_enabled(
+         if !consent.await {
+             return false;
+         }
+-        let keys: Vec<String> = cx.update(|cx| {
+-            AgentSandboxSettings::get_global(cx)
+-                .projects
+-                .keys()
+-                .cloned()
+-                .collect()
+-        });
+-        // Canonicalizing every key blocks, so it runs off the main thread.
+-        let resolved = cx
+-            .background_executor()
+-            .spawn(async move {
+-                resolve_project_key(keys.iter().map(String::as_str), &root).map(PathBuf::from)
+-            })
+-            .await;
+-        let fallback = project_key_label(&root_text);
+-        save(
+-            cx,
+-            move |content| {
+-                let projects = content
+-                    .agent_sandbox
+-                    .get_or_insert_default()
+-                    .projects
+-                    .get_or_insert_default();
+-                let key = target_project_key(projects.keys(), &root_text, resolved.as_deref());
+-                let label = project_key_label(&key);
+-                projects.entry(key).or_default().enabled = Some(enabled);
+-                label
+-            },
+-            fallback,
+-        )
+-        .await
++        write_project_enabled(root, root_text, enabled, cx).await
+     })
+ }
+ 
++/// Sets `agent_sandbox.projects[<root>].enabled` without asking: the caller asked already -- the
++/// Claude folder question's "Run in a jail" switch (Zeo 0.42.0), answered before the project's
++/// first start. Resolves to `true` only when the file was saved.
++pub fn save_project_enabled(root: &Path, enabled: bool, cx: &mut App) -> Task<bool> {
++    let Some(root_text) = root.to_str().map(str::to_string) else {
++        refuse_non_utf8_root(root, cx);
++        return Task::ready(false);
++    };
++    let root = root.to_path_buf();
++    cx.spawn(async move |cx| write_project_enabled(root, root_text, enabled, cx).await)
++}
++
++async fn write_project_enabled(
++    root: PathBuf,
++    root_text: String,
++    enabled: bool,
++    cx: &mut AsyncApp,
++) -> bool {
++    let keys: Vec<String> = cx.update(|cx| {
++        AgentSandboxSettings::get_global(cx)
++            .projects
++            .keys()
++            .cloned()
++            .collect()
++    });
++    // Canonicalizing every key blocks, so it runs off the main thread.
++    let resolved = cx
++        .background_executor()
++        .spawn(async move {
++            resolve_project_key(keys.iter().map(String::as_str), &root).map(PathBuf::from)
++        })
++        .await;
++    let fallback = project_key_label(&root_text);
++    save(
++        cx,
++        move |content| {
++            let projects = content
++                .agent_sandbox
++                .get_or_insert_default()
++                .projects
++                .get_or_insert_default();
++            let key = target_project_key(projects.keys(), &root_text, resolved.as_deref());
++            let label = project_key_label(&key);
++            projects.entry(key).or_default().enabled = Some(enabled);
++            label
++        },
++        fallback,
++    )
++    .await
++}
++
+ /// Sets the project's `agent_sandbox.projects[root].limits.reserve_cpus` (§6.63, the thread's
+ /// "Reserve CPUs"). Resolves to `true` only when the file was saved; a restart applies it.
+ pub fn set_project_reserve_cpus(root: &Path, reserve: bool, cx: &mut App) -> Task<bool> {
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 40ee32f..1d16d06 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -716,6 +716,12 @@ struct Checked {
+     /// The host's custom agents, mapped read-only (0.40.0, `agent_maps`); apart from `ro_maps`,
+     /// which a project without skills drops.
+     agent_ro_maps: Vec<PathBuf>,
++    /// Zeo 0.42.0: what the project's Claude folder links to in the host's config -- CLAUDE.md,
++    /// rules, skills, commands, settings.json -- and the plugins folder
++    /// `CLAUDE_CODE_PLUGIN_CACHE_DIR` names (crate `claude_home`, `shared`), read-only at their
++    /// own paths; never the host's config dir itself, whose login stays out. `skills` goes with
++    /// the Skills switch, `agents` with `agent_ro_maps`.
++    shared_ro_maps: Vec<PathBuf>,
+     /// The cores this jail reserves, already in `limit_args` as `--cpus` (§6.63).
+     cpu_reservation: Option<CpuReservation>,
+     rw_maps: Vec<PathBuf>,
+@@ -860,6 +866,13 @@ impl LocalLaunch {
+         // Whatever Skills says: the operator named these folders for this jail (0.40.0).
+         ro_maps.extend(checked.operator_ro_maps.iter().cloned());
+         ro_maps.extend(checked.agent_ro_maps.iter().cloned());
++        ro_maps.extend(
++            checked
++                .shared_ro_maps
++                .iter()
++                .filter(|map| skills || !map.ends_with("skills"))
++                .cloned(),
++        );
+         if let Some((_, folder)) = &checked.ssh_agent {
+             ro_maps.push(folder.clone());
+         }
+@@ -1179,6 +1192,11 @@ impl LocalLaunch {
+             ),
+         }
+         let agent_ro_maps = agent_maps::agent_maps(agents, &host_agents, &claude_dir, Path::is_dir);
++        let shared_ro_maps: Vec<PathBuf> =
++            claude_home::shared_paths(&self.env.home.join(".claude"))
++                .into_iter()
++                .filter(|map| !map.ends_with("agents") && !map.starts_with(&claude_dir))
++                .collect();
+ 
+         let mut rw_maps: Vec<PathBuf> = Vec::with_capacity(policy.rw_maps.len());
+         for raw in &policy.rw_maps {
+@@ -1301,6 +1319,10 @@ impl LocalLaunch {
+                 skill_maps::skill_maps(&self.env.home, paths::data_dir(), Path::is_dir)
+             },
+             operator_ro_maps,
++            shared_ro_maps: shared_ro_maps
++                .into_iter()
++                .filter(|map| !rw_maps.iter().any(|rw| map.starts_with(rw)))
++                .collect(),
+             agent_ro_maps,
+             cpu_reservation,
+             rw_maps,
+diff --git a/crates/agent_sandbox/src/shared_maps_launch_tests.rs b/crates/agent_sandbox/src/shared_maps_launch_tests.rs
+new file mode 100644
+index 0000000..2512c51
+--- /dev/null
++++ b/crates/agent_sandbox/src/shared_maps_launch_tests.rs
+@@ -0,0 +1,203 @@
++// Zeo 0.42.0: a jailed start reads the host's Claude config the project's folder links to --
++// read-only, at its own paths, never the login -- and a project whose Claude folder question
++// was answered with "Run in a jail" is jailed from its first start. Filter: `shared_maps_launch`.
++
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++use claude_home::{Answer, Choice, ClaudeHome, HomeDirs};
++use futures::FutureExt as _;
++use gpui::{TestAppContext, UpdateGlobal as _};
++use project::agent_registry_store::ZEO_PLUS_AGENT_ID;
++use project::agent_server_store::AgentId;
++use serde_json::{Value, json};
++use settings::SettingsStore;
++
++use crate::claude_folder::wait_for_jail_setting;
++use crate::launch::{LaunchDecision, LaunchEnv, decide_in};
++use crate::launch_tests::*;
++
++const HELP: &str = "case \"$1\" in --help) printf '    --state-root <DIR>  State on disk\\n' ;; *) echo 'ai-jail 3.5.0' ;; esac";
++
++fn home_env(home: &Path) -> LaunchEnv {
++    LaunchEnv {
++        home: home.to_path_buf(),
++        config_dir: home.join(".config/zeo"),
++        hostname_secret: home.join(".local/share/zeo/agent_sandbox/hostname.key"),
++        data_dir: home.join(".local/share/zeo"),
++        runtime_dir: None,
++    }
++}
++
++fn settings(f: &Fixture, default_on: bool, project: Value) -> Value {
++    let mut value = sandbox(f, default_on, project, memory_off());
++    value["agent_sandbox"]["state_root"] = json!(f.base.join("state"));
++    value
++}
++
++async fn start(f: &Fixture, home: &Path, cx: &mut TestAppContext) -> LaunchDecision {
++    let project = project(f, cx).await;
++    let mut async_cx = cx.to_async();
++    decide_in(
++        AgentId::new(ZEO_PLUS_AGENT_ID),
++        &project,
++        agent_cmd("/usr/bin/claude-agent-acp-plus"),
++        &Default::default(),
++        home_env(home),
++        &mut async_cx,
++    )
++    .await
++}
++
++/// The fixture's home, with a host Claude config holding every shared entry and a login.
++fn home_with_claude(f: &Fixture) -> (PathBuf, PathBuf) {
++    let home = f.base.join("home");
++    std::fs::create_dir_all(home.join(".config/zeo")).expect("config dir");
++    let claude = home.join(".claude");
++    for (path, text) in [
++        ("CLAUDE.md", "be terse\n"),
++        ("rules/go.md", "wrap errors\n"),
++        ("settings.json", "{}"),
++        ("skills/probe/SKILL.md", "---\nname: probe\n---\n"),
++        ("plugins/installed_plugins.json", "{}"),
++        (".credentials.json", "{\"secret\":1}"),
++    ] {
++        let file = claude.join(path);
++        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
++        std::fs::write(file, text).expect("write");
++    }
++    (home, claude)
++}
++
++#[gpui::test]
++async fn shared_maps_launch_maps_the_hosts_claude_config_read_only_and_never_the_login(
++    cx: &mut TestAppContext,
++) {
++    init(cx);
++    let f = fixture("ai-jail 3.5.0");
++    write_script(&f.ai_jail, HELP);
++    let (home, claude) = home_with_claude(&f);
++
++    set_user_settings(settings(&f, true, Value::Null), cx);
++    let (_, cmd) = jailed(start(&f, &home, cx).await);
++    for entry in ["CLAUDE.md", "rules", "settings.json", "skills", "plugins"] {
++        let path = claude.join(entry).display().to_string();
++        assert_eq!(count(&cmd.args, "--map", &path), 1, "{entry} read-only");
++        assert_eq!(
++            count(&cmd.args, "--rw-map", &path),
++            0,
++            "{entry} never writable"
++        );
++    }
++    let claude_text = claude.display().to_string();
++    assert!(
++        !cmd.args
++            .iter()
++            .any(|arg| *arg == claude_text || arg.contains(".credentials.json")),
++        "the host's config dir and its login stay out: {:?}",
++        cmd.args
++    );
++
++    // Skills off: their folder goes, the instructions stay.
++    set_user_settings(
++        settings(&f, true, json!({ "capabilities": { "skills": false } })),
++        cx,
++    );
++    let (_, cmd) = jailed(start(&f, &home, cx).await);
++    let skills = claude.join("skills").display().to_string();
++    assert_eq!(count(&cmd.args, "--map", &skills), 0);
++    let rules = claude.join("rules").display().to_string();
++    assert_eq!(count(&cmd.args, "--map", &rules), 1);
++}
++
++#[gpui::test]
++async fn shared_maps_launch_the_first_start_of_a_project_switched_on_in_the_question_is_jailed(
++    cx: &mut TestAppContext,
++) {
++    init(cx);
++    let f = fixture("ai-jail 3.5.0");
++    write_script(&f.ai_jail, HELP);
++    let (home, claude) = home_with_claude(&f);
++    // The default is off: without the switch this project would start unjailed.
++    set_user_settings(settings(&f, false, Value::Null), cx);
++    let switched_on = settings(&f, false, json!({ "enabled": true }));
++    cx.update(|cx| {
++        ClaudeHome::set_dirs(
++            HomeDirs {
++                data_dir: home.join(".local/share/zeo"),
++                home: home.clone(),
++                host_dir: claude.clone(),
++            },
++            cx,
++        );
++        ClaudeHome::set_ui(
++            |request, _| {
++                assert_eq!(
++                    request.jail,
++                    Some(false),
++                    "the switch starts where the project is"
++                );
++                async {
++                    Some(Answer {
++                        choice: Choice::Fresh,
++                        jail: Some(true),
++                    })
++                }
++                .boxed_local()
++            },
++            |_, _, _| {},
++            cx,
++        );
++        // The settings file and its watcher are not part of this test: the save lands in the
++        // store directly, as the watcher would land it, and the production wait reads it.
++        ClaudeHome::set_jail_switch(
++            |root, cx| {
++                <crate::AgentSandboxSettings as settings::Settings>::get_global(cx)
++                    .effective_enabled(root)
++            },
++            move |root, on, mut cx| {
++                let switched_on = switched_on.clone();
++                async move {
++                    assert!(on);
++                    cx.update(|cx| {
++                        SettingsStore::update_global(cx, |store, cx| {
++                            store
++                                .set_user_settings(&switched_on.to_string(), cx)
++                                .result()
++                                .expect("user settings parse");
++                        })
++                    });
++                    wait_for_jail_setting(&root, on, Duration::from_secs(10), &mut cx).await
++                }
++                .boxed_local()
++            },
++            cx,
++        );
++    });
++    // agent_servers' order (custom.rs): the launch hook -- claude_home's question -- first, the
++    // sandbox's decision after.
++    let mut async_cx = cx.to_async();
++    let folder = claude_home::config_dir_for_launch(
++        "claude-agent-acp-plus",
++        Some(f.root.clone()),
++        &mut async_cx,
++    )
++    .await
++    .expect("the question was answered")
++    .expect("a folder of the project's own");
++    let (record, _) = jailed(start(&f, &home, cx).await);
++    assert_eq!(record.claude_config_dir, Some(folder));
++}
++
++#[gpui::test]
++async fn shared_maps_launch_a_switch_whose_setting_never_lands_refuses(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 3.5.0");
++    set_user_settings(settings(&f, false, Value::Null), cx);
++    let root = f.root.clone();
++    let task = cx.spawn(|mut cx| async move {
++        wait_for_jail_setting(&root, true, Duration::from_secs(10), &mut cx).await
++    });
++    cx.executor().advance_clock(Duration::from_secs(11));
++    assert!(task.await.is_err());
++}
