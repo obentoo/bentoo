@@ -256,6 +256,18 @@ PATCHES+=( "${FILESDIR}"/ai-jail-nested-ro-maps.patch )
 # so it comes before the rename.
 PATCHES+=( "${FILESDIR}"/kekkai-sys-allowlist.patch )
 
+# kekkai's own, from reading a -r1 jail from the inside (-r2): under
+# --mask-host the boot line, /proc's bus/irq/sound trees and machine files,
+# softirqs, the session's XDG variables and, with --minimal-etc, the host's
+# accounts and the disk behind every /etc entry stay hidden; --syscall-view
+# also answers statfs(2)/fstatfs(2) (df) and the 32-bit/x32 uname calls;
+# --claude-dir takes SRC:DEST. Upstream candidates, so before the rename.
+PATCHES+=(
+	"${FILESDIR}"/kekkai-mask-host-leaks.patch
+	"${FILESDIR}"/kekkai-syscall-view-statfs.patch
+	"${FILESDIR}"/kekkai-claude-dir-dest.patch
+)
+
 # The rename, last: binary and package kekkai, the trusted store and data
 # directory under the new name with the ai-jail ones still read, KEKKAI_QUIET
 # before AI_JAIL_QUIET, the kekkai-chromium launcher.

@@ -1,0 +1,578 @@
+--claude-dir SRC:DEST: bind the Claude config folder at a path of the jail's
+choosing, and stop leaving an empty DIR/claude under --state-root.
+
+--claude-dir PATH binds PATH at the same path and sets CLAUDE_CONFIG_DIR to it,
+so the agent reads where its configuration lives on the host: Zeo keeps one
+Claude folder per project (0237-0240), under a data directory whose path names
+the editor, the project's hash and the user. The flag now takes the --map
+syntax: SRC:DEST binds the host folder SRC at DEST. Inside the jail,
+CLAUDE_CONFIG_DIR and the Landlock read-write rule name DEST (Landlock is
+applied by the helper inside the sandbox, where SRC does not exist); the
+re-exec of the helper carries the encoded SRC:DEST, so it can tell them apart.
+On the host, --bootstrap and the trusted store keep using SRC. DEST must be
+absolute, and a destination needs Linux (seatbelt has no mount namespace, so
+macOS refuses it at launch). A plain --claude-dir PATH is unchanged; a PATH
+that itself contains ':' now splits, as a --map does. The config value is
+stored encoded in the existing claude_dir field (no new field, no type change),
+with tilde expansion applied to both halves.
+
+With --state-root DIR, DIR/claude used to be created (0700, empty) even when
+--claude-dir named the real folder elsewhere: a second, logged-out Claude
+config beside the real one. state_root::prepare skips it (a new argument) when
+--claude-dir is given; DIR/home and DIR/tmp are checked and created as before.
+
+Tests: the config accessors (plain path = both halves, SRC:DEST split), the
+dry-run argv (--bind SRC DEST, CLAUDE_CONFIG_DIR=DEST, the host path nowhere in
+the env), the helper's re-exec arguments, the Landlock rule naming DEST, the
+validation (empty halves and a relative DEST refused), and the state root
+leaving DIR/claude uncreated.
+
+Written against ai-jail (it applies before kekkai-rename.patch).
+
+diff --git a/README.md b/README.md
+index 8b5e1fd..972b231 100644
+--- a/README.md
++++ b/README.md
+@@ -1312,7 +1312,7 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
+ --docker / --no-docker          Docker/Podman daemon socket (daemon-owner authority; off by default)
+ --systemd-user / --no-systemd-user  host user manager access (off by default)
+ --ssh / --no-ssh                OPEN: full ~/.ssh and ambient-agent sharing (off by default)
+---claude-dir PATH               explicit Claude state directory
++--claude-dir PATH[:DEST]        explicit Claude state directory (at DEST inside)
+ --memory SIZE / --max-tasks N / --cpu-quota PCT
+                                 cap the whole sandbox (Linux, systemd user
+                                 session; see Resource limits)
+diff --git a/docs/USER_GUIDE.md b/docs/USER_GUIDE.md
+index 639aa11..1fb7c32 100644
+--- a/docs/USER_GUIDE.md
++++ b/docs/USER_GUIDE.md
+@@ -705,7 +705,14 @@ Claude config, on disk under `DIR` instead of in memory:
+   still mounted on top of it, as they are on the default tmpfs.
+ - `DIR/tmp` backs `/tmp`.
+ - `DIR/claude` becomes `CLAUDE_CONFIG_DIR`, unless `--claude-dir` names another
+-  directory. A login made inside the sandbox lands here.
++  directory (then `DIR/claude` is not created). A login made inside the
++  sandbox lands here.
++
++`--claude-dir SRC:DEST` (Linux) binds the host directory `SRC` at `DEST` in the
++sandbox (the form maps take): `CLAUDE_CONFIG_DIR` and the Landlock rule name
++`DEST`, so the agent never sees the host path; generated agent config still
++goes to `SRC`. `DEST` must be absolute. A plain `--claude-dir PATH` is
++unchanged.
+ 
+ `DIR` must be an absolute path. Missing parts are created with mode 0700; an
+ existing `DIR` or child that is a symlink, is not yours, or is writable by group
+diff --git a/src/cli.rs b/src/cli.rs
+index 1242012..bd722da 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -217,7 +217,8 @@ OPTIONS:
+     --publish-port <PORT>          Expose the sandbox's own 127.0.0.1:PORT on the host's
+                                    127.0.0.1:PORT (Linux; repeatable; cannot combine with
+                                    --network; every host process on loopback can reach it)
+-    --claude-dir <PATH>            Use PATH as Claude config dir (sets CLAUDE_CONFIG_DIR)
++    --claude-dir <PATH>[:<DEST>]   Use PATH as Claude config dir (sets CLAUDE_CONFIG_DIR); with
++                                   :DEST, bind it at DEST in the sandbox (Linux)
+     --state-root <DIR>             Keep the sandbox's $HOME, /tmp and Claude config on disk under
+                                    DIR (home/, tmp/, claude/) instead of tmpfs (Linux; created
+                                    0700; never saved to a profile)
+diff --git a/src/config.rs b/src/config.rs
+index 7c1c33c..a71114b 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1126,6 +1126,27 @@ impl Config {
+     pub fn audit_log_enabled(&self) -> bool {
+         self.audit_log == Some(true)
+     }
++    /// `claude_dir` is `SRC` or `SRC:DEST`, in the `--map` syntax: the host
++    /// directory holding the Claude config.
++    pub fn claude_dir_source(&self) -> Option<PathBuf> {
++        let encoded = self.claude_dir.as_deref()?;
++        Some(
++            MapSpec::parse(encoded)
++                .map_or_else(|_| encoded.to_path_buf(), |spec| spec.source),
++        )
++    }
++    /// Where the sandbox sees the Claude config: `DEST`, or `SRC` when no
++    /// destination is given. `CLAUDE_CONFIG_DIR` and the Landlock rule name
++    /// this path; the bind goes from `claude_dir_source` to it.
++    pub fn claude_dir_dest(&self) -> Option<PathBuf> {
++        let encoded = self.claude_dir.as_deref()?;
++        Some(
++            MapSpec::parse(encoded).map_or_else(
++                |_| encoded.to_path_buf(),
++                |spec| spec.destination,
++            ),
++        )
++    }
+ }
+ 
+ fn config_path() -> PathBuf {
+@@ -3398,8 +3419,10 @@ fn collapse_tilde_config(config: &mut Config) {
+     collapse_tilde_vec(&mut config.deny_paths);
+     collapse_tilde_vec(&mut config.mask_exceptions);
+     collapse_tilde_vec(&mut config.deny_path_exceptions);
+-    if let Some(p) = config.claude_dir.take() {
+-        config.claude_dir = Some(collapse_tilde(&p));
++    if let Some(p) = config.claude_dir.as_mut() {
++        transform_map_specs(std::slice::from_mut(p), |path| {
++            collapse_tilde(&path)
++        });
+     }
+ }
+ 
+@@ -3766,8 +3789,8 @@ fn expand_user_paths(config: &mut Config) {
+     expand_tilde_vec(&mut config.mask_exceptions);
+     expand_tilde_vec(&mut config.deny_path_exceptions);
+     expand_tilde_vec(&mut config.env_from_file);
+-    if let Some(p) = config.claude_dir.take() {
+-        config.claude_dir = Some(expand_tilde(p));
++    if let Some(p) = config.claude_dir.as_mut() {
++        transform_map_specs(std::slice::from_mut(p), expand_tilde);
+     }
+ }
+ 
+@@ -5319,6 +5342,23 @@ env_pass = ["MODE=first"]
+         let _ = std::fs::remove_dir_all(&root);
+     }
+ 
++    #[test]
++    fn claude_dir_splits_like_a_map_and_a_plain_path_is_both_halves() {
++        let plain = Config {
++            claude_dir: Some("/home/u/.claude".into()),
++            ..Config::default()
++        };
++        assert_eq!(plain.claude_dir_source(), plain.claude_dir_dest());
++        assert_eq!(plain.claude_dir_dest(), Some("/home/u/.claude".into()));
++        let pair = Config {
++            claude_dir: Some("/state/claude:/home/u/.claude".into()),
++            ..Config::default()
++        };
++        assert_eq!(pair.claude_dir_source(), Some("/state/claude".into()));
++        assert_eq!(pair.claude_dir_dest(), Some("/home/u/.claude".into()));
++        assert_eq!(Config::default().claude_dir_dest(), None);
++    }
++
+     #[test]
+     fn regression_old_config_with_claude_dir_and_outside_map_parses() {
+         let old = r#"
+diff --git a/src/main.rs b/src/main.rs
+index 47f7403..b88aed8 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -442,6 +442,34 @@ fn validate_overlay_system(config: &config::Config) -> Result<(), String> {
+     Ok(())
+ }
+ 
++/// `--claude-dir SRC:DEST`: both halves present, DEST absolute (it is a
++/// path in the sandbox, which has no working directory of the host's), and
++/// only where a mount namespace can put SRC at DEST.
++fn validate_claude_dir(config: &config::Config) -> Result<(), String> {
++    let Some(encoded) = config.claude_dir.as_deref() else {
++        return Ok(());
++    };
++    let spec = config::MapSpec::parse(encoded)
++        .and_then(|spec| spec.validate().map(|()| spec))
++        .map_err(|e| format!("--claude-dir {}: {e}", encoded.display()))?;
++    if !spec.is_alternate() {
++        return Ok(());
++    }
++    if !cfg!(target_os = "linux") {
++        return Err(format!(
++            "--claude-dir {}: a destination needs Linux (a mount namespace)",
++            encoded.display()
++        ));
++    }
++    if !spec.destination.is_absolute() {
++        return Err(format!(
++            "--claude-dir {}: the destination must be an absolute path",
++            encoded.display()
++        ));
++    }
++    Ok(())
++}
++
+ /// `--kernel-release`: what fits `struct utsname`'s 65-byte field and reads
+ /// as a release to the probes that parse one -- a leading digit, then
+ /// letters, digits and `.-_+~`, at most 64 bytes.
+@@ -884,7 +912,9 @@ fn apply_state_root_on(
+                     lockdown keeps $HOME and /tmp in memory on purpose"
+             .into());
+     }
+-    let layout = state_root::prepare(&root, !dry_run)?;
++    // A Claude config named elsewhere leaves DIR/claude alone.
++    let layout =
++        state_root::prepare(&root, !dry_run, config.claude_dir.is_none())?;
+     if config.claude_dir.is_none() {
+         config.claude_dir = Some(layout.claude);
+     }
+@@ -2103,6 +2133,7 @@ fn run(
+     };
+     let resource_limits = validate_resource_limits(&config)?;
+     validate_overlay_system(&config)?;
++    validate_claude_dir(&config)?;
+ 
+     // Handle status command
+     if cli.status {
+@@ -2222,7 +2253,7 @@ fn run(
+     // Handle --bootstrap: generate AI tool configs and exit
+     if cli.bootstrap {
+         apply_state_root(&mut config, false)?;
+-        bootstrap::run(cli.verbose, config.claude_dir.as_deref())?;
++        bootstrap::run(cli.verbose, config.claude_dir_source().as_deref())?;
+         return Ok(0);
+     }
+ 
+@@ -4362,4 +4393,36 @@ mod state_root_tests {
+         apply_state_root_on(&mut given, true, true).unwrap();
+         assert_eq!(given.claude_dir, Some("/elsewhere/claude".into()));
+     }
++
++    #[test]
++    fn state_root_with_a_claude_dir_creates_no_empty_claude_child() {
++        let root = std::env::temp_dir()
++            .join(format!("main-state-claude-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&root);
++        let mut config = config::Config {
++            state_root: Some(root.clone()),
++            claude_dir: Some("/elsewhere/claude:/home/u/.claude".into()),
++            ..config::Config::default()
++        };
++        apply_state_root_on(&mut config, false, true).unwrap();
++        assert!(root.join("home").is_dir() && root.join("tmp").is_dir());
++        assert!(!root.join("claude").exists());
++        let _ = std::fs::remove_dir_all(&root);
++    }
++
++    #[test]
++    fn claude_dir_destination_is_checked() {
++        let with = |v: &str| config::Config {
++            claude_dir: Some(v.into()),
++            ..config::Config::default()
++        };
++        assert!(validate_claude_dir(&with("/src/claude")).is_ok());
++        assert!(
++            validate_claude_dir(&with("/src/claude:/home/u/.claude")).is_ok()
++        );
++        for bad in ["/src/claude:", ":/home/u/.claude", "/src:relative/dest"] {
++            assert!(validate_claude_dir(&with(bad)).is_err(), "{bad}");
++        }
++        assert!(validate_claude_dir(&config::Config::default()).is_ok());
++    }
+ }
+diff --git a/src/sandbox/bwrap.rs b/src/sandbox/bwrap.rs
+index 10545f2..069046f 100644
+--- a/src/sandbox/bwrap.rs
++++ b/src/sandbox/bwrap.rs
+@@ -3043,11 +3043,11 @@ fn discover_ssh(
+     (mounts, env)
+ }
+ 
+-/// `CLAUDE_CONFIG_DIR` env if --claude-dir is set, else empty.
++/// `CLAUDE_CONFIG_DIR` env if --claude-dir is set, else empty: where the
++/// sandbox sees the directory (`DEST` of `SRC:DEST`).
+ fn discover_claude_env(config: &Config) -> Vec<(String, String)> {
+     config
+-        .claude_dir
+-        .as_ref()
++        .claude_dir_dest()
+         .map(|dir| {
+             vec![("CLAUDE_CONFIG_DIR".into(), dir.display().to_string())]
+         })
+@@ -3249,16 +3249,18 @@ fn discover_home_dotfiles_full(
+         }
+     }
+     if !lockdown
+-        && let Some(dir) = &config.claude_dir
+-        && super::path_exists(dir)
++        && let (Some(src), Some(dest)) =
++            (config.claude_dir_source(), config.claude_dir_dest())
++        && super::path_exists(&src)
+     {
+         if verbose {
+-            output::verbose(&format!("claude-dir: {}", dir.display()));
++            output::verbose(&format!(
++                "claude-dir: {} -> {}",
++                src.display(),
++                dest.display()
++            ));
+         }
+-        mounts.push(Mount::Bind {
+-            src: dir.clone(),
+-            dest: dir.clone(),
+-        });
++        mounts.push(Mount::Bind { src, dest });
+     }
+     mounts
+ }
+@@ -10739,6 +10741,56 @@ nameserver 8.8.8.8
+         let _ = std::fs::remove_dir_all(&tmp_root);
+     }
+ 
++    #[test]
++    fn claude_dir_with_a_destination_binds_the_source_there() {
++        let tmp_root = std::env::temp_dir()
++            .join(format!("bwrap-claude-dest-{}", std::process::id()));
++        let src = tmp_root.join("per-project-claude");
++        let _ = std::fs::create_dir_all(&src);
++        let dest = PathBuf::from("/home/u/.claude");
++        let encoded = format!("{}:{}", src.display(), dest.display());
++        let config = Config {
++            command: vec!["claude".into()],
++            claude_dir: Some(encoded.clone().into()),
++            no_gpu: Some(true),
++            no_docker: Some(true),
++            no_display: Some(true),
++            ..Config::default()
++        };
++        let args = build_dry_run_args(
++            &config,
++            Path::new("/tmp/project"),
++            (Path::new("/tmp/hosts"), Path::new("/etc/hosts")),
++            None,
++            Path::new("/tmp/empty"),
++            false,
++        )
++        .unwrap();
++        let _ = std::fs::remove_dir_all(&tmp_root);
++        let (src, dest) =
++            (src.display().to_string(), dest.display().to_string());
++        assert!(
++            args.windows(3).any(|w| w == ["--bind", &src, &dest]),
++            "{args:?}"
++        );
++        assert!(
++            args.windows(3)
++                .any(|w| w == ["--setenv", "CLAUDE_CONFIG_DIR", &dest]),
++            "{args:?}"
++        );
++        assert!(
++            !args.windows(2).any(|w| w == ["CLAUDE_CONFIG_DIR", &src]),
++            "the host path is not the sandbox's: {args:?}"
++        );
++        // The in-sandbox helper re-parses both halves: its Landlock rule
++        // names the destination.
++        let wrapper = landlock_wrapper_args(&config, &[], false, None);
++        assert!(
++            wrapper.windows(2).any(|w| w == ["--claude-dir", &encoded]),
++            "{wrapper:?}"
++        );
++    }
++
+     #[test]
+     fn no_claude_dir_no_setenv() {
+         let config = Config {
+diff --git a/src/sandbox/landlock.rs b/src/sandbox/landlock.rs
+index 9fb1458..8b08b52 100644
+--- a/src/sandbox/landlock.rs
++++ b/src/sandbox/landlock.rs
+@@ -724,9 +724,11 @@ fn collect_normal_paths_with_mounted_paths(
+     // claude_dir: read-write — custom directory for Claude Code
+     // configuration (CLAUDE.md, settings, etc.). Specified via
+     // --claude-dir flag or config. Must be writable so the
+-    // agent can read/write its configuration files.
+-    if let Some(dir) = &config.claude_dir
+-        && super::path_exists(dir)
++    // agent can read/write its configuration files. Landlock runs inside
++    // the sandbox, so the rule names where the directory is mounted: the
++    // destination of `--claude-dir SRC:DEST`.
++    if let Some(dir) = config.claude_dir_dest()
++        && super::path_exists(&dir)
+     {
+         if verbose {
+             output::verbose(&format!(
+@@ -734,7 +736,7 @@ fn collect_normal_paths_with_mounted_paths(
+                 dir.display()
+             ));
+         }
+-        rw.push(dir.clone());
++        rw.push(dir);
+     }
+ 
+     // $HOME/.gitconfig and $HOME/.gitignore: read-only — git needs user.name,
+@@ -1945,6 +1947,28 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&tmp_root);
+     }
+ 
++    #[test]
++    fn normal_paths_claude_dir_rule_names_the_destination() {
++        // Inside the sandbox the directory is at DEST; SRC is a host path
++        // the sandbox does not have.
++        let tmp_root = std::env::temp_dir()
++            .join(format!("landlock-claude-dest-{}", std::process::id()));
++        let dest = tmp_root.join("in-jail");
++        let _ = std::fs::create_dir_all(&dest);
++        let config = Config {
++            no_gpu: Some(true),
++            no_docker: Some(true),
++            claude_dir: Some(
++                format!("/nonexistent/host/claude:{}", dest.display()).into(),
++            ),
++            ..Config::default()
++        };
++        let (_, rw) = collect_normal_paths(&config, Path::new("/tmp"), false);
++        assert!(rw.contains(&dest), "{rw:?}");
++        assert!(!rw.iter().any(|p| p.starts_with("/nonexistent")), "{rw:?}");
++        let _ = std::fs::remove_dir_all(&tmp_root);
++    }
++
+     #[test]
+     fn normal_paths_no_claude_dir_unchanged() {
+         let tmp_root = std::env::temp_dir()
+diff --git a/src/sandbox/seatbelt.rs b/src/sandbox/seatbelt.rs
+index 9cdf7b9..6ec8dd4 100644
+--- a/src/sandbox/seatbelt.rs
++++ b/src/sandbox/seatbelt.rs
+@@ -247,7 +247,9 @@ fn apply_child_env(
+     cmd.env("PS1", super::JAIL_PS1);
+     cmd.env("_ZO_DOCTOR", "0");
+ 
+-    if let Some(dir) = &config.claude_dir {
++    // No mount namespace here: `SRC:DEST` is refused on macOS at launch,
++    // so the source is where the agent reads it.
++    if let Some(dir) = config.claude_dir_source() {
+         cmd.env("CLAUDE_CONFIG_DIR", dir);
+     }
+ 
+@@ -1527,10 +1529,10 @@ fn macos_writable_paths(
+         }
+     }
+ 
+-    if let Some(dir) = &config.claude_dir
+-        && super::path_exists(dir)
++    if let Some(dir) = config.claude_dir_source()
++        && super::path_exists(&dir)
+     {
+-        paths.push(dir.clone());
++        paths.push(dir);
+     }
+ 
+     // Grant only the dedicated session scratch dir, never the whole
+diff --git a/src/state_root.rs b/src/state_root.rs
+index 51fdaba..0629562 100644
+--- a/src/state_root.rs
++++ b/src/state_root.rs
+@@ -8,7 +8,9 @@
+ //! - `DIR/home`   as the sandbox's `$HOME` (the host dotfiles ai-jail exposes
+ //!   are still mounted on top of it, exactly as on the tmpfs);
+ //! - `DIR/tmp`    as the sandbox's `/tmp`;
+-//! - `DIR/claude` as `CLAUDE_CONFIG_DIR`, unless `--claude-dir` names another.
++//! - `DIR/claude` as `CLAUDE_CONFIG_DIR`, unless `--claude-dir` names another
++//!   (then `DIR/claude` is neither used nor created: an empty directory left
++//!   beside the real one reads as a second, logged-out Claude config).
+ //!
+ //! The directory holds credentials (the agent's login lands in `claude/`), so
+ //! it is checked the way a private directory must be: an absolute path, never
+@@ -40,8 +42,14 @@ impl StateRoot {
+ /// Validate `root` and make sure it and its three children exist and are
+ /// private. `create` is false for `--dry-run`, which must not write to the
+ /// host: missing directories are then reported as what a launch would create.
++/// `claude` is false when `--claude-dir` names the Claude config elsewhere:
++/// `DIR/claude` is then not checked or created.
+ #[cfg(unix)]
+-pub fn prepare(root: &Path, create: bool) -> Result<StateRoot, String> {
++pub fn prepare(
++    root: &Path,
++    create: bool,
++    claude: bool,
++) -> Result<StateRoot, String> {
+     if !root.is_absolute() {
+         return Err(format!(
+             "--state-root: {} is not an absolute path",
+@@ -50,14 +58,19 @@ pub fn prepare(root: &Path, create: bool) -> Result<StateRoot, String> {
+     }
+     let layout = StateRoot::layout(root);
+     ensure_private_dir(root, create, true)?;
+-    for dir in [&layout.home, &layout.tmp, &layout.claude] {
++    let claude_dir = claude.then_some(&layout.claude);
++    for dir in [&layout.home, &layout.tmp].into_iter().chain(claude_dir) {
+         ensure_private_dir(dir, create, false)?;
+     }
+     Ok(layout)
+ }
+ 
+ #[cfg(not(unix))]
+-pub fn prepare(_root: &Path, _create: bool) -> Result<StateRoot, String> {
++pub fn prepare(
++    _root: &Path,
++    _create: bool,
++    _claude: bool,
++) -> Result<StateRoot, String> {
+     Err("--state-root is supported on Linux only".into())
+ }
+ 
+@@ -152,7 +165,7 @@ mod tests {
+     fn a_missing_root_and_its_parents_are_created_private() {
+         let base = scratch("create");
+         let root = base.join("zeo-jail/abc123");
+-        let layout = prepare(&root, true).unwrap();
++        let layout = prepare(&root, true, true).unwrap();
+         assert_eq!(layout, StateRoot::layout(&root));
+         for dir in [&root, &layout.home, &layout.tmp, &layout.claude] {
+             assert!(dir.is_dir(), "{}", dir.display());
+@@ -162,18 +175,27 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&base);
+     }
+ 
++    #[test]
++    fn a_claude_dir_elsewhere_leaves_no_empty_claude_child() {
++        let root = scratch("claude-elsewhere");
++        let layout = prepare(&root, true, false).unwrap();
++        assert!(layout.home.is_dir() && layout.tmp.is_dir());
++        assert!(!layout.claude.exists(), "DIR/claude was created");
++        let _ = std::fs::remove_dir_all(&root);
++    }
++
+     #[test]
+     fn dry_run_creates_nothing() {
+         let base = scratch("dry");
+         let root = base.join("state");
+-        prepare(&root, false).unwrap();
++        prepare(&root, false, true).unwrap();
+         assert!(!root.exists(), "--dry-run must not write to the host");
+         let _ = std::fs::remove_dir_all(&base);
+     }
+ 
+     #[test]
+     fn a_relative_root_is_refused() {
+-        let err = prepare(Path::new("state"), true).unwrap_err();
++        let err = prepare(Path::new("state"), true, true).unwrap_err();
+         assert!(err.contains("not an absolute path"), "{err}");
+     }
+ 
+@@ -184,7 +206,7 @@ mod tests {
+         std::fs::create_dir(&target).unwrap();
+         let root = base.join("state");
+         std::os::unix::fs::symlink(&target, &root).unwrap();
+-        let err = prepare(&root, true).unwrap_err();
++        let err = prepare(&root, true, true).unwrap_err();
+         assert!(err.contains("symlink"), "{err}");
+         let _ = std::fs::remove_dir_all(&base);
+     }
+@@ -197,7 +219,7 @@ mod tests {
+         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+             .unwrap();
+         std::os::unix::fs::symlink("/etc", root.join("home")).unwrap();
+-        let err = prepare(&root, true).unwrap_err();
++        let err = prepare(&root, true, true).unwrap_err();
+         assert!(err.contains("symlink"), "{err}");
+         let _ = std::fs::remove_dir_all(&base);
+     }
+@@ -209,7 +231,7 @@ mod tests {
+         std::fs::create_dir(&root).unwrap();
+         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770))
+             .unwrap();
+-        let err = prepare(&root, true).unwrap_err();
++        let err = prepare(&root, true, true).unwrap_err();
+         assert!(err.contains("writable by group or others"), "{err}");
+         assert_eq!(mode(&root), 0o770, "left as it was");
+         let _ = std::fs::remove_dir_all(&base);
+@@ -223,7 +245,7 @@ mod tests {
+         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+             .unwrap();
+         std::fs::write(root.join("tmp"), b"").unwrap();
+-        let err = prepare(&root, true).unwrap_err();
++        let err = prepare(&root, true, true).unwrap_err();
+         assert!(err.contains("not a directory"), "{err}");
+         let _ = std::fs::remove_dir_all(&base);
+     }
