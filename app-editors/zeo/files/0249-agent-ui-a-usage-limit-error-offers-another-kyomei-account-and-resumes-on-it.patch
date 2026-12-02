@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 2 Dec 2026 17:35:34 -0300
+Subject: [PATCH] agent_ui: a usage-limit error offers another kyomei account
+ and resumes on it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The operator's answer to the 2026-12-02 incident (account 2's weekly limit stopped `epico`):
+"botão simples de troca", Zeo only, kyomei unchanged.
+
+When Plus or the TUI stops on the account's usage limit, the adapter returns an ACP error whose
+`data.errorKind` is "rate_limit" (the Claude SDK's own name). The thread keeps only the error's
+text, `ThreadError::Other`'s message. An ACP error displays as `<message>: <data as pretty JSON>`
+(agent-client-protocol-schema, `impl Display for Error`), so `error_kind_of` reads the kind back
+from that text: it finds the first `": {"` from which the rest parses, whole, as a JSON object.
+
+A field on `ThreadError::Other` was the first version and could not ship. 0058
+(browser-extension) moves the matches on that variant into `thread_error_summary`, and it must
+apply with USE=kyomei and without it, so the enum stays as those groups see it.
+
+Beside such an error, for an agent that takes a kyomei account (`takes_kyomei_account`) in a
+project that runs on one, the callout gets a "Switch Account" menu (`AccountQuotaSwitch`):
+
+- The tooltip names the account in use. That is the account the running adapter was handed
+  (`DeliveredAccounts`, 0248), else the project's.
+- `kyomei list` runs once per error. The menu offers every other account except quarantined ones
+  (`invalid_grant`, which cannot be delivered until someone logs in again), plus "Claude
+  Accounts…" for the page.
+- Choosing an account writes it as the project's own (`claude_accounts.projects`) and calls
+  `retry_connection`, which restarts the adapter and resumes the session. The new start is handed
+  the chosen account. If the project already resolves to it (the adapter simply predates the
+  change, as `epico`'s did), only the restart runs.
+
+The restart is required, not a nicety: a running Claude session re-reads its credential file
+only at a token boundary (kyomei's switch probe), so a new badge alone would leave it on the
+exhausted account.
+
+Logged: `zeo_kyomei event=quota_switched root= from= to=`, `quota_switch_failed`, and
+`quota_switch_list_failed`. Strings are in the nine locales.
+
+The switch is not offered for the registry's Claude Agent, which keeps its own login (0246), or
+for any agent that takes no account.
+---
+
+diff --git a/crates/agent_ui/src/account_quota_switch.rs b/crates/agent_ui/src/account_quota_switch.rs
+new file mode 100644
+index 0000000..7c7b2ea
+--- /dev/null
++++ b/crates/agent_ui/src/account_quota_switch.rs
+@@ -0,0 +1,243 @@
++//! The way out of an exhausted Claude account (Zeo 0.42.2, operator 2026-12-02): when Plus or the
++//! TUI stops on the account's usage limit (`errorKind: "rate_limit"`), the thread's error says
++//! which kyomei account the project runs on and offers the others. Choosing one makes it the
++//! project's account (`claude_accounts.projects`) and restarts the agent, which resumes the thread
++//! on the new account.
++//!
++//! The restart is the point: a running Claude session re-reads its credential file only at a
++//! token boundary, and a quota refusal is not one (kyomei's switch probe), so handing it a new
++//! badge alone would leave it on the exhausted account.
++
++use std::path::PathBuf;
++
++use gpui::{App, Context, Entity, SharedString, Task, WeakEntity, Window};
++use project::Project;
++use settings::Settings as _;
++use ui::{Button, ContextMenu, PopoverMenu, Tooltip, prelude::*};
++use util::ResultExt as _;
++use zeo_i18n::t;
++use zeo_kyomei::{AccountBackend as _, ClaudeAccountsSettings, DeliveredAccounts, KyomeiAccount};
++
++use crate::conversation_view::ConversationView;
++
++/// The error kind Plus and the TUI give a usage-limit refusal (the Claude SDK's own name).
++pub(crate) const RATE_LIMIT_ERROR_KIND: &str = "rate_limit";
++
++/// The `errorKind` an ACP error carried in its data, read back from the thread's error text.
++///
++/// The thread keeps only that text (`ThreadError::Other`'s message, `{:#}` of the error), and an
++/// ACP error displays as `<message>: <data as pretty JSON>` (agent-client-protocol-schema,
++/// `impl Display for Error`), so the data is the text's last part. It is found as the first
++/// `": {"` from which the rest parses, whole, as a JSON object: an earlier one is prose, a later
++/// one a nested object followed by more text. Reading the text rather than adding a field to
++/// `ThreadError::Other` keeps the enum as the later groups match it (0058 moves those matches).
++pub(crate) fn error_kind_of(message: &str) -> Option<String> {
++    message.match_indices(": {").find_map(|(at, _)| {
++        let data: serde_json::Value = serde_json::from_str(&message[at + 2..]).ok()?;
++        data.get("errorKind")?.as_str().map(str::to_string)
++    })
++}
++
++/// The switch shown beside one rate-limit error.
++pub(crate) struct AccountQuotaSwitch {
++    root: PathBuf,
++    /// The account the running agent was handed -- the exhausted one -- else the project's.
++    in_use: String,
++    /// The error it was made for: a later error gets a fresh switch and a fresh listing.
++    for_message: SharedString,
++    /// kyomei's accounts once listed; the error's reason when the listing failed.
++    accounts: Option<Result<Vec<KyomeiAccount>, String>>,
++    server_view: WeakEntity<ConversationView>,
++    _list: Task<()>,
++}
++
++impl AccountQuotaSwitch {
++    /// The switch for a rate-limit error of `agent_id` in `project`; `None` when the error is
++    /// another one, the agent takes no kyomei account, or the project runs on none.
++    pub(crate) fn for_error(
++        agent_id: &str,
++        message: &SharedString,
++        project: &WeakEntity<Project>,
++        server_view: WeakEntity<ConversationView>,
++        cx: &mut App,
++    ) -> Option<Entity<Self>> {
++        if !zeo_kyomei::takes_kyomei_account(agent_id)
++            || error_kind_of(message).as_deref() != Some(RATE_LIMIT_ERROR_KIND)
++        {
++            return None;
++        }
++        // The root the launch hook delivered for: the first visible worktree.
++        let root = project
++            .upgrade()?
++            .read(cx)
++            .visible_worktrees(cx)
++            .next()
++            .map(|tree| tree.read(cx).abs_path().to_path_buf())?;
++        let in_use = DeliveredAccounts::get(Some(&root), cx).or_else(|| {
++            ClaudeAccountsSettings::get_global(cx)
++                .account_for_root(Some(&root))
++                .map(str::to_string)
++        })?;
++        let message = message.clone();
++        Some(cx.new(|cx| Self::new(root, in_use, message, server_view, cx)))
++    }
++
++    fn new(
++        root: PathBuf,
++        in_use: String,
++        for_message: SharedString,
++        server_view: WeakEntity<ConversationView>,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let kyomei = ClaudeAccountsSettings::get_global(cx).kyomei();
++        let executor = cx.background_executor().clone();
++        let list = cx.spawn(async move |this, cx| {
++            let listed = match kyomei {
++                Some(kyomei) => kyomei.list(&executor).await,
++                None => Err(zeo_kyomei::AccountProblem::NotInstalled),
++            };
++            if let Err(problem) = &listed {
++                log::warn!(
++                    "zeo_kyomei event=quota_switch_list_failed reason={}",
++                    problem.as_str()
++                );
++            }
++            this.update(cx, |this, cx| {
++                this.accounts = Some(listed.map_err(|problem| problem.as_str().to_string()));
++                cx.notify();
++            })
++            .ok();
++        });
++        Self {
++            root,
++            in_use,
++            for_message,
++            accounts: None,
++            server_view,
++            _list: list,
++        }
++    }
++
++    pub(crate) fn made_for(&self, message: &SharedString) -> bool {
++        &self.for_message == message
++    }
++
++    /// The accounts the project could move to: every listed one but the exhausted account and
++    /// those that cannot be delivered until someone logs in again.
++    fn choices(&self) -> Vec<KyomeiAccount> {
++        match &self.accounts {
++            Some(Ok(accounts)) => accounts
++                .iter()
++                .filter(|account| !account.answers_to(&self.in_use) && !account.quarantined())
++                .cloned()
++                .collect(),
++            _ => Vec::new(),
++        }
++    }
++
++    /// Makes `reference` the project's account, unless it already is -- the agent may simply
++    /// have been started before the project moved to it -- and restarts the agent on it.
++    fn switch_to(&mut self, reference: String, window: &mut Window, cx: &mut Context<Self>) {
++        let chosen = ClaudeAccountsSettings::get_global(cx)
++            .account_for_root(Some(&self.root))
++            .map(str::to_string);
++        let write = if chosen.as_deref() == Some(reference.as_str()) {
++            Task::ready(true)
++        } else {
++            zeo_kyomei::set_project_account(&self.root, Some(reference.clone()), cx)
++        };
++        let (root, from, server_view) = (
++            self.root.clone(),
++            self.in_use.clone(),
++            self.server_view.clone(),
++        );
++        cx.spawn_in(window, async move |_, cx| {
++            if !write.await {
++                log::warn!(
++                    "zeo_kyomei event=quota_switch_failed root={root:?} account={reference:?} reason=settings_write"
++                );
++                return;
++            }
++            log::info!(
++                "zeo_kyomei event=quota_switched root={root:?} from={from:?} to={reference:?}"
++            );
++            server_view
++                .update_in(cx, |view, window, cx| view.retry_connection(window, cx))
++                .log_err();
++        })
++        .detach();
++    }
++}
++
++fn account_label(account: &KyomeiAccount) -> String {
++    match account.email.as_deref().filter(|email| !email.is_empty()) {
++        Some(email) => format!("{} · {email}", account.reference()),
++        None => account.reference(),
++    }
++}
++
++impl Render for AccountQuotaSwitch {
++    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let this = cx.weak_entity();
++        let choices = self.choices();
++        let failed = matches!(self.accounts, Some(Err(_)));
++        let loading = self.accounts.is_none();
++        let trigger = Button::new(
++            "claude-account-quota-switch",
++            t!("claude-accounts-quota-switch"),
++        )
++        .label_size(LabelSize::Small);
++        let tooltip = t!(
++            "claude-accounts-quota-switch-tooltip",
++            account = self.in_use.as_str()
++        );
++        PopoverMenu::new("claude-account-quota-menu")
++            .trigger_with_tooltip(trigger, Tooltip::text(tooltip))
++            .anchor(gpui::Anchor::BottomRight)
++            .menu(move |window, cx| {
++                let this = this.clone();
++                let choices = choices.clone();
++                Some(ContextMenu::build(
++                    window,
++                    cx,
++                    move |mut menu, _window, _cx| {
++                        if loading {
++                            menu = menu.label(t!("claude-accounts-quota-loading"));
++                        } else if failed {
++                            menu = menu.label(t!("claude-accounts-quota-list-failed"));
++                        } else if choices.is_empty() {
++                            menu = menu.label(t!("claude-accounts-quota-none"));
++                        }
++                        for account in &choices {
++                            let reference = account.reference();
++                            let this = this.clone();
++                            menu = menu.entry(account_label(account), None, move |window, cx| {
++                                this.update(cx, |this, cx| {
++                                    this.switch_to(reference.clone(), window, cx)
++                                })
++                                .ok();
++                            });
++                        }
++                        menu.separator().entry(
++                            t!("claude-accounts-refusal-fix"),
++                            None,
++                            |window, cx| {
++                                window.dispatch_action(
++                                    Box::new(zed_actions::OpenSettingsAt {
++                                        path: zed_actions::KYOMEI_ACCOUNTS_SETTINGS_PATH
++                                            .to_string(),
++                                        target: None,
++                                    }),
++                                    cx,
++                                );
++                            },
++                        )
++                    },
++                ))
++            })
++    }
++}
++
++#[cfg(test)]
++#[path = "account_quota_switch_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/account_quota_switch_tests.rs b/crates/agent_ui/src/account_quota_switch_tests.rs
+new file mode 100644
+index 0000000..e0b7274
+--- /dev/null
++++ b/crates/agent_ui/src/account_quota_switch_tests.rs
+@@ -0,0 +1,31 @@
++//! Zeo 0.42.2: the usage-limit refusal is recognised from the thread's error text, the way the
++//! adapter's ACP error displays it. The first case is the 2026-12-02 text from `claude-code/epico`.
++
++use super::{RATE_LIMIT_ERROR_KIND, error_kind_of};
++
++#[test]
++fn the_incident_text_is_a_rate_limit() {
++    let text = "Internal error: You've hit your weekly limit · resets Dec 6, 11am \
++                (America/Sao_Paulo) · out of usage credits: {\n  \"errorKind\": \"rate_limit\"\n}";
++    assert_eq!(error_kind_of(text).as_deref(), Some(RATE_LIMIT_ERROR_KIND));
++}
++
++#[test]
++fn context_before_and_nested_data_do_not_confuse_it() {
++    let text = "Sending prompt: Backend failed: {\n  \"detail\": {\n    \"retry\": false\n  },\n  \"errorKind\": \"rate_limit\"\n}";
++    assert_eq!(error_kind_of(text).as_deref(), Some(RATE_LIMIT_ERROR_KIND));
++    let prose = "note: {not json} then: {\n  \"errorKind\": \"overloaded\"\n}";
++    assert_eq!(error_kind_of(prose).as_deref(), Some("overloaded"));
++}
++
++#[test]
++fn text_without_a_kind_has_none() {
++    for text in [
++        "Backend failed",
++        "Backend failed: {\n  \"detail\": 1\n}",
++        "Backend failed: {\n  \"errorKind\": \"rate_limit\"\n} and more text",
++        "Backend failed: {\n  \"errorKind\": 7\n}",
++    ] {
++        assert_eq!(error_kind_of(text), None, "{text}");
++    }
++}
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 698d89b..d90f01f 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -1,3 +1,4 @@
++mod account_quota_switch;
+ mod account_refusal_actions;
+ mod claude_home_modals;
+ pub mod claude_home_ui;
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index dea3aa9..603d78f 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -782,6 +782,8 @@ pub struct ThreadView {
+     pub thread_retry_status: Option<RetryStatus>,
+     pub(super) thread_error: Option<ThreadError>,
+     pub thread_error_markdown: Option<Entity<Markdown>>,
++    /// The switch shown beside a usage-limit error of a kyomei account (Zeo 0.42.2).
++    account_quota_switch: Option<Entity<crate::account_quota_switch::AccountQuotaSwitch>>,
+     pub token_limit_callout_dismissed: bool,
+     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
+     thread_feedback: ThreadFeedbackState,
+@@ -1386,6 +1388,7 @@ impl ThreadView {
+             thread_retry_status: None,
+             thread_error: None,
+             thread_error_markdown: None,
++            account_quota_switch: None,
+             token_limit_callout_dismissed: false,
+             last_token_limit_telemetry: None,
+             thread_feedback: Default::default(),
+@@ -15507,6 +15510,21 @@ impl ThreadView {
+         cx: &mut Context<'_, Self>,
+     ) -> Callout {
+         let can_resume = self.thread.read(cx).can_retry(cx);
++        // Zeo 0.42.2: an exhausted kyomei account gets a way to another one.
++        if !self
++            .account_quota_switch
++            .as_ref()
++            .is_some_and(|switch| switch.read(cx).made_for(&error))
++        {
++            self.account_quota_switch = crate::account_quota_switch::AccountQuotaSwitch::for_error(
++                self.agent_id.0.as_ref(),
++                &error,
++                &self.project,
++                self.server_view.clone(),
++                cx,
++            );
++        }
++        let account_quota_switch = self.account_quota_switch.clone();
+ 
+         let markdown = if let Some(markdown) = &self.thread_error_markdown {
+             markdown.clone()
+@@ -15530,6 +15548,7 @@ impl ThreadView {
+             .actions_slot(
+                 h_flex()
+                     .gap_0p5()
++                    .children(account_quota_switch)
+                     .when(can_resume, |this| {
+                         this.child(
+                             IconButton::new("retry", IconName::RotateCw)
+diff --git a/crates/zeo_i18n/locales/de/claude-accounts.ftl b/crates/zeo_i18n/locales/de/claude-accounts.ftl
+index 63883e6..9f63386 100644
+--- a/crates/zeo_i18n/locales/de/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/de/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = Projekt { $root }
+ kyomei-accounts-remove-references = Noch in deinen Einstellungen genannt -- wird mit dem Konto daraus entfernt:
+ claude-accounts-reference-jail-default = das Standardkonto der Jail (agent_sandbox.account)
+ claude-accounts-reference-jail-project = die Jail des Projekts { $root }
++claude-accounts-quota-switch = Konto wechseln
++claude-accounts-quota-switch-tooltip = Der Agent dieses Projekts nutzt Konto { $account }, das sein Nutzungslimit erreicht hat. Wähle ein anderes: Es wird das Konto dieses Projekts, und der Agent startet neu und setzt den Thread fort.
++claude-accounts-quota-loading = kyomeis Konten werden aufgelistet…
++claude-accounts-quota-list-failed = kyomei hat seine Konten nicht aufgelistet.
++claude-accounts-quota-none = Kein anderes Konto ist verwendbar.
+diff --git a/crates/zeo_i18n/locales/en-US/claude-accounts.ftl b/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
+index 9550dca..fdc3761 100644
+--- a/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
+@@ -40,3 +40,9 @@ claude-accounts-reference-project = project { $root }
+ kyomei-accounts-remove-references = Still named in your settings -- removed from them with the account:
+ claude-accounts-reference-jail-default = the jail default account (agent_sandbox.account)
+ claude-accounts-reference-jail-project = the jail of project { $root }
++# Zeo 0.42.2: the switch beside a usage-limit error of a kyomei account.
++claude-accounts-quota-switch = Switch Account
++claude-accounts-quota-switch-tooltip = This project's agent runs on account { $account }, which reached its usage limit. Choose another: it becomes this project's account, and the agent restarts and resumes the thread.
++claude-accounts-quota-loading = Listing kyomei's accounts…
++claude-accounts-quota-list-failed = kyomei did not list its accounts.
++claude-accounts-quota-none = No other account can be used.
+diff --git a/crates/zeo_i18n/locales/es/claude-accounts.ftl b/crates/zeo_i18n/locales/es/claude-accounts.ftl
+index 27bd6ed..ca272c1 100644
+--- a/crates/zeo_i18n/locales/es/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/es/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = proyecto { $root }
+ kyomei-accounts-remove-references = Todavía nombrada en tu configuración -- se quita de ella junto con la cuenta:
+ claude-accounts-reference-jail-default = la cuenta predeterminada del jail (agent_sandbox.account)
+ claude-accounts-reference-jail-project = el jail del proyecto { $root }
++claude-accounts-quota-switch = Cambiar de cuenta
++claude-accounts-quota-switch-tooltip = El agente de este proyecto usa la cuenta { $account }, que alcanzó su límite de uso. Elige otra: pasa a ser la cuenta de este proyecto, y el agente se reinicia y retoma el hilo.
++claude-accounts-quota-loading = Listando las cuentas de kyomei…
++claude-accounts-quota-list-failed = kyomei no listó sus cuentas.
++claude-accounts-quota-none = No hay otra cuenta utilizable.
+diff --git a/crates/zeo_i18n/locales/fr/claude-accounts.ftl b/crates/zeo_i18n/locales/fr/claude-accounts.ftl
+index bb0a977..732d778 100644
+--- a/crates/zeo_i18n/locales/fr/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/fr/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = projet { $root }
+ kyomei-accounts-remove-references = Encore nommé dans vos paramètres -- retiré de ceux-ci avec le compte :
+ claude-accounts-reference-jail-default = le compte par défaut de la jail (agent_sandbox.account)
+ claude-accounts-reference-jail-project = la jail du projet { $root }
++claude-accounts-quota-switch = Changer de compte
++claude-accounts-quota-switch-tooltip = L'agent de ce projet utilise le compte { $account }, qui a atteint sa limite d'utilisation. Choisissez-en un autre : il devient le compte de ce projet, et l'agent redémarre et reprend le fil.
++claude-accounts-quota-loading = Liste des comptes de kyomei…
++claude-accounts-quota-list-failed = kyomei n'a pas listé ses comptes.
++claude-accounts-quota-none = Aucun autre compte n'est utilisable.
+diff --git a/crates/zeo_i18n/locales/it/claude-accounts.ftl b/crates/zeo_i18n/locales/it/claude-accounts.ftl
+index 9921e2b..4f62e4d 100644
+--- a/crates/zeo_i18n/locales/it/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/it/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = progetto { $root }
+ kyomei-accounts-remove-references = Ancora citato nelle tue impostazioni -- rimosso da esse insieme all'account:
+ claude-accounts-reference-jail-default = l'account predefinito della jail (agent_sandbox.account)
+ claude-accounts-reference-jail-project = la jail del progetto { $root }
++claude-accounts-quota-switch = Cambia account
++claude-accounts-quota-switch-tooltip = L'agente di questo progetto usa l'account { $account }, che ha raggiunto il limite di utilizzo. Scegline un altro: diventa l'account di questo progetto, e l'agente si riavvia e riprende il thread.
++claude-accounts-quota-loading = Elenco degli account di kyomei…
++claude-accounts-quota-list-failed = kyomei non ha elencato i suoi account.
++claude-accounts-quota-none = Nessun altro account è utilizzabile.
+diff --git a/crates/zeo_i18n/locales/ja/claude-accounts.ftl b/crates/zeo_i18n/locales/ja/claude-accounts.ftl
+index 1551fc8..2eae828 100644
+--- a/crates/zeo_i18n/locales/ja/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/ja/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = プロジェクト { $root }
+ kyomei-accounts-remove-references = 設定でまだ指定されています。アカウントと一緒に設定から削除されます:
+ claude-accounts-reference-jail-default = jail の既定アカウント（agent_sandbox.account）
+ claude-accounts-reference-jail-project = プロジェクト { $root } の jail
++claude-accounts-quota-switch = アカウントを切り替え
++claude-accounts-quota-switch-tooltip = このプロジェクトのエージェントは使用上限に達したアカウント { $account } で動作しています。別のアカウントを選ぶと、それがこのプロジェクトのアカウントになり、エージェントが再起動してスレッドを再開します。
++claude-accounts-quota-loading = kyomei のアカウントを取得中…
++claude-accounts-quota-list-failed = kyomei がアカウントを一覧表示しませんでした。
++claude-accounts-quota-none = 使用できる他のアカウントはありません。
+diff --git a/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl b/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
+index 8d0d0b1..4d45827 100644
+--- a/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = projeto { $root }
+ kyomei-accounts-remove-references = Ainda citada nas suas configurações -- removida delas junto com a conta:
+ claude-accounts-reference-jail-default = a conta padrão do jail (agent_sandbox.account)
+ claude-accounts-reference-jail-project = o jail do projeto { $root }
++claude-accounts-quota-switch = Trocar conta
++claude-accounts-quota-switch-tooltip = O agente deste projeto usa a conta { $account }, que atingiu o limite de uso. Escolha outra: ela passa a ser a conta deste projeto, e o agente reinicia e retoma a thread.
++claude-accounts-quota-loading = Listando as contas do kyomei…
++claude-accounts-quota-list-failed = O kyomei não listou as contas.
++claude-accounts-quota-none = Nenhuma outra conta pode ser usada.
+diff --git a/crates/zeo_i18n/locales/ru/claude-accounts.ftl b/crates/zeo_i18n/locales/ru/claude-accounts.ftl
+index 7a120d7..316626d 100644
+--- a/crates/zeo_i18n/locales/ru/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/ru/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = проект { $root }
+ kyomei-accounts-remove-references = Всё ещё указан в ваших настройках — будет удалён из них вместе с аккаунтом:
+ claude-accounts-reference-jail-default = аккаунт jail по умолчанию (agent_sandbox.account)
+ claude-accounts-reference-jail-project = jail проекта { $root }
++claude-accounts-quota-switch = Сменить аккаунт
++claude-accounts-quota-switch-tooltip = Агент этого проекта работает на аккаунте { $account }, который исчерпал лимит использования. Выберите другой: он станет аккаунтом этого проекта, а агент перезапустится и продолжит тред.
++claude-accounts-quota-loading = Получение аккаунтов kyomei…
++claude-accounts-quota-list-failed = kyomei не вернул список аккаунтов.
++claude-accounts-quota-none = Другого пригодного аккаунта нет.
+diff --git a/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl b/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
+index cff3600..c6642c0 100644
+--- a/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
+@@ -40,3 +40,8 @@ claude-accounts-reference-project = 项目 { $root }
+ kyomei-accounts-remove-references = 仍在你的设置中被引用——将随账户一起从设置中移除：
+ claude-accounts-reference-jail-default = jail 的默认账户（agent_sandbox.account）
+ claude-accounts-reference-jail-project = 项目 { $root } 的 jail
++claude-accounts-quota-switch = 切换账户
++claude-accounts-quota-switch-tooltip = 此项目的代理正在使用账户 { $account }，该账户已达到使用上限。选择另一个账户：它将成为此项目的账户，代理会重启并继续该线程。
++claude-accounts-quota-loading = 正在列出 kyomei 的账户…
++claude-accounts-quota-list-failed = kyomei 未能列出其账户。
++claude-accounts-quota-none = 没有其他可用的账户。

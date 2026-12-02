@@ -2585,6 +2585,11 @@ src_prepare() {
 			# 0246 (0.42.1): an account failure refuses only Plus and the TUI, says why,
 			# and offers another account, Claude Accounts or (unjailed) ~/.claude.
 			"${FILESDIR}/0246-zeo-kyomei-an-account-failure-refuses-only-plus-and-the-tui-and-offers-a-way-out.patch"
+			# 0248 (0.42.2): a new thread does not reuse an adapter started on an account
+			# its project no longer uses; the delivery log names root and folder.
+			"${FILESDIR}/0248-zeo-kyomei-agent-ui-a-new-thread-does-not-reuse-an-adapter-started-on-an-account-the-project-left.patch"
+			# 0249 (0.42.2): a usage-limit error offers another kyomei account and resumes on it.
+			"${FILESDIR}/0249-agent-ui-a-usage-limit-error-offers-another-kyomei-account-and-resumes-on-it.patch"
 		)
 	fi
 
@@ -2596,6 +2601,8 @@ src_prepare() {
 			"${FILESDIR}/0218-agent-sandbox-settings-ui-a-jail-logs-in-with-a-kyomei-account.patch"
 			# 0247 (0.42.1): the jail's side of 0246 -- scoped, named, recorded as jailed.
 			"${FILESDIR}/0247-agent-sandbox-a-jail-s-account-refusal-is-scoped-named-recorded-and-cleared.patch"
+			# 0250 (0.42.2): the jail's side of 0248 -- a jailed start records its account.
+			"${FILESDIR}/0250-agent-sandbox-a-jail-s-account-is-recorded-so-a-change-of-it-starts-a-fresh-jail.patch"
 		)
 	fi
 

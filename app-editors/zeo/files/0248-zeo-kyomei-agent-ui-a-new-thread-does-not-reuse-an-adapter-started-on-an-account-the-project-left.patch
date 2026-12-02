@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 2 Dec 2026 17:30:25 -0300
+Subject: [PATCH] zeo_kyomei, agent_ui: a new thread does not reuse an adapter
+ started on an account the project left
+
+The 2026-12-02 incident, on `claude-code/epico`. Its Plus adapter started at 13:24 and was handed
+kyomei account 2. At about 16:08 the operator moved `claude_accounts.default` to "3". At 16:48 a
+new thread of the project stopped on "You've hit your weekly limit": it ran on account 2. Three
+other projects, started after 16:08, were on account 3. The default is supposed to reach every
+project.
+
+Measured that evening:
+
+- The account is handed over in exactly one place, the launch hook (0223/0240), which runs when
+  an adapter process starts. `AgentConnectionStore::request_connection` returns the cached
+  adapter whenever there is one, and one adapter serves every thread of the project for as long
+  as it stays open. So a new default, or a project's own choice, reached no thread until Zeo or
+  the agent restarted. The new thread's `claude` process was a child of the 13:24 adapter.
+- kyomei was not at fault. `RecordDelivery` rebinds a folder to the account of each delivery
+  ("one directory, one account"), and its redeliver timer kept `epico`'s badge fresh on account 2
+  because no delivery of account 3 had ever reached that folder.
+- Handing the running adapter a new badge would not fix it. kyomei's switch probe
+  (`docs/briefing/scripts/switch-probe/README.md`) shows a running Claude session re-reads its
+  credential file only at a token boundary, and a quota refusal is not one. A fresh adapter is
+  the only reliable switch.
+
+What changes:
+
+- `zeo_kyomei::DeliveredAccounts` records, per project root, the account reference each start
+  was handed. It is recorded on a delivery and forgotten when a start gets no account (none
+  configured, or the project's own `~/.claude` login). `stale(agent, root)` answers whether a
+  cached adapter runs on an account the project no longer resolves to: another account, or none
+  at all. An adapter nothing was recorded for is never stale, and neither is an agent that takes
+  no account. A jailed project is answered by the sandbox (`set_jail_account`, 0250); in a build
+  without it, a jailed project is never called stale.
+- `request_connection` asks `stale` before reusing a connected adapter and starts a fresh one
+  when the answer is yes. That start goes through the hook and gets the right account. Threads
+  already open keep the old adapter: the store still owns it and shuts it down with the rest, the
+  same as `restart_connection` does. Killing their turns is not this patch's call. An exhausted
+  one gets 0249's switch.
+- `zeo_kyomei event=account_delivered` now carries `root=` and `dir=`. On 2026-12-02 it named
+  neither, and which account a project ran on had to be read back from the badge's own token.
+  `zeo_kyomei event=adapter_replaced agent= reason=account_changed` marks each fresh start.
+
+The key is the project's first visible worktree, the root the hook delivers for (agent_servers'
+custom.rs).
+---
+
+diff --git a/crates/agent_ui/src/agent_connection_store.rs b/crates/agent_ui/src/agent_connection_store.rs
+index 320f6f8..f1bdb3d 100644
+--- a/crates/agent_ui/src/agent_connection_store.rs
++++ b/crates/agent_ui/src/agent_connection_store.rs
+@@ -190,7 +190,16 @@ impl AgentConnectionStore {
+         cx: &mut Context<Self>,
+     ) -> Entity<AgentConnectionEntry> {
+         if let Some(entry) = self.entries.get(&key) {
+-            return entry.clone();
++            if !self.runs_on_another_account(&key, entry, cx) {
++                return entry.clone();
++            }
++            // Zeo 0.42.2: the threads already open keep the old adapter (the store still owns
++            // it, and shuts it down with the rest); only this start gets a fresh one.
++            log::info!(
++                "zeo_kyomei event=adapter_replaced agent={} reason=account_changed",
++                key.id().0
++            );
++            self.entries.remove(&key);
+         }
+ 
+         let (mut new_version_rx, mut loading_status_rx, connect_task) =
+@@ -308,6 +317,33 @@ impl AgentConnectionStore {
+         entry
+     }
+ 
++    /// Whether the cached adapter for `key` was started on a kyomei account the project no
++    /// longer uses (Zeo 0.42.2). The account is handed over only when an adapter starts, and one
++    /// adapter serves every thread of the project: without this, a new default or a project's
++    /// own choice reached no thread until Zeo restarted (2026-12-02, `epico` stayed on an
++    /// exhausted account for hours). An adapter still connecting is left to finish.
++    fn runs_on_another_account(
++        &self,
++        key: &Agent,
++        entry: &Entity<AgentConnectionEntry>,
++        cx: &App,
++    ) -> bool {
++        let Agent::Custom { id } = key else {
++            return false;
++        };
++        if !matches!(entry.read(cx), AgentConnectionEntry::Connected(_)) {
++            return false;
++        }
++        // The root the launch hook delivered for: the first visible worktree.
++        let root = self
++            .project
++            .read(cx)
++            .visible_worktrees(cx)
++            .next()
++            .map(|tree| tree.read(cx).abs_path().to_path_buf());
++        zeo_kyomei::DeliveredAccounts::stale(id.0.as_ref(), root.as_deref(), cx)
++    }
++
+     fn handle_agent_servers_updated(
+         &mut self,
+         store: Entity<AgentServerStore>,
+@@ -382,6 +418,9 @@ impl AgentConnectionStore {
+     }
+ }
+ 
++#[cfg(test)]
++mod account_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/agent_ui/src/agent_connection_store/account_tests.rs b/crates/agent_ui/src/agent_connection_store/account_tests.rs
+new file mode 100644
+index 0000000..105b560
+--- /dev/null
++++ b/crates/agent_ui/src/agent_connection_store/account_tests.rs
+@@ -0,0 +1,98 @@
++//! Zeo 0.42.2: a new thread does not reuse an adapter started on a kyomei account the project no
++//! longer uses (2026-12-02: the default moved from "2" to "3", and `epico`'s new thread still ran
++//! on 2's exhausted quota inside the adapter started hours before).
++
++use std::path::Path;
++use std::rc::Rc;
++
++use acp_thread::StubAgentConnection;
++use fs::FakeFs;
++use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
++use project::{AgentId, Project};
++use settings::{Settings as _, SettingsStore};
++use zeo_kyomei::{ClaudeAccountsSettings, DeliveredAccounts};
++
++use super::AgentConnectionStore;
++use crate::Agent;
++use crate::conversation_view::tests::{StubAgentServer, init_test};
++
++fn set_default_account(account: &str, cx: &mut TestAppContext) {
++    let json = serde_json::json!({ "claude_accounts": { "default": account } }).to_string();
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&json, cx)
++                .result()
++                .expect("user settings parse");
++        })
++    });
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn a_new_thread_gets_a_fresh_adapter_after_the_account_changed(cx: &mut TestAppContext) {
++    init_test(cx);
++    cx.update(ClaudeAccountsSettings::register);
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/project", serde_json::json!({})).await;
++    let project = Project::test(fs, [Path::new("/project")], cx).await;
++    let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
++    let plus = Agent::Custom {
++        id: AgentId("claude-agent-acp-plus".into()),
++    };
++    let request = |store: &gpui::Entity<AgentConnectionStore>, cx: &mut TestAppContext| {
++        let entry = store.update(cx, |store, cx| {
++            store.request_connection(
++                plus.clone(),
++                Rc::new(StubAgentServer::new(StubAgentConnection::new())),
++                cx,
++            )
++        });
++        cx.run_until_parked();
++        entry
++    };
++
++    set_default_account("2", cx);
++    let first = request(&store, cx);
++    // What the launch hook records when it hands the adapter its account.
++    cx.update(|cx| DeliveredAccounts::record(Some(Path::new("/project")), "2", cx));
++    assert_eq!(
++        request(&store, cx),
++        first,
++        "same account: the adapter is reused"
++    );
++
++    set_default_account("3", cx);
++    let second = request(&store, cx);
++    assert_ne!(second, first, "the account changed: a fresh adapter");
++
++    cx.update(|cx| DeliveredAccounts::record(Some(Path::new("/project")), "3", cx));
++    assert_eq!(request(&store, cx), second, "the fresh adapter is reused");
++}
++
++#[gpui::test]
++async fn an_agent_without_an_account_is_always_reused(cx: &mut TestAppContext) {
++    init_test(cx);
++    cx.update(ClaudeAccountsSettings::register);
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/project", serde_json::json!({})).await;
++    let project = Project::test(fs, [Path::new("/project")], cx).await;
++    let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
++    let gemini = Agent::Custom {
++        id: AgentId("gemini".into()),
++    };
++    set_default_account("2", cx);
++    cx.update(|cx| DeliveredAccounts::record(Some(Path::new("/project")), "1", cx));
++    let entries: Vec<_> = (0..2)
++        .map(|_| {
++            store.update(cx, |store, cx| {
++                store.request_connection(
++                    gemini.clone(),
++                    Rc::new(StubAgentServer::new(StubAgentConnection::new())),
++                    cx,
++                )
++            })
++        })
++        .collect();
++    assert_eq!(entries[0], entries[1]);
++}
+diff --git a/crates/zeo_kyomei/src/delivered.rs b/crates/zeo_kyomei/src/delivered.rs
+new file mode 100644
+index 0000000..49a34b2
+--- /dev/null
++++ b/crates/zeo_kyomei/src/delivered.rs
+@@ -0,0 +1,112 @@
++//! Which account each project's running Claude adapter was started on (Zeo 0.42.2).
++//!
++//! The account is handed over once, when the adapter process starts (the launch hook), and one
++//! adapter serves every thread of the project for as long as the project stays open. On
++//! 2026-12-02 the operator moved the default from account 2 to account 3 at 16:08; a new thread
++//! of `claude-code/epico` at 16:48 still ran on account 2, inside the adapter started at 13:24,
++//! and stopped on account 2's weekly limit. kyomei had nothing to fix: it rebinds a folder on
++//! every delivery, but no delivery ever ran.
++//!
++//! Handing a new badge to the running adapter would not help either: a Claude session re-reads
++//! its credential file only at a token boundary (kyomei's switch probe,
++//! `docs/briefing/scripts/switch-probe/README.md`), and a quota refusal is not one. So the
++//! connection store asks [`DeliveredAccounts::stale`] before reusing a cached adapter, and starts
++//! a fresh one -- which goes through the hook and gets the right account -- when the answer is
++//! yes.
++//!
++//! The key is the project's root as the launch hook sees it: its first visible worktree.
++
++use std::path::{Path, PathBuf};
++
++use collections::HashMap;
++use gpui::{App, Global};
++use settings::Settings as _;
++
++use crate::launch::{JailClaims, takes_kyomei_account};
++use crate::settings::ClaudeAccountsSettings;
++
++/// The jail's own answer to "which account does this project use": its settings keep fields of
++/// their own (0.33.0-0.37.0) under `claude_accounts`, which only the sandbox reads.
++type JailAccount = Box<dyn Fn(&Path, &App) -> Option<String>>;
++
++/// The account reference -- as the settings name it -- each project's adapter was last started
++/// on, and the sandbox's way to answer for a jailed project.
++#[derive(Default)]
++pub struct DeliveredAccounts {
++    by_root: HashMap<PathBuf, String>,
++    jail_account: Option<JailAccount>,
++}
++
++impl Global for DeliveredAccounts {}
++
++impl DeliveredAccounts {
++    /// Records that the project at `root` (`None`: a start with no project) was handed `account`.
++    pub fn record(root: Option<&Path>, account: &str, cx: &mut App) {
++        cx.default_global::<Self>()
++            .by_root
++            .insert(key(root), account.trim().to_string());
++    }
++
++    /// Records that the project at `root` was started on no account: its own login.
++    pub fn forget(root: Option<&Path>, cx: &mut App) {
++        if cx.has_global::<Self>() {
++            cx.global_mut::<Self>().by_root.remove(&key(root));
++        }
++    }
++
++    pub fn get(root: Option<&Path>, cx: &App) -> Option<String> {
++        cx.try_global::<Self>()?.by_root.get(&key(root)).cloned()
++    }
++
++    /// Installs the sandbox's answer for a jailed project. Called once, by the sandbox's init.
++    pub fn set_jail_account(
++        account: impl Fn(&Path, &App) -> Option<String> + 'static,
++        cx: &mut App,
++    ) {
++        cx.default_global::<Self>().jail_account = Some(Box::new(account));
++    }
++
++    /// Whether the adapter `agent_id` of the project at `root`, started earlier, runs on an
++    /// account the project no longer uses: another account, or none at all (the project went to
++    /// its own login). An adapter no account was recorded for is never stale -- it was not handed
++    /// one, or this build cannot tell -- and neither is an agent that never takes one.
++    pub fn stale(agent_id: &str, root: Option<&Path>, cx: &App) -> bool {
++        if !takes_kyomei_account(agent_id) {
++            return false;
++        }
++        let Some(delivered) = Self::get(root, cx) else {
++            return false;
++        };
++        match current_account(root, cx) {
++            Current::Known(current) => current.as_deref() != Some(delivered.as_str()),
++            Current::Unknown => false,
++        }
++    }
++}
++
++enum Current {
++    Known(Option<String>),
++    /// A jailed project in a build whose sandbox did not say how it picks the account.
++    Unknown,
++}
++
++fn current_account(root: Option<&Path>, cx: &App) -> Current {
++    if let Some(root) = root.filter(|root| JailClaims::claims(root, cx)) {
++        return match cx
++            .try_global::<DeliveredAccounts>()
++            .and_then(|delivered| delivered.jail_account.as_ref())
++        {
++            Some(jail_account) => Current::Known(jail_account(root, cx)),
++            None => Current::Unknown,
++        };
++    }
++    Current::Known(
++        ClaudeAccountsSettings::get_global(cx)
++            .account_for_root(root)
++            .map(str::to_string),
++    )
++}
++
++fn key(root: Option<&Path>) -> PathBuf {
++    root.map(Path::to_path_buf).unwrap_or_default()
++}
+diff --git a/crates/zeo_kyomei/src/delivered_tests.rs b/crates/zeo_kyomei/src/delivered_tests.rs
+new file mode 100644
+index 0000000..a468c8a
+--- /dev/null
++++ b/crates/zeo_kyomei/src/delivered_tests.rs
+@@ -0,0 +1,118 @@
++//! 0.42.2: a running adapter whose project now uses another account -- or none -- is stale, so the
++//! connection store starts a fresh one instead of reusing it (the 2026-12-02 `epico` incident:
++//! default moved from "2" to "3", a new thread still ran on 2).
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use collections::HashMap;
++use gpui::TestAppContext;
++use serde_json::json;
++
++use crate::delivered::DeliveredAccounts;
++use crate::launch::{JailClaims, prepare_with};
++use crate::test_support::{FakeAccountBackend, init, set_user_settings};
++
++const PLUS: &str = "claude-agent-acp-plus";
++const ROOT: &str = "/w/epico";
++
++async fn start(root: &str, cx: &mut TestAppContext) -> Option<u32> {
++    let tmp = tempfile::tempdir().unwrap();
++    let backend = Arc::new(FakeAccountBackend::delivering(1));
++    let mut env = HashMap::default();
++    let mut async_cx = cx.to_async();
++    prepare_with(
++        PLUS,
++        Some(PathBuf::from(root)),
++        Some(backend),
++        None,
++        &tmp.path().join("claude"),
++        &mut env,
++        &mut async_cx,
++    )
++    .await
++    .expect("delivered")
++    .map(|delivered| delivered.account)
++}
++
++fn stale(agent: &str, root: &str, cx: &mut TestAppContext) -> bool {
++    cx.update(|cx| DeliveredAccounts::stale(agent, Some(Path::new(root)), cx))
++}
++
++#[gpui::test]
++async fn a_new_default_makes_the_running_adapter_stale(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    set_user_settings(json!({ "claude_accounts": { "default": "2" } }), cx);
++    start(ROOT, cx).await;
++    assert_eq!(
++        cx.update(|cx| DeliveredAccounts::get(Some(Path::new(ROOT)), cx)),
++        Some("2".to_string())
++    );
++    assert!(!stale(PLUS, ROOT, cx), "started on the account it uses");
++
++    set_user_settings(json!({ "claude_accounts": { "default": "3" } }), cx);
++    assert!(
++        stale(PLUS, ROOT, cx),
++        "the default moved on, the adapter did not"
++    );
++    assert!(!stale("gemini", ROOT, cx), "an agent that takes no account");
++
++    start(ROOT, cx).await;
++    assert!(
++        !stale(PLUS, ROOT, cx),
++        "the fresh adapter got the new account"
++    );
++}
++
++#[gpui::test]
++async fn a_project_choice_or_its_own_login_also_makes_it_stale(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    set_user_settings(json!({ "claude_accounts": { "default": "2" } }), cx);
++    start(ROOT, cx).await;
++
++    set_user_settings(
++        json!({ "claude_accounts": { "default": "2", "projects": { "/w/epico": "3" } } }),
++        cx,
++    );
++    assert!(stale(PLUS, ROOT, cx), "the project chose another account");
++
++    set_user_settings(
++        json!({ "claude_accounts": { "default": "2", "projects": { "/w/epico": "" } } }),
++        cx,
++    );
++    assert!(stale(PLUS, ROOT, cx), "the project went to its own login");
++
++    cx.update(|cx| DeliveredAccounts::forget(Some(Path::new(ROOT)), cx));
++    assert!(
++        !stale(PLUS, ROOT, cx),
++        "started on its own login, nothing recorded"
++    );
++}
++
++#[gpui::test]
++async fn an_unrecorded_or_jailed_project_is_left_alone(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    set_user_settings(json!({ "claude_accounts": { "default": "3" } }), cx);
++    assert!(
++        !stale(PLUS, "/w/never", cx),
++        "no adapter was handed an account"
++    );
++
++    let jailed = "/w/jailed";
++    cx.update(|cx| {
++        JailClaims::set(|root, _| root == Path::new("/w/jailed"), cx);
++        DeliveredAccounts::record(Some(Path::new(jailed)), "2", cx);
++    });
++    assert!(
++        !stale(PLUS, jailed, cx),
++        "the sandbox has not said how it picks a jailed project's account"
++    );
++
++    cx.update(|cx| DeliveredAccounts::set_jail_account(|_, _| Some("3".to_string()), cx));
++    assert!(stale(PLUS, jailed, cx), "the sandbox's answer decides");
++    cx.update(|cx| DeliveredAccounts::set_jail_account(|_, _| Some("2".to_string()), cx));
++    assert!(!stale(PLUS, jailed, cx));
++}
+diff --git a/crates/zeo_kyomei/src/launch.rs b/crates/zeo_kyomei/src/launch.rs
+index 7ba415b..cdf981c 100644
+--- a/crates/zeo_kyomei/src/launch.rs
++++ b/crates/zeo_kyomei/src/launch.rs
+@@ -19,6 +19,7 @@ use sha2::{Digest as _, Sha256};
+ use zeo_i18n::t;
+ 
+ use crate::backend::{AccountBackend, AccountProblem, Delivered};
++use crate::delivered::DeliveredAccounts;
+ use crate::seed::{SeedReport, seed_config_dir};
+ use crate::settings::ClaudeAccountsSettings;
+ 
+@@ -231,7 +232,10 @@ pub(crate) async fn prepare_with(
+     let result = deliver_into(&account, backend, source, dir, cx).await;
+     let (delivered, report) = match result {
+         Ok(done) => {
+-            cx.update(|cx| AccountRefusals::clear(root.as_deref(), cx));
++            cx.update(|cx| {
++                AccountRefusals::clear(root.as_deref(), cx);
++                DeliveredAccounts::record(root.as_deref(), &account, cx);
++            });
+             done
+         }
+         Err(problem) => {
+@@ -258,8 +262,11 @@ pub(crate) async fn prepare_with(
+     for name in COMPETING_CREDENTIALS {
+         env.insert(name.to_string(), String::new());
+     }
++    // 0.42.2: the root and the folder, so the log says which project got which account -- on
++    // 2026-12-02 it named neither, and the account a project ran on had to be read back from the
++    // badge's own token.
+     log::info!(
+-        "zeo_kyomei event=account_delivered agent={agent_id} account={} expires_at={} seeded={} kept_edited={} removed={}",
++        "zeo_kyomei event=account_delivered agent={agent_id} root={root:?} dir={dir:?} account={} expires_at={} seeded={} kept_edited={} removed={}",
+         delivered.account,
+         delivered.expires_at,
+         report.copied,
+diff --git a/crates/zeo_kyomei/src/zeo_kyomei.rs b/crates/zeo_kyomei/src/zeo_kyomei.rs
+index 5d022e1..0602998 100644
+--- a/crates/zeo_kyomei/src/zeo_kyomei.rs
++++ b/crates/zeo_kyomei/src/zeo_kyomei.rs
+@@ -16,6 +16,7 @@
+ 
+ mod backend;
+ mod connect;
++mod delivered;
+ mod kyomei;
+ mod launch;
+ mod seed;
+@@ -23,6 +24,7 @@ mod settings;
+ 
+ pub use backend::{AccountBackend, AccountProblem, Delivered, KyomeiAccount};
+ pub use connect::connect_in_terminal;
++pub use delivered::DeliveredAccounts;
+ pub use kyomei::{KyomeiCli, locate_kyomei};
+ pub use launch::{
+     AccountLaunchError, AccountRefusal, AccountRefusals, JailClaims, account_config_dir,
+@@ -74,8 +76,13 @@ pub fn launch_env(
+         }
+         // A project the account no longer applies to keeps no refusal from before: the thread
+         // would offer the account's way out for a failure that is not the account's.
++        // 0.42.2: nor a record of the account it was started on, so a later choice of an
++        // account makes the connection store start a fresh adapter.
+         let forget_refusal = |cx: &mut gpui::AsyncApp, root: Option<&std::path::Path>| {
+-            cx.update(|cx| AccountRefusals::clear(root, cx));
++            cx.update(|cx| {
++                AccountRefusals::clear(root, cx);
++                DeliveredAccounts::forget(root, cx);
++            });
+         };
+         if !has_account(project_root.as_deref(), &cx) {
+             forget_refusal(&mut cx, project_root.as_deref());
+@@ -103,6 +110,8 @@ fn has_account(root: Option<&std::path::Path>, cx: &gpui::AsyncApp) -> bool {
+     })
+ }
+ 
++#[cfg(test)]
++mod delivered_tests;
+ #[cfg(test)]
+ mod kyomei_tests;
+ #[cfg(test)]
