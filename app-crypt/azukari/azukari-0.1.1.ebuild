@@ -129,7 +129,7 @@ SRC_URI="
 	${CARGO_CRATE_URIS}
 "
 
-LICENSE="|| ( Apache-2.0 MIT )"
+LICENSE="Apache-2.0"
 # Dependent crate licenses
 LICENSE+=" BSD MIT Unicode-3.0"
 SLOT="0"
