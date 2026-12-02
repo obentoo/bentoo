@@ -1,0 +1,72 @@
+# Copyright 2026 Gentoo Authors
+# Distributed under the terms of the GNU General Public License v2
+
+EAPI=8
+
+inherit go-module systemd
+
+DESCRIPTION="A credential keyring for Claude Code: refresh tokens stay, access tokens go out"
+HOMEPAGE="https://github.com/zeo-workspace/kyomei"
+# Since 0.4.0 go.mod requires golang.org/x/{crypto,sys,term}; upstream ships
+# their module sources as a release asset built per go-module.eclass.
+SRC_URI="
+	https://github.com/zeo-workspace/kyomei/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz
+	https://github.com/zeo-workspace/kyomei/releases/download/v${PV}/${P}-deps.tar.xz
+"
+
+# kyomei itself; BSD for the statically linked golang.org/x modules.
+LICENSE="Apache-2.0 BSD"
+SLOT="0"
+KEYWORDS="~amd64"
+IUSE="test"
+RESTRICT="!test? ( test )"
+
+BDEPEND=">=dev-lang/go-1.26.0:="
+# `kyomei add` runs `claude auth login` in a scratch configuration directory.
+RDEPEND="dev-util/claude-code"
+
+DOCS=( README.md SECURITY.md CHANGELOG.md docs/TEAM-COORDINATOR-PROPOSAL.md )
+
+src_compile() {
+	# CGO_ENABLED=0 is what upstream ships (README "Build").
+	CGO_ENABLED=0 ego build -trimpath \
+		-ldflags "-X main.version=${PV}" \
+		-o bin/ ./cmd/...
+}
+
+src_test() {
+	# KYOMEI_CHECK_RUNNING makes gates_test.go skip itself: it runs the whole
+	# pre-push gate (staticcheck, gitleaks, opengrep), which is the
+	# maintainer's, not a package test.
+	KYOMEI_CHECK_RUNNING=1 ego test ./...
+}
+
+src_install() {
+	# kyomei-hook still only prints its version, so it is not installed.
+	dobin bin/kyomei bin/kyomeid
+	systemd_douserunit contrib/systemd/kyomei-redeliver.{service,timer}
+	systemd_douserunit contrib/systemd/kyomeid.service
+	systemd_douserunit contrib/systemd/kyomei-pull.service
+	einstalldocs
+}
+
+pkg_postinst() {
+	elog "Add an account with: kyomei add --alias <name>"
+	elog "Rewrite badges before they expire (per user):"
+	elog "  systemctl --user enable --now kyomei-redeliver.timer"
+	elog "Zeo picks the account in Settings > Agent Sandbox > Claude account."
+	elog
+	elog "Team coordinator (optional): kyomeid.service on the machine that holds"
+	elog "the vault, kyomei-pull.service on each member; see"
+	elog "  ${EROOT}/usr/share/doc/${PF}/TEAM-COORDINATOR-PROPOSAL.md*"
+
+	local v
+	for v in ${REPLACING_VERSIONS}; do
+		if ver_test "${v}" -lt 0.4.0; then
+			ewarn "kyomei 0.3.0 drops 0.4.0's vault fields (team members, epoch,"
+			ewarn "exported accounts) when it writes the vault. Make sure no other"
+			ewarn "machine or container writes this vault with 0.3.0."
+			break
+		fi
+	done
+}
