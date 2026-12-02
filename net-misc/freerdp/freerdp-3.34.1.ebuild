@@ -165,9 +165,19 @@ src_configure() {
 		-DWITH_PCSC=$(option smartcard)
 		-DWITH_PKCS11=$(option smartcard)
 		-DWITH_PULSE=$(option pulseaudio)
-		# experimental in 3.33.0, off upstream
+		# experimental in 3.33.0, off upstream; also keeps the 3.34.0
+		# WITH_RDPEUDP_SERVER (dependent option, default ON) off
 		-DWITH_RDPEUDP=OFF
+		# 3.34.0: experimental AV2 codec (unstable ABI) and SDL3 audio
+		# backends, all off upstream
+		-DWITH_GFX_AV2=OFF
+		-DWITH_SDL_AUDIO=OFF
 		-DWITH_SERVER=$(option server)
+		# 3.34.0 split the shadow server into subsystems: X11 keeps the
+		# 3.33 behaviour; Mutter (GNOME/Wayland) is off upstream and needs
+		# libsystemd, pipewire and libei unconditionally
+		-DWITH_SHADOW_X11=ON
+		-DWITH_SHADOW_MUTTER=OFF
 		-DWITH_LIBSYSTEMD=$(option systemd)
 		-DWITH_UNICODE_BUILTIN=$(option !icu)
 		-DWITH_VALGRIND_MEMCHECK=$(option valgrind)
