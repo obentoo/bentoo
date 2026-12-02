@@ -1575,7 +1575,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="e09d1f018fca98faff8e8eb3c8beddf9d29e2231"
+EGIT_COMMIT="a95b361b224c3066dedbe6a08a55de2807076af7"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -2565,6 +2565,8 @@ src_prepare() {
 			"${FILESDIR}/0239-agent-sandbox-agent-ui-a-jail-runs-with-the-project-s-claude-folder.patch"
 			# 0244 (0.42.0): the shared Claude config read-only in the jail; the question's jail switch.
 			"${FILESDIR}/0244-agent-sandbox-a-jail-reads-the-shared-claude-config-and-saves-the-switch.patch"
+			# 0251 (0.43.0): strictMcpConfig for a jailed session -- only the MCP servers Zeo hands it load.
+			"${FILESDIR}/0251-agent-servers-a-jailed-session-loads-only-the-mcp-servers-zeo-hands-it.patch"
 		)
 	fi
 
