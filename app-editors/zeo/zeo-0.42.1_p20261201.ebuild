@@ -2582,6 +2582,9 @@ src_prepare() {
 			"${FILESDIR}/0240-zeo-kyomei-an-account-is-delivered-into-the-project-s-claude-folder.patch"
 			# 0245 (0.42.0): the project's Claude folder is not seeded with copies.
 			"${FILESDIR}/0245-zeo-kyomei-a-project-s-claude-folder-is-not-seeded-with-copies.patch"
+			# 0246 (0.42.1): an account failure refuses only Plus and the TUI, says why,
+			# and offers another account, Claude Accounts or (unjailed) ~/.claude.
+			"${FILESDIR}/0246-zeo-kyomei-an-account-failure-refuses-only-plus-and-the-tui-and-offers-a-way-out.patch"
 		)
 	fi
 
@@ -2591,6 +2594,8 @@ src_prepare() {
 	if use kyomei && use kekkai; then
 		PATCHES+=(
 			"${FILESDIR}/0218-agent-sandbox-settings-ui-a-jail-logs-in-with-a-kyomei-account.patch"
+			# 0247 (0.42.1): the jail's side of 0246 -- scoped, named, recorded as jailed.
+			"${FILESDIR}/0247-agent-sandbox-a-jail-s-account-refusal-is-scoped-named-recorded-and-cleared.patch"
 		)
 	fi
 
