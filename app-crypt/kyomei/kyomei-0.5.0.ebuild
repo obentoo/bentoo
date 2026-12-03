@@ -52,9 +52,9 @@ src_install() {
 
 pkg_postinst() {
 	elog "Add an account with: kyomei add --alias <name>"
-	elog "Rewrite badges before they expire (per user):"
+	elog "Rewrite badges, read usage and swap accounts at their thresholds (per user):"
 	elog "  systemctl --user enable --now kyomei-redeliver.timer"
-	elog "Zeo picks the account in Settings > Agent Sandbox > Claude account."
+	elog "Zeo picks accounts in Settings > AI > Claude Accounts (kyomei)."
 	elog
 	elog "Team coordinator (optional): kyomeid.service on the machine that holds"
 	elog "the vault, kyomei-pull.service on each member; see"
@@ -62,6 +62,10 @@ pkg_postinst() {
 
 	local v
 	for v in ${REPLACING_VERSIONS}; do
+		if ver_test "${v}" -lt 0.5.0; then
+			ewarn "Since 0.5.0 kyomei-redeliver.timer runs \`kyomei tick\` every minute"
+			ewarn "(redeliver, read usage, swap). Run: systemctl --user daemon-reload"
+		fi
 		if ver_test "${v}" -lt 0.4.0; then
 			ewarn "kyomei 0.3.0 drops 0.4.0's vault fields (team members, epoch,"
 			ewarn "exported accounts) when it writes the vault. Make sure no other"
