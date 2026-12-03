@@ -1,0 +1,600 @@
+From 6cef505417037c61ab53603c4fcdb146bac1bde8 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 3 Dec 2026 13:19:27 -0300
+Subject: [PATCH] agent_ui: the agent menu opens the Claude Accounts page and
+ picks the project's account
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The operator's asks of 2026-12-03: a way from the agent menu to the kyomei accounts page, and an
+account per project. `claude_accounts.projects` has held a project's own account since 0223, but
+only the jail page (0218, jailed projects) and the usage-limit switch (0249, after an error)
+wrote it; an unjailed project needed settings.json by hand.
+
+For an agent that takes a kyomei account (Plus, the TUI), with kyomei installed, the agent menu
+gains, after Log Out:
+
+- "Claude Accounts…" -- the accounts page (`KYOMEI_ACCOUNTS_SETTINGS_PATH`).
+- "Account for This Project" -- the default (naming its account), each of kyomei's accounts but
+  the quarantined ones, and the project's own login, the current one checked. A choice writes
+  `claude_accounts.projects[root]` (`set_project_account`: none for the default, "" for its own
+  login, else the account number) and reloads the agent, so the thread goes on under the new
+  account at once; 0248 keeps the next thread from reusing the old adapter. Logged as
+  `zeo_kyomei event=project_account_chosen root= account=` (`project_account_failed` when the
+  settings write fails).
+
+The menu is built synchronously and kyomei answers in a process, so its accounts come from
+`zeo_kyomei::ListedAccounts`: the menu refreshes it each time it opens (kyomei runs again only
+when the last listing is 30 s old), and the submenu, opened a moment later, reads it -- "Listing
+kyomei's accounts…" before the first answer.
+
+The panel hunk is two locals beside 0223's `kyomei_account` and one call after Log Out; the rest
+is a new module and new strings at the end of each claude-accounts.ftl (nine locales).
+
+Tests: agent_ui `project_account_menu` (the default checked and named, a project's entry checked
+by number or e-mail, its own login, a quarantined account left out); zeo_kyomei `listed_tests`
+(a refresh lists once, a fresh listing does not run kyomei again).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index 0529a98..d1fc3e8 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -6733,6 +6733,18 @@ impl AgentPanel {
+                 .account_for_root(root.as_deref())
+                 .map(str::to_string)
+         };
++        // Zeo 0.44.0 (0253): what the menu's account entries need.
++        let kyomei_root = self
++            .project
++            .read(cx)
++            .visible_worktrees(cx)
++            .next()
++            .map(|tree| tree.read(cx).abs_path().to_path_buf());
++        let kyomei_agent_id = if let Agent::Custom { id } = &self.selected_agent {
++            Some(id.0.to_string())
++        } else {
++            None
++        };
+ 
+         // The ToDo toggle is read from the root thread: the option belongs to
+         // the session, and a subagent thread in focus shares it.
+@@ -7030,6 +7042,14 @@ impl AgentPanel {
+                         if supports_logout {
+                             menu = menu.action("Log Out", Box::new(LogoutAgent))
+                         }
++                        // Zeo 0.44.0 (0253): the accounts page and the project's account.
++                        menu = crate::project_account_menu::add_project_account_entries(
++                            menu,
++                            kyomei_agent_id.as_deref(),
++                            kyomei_root.clone(),
++                            conversation_view.clone(),
++                            cx,
++                        );
+ 
+                         if let Some(conversation_view) = conversation_view.as_ref() {
+                             menu = menu.entry("Reload Agent", None, {
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index d90f01f..e4af939 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -1,5 +1,6 @@
+ mod account_quota_switch;
+ mod account_refusal_actions;
++mod project_account_menu;
+ mod claude_home_modals;
+ pub mod claude_home_ui;
+ mod agent_configuration;
+diff --git a/crates/agent_ui/src/project_account_menu.rs b/crates/agent_ui/src/project_account_menu.rs
+new file mode 100644
+index 0000000..d1f6821
+--- /dev/null
++++ b/crates/agent_ui/src/project_account_menu.rs
+@@ -0,0 +1,167 @@
++//! The agent menu's way to the kyomei accounts (Zeo 0.44.0, 0253; the operator's asks of
++//! 2026-12-03): "Claude Accounts…" opens the accounts page, and "Account for This Project" binds
++//! the project to one of kyomei's accounts, to the default, or to its own login -- until now only
++//! the jail page (0218) and the usage-limit switch (0249) could, and an unjailed project needed
++//! settings.json by hand.
++//!
++//! A choice writes `claude_accounts.projects` and reloads the agent, so the thread goes on under
++//! the new account at once; 0248 keeps the next thread from reusing the old adapter.
++
++use std::path::PathBuf;
++
++use gpui::{App, Entity};
++use settings::Settings as _;
++use ui::{ContextMenu, IconPosition, prelude::*};
++use util::ResultExt as _;
++use zeo_i18n::t;
++use zeo_kyomei::{ClaudeAccountsSettings, KyomeiAccount, ListedAccounts};
++
++use crate::conversation_view::ConversationView;
++
++/// One line of "Account for This Project".
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct ProjectAccountChoice {
++    pub label: String,
++    pub checked: bool,
++    /// What `claude_accounts.projects[root]` becomes: `None` drops the entry (the default),
++    /// `Some("")` is the project's own login, else an account number.
++    pub value: Option<String>,
++}
++
++/// The choices for a project whose own entry is `choice` (`ClaudeAccountsSettings::project_choice`),
++/// with `default` the default account and `listed` kyomei's accounts. Quarantined accounts are
++/// left out: they cannot be delivered until someone logs in again.
++pub(crate) fn project_account_choices(
++    choice: Option<&str>,
++    default: Option<&str>,
++    listed: &[KyomeiAccount],
++) -> Vec<ProjectAccountChoice> {
++    let default_label = match default
++        .and_then(|reference| find(listed, reference).or(Some(reference.to_string())))
++    {
++        Some(name) => t!("claude-accounts-menu-default", account = name.as_str()),
++        None => t!("claude-accounts-menu-default-none"),
++    };
++    let mut choices = vec![ProjectAccountChoice {
++        label: default_label,
++        checked: choice.is_none(),
++        value: None,
++    }];
++    for account in listed.iter().filter(|account| !account.quarantined()) {
++        choices.push(ProjectAccountChoice {
++            label: account_name(account),
++            checked: choice.is_some_and(|choice| !choice.is_empty() && account.answers_to(choice)),
++            value: Some(account.number.to_string()),
++        });
++    }
++    choices.push(ProjectAccountChoice {
++        label: t!("claude-accounts-menu-own"),
++        checked: choice == Some(""),
++        value: Some(String::new()),
++    });
++    choices
++}
++
++fn find(listed: &[KyomeiAccount], reference: &str) -> Option<String> {
++    listed
++        .iter()
++        .find(|account| account.answers_to(reference))
++        .map(account_name)
++}
++
++fn account_name(account: &KyomeiAccount) -> String {
++    match account.email.as_deref().filter(|email| !email.is_empty()) {
++        Some(email) => format!("{} · {email}", account.reference()),
++        None => account.reference(),
++    }
++}
++
++/// Adds the two entries to the agent menu for an agent that takes a kyomei account, when kyomei
++/// is installed; the menu unchanged otherwise.
++pub(crate) fn add_project_account_entries(
++    mut menu: ContextMenu,
++    agent_id: Option<&str>,
++    root: Option<PathBuf>,
++    conversation_view: Option<Entity<ConversationView>>,
++    cx: &mut App,
++) -> ContextMenu {
++    if !agent_id.is_some_and(zeo_kyomei::takes_kyomei_account)
++        || ClaudeAccountsSettings::get_global(cx).kyomei().is_none()
++    {
++        return menu;
++    }
++    ListedAccounts::refresh(cx).detach();
++    menu = menu
++        .separator()
++        .entry(t!("claude-accounts-menu-open"), None, |window, cx| {
++            window.dispatch_action(
++                Box::new(zed_actions::OpenSettingsAt {
++                    path: zed_actions::KYOMEI_ACCOUNTS_SETTINGS_PATH.to_string(),
++                    target: None,
++                }),
++                cx,
++            );
++        });
++    let Some(root) = root else {
++        return menu;
++    };
++    menu.submenu(
++        t!("claude-accounts-menu-project"),
++        move |mut submenu, _window, cx| {
++            let settings = ClaudeAccountsSettings::get_global(cx);
++            let choice = settings.project_choice(Some(&root)).map(str::to_string);
++            let default = settings.default.clone();
++            let listed = ListedAccounts::get(cx);
++            if listed.is_none() {
++                submenu = submenu.label(t!("claude-accounts-quota-loading"));
++            }
++            for line in project_account_choices(
++                choice.as_deref(),
++                default.as_deref(),
++                &listed.unwrap_or_default(),
++            ) {
++                let (root, view) = (root.clone(), conversation_view.clone());
++                submenu = submenu.toggleable_entry(
++                    line.label,
++                    line.checked,
++                    IconPosition::Start,
++                    None,
++                    move |window, cx| {
++                        choose(root.clone(), line.value.clone(), view.clone(), window, cx)
++                    },
++                );
++            }
++            submenu
++        },
++    )
++}
++
++/// Writes the project's choice and reloads the agent on it.
++fn choose(
++    root: PathBuf,
++    value: Option<String>,
++    view: Option<Entity<ConversationView>>,
++    window: &mut Window,
++    cx: &mut App,
++) {
++    let write = zeo_kyomei::set_project_account(&root, value.clone(), cx);
++    window
++        .spawn(cx, async move |cx| {
++            if !write.await {
++                log::warn!(
++                    "zeo_kyomei event=project_account_failed root={root:?} account={value:?} reason=settings_write"
++                );
++                return;
++            }
++            log::info!("zeo_kyomei event=project_account_chosen root={root:?} account={value:?}");
++            if let Some(view) = view {
++                view.update_in(cx, |view, window, cx| view.retry_connection(window, cx))
++                    .log_err();
++            }
++        })
++        .detach();
++}
++
++#[cfg(test)]
++#[path = "project_account_menu_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/project_account_menu_tests.rs b/crates/agent_ui/src/project_account_menu_tests.rs
+new file mode 100644
+index 0000000..2814920
+--- /dev/null
++++ b/crates/agent_ui/src/project_account_menu_tests.rs
+@@ -0,0 +1,62 @@
++use zeo_kyomei::KyomeiAccount;
++
++use super::{ProjectAccountChoice, project_account_choices};
++
++fn account(number: u32, alias: Option<&str>, status: &str) -> KyomeiAccount {
++    serde_json::from_value(serde_json::json!({
++        "number": number,
++        "alias": alias,
++        "email": format!("u{number}@example.invalid"),
++        "authStatus": status,
++        "deliveries": [],
++    }))
++    .unwrap()
++}
++
++fn checked(choices: &[ProjectAccountChoice]) -> Vec<Option<String>> {
++    choices
++        .iter()
++        .filter(|c| c.checked)
++        .map(|c| c.value.clone())
++        .collect()
++}
++
++#[test]
++fn a_project_following_the_default_has_the_default_checked() {
++    let listed = [account(1, Some("work"), "valid"), account(3, None, "valid")];
++    let choices = project_account_choices(None, Some("work"), &listed);
++    let values: Vec<_> = choices.iter().map(|c| c.value.clone()).collect();
++    assert_eq!(
++        values,
++        vec![
++            None,
++            Some("1".into()),
++            Some("3".into()),
++            Some(String::new())
++        ]
++    );
++    assert_eq!(checked(&choices), vec![None]);
++    assert!(
++        choices[0].label.contains("work · u1@example.invalid"),
++        "the default names its account: {}",
++        choices[0].label
++    );
++}
++
++#[test]
++fn a_projects_own_entry_is_checked_by_any_of_its_references() {
++    let listed = [account(1, Some("work"), "valid"), account(3, None, "valid")];
++    for reference in ["3", "u3@example.invalid"] {
++        let choices = project_account_choices(Some(reference), Some("1"), &listed);
++        assert_eq!(checked(&choices), vec![Some("3".into())], "{reference}");
++    }
++    let own = project_account_choices(Some(""), Some("1"), &listed);
++    assert_eq!(checked(&own), vec![Some(String::new())]);
++}
++
++#[test]
++fn a_quarantined_account_is_not_offered() {
++    let listed = [account(1, None, "valid"), account(2, None, "invalid_grant")];
++    let choices = project_account_choices(None, None, &listed);
++    assert!(choices.iter().all(|c| c.value.as_deref() != Some("2")));
++}
+diff --git a/crates/zeo_i18n/locales/de/claude-accounts.ftl b/crates/zeo_i18n/locales/de/claude-accounts.ftl
+index 9f63386..7c904fe 100644
+--- a/crates/zeo_i18n/locales/de/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/de/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = Der Agent dieses Projekts nutzt Konto { $
+ claude-accounts-quota-loading = kyomeis Konten werden aufgelistet…
+ claude-accounts-quota-list-failed = kyomei hat seine Konten nicht aufgelistet.
+ claude-accounts-quota-none = Kein anderes Konto ist verwendbar.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Claude-Konten…
++claude-accounts-menu-project = Konto für dieses Projekt
++claude-accounts-menu-default = Standard ({ $account })
++claude-accounts-menu-default-none = Standard (eigene Anmeldung)
++claude-accounts-menu-own = Eigene Anmeldung
+diff --git a/crates/zeo_i18n/locales/en-US/claude-accounts.ftl b/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
+index fdc3761..72eea29 100644
+--- a/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
+@@ -46,3 +46,9 @@ claude-accounts-quota-switch-tooltip = This project's agent runs on account { $a
+ claude-accounts-quota-loading = Listing kyomei's accounts…
+ claude-accounts-quota-list-failed = kyomei did not list its accounts.
+ claude-accounts-quota-none = No other account can be used.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Claude Accounts…
++claude-accounts-menu-project = Account for This Project
++claude-accounts-menu-default = Default ({ $account })
++claude-accounts-menu-default-none = Default (own login)
++claude-accounts-menu-own = Own Login
+diff --git a/crates/zeo_i18n/locales/es/claude-accounts.ftl b/crates/zeo_i18n/locales/es/claude-accounts.ftl
+index ca272c1..95ae91c 100644
+--- a/crates/zeo_i18n/locales/es/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/es/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = El agente de este proyecto usa la cuenta
+ claude-accounts-quota-loading = Listando las cuentas de kyomei…
+ claude-accounts-quota-list-failed = kyomei no listó sus cuentas.
+ claude-accounts-quota-none = No hay otra cuenta utilizable.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Cuentas de Claude…
++claude-accounts-menu-project = Cuenta de este proyecto
++claude-accounts-menu-default = Predeterminada ({ $account })
++claude-accounts-menu-default-none = Predeterminada (inicio de sesión propio)
++claude-accounts-menu-own = Inicio de sesión propio
+diff --git a/crates/zeo_i18n/locales/fr/claude-accounts.ftl b/crates/zeo_i18n/locales/fr/claude-accounts.ftl
+index 732d778..b106fc2 100644
+--- a/crates/zeo_i18n/locales/fr/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/fr/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = L'agent de ce projet utilise le compte {
+ claude-accounts-quota-loading = Liste des comptes de kyomei…
+ claude-accounts-quota-list-failed = kyomei n'a pas listé ses comptes.
+ claude-accounts-quota-none = Aucun autre compte n'est utilisable.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Comptes Claude…
++claude-accounts-menu-project = Compte de ce projet
++claude-accounts-menu-default = Par défaut ({ $account })
++claude-accounts-menu-default-none = Par défaut (connexion propre)
++claude-accounts-menu-own = Connexion propre
+diff --git a/crates/zeo_i18n/locales/it/claude-accounts.ftl b/crates/zeo_i18n/locales/it/claude-accounts.ftl
+index 4f62e4d..84b7770 100644
+--- a/crates/zeo_i18n/locales/it/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/it/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = L'agente di questo progetto usa l'account
+ claude-accounts-quota-loading = Elenco degli account di kyomei…
+ claude-accounts-quota-list-failed = kyomei non ha elencato i suoi account.
+ claude-accounts-quota-none = Nessun altro account è utilizzabile.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Account Claude…
++claude-accounts-menu-project = Account di questo progetto
++claude-accounts-menu-default = Predefinito ({ $account })
++claude-accounts-menu-default-none = Predefinito (accesso proprio)
++claude-accounts-menu-own = Accesso proprio
+diff --git a/crates/zeo_i18n/locales/ja/claude-accounts.ftl b/crates/zeo_i18n/locales/ja/claude-accounts.ftl
+index 2eae828..1f6987f 100644
+--- a/crates/zeo_i18n/locales/ja/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/ja/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = このプロジェクトのエージェ
+ claude-accounts-quota-loading = kyomei のアカウントを取得中…
+ claude-accounts-quota-list-failed = kyomei がアカウントを一覧表示しませんでした。
+ claude-accounts-quota-none = 使用できる他のアカウントはありません。
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Claude アカウント…
++claude-accounts-menu-project = このプロジェクトのアカウント
++claude-accounts-menu-default = デフォルト ({ $account })
++claude-accounts-menu-default-none = デフォルト (独自のログイン)
++claude-accounts-menu-own = 独自のログイン
+diff --git a/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl b/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
+index 4d45827..5f23d7a 100644
+--- a/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = O agente deste projeto usa a conta { $acc
+ claude-accounts-quota-loading = Listando as contas do kyomei…
+ claude-accounts-quota-list-failed = O kyomei não listou as contas.
+ claude-accounts-quota-none = Nenhuma outra conta pode ser usada.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Contas Claude…
++claude-accounts-menu-project = Conta deste projeto
++claude-accounts-menu-default = Padrão ({ $account })
++claude-accounts-menu-default-none = Padrão (login próprio)
++claude-accounts-menu-own = Login próprio
+diff --git a/crates/zeo_i18n/locales/ru/claude-accounts.ftl b/crates/zeo_i18n/locales/ru/claude-accounts.ftl
+index 316626d..2ac0c34 100644
+--- a/crates/zeo_i18n/locales/ru/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/ru/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = Агент этого проекта ра
+ claude-accounts-quota-loading = Получение аккаунтов kyomei…
+ claude-accounts-quota-list-failed = kyomei не вернул список аккаунтов.
+ claude-accounts-quota-none = Другого пригодного аккаунта нет.
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Учётные записи Claude…
++claude-accounts-menu-project = Учётная запись этого проекта
++claude-accounts-menu-default = По умолчанию ({ $account })
++claude-accounts-menu-default-none = По умолчанию (собственный вход)
++claude-accounts-menu-own = Собственный вход
+diff --git a/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl b/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
+index c6642c0..6a82870 100644
+--- a/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
+@@ -45,3 +45,9 @@ claude-accounts-quota-switch-tooltip = 此项目的代理正在使用账户 { $a
+ claude-accounts-quota-loading = 正在列出 kyomei 的账户…
+ claude-accounts-quota-list-failed = kyomei 未能列出其账户。
+ claude-accounts-quota-none = 没有其他可用的账户。
++# Zeo 0.44.0 (0253): the agent menu's way to the accounts page and the project's account.
++claude-accounts-menu-open = Claude 账户…
++claude-accounts-menu-project = 此项目的账户
++claude-accounts-menu-default = 默认 ({ $account })
++claude-accounts-menu-default-none = 默认（自身登录）
++claude-accounts-menu-own = 自身登录
+diff --git a/crates/zeo_kyomei/src/listed.rs b/crates/zeo_kyomei/src/listed.rs
+new file mode 100644
+index 0000000..8949754
+--- /dev/null
++++ b/crates/zeo_kyomei/src/listed.rs
+@@ -0,0 +1,61 @@
++//! kyomei's accounts as last listed (0253), for menus that are built synchronously: the agent
++//! menu's "Account for This Project" reads them, and refreshes them each time it opens, so the
++//! submenu -- opened a moment later -- has the list without waiting on kyomei.
++
++use std::time::{Duration, Instant};
++
++use gpui::{App, Global, Task};
++use settings::Settings as _;
++
++use crate::backend::{AccountBackend as _, KyomeiAccount};
++use crate::settings::ClaudeAccountsSettings;
++
++/// How long a listing is reused before the next refresh runs kyomei again.
++const FRESH_FOR: Duration = Duration::from_secs(30);
++
++#[derive(Default)]
++pub struct ListedAccounts {
++    accounts: Option<Vec<KyomeiAccount>>,
++    listed_at: Option<Instant>,
++    listing: bool,
++}
++
++impl Global for ListedAccounts {}
++
++impl ListedAccounts {
++    /// The accounts of the last successful listing; `None` before the first one.
++    pub fn get(cx: &App) -> Option<Vec<KyomeiAccount>> {
++        cx.try_global::<Self>()
++            .and_then(|listed| listed.accounts.clone())
++    }
++
++    /// Lists kyomei's accounts again unless a listing runs or the last one is fresh. The task
++    /// ends when the cache holds the answer; callers that do not need to wait detach it.
++    pub fn refresh(cx: &mut App) -> Task<()> {
++        let stale = {
++            let listed = cx.default_global::<Self>();
++            !listed.listing && listed.listed_at.is_none_or(|at| at.elapsed() >= FRESH_FOR)
++        };
++        let kyomei = ClaudeAccountsSettings::get_global(cx).kyomei();
++        let (true, Some(kyomei)) = (stale, kyomei) else {
++            return Task::ready(());
++        };
++        cx.default_global::<Self>().listing = true;
++        let executor = cx.background_executor().clone();
++        cx.spawn(async move |cx| {
++            let listed = kyomei.list(&executor).await;
++            cx.update(|cx| {
++                let state = cx.default_global::<Self>();
++                state.listing = false;
++                state.listed_at = Some(Instant::now());
++                match listed {
++                    Ok(accounts) => state.accounts = Some(accounts),
++                    Err(problem) => log::warn!(
++                        "zeo_kyomei event=account_list_failed reason={}",
++                        problem.as_str()
++                    ),
++                }
++            });
++        })
++    }
++}
+diff --git a/crates/zeo_kyomei/src/listed_tests.rs b/crates/zeo_kyomei/src/listed_tests.rs
+new file mode 100644
+index 0000000..f282ca4
+--- /dev/null
++++ b/crates/zeo_kyomei/src/listed_tests.rs
+@@ -0,0 +1,41 @@
++//! 0253: the cache the agent menu reads kyomei's accounts from.
++
++use gpui::TestAppContext;
++use serde_json::json;
++
++use crate::listed::ListedAccounts;
++use crate::test_support::{fake_kyomei_script, init, set_user_settings};
++
++const LISTING: &str = r#"{"schemaVersion":1,"accounts":[{"number":1,"alias":"work","email":"w@example.invalid","authStatus":"valid","poolStatus":"eligible","deliveries":[]},{"number":3,"email":"t@example.invalid","authStatus":"valid","poolStatus":"eligible","deliveries":[]}]}"#;
++
++#[gpui::test]
++async fn a_refresh_lists_kyomeis_accounts_once_while_fresh(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    let tmp = tempfile::tempdir().unwrap();
++    let kyomei = fake_kyomei_script(tmp.path(), 0, LISTING);
++    set_user_settings(
++        json!({ "claude_accounts": { "kyomei_path": kyomei.to_string_lossy() } }),
++        cx,
++    );
++    assert!(
++        cx.update(|cx| ListedAccounts::get(cx)).is_none(),
++        "nothing before a listing"
++    );
++
++    cx.update(ListedAccounts::refresh).await;
++    let accounts = cx.update(|cx| ListedAccounts::get(cx)).expect("listed");
++    assert_eq!(
++        accounts.iter().map(|a| a.number).collect::<Vec<_>>(),
++        vec![1, 3]
++    );
++
++    // Fresh: a second refresh does not run kyomei, which would write its arguments again.
++    std::fs::remove_file(tmp.path().join("args")).unwrap();
++    cx.update(ListedAccounts::refresh).await;
++    assert!(!tmp.path().join("args").exists(), "kyomei ran again");
++    assert_eq!(
++        cx.update(|cx| ListedAccounts::get(cx)).map(|a| a.len()),
++        Some(2)
++    );
++}
+diff --git a/crates/zeo_kyomei/src/zeo_kyomei.rs b/crates/zeo_kyomei/src/zeo_kyomei.rs
+index 0602998..b9de98e 100644
+--- a/crates/zeo_kyomei/src/zeo_kyomei.rs
++++ b/crates/zeo_kyomei/src/zeo_kyomei.rs
+@@ -19,6 +19,7 @@ mod connect;
+ mod delivered;
+ mod kyomei;
+ mod launch;
++mod listed;
+ mod seed;
+ mod settings;
+ 
+@@ -30,6 +31,7 @@ pub use launch::{
+     AccountLaunchError, AccountRefusal, AccountRefusals, JailClaims, account_config_dir,
+     name_delivery_failure, prepare_unjailed_launch, takes_kyomei_account,
+ };
++pub use listed::ListedAccounts;
+ pub use seed::{SEEDED_ENTRIES, seed_config_dir};
+ pub use settings::{
+     AccountReferenceSource, ClaudeAccountsSettings, account_references,
+@@ -117,6 +119,8 @@ mod kyomei_tests;
+ #[cfg(test)]
+ mod launch_tests;
+ #[cfg(test)]
++mod listed_tests;
++#[cfg(test)]
+ mod seed_tests;
+ #[cfg(test)]
+ mod settings_tests;

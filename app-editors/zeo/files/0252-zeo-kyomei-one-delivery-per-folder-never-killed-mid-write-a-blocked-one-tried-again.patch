@@ -1,0 +1,387 @@
+From 13d3626363af79b340405090ae2d3dc21fc6827b Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 3 Dec 2026 13:15:48 -0300
+Subject: [PATCH] zeo_kyomei: one delivery per folder, never killed mid-write,
+ a blocked one tried again
+
+The 2026-12-03 reports: reopening Zeo after hours refused Claude starts with "kyomei could not
+hand over the account (blocked)", though every account renewed fine minutes before (the timer at
+11:50, the Renew button at 12:02). Zeo.log for zeo-workspace: refused at 12:14:40, 12:14:50 and
+12:15:09 -- each ~9 s after its attempt, kyomei's lock wait -- and delivered at 12:15:31, exactly
+60 s (the outer locks' staleness) after an orphaned `..claude.json.kyomei-554773718` written at
+12:14:31. A kyomei had been killed inside Claude Code's three locks: `run_untimed` spawned it with
+`kill_on_drop(true)`, and the launch hook runs more than once per thread start (seen on 0246's
+proof), so a reopened Zeo restoring several threads of one project ran several kyomei into the
+same folder and dropped some of them.
+
+- kyomei is never killed when its run is dropped or times out: it finishes within its own
+  bounds (9 s per lock, 30 s per renewal) and smol reaps it.
+- `deliver_once`: a delivery is a task of its own, shared by every launch that asks for the same
+  account into the same folder while it runs (`DeliveriesInFlight`, keyed by folder and account),
+  so a dropped launch no longer takes it down and one folder gets one kyomei.
+- A `blocked` answer is tried once more after 2 s (`account_retry` in the log): a lock a live
+  Claude Code holds is let go within seconds.
+
+kyomei 0.5.0 closes the other half: a lock whose recorded kyomei died is taken at once
+(`<lock>.kyomei-owner`), and the orphaned temporaries are swept.
+
+Tests: kyomei_tests `a_dropped_run_lets_kyomei_finish` (a script that touches a marker after
+0.3 s, its run polled once and dropped); launch_tests `a_blocked_delivery_is_tried_again_once`,
+`two_launches_of_one_folder_share_one_delivery` (a gated fake: the second launch joins, one
+delivery; after it finishes the next launch delivers again).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/zeo_kyomei/src/kyomei.rs b/crates/zeo_kyomei/src/kyomei.rs
+index 1fa9153..b1ae4e3 100644
+--- a/crates/zeo_kyomei/src/kyomei.rs
++++ b/crates/zeo_kyomei/src/kyomei.rs
+@@ -184,19 +184,24 @@ async fn run(
+     }
+ }
+ 
+-async fn run_untimed(
++pub(crate) async fn run_untimed(
+     program: &Path,
+     args: &[std::ffi::OsString],
+ ) -> Result<Vec<u8>, AccountProblem> {
+     // kyomei inherits Zeo's environment: it reads its vault from the XDG directories, may sit
+     // behind an HTTPS proxy, and runs no agent, so nothing in that environment reaches an agent.
+     // Its stderr -- events and diagnostics -- is dropped: Zeo logs the exit, not kyomei's words.
++    //
++    // 0252: never killed when the run is dropped or times out. kyomei holds Claude Code's lock
++    // directories while it writes a badge; killed there (a launch Zeo dropped, 2026-12-03) it
++    // left them behind, and every delivery into that folder failed `blocked` until they went
++    // stale 60 s later. Left alone it finishes within its own bounds (9 s per lock, 30 s per
++    // renewal), and smol reaps it.
+     let mut child = smol::process::Command::new(program)
+         .args(args)
+         .stdin(Stdio::null())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::null())
+-        .kill_on_drop(true)
+         .spawn()
+         .map_err(|error: io::Error| AccountProblem::Spawn(error.kind().to_string()))?;
+     let mut stdout = Vec::new();
+diff --git a/crates/zeo_kyomei/src/kyomei_tests.rs b/crates/zeo_kyomei/src/kyomei_tests.rs
+index 9b4fa1a..b554bc5 100644
+--- a/crates/zeo_kyomei/src/kyomei_tests.rs
++++ b/crates/zeo_kyomei/src/kyomei_tests.rs
+@@ -1,6 +1,8 @@
+ //! §6.70 7.1: the kyomei client, moved from `agent_sandbox::jail_account` (0218) -- what Zeo reads
+ //! back from kyomei, and each command run against a fake kyomei.
+ 
++use std::os::unix::fs::PermissionsExt as _;
++
+ use gpui::TestAppContext;
+ 
+ use crate::backend::{AccountBackend as _, AccountProblem, KyomeiAccount};
+@@ -123,3 +125,31 @@ async fn list_renew_remove_and_connect_name_their_commands(cx: &mut TestAppConte
+     assert_eq!(args(), "remove\n2\n");
+     assert_eq!(kyomei.connect_command().1, vec!["add".to_string()]);
+ }
++
++/// 0252: kyomei holds Claude Code's locks while it writes a badge. Killed there -- Zeo dropped a
++/// launch on 2026-12-03 and `kill_on_drop` killed its kyomei -- it left the lock directories
++/// behind, and every delivery into that folder failed `blocked` for the next 60 s. A run whose
++/// future is dropped now lets kyomei finish.
++#[test]
++fn a_dropped_run_lets_kyomei_finish() {
++    let tmp = tempfile::tempdir().unwrap();
++    let marker = tmp.path().join("finished");
++    let script = tmp.path().join("kyomei");
++    std::fs::write(
++        &script,
++        format!("#!/bin/sh\nsleep 0.3\ntouch '{}'\n", marker.display()),
++    )
++    .unwrap();
++    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
++
++    smol::block_on(async {
++        let mut run = std::pin::pin!(crate::kyomei::run_untimed(&script, &[]));
++        // Started, then dropped, as a launch the thread no longer waits for.
++        assert!(futures::poll!(run.as_mut()).is_pending());
++    });
++    std::thread::sleep(std::time::Duration::from_millis(1500));
++    assert!(
++        marker.exists(),
++        "kyomei was killed when its run was dropped"
++    );
++}
+diff --git a/crates/zeo_kyomei/src/launch.rs b/crates/zeo_kyomei/src/launch.rs
+index cdf981c..c452585 100644
+--- a/crates/zeo_kyomei/src/launch.rs
++++ b/crates/zeo_kyomei/src/launch.rs
+@@ -12,8 +12,11 @@ use collections::HashMap;
+ use std::fmt;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+-use gpui::{App, AsyncApp, Global};
++use futures::FutureExt as _;
++use futures::future::Shared;
++use gpui::{App, AsyncApp, Global, Task};
+ use settings::Settings as _;
+ use sha2::{Digest as _, Sha256};
+ use zeo_i18n::t;
+@@ -306,12 +309,73 @@ async fn deliver_into(
+         .await
+         .map_err(|error| AccountProblem::ConfigDir(error.kind().to_string()))?;
+     let executor = cx.background_executor().clone();
+-    match backend.deliver(account, dir, &executor).await {
++    match deliver_once(account, dir, backend.clone(), cx).await {
+         Ok(delivered) => Ok((delivered, report)),
+         Err(problem) => Err(name_delivery_failure(account, problem, &*backend, &executor).await),
+     }
+ }
+ 
++/// How long to wait before the one retry of a `blocked` delivery: a lock a live Claude Code
++/// holds is let go within seconds.
++const BLOCKED_RETRY_AFTER: Duration = Duration::from_secs(2);
++
++/// The deliveries running now, by config dir and account (0252).
++#[derive(Default)]
++pub struct DeliveriesInFlight(
++    HashMap<(PathBuf, String), Shared<Task<Result<Delivered, AccountProblem>>>>,
++);
++
++impl Global for DeliveriesInFlight {}
++
++/// Delivers `account` into `dir`, once: a launch arriving while the same delivery runs waits for
++/// it instead of running its own kyomei (0252). The launch hook runs more than once per thread
++/// start, and a reopened Zeo restores several threads of one project at once; each ran a kyomei
++/// into the same folder. The delivery is a task of its own, so a launch that is dropped no longer
++/// takes it down -- and a `blocked` answer is tried once more after [`BLOCKED_RETRY_AFTER`].
++async fn deliver_once(
++    account: &str,
++    dir: &Path,
++    backend: Arc<dyn AccountBackend>,
++    cx: &mut AsyncApp,
++) -> Result<Delivered, AccountProblem> {
++    let key = (dir.to_path_buf(), account.to_string());
++    let executor = cx.background_executor().clone();
++    let delivery = cx.update(|cx| {
++        let in_flight = cx.default_global::<DeliveriesInFlight>();
++        if let Some(running) = in_flight.0.get(&key)
++            && running.peek().is_none()
++        {
++            return running.clone();
++        }
++        let (account, dir, timer) = (key.1.clone(), key.0.clone(), executor.clone());
++        let task = executor
++            .spawn(async move {
++                let first = backend.deliver(&account, &dir, &timer).await;
++                if first != Err(AccountProblem::Blocked) {
++                    return first;
++                }
++                log::info!("zeo_kyomei event=account_retry dir={dir:?} reason=blocked");
++                timer.timer(BLOCKED_RETRY_AFTER).await;
++                backend.deliver(&account, &dir, &timer).await
++            })
++            .shared();
++        in_flight.0.insert(key.clone(), task.clone());
++        task
++    });
++    let result = delivery.clone().await;
++    cx.update(|cx| {
++        let in_flight = cx.default_global::<DeliveriesInFlight>();
++        if in_flight
++            .0
++            .get(&key)
++            .is_some_and(|running| running.ptr_eq(&delivery))
++        {
++            in_flight.0.remove(&key);
++        }
++    });
++    result
++}
++
+ /// kyomei's exit code does not tell an account it does not hold from any other failure, and its
+ /// stderr is not read; a failed delivery is followed by a listing, so the message can say the
+ /// account is gone (removed while still the default, 2026-12-02).
+diff --git a/crates/zeo_kyomei/src/launch_tests.rs b/crates/zeo_kyomei/src/launch_tests.rs
+index 94ed6ce..3424fe5 100644
+--- a/crates/zeo_kyomei/src/launch_tests.rs
++++ b/crates/zeo_kyomei/src/launch_tests.rs
+@@ -382,3 +382,90 @@ async fn a_claude_home_folder_gets_the_badge_and_no_seeded_copies(cx: &mut TestA
+     assert!(!rig.dir.join("CLAUDE.md").exists());
+     assert!(!rig.dir.join(".zeo-seed.json").exists());
+ }
++
++/// 0252: a delivery kyomei answers `blocked` -- a Claude lock held past its wait -- is tried once
++/// more before the start is refused. On 2026-12-03 a lock left by a killed kyomei refused three
++/// starts in a row, each after kyomei's 9 s wait.
++#[gpui::test]
++async fn a_blocked_delivery_is_tried_again_once(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    set_user_settings(json!({ "claude_accounts": { "default": "work" } }), cx);
++    let rig = rig();
++    let backend =
++        Arc::new(FakeAccountBackend::delivering(1).first_answering(Err(AccountProblem::Blocked)));
++    let task = {
++        let (backend, source, dir) = (backend.clone(), rig.source.clone(), rig.dir.clone());
++        cx.spawn(async move |cx| {
++            let mut env = HashMap::default();
++            let mut cx = cx.clone();
++            prepare_with(
++                "claude-agent-acp-plus",
++                Some(PathBuf::from("/w/app")),
++                Some(backend as Arc<dyn AccountBackend>),
++                Some(&source),
++                &dir,
++                &mut env,
++                &mut cx,
++            )
++            .await
++        })
++    };
++    cx.run_until_parked();
++    assert_eq!(backend.deliveries.lock().unwrap().len(), 1, "the first try");
++    cx.executor()
++        .advance_clock(std::time::Duration::from_secs(3));
++    cx.run_until_parked();
++    let result = task.await;
++    assert_eq!(result.expect("retried").map(|d| d.account), Some(1));
++    assert_eq!(backend.deliveries.lock().unwrap().len(), 2, "one retry");
++}
++
++/// 0252: the launch hook runs more than once per thread start (seen on 0246's proof), and a
++/// reopened Zeo restores several threads of one project at once. Each used to run its own kyomei
++/// into the same folder; one of them, dropped, was killed inside Claude Code's locks.
++#[gpui::test]
++async fn two_launches_of_one_folder_share_one_delivery(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    set_user_settings(json!({ "claude_accounts": { "default": "work" } }), cx);
++    let rig = rig();
++    let (backend, open) = FakeAccountBackend::delivering(1).gated();
++    let backend = Arc::new(backend);
++    let launch = |cx: &mut TestAppContext| {
++        let (backend, source, dir) = (backend.clone(), rig.source.clone(), rig.dir.clone());
++        cx.spawn(async move |cx| {
++            let mut env = HashMap::default();
++            let mut cx = cx.clone();
++            prepare_with(
++                "claude-agent-acp-plus",
++                Some(PathBuf::from("/w/app")),
++                Some(backend as Arc<dyn AccountBackend>),
++                Some(&source),
++                &dir,
++                &mut env,
++                &mut cx,
++            )
++            .await
++        })
++    };
++    let first = launch(cx);
++    cx.run_until_parked();
++    let second = launch(cx);
++    cx.run_until_parked();
++    assert_eq!(
++        backend.deliveries.lock().unwrap().len(),
++        1,
++        "the second launch joins the delivery in flight"
++    );
++    drop(open);
++    cx.run_until_parked();
++    assert_eq!(first.await.expect("first").map(|d| d.account), Some(1));
++    assert_eq!(second.await.expect("second").map(|d| d.account), Some(1));
++
++    // Once it finished, the next launch delivers again.
++    let third = launch(cx);
++    cx.run_until_parked();
++    assert_eq!(third.await.expect("third").map(|d| d.account), Some(1));
++    assert_eq!(backend.deliveries.lock().unwrap().len(), 2);
++}
+diff --git a/crates/zeo_kyomei/src/test_support.rs b/crates/zeo_kyomei/src/test_support.rs
+index 37d0bf5..68de411 100644
+--- a/crates/zeo_kyomei/src/test_support.rs
++++ b/crates/zeo_kyomei/src/test_support.rs
+@@ -1,12 +1,14 @@
+ //! What the crate's tests share: a settings store, a user settings file, a fake kyomei script and
+ //! a fake backend. Fakes are named for what they stand in for.
+ 
++use std::collections::VecDeque;
+ use std::os::unix::fs::PermissionsExt as _;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+ 
+ use futures::FutureExt as _;
+-use futures::future::BoxFuture;
++use futures::channel::oneshot;
++use futures::future::{BoxFuture, Shared};
+ use gpui::{BackgroundExecutor, TestAppContext, UpdateGlobal as _};
+ use settings::SettingsStore;
+ 
+@@ -52,6 +54,12 @@ pub(crate) struct FakeAccountBackend {
+     pub answer: Result<Delivered, AccountProblem>,
+     /// What `list` answers.
+     pub held: Vec<KyomeiAccount>,
++    /// Answers given before `answer`, one per delivery, in order (0252: a `blocked` then a
++    /// success).
++    pub queued: Arc<Mutex<VecDeque<Result<Delivered, AccountProblem>>>>,
++    /// When set, a delivery answers only once the sender is fired or dropped (0252: a second
++    /// launch arriving while the first delivery still runs).
++    pub gate: Option<Shared<oneshot::Receiver<()>>>,
+ }
+ 
+ impl FakeAccountBackend {
+@@ -64,6 +72,8 @@ impl FakeAccountBackend {
+                 expires_at: "2026-11-30T20:00:00Z".into(),
+             }),
+             held: Vec::new(),
++            queued: Arc::default(),
++            gate: None,
+         }
+     }
+ 
+@@ -72,8 +82,23 @@ impl FakeAccountBackend {
+             deliveries: Arc::default(),
+             answer: Err(problem),
+             held,
++            queued: Arc::default(),
++            gate: None,
+         }
+     }
++
++    /// Answers `first` to the first delivery, then as `self` does.
++    pub(crate) fn first_answering(self, first: Result<Delivered, AccountProblem>) -> Self {
++        self.queued.lock().expect("lock").push_back(first);
++        self
++    }
++
++    /// Holds every delivery until the returned sender fires or is dropped.
++    pub(crate) fn gated(mut self) -> (Self, oneshot::Sender<()>) {
++        let (open, gate) = oneshot::channel();
++        self.gate = Some(gate.shared());
++        (self, open)
++    }
+ }
+ 
+ /// A vault slot the fake lists.
+@@ -107,8 +132,20 @@ impl AccountBackend for FakeAccountBackend {
+             .lock()
+             .expect("lock")
+             .push((account.to_string(), config_dir.to_path_buf()));
+-        let answer = self.answer.clone();
+-        async move { answer }.boxed()
++        let answer = self
++            .queued
++            .lock()
++            .expect("lock")
++            .pop_front()
++            .unwrap_or_else(|| self.answer.clone());
++        let gate = self.gate.clone();
++        async move {
++            if let Some(gate) = gate {
++                let _ = gate.await;
++            }
++            answer
++        }
++        .boxed()
+     }
+ 
+     fn renew(

@@ -1,0 +1,824 @@
+From 21265a273743ba3e1952d4fd8db0378a40892f78 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 3 Dec 2026 13:22:01 -0300
+Subject: [PATCH] settings_ui: each kyomei account's plan and usage on the
+ Claude Accounts page
+
+The operator's ask of 2026-12-03: the Claude Accounts page should show the statistics claude-swap
+(`cswap`, realiti4/claude-swap 1.4.0) shows per account. The page showed the alias, e-mail, slot,
+status, expiry and folder count; it now shows, under each account:
+
+- the plan (`Max 20x`, from the stored subscriptionType and rateLimitTier), the extra usage when
+  the account has it (spent of limit, currency, percent), how old the reading is, and the last
+  read's failure (`http-429`, ...);
+- one bar and line per usage window -- the 5 hours, the week, each model's week -- with its
+  percent, when it starts over, how many points it runs ahead of its time (past five), and when
+  it fills at that pace. The bar is green under 70 %, amber to 90 %, red past it.
+
+The numbers come from kyomei 0.5.0's `quota --json`, never from Anthropic directly: kyomei is the
+one reader of `/api/oauth/usage` per account on the machine (Zeo 0.43.0's 429s came from each
+project's Plus polling one account). The page reads kyomei's cache when it opens, and Refresh asks
+kyomei to read the accounts whose read is due first (`--refresh`; kyomei paces those reads). A
+kyomei older than 0.5.0 has no `quota` command: the page then shows no usage, as before.
+
+`AccountBackend::usage` has a default answer of nothing, and the stats are a type of their own
+(`AccountUsageStats`): `KyomeiAccount` stays as 0218 and 0247 build it field by field. Strings at
+the end of each claude-accounts.ftl, nine locales.
+
+Tests: zeo_kyomei `the_usage_is_read_by_its_schema_version` (kyomei's real answer of 2026-12-03,
+the e-mails replaced); settings_ui `usage_lines_name_the_window_its_reset_its_pace_and_the_plan`.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/settings_ui/src/pages/kyomei_accounts_page.rs b/crates/settings_ui/src/pages/kyomei_accounts_page.rs
+index 104534c..6d894c6 100644
+--- a/crates/settings_ui/src/pages/kyomei_accounts_page.rs
++++ b/crates/settings_ui/src/pages/kyomei_accounts_page.rs
+@@ -18,9 +18,9 @@ use util::ResultExt as _;
+ use workspace::MultiWorkspace;
+ use zeo_i18n::t;
+ use zeo_kyomei::{
+-    AccountBackend, AccountProblem, ClaudeAccountsSettings, KyomeiAccount, KyomeiCli,
+-    account_references, clear_account_references, connect_in_terminal, locate_kyomei,
+-    set_default_account,
++    AccountBackend, AccountProblem, AccountUsageStats, ClaudeAccountsSettings, KyomeiAccount,
++    KyomeiCli, UsageWindow, account_references, clear_account_references, connect_in_terminal,
++    locate_kyomei, set_default_account,
+ };
+ 
+ use crate::SettingsWindow;
+@@ -116,8 +116,131 @@ pub(crate) fn default_account_name(
+     )
+ }
+ 
++/// How a usage window is named on the page: the 5-hour window, the week, or the week of one model
++/// (`seven_day_opus`, or `model:Fable` from kyomei's per-model limits).
++pub(crate) fn kyomei_usage_window_name(name: &str) -> String {
++    match name {
++        "five_hour" => t!("kyomei-usage-five-hour"),
++        "seven_day" => t!("kyomei-usage-week"),
++        other => {
++            let model = other
++                .strip_prefix("model:")
++                .or_else(|| other.strip_prefix("seven_day_"))
++                .unwrap_or(other);
++            let mut chars = model.chars();
++            let model = match chars.next() {
++                Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
++                None => String::new(),
++            };
++            t!("kyomei-usage-week-model", model = model)
++        }
++    }
++}
++
++/// One window's line (0254): its use, when it starts over, how far ahead of its time it runs (past
++/// five points) and when it fills at that pace -- what claude-swap shows per account.
++pub(crate) fn kyomei_usage_window_line<Tz: chrono::TimeZone>(
++    window: &UsageWindow,
++    zone: &Tz,
++) -> String
++where
++    Tz::Offset: std::fmt::Display,
++{
++    let mut parts = vec![t!(
++        "kyomei-usage-window",
++        window = kyomei_usage_window_name(&window.name),
++        percent = format!("{:.0}", window.percent)
++    )];
++    if let Some(resets) = window.resets_at.as_deref() {
++        parts.push(t!(
++            "kyomei-usage-resets",
++            time = kyomei_expiry_shown(resets, zone)
++        ));
++    }
++    if let Some(points) = window.pace_points.filter(|points| *points > 5.0) {
++        parts.push(t!("kyomei-usage-ahead", points = format!("{points:.0}")));
++    }
++    if let Some(full) = window.projected_full_at.as_deref() {
++        parts.push(t!(
++            "kyomei-usage-full",
++            time = kyomei_expiry_shown(full, zone)
++        ));
++    }
++    parts.join(" · ")
++}
++
++/// The line above the windows: the plan, the extra usage, and how old kyomei's reading is.
++pub(crate) fn kyomei_usage_summary(
++    stats: &AccountUsageStats,
++    now: chrono::DateTime<chrono::Utc>,
++) -> String {
++    let mut parts = Vec::new();
++    if let Some(plan) = stats.plan.as_ref().and_then(|plan| {
++        let subscription = plan.subscription.as_deref().filter(|s| !s.is_empty())?;
++        let mut chars = subscription.chars();
++        let mut name: String = chars
++            .next()
++            .map(|first| first.to_uppercase().chain(chars).collect())
++            .unwrap_or_default();
++        // rateLimitTier reads e.g. default_claude_max_20x: the multiplier is what tells two
++        // Max plans apart.
++        if let Some(multiplier) = plan
++            .tier
++            .as_deref()
++            .and_then(|tier| tier.rsplit('_').next())
++            .filter(|last| last.ends_with('x') && last[..last.len() - 1].parse::<u32>().is_ok())
++        {
++            name = format!("{name} {multiplier}");
++        }
++        Some(name)
++    }) {
++        parts.push(t!("kyomei-usage-plan", plan = plan));
++    }
++    let usage = stats.usage.as_ref();
++    if let Some(extra) = usage.and_then(|usage| usage.extra.as_ref()) {
++        parts.push(if extra.unlimited {
++            t!(
++                "kyomei-usage-extra-unlimited",
++                used = format!("{:.2}", extra.used),
++                currency = extra.currency.clone()
++            )
++        } else {
++            t!(
++                "kyomei-usage-extra",
++                used = format!("{:.2}", extra.used),
++                limit = format!("{:.2}", extra.limit),
++                currency = extra.currency.clone(),
++                percent = format!("{:.0}", extra.percent)
++            )
++        });
++    }
++    let read_at = usage
++        .and_then(|usage| usage.read_at.as_deref())
++        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
++    match read_at {
++        Some(at) => {
++            let minutes = (now - at.with_timezone(&chrono::Utc)).num_minutes().max(0);
++            let age = if minutes < 120 {
++                t!("kyomei-usage-minutes", count = minutes.to_string())
++            } else {
++                t!("kyomei-usage-hours", count = (minutes / 60).to_string())
++            };
++            parts.push(t!("kyomei-usage-read", age = age));
++        }
++        None => parts.push(t!("kyomei-usage-not-read")),
++    }
++    if let Some(reason) = usage.and_then(|usage| usage.last_error.as_deref()) {
++        parts.push(t!("kyomei-usage-failed", reason = reason));
++    }
++    parts.join(" · ")
++}
++
+ pub(crate) struct KyomeiAccountsPage {
+     accounts: Option<Result<Vec<KyomeiAccount>, AccountProblem>>,
++    /// Each account's plan and usage by number (0254); empty before kyomei answered, or when it
++    /// is older than 0.5.0.
++    usage: collections::HashMap<u32, AccountUsageStats>,
++    usage_task: Task<()>,
+     /// The account a Renew or Remove is running for; its buttons wait.
+     busy: Option<String>,
+     status: Option<(Severity, String)>,
+@@ -133,6 +256,8 @@ impl KyomeiAccountsPage {
+         let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| cx.notify());
+         let mut page = Self {
+             accounts: None,
++            usage: collections::HashMap::default(),
++            usage_task: Task::ready(()),
+             busy: None,
+             status: None,
+             workspace_window,
+@@ -141,9 +266,39 @@ impl KyomeiAccountsPage {
+             _settings_subscription: settings_subscription,
+         };
+         page.reload(cx);
++        page.load_usage(false, cx);
+         page
+     }
+ 
++    /// Reads kyomei's usage cache -- or, with `refresh`, has kyomei read the accounts whose read
++    /// is due first. A failure leaves the page without usage: kyomei older than 0.5.0 has none.
++    fn load_usage(&mut self, refresh: bool, cx: &mut Context<Self>) {
++        let kyomei = Self::kyomei(cx);
++        let executor = cx.background_executor().clone();
++        let read = cx.background_spawn(async move {
++            match kyomei {
++                Some(kyomei) => kyomei.usage(refresh, &executor).await,
++                None => Err(AccountProblem::NotInstalled),
++            }
++        });
++        self.usage_task = cx.spawn(async move |this, cx| {
++            let read = read.await;
++            this.update(cx, |page, cx| {
++                match read {
++                    Ok(stats) => {
++                        page.usage = stats.into_iter().map(|s| (s.number, s)).collect();
++                    }
++                    Err(problem) => log::info!(
++                        "settings_ui event=kyomei_usage_unavailable reason={}",
++                        problem.as_str()
++                    ),
++                }
++                cx.notify();
++            })
++            .log_err();
++        });
++    }
++
+     fn kyomei(cx: &App) -> Option<KyomeiCli> {
+         ClaudeAccountsSettings::get_global(cx).kyomei()
+     }
+@@ -394,7 +549,12 @@ impl Render for KyomeiAccountsPage {
+                                     .flex_1()
+                                     .min_w_0()
+                                     .child(Label::new(kyomei_account_title(account)))
+-                                    .child(muted(kyomei_account_details(account, &chrono::Local))),
++                                    .child(muted(kyomei_account_details(account, &chrono::Local)))
++                                    .children(
++                                        self.usage
++                                            .get(&account.number)
++                                            .map(|stats| usage_block(stats, cx)),
++                                    ),
+                             )
+                             .child(make_default)
+                             .child(renew)
+@@ -431,7 +591,12 @@ impl Render for KyomeiAccountsPage {
+         let refresh = Button::new("kyomei-accounts-refresh", t!("kyomei-accounts-refresh"))
+             .style(ButtonStyle::Subtle)
+             .tab_index(0_isize)
+-            .on_click(move |_, _, cx| this.update(cx, |page, cx| page.reload(cx)));
++            .on_click(move |_, _, cx| {
++                this.update(cx, |page, cx| {
++                    page.reload(cx);
++                    page.load_usage(true, cx);
++                })
++            });
+ 
+         let mut page = v_flex()
+             .gap_3()
+@@ -456,6 +621,49 @@ impl Render for KyomeiAccountsPage {
+     }
+ }
+ 
++/// An account's usage under its details: the summary line, then one bar and line per window.
++fn usage_block(stats: &AccountUsageStats, cx: &App) -> impl IntoElement {
++    let colors = cx.theme().colors();
++    let status = cx.theme().status();
++    let mut block = v_flex().gap_0p5().pt_1().child(
++        Label::new(kyomei_usage_summary(stats, chrono::Utc::now()))
++            .size(LabelSize::Small)
++            .color(Color::Muted),
++    );
++    for window in stats.usage.iter().flat_map(|usage| &usage.windows) {
++        let fill = match window.percent {
++            p if p >= 90.0 => status.error,
++            p if p >= 70.0 => status.warning,
++            _ => status.success,
++        };
++        let bar = div()
++            .w(px(96.))
++            .h(px(6.))
++            .flex_none()
++            .rounded_sm()
++            .bg(colors.element_background)
++            .child(
++                div()
++                    .h_full()
++                    .rounded_sm()
++                    .bg(fill)
++                    .w(relative((window.percent / 100.0).clamp(0.0, 1.0) as f32)),
++            );
++        block = block.child(
++            // The line wraps inside the account's box: a week with its pace and projection
++            // ran past the border at 900 px on the 2026-12-03 proof.
++            h_flex().gap_2().items_start().child(bar).child(
++                div().flex_1().min_w_0().child(
++                    Label::new(kyomei_usage_window_line(window, &chrono::Local))
++                        .size(LabelSize::Small)
++                        .color(Color::Muted),
++                ),
++            ),
++        );
++    }
++    block
++}
++
+ pub(crate) fn render_kyomei_accounts_page(
+     settings_window: &SettingsWindow,
+     scroll_handle: &ScrollHandle,
+diff --git a/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs b/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
+index b2442fd..2ce4b1f 100644
+--- a/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
++++ b/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
+@@ -6,7 +6,8 @@ use chrono::FixedOffset;
+ 
+ use super::{
+     default_account_name, kyomei_account_details, kyomei_account_is_default, kyomei_account_title,
+-    kyomei_accounts_page_visible, kyomei_expiry_shown,
++    kyomei_accounts_page_visible, kyomei_expiry_shown, kyomei_usage_summary,
++    kyomei_usage_window_line, kyomei_usage_window_name,
+ };
+ 
+ /// Three hours west of UTC (Brasília), the zone of the fixture below.
+@@ -168,3 +169,64 @@ fn kyomei_page_is_listed_with_its_badge_once_kyomei_is_found(cx: &mut gpui::Test
+         super::KYOMEI_ACCOUNTS_PAGE_TITLE
+     ));
+ }
++
++/// 0254: the usage lines of an account, from what `kyomei quota --json` answered on 2026-12-03.
++#[test]
++fn usage_lines_name_the_window_its_reset_its_pace_and_the_plan() {
++    use zeo_kyomei::{AccountPlan, AccountUsage, AccountUsageStats, ExtraUsage, UsageWindow};
++
++    assert_eq!(kyomei_usage_window_name("five_hour"), "5 h");
++    assert_eq!(kyomei_usage_window_name("seven_day"), "Week");
++    assert_eq!(kyomei_usage_window_name("seven_day_opus"), "Week · Opus");
++    assert_eq!(kyomei_usage_window_name("model:Fable"), "Week · Fable");
++
++    let week = UsageWindow {
++        name: "seven_day".into(),
++        percent: 100.0,
++        resets_at: Some("2026-12-06T14:00:00Z".into()),
++        pace_points: Some(41.6),
++        projected_full_at: None,
++    };
++    assert_eq!(
++        kyomei_usage_window_line(&week, &brasilia()),
++        "Week: 100% · resets 2026-12-06 11:00 · 42 pts ahead of time"
++    );
++    // A pace within five points says nothing worth a word.
++    let calm = UsageWindow {
++        pace_points: Some(3.0),
++        ..week.clone()
++    };
++    assert!(!kyomei_usage_window_line(&calm, &brasilia()).contains("ahead"));
++
++    let now = chrono::DateTime::parse_from_rfc3339("2026-12-03T16:10:00Z")
++        .unwrap()
++        .with_timezone(&chrono::Utc);
++    let stats = AccountUsageStats {
++        number: 2,
++        plan: Some(AccountPlan {
++            subscription: Some("max".into()),
++            tier: Some("default_claude_max_20x".into()),
++        }),
++        usage: Some(AccountUsage {
++            windows: vec![week],
++            extra: Some(ExtraUsage {
++                used: 12.5,
++                limit: 50.0,
++                unlimited: false,
++                percent: 25.0,
++                currency: "USD".into(),
++            }),
++            read_at: Some("2026-12-03T16:05:57Z".into()),
++            last_error: Some("http-429".into()),
++        }),
++    };
++    assert_eq!(
++        kyomei_usage_summary(&stats, now),
++        "Plan: Max 20x · Extra usage: 12.50 of 50.00 USD (25%) · read 4 min ago · last read failed (http-429)"
++    );
++    let unread = AccountUsageStats {
++        number: 3,
++        ..AccountUsageStats::default()
++    };
++    assert_eq!(kyomei_usage_summary(&unread, now), "usage not read yet");
++}
+diff --git a/crates/zeo_i18n/locales/de/claude-accounts.ftl b/crates/zeo_i18n/locales/de/claude-accounts.ftl
+index 7c904fe..233df3e 100644
+--- a/crates/zeo_i18n/locales/de/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/de/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = Konto für dieses Projekt
+ claude-accounts-menu-default = Standard ({ $account })
+ claude-accounts-menu-default-none = Standard (eigene Anmeldung)
+ claude-accounts-menu-own = Eigene Anmeldung
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 Std.
++kyomei-usage-week = Woche
++kyomei-usage-week-model = Woche · { $model }
++kyomei-usage-window = { $window }: { $percent } %
++kyomei-usage-resets = setzt zurück { $time }
++kyomei-usage-ahead = { $points } Pkt. vor der Zeit
++kyomei-usage-full = erschöpft am { $time }
++kyomei-usage-extra = Zusatznutzung: { $used } von { $limit } { $currency } ({ $percent } %)
++kyomei-usage-extra-unlimited = Zusatznutzung: { $used } { $currency }
++kyomei-usage-read = vor { $age } gelesen
++kyomei-usage-not-read = Nutzung noch nicht gelesen
++kyomei-usage-failed = letzte Abfrage fehlgeschlagen ({ $reason })
++kyomei-usage-plan = Tarif: { $plan }
++kyomei-usage-minutes = { $count } Min.
++kyomei-usage-hours = { $count } Std.
+diff --git a/crates/zeo_i18n/locales/en-US/claude-accounts.ftl b/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
+index 72eea29..196c188 100644
+--- a/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/en-US/claude-accounts.ftl
+@@ -52,3 +52,19 @@ claude-accounts-menu-project = Account for This Project
+ claude-accounts-menu-default = Default ({ $account })
+ claude-accounts-menu-default-none = Default (own login)
+ claude-accounts-menu-own = Own Login
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 h
++kyomei-usage-week = Week
++kyomei-usage-week-model = Week · { $model }
++kyomei-usage-window = { $window }: { $percent }%
++kyomei-usage-resets = resets { $time }
++kyomei-usage-ahead = { $points } pts ahead of time
++kyomei-usage-full = full by { $time }
++kyomei-usage-extra = Extra usage: { $used } of { $limit } { $currency } ({ $percent }%)
++kyomei-usage-extra-unlimited = Extra usage: { $used } { $currency }
++kyomei-usage-read = read { $age } ago
++kyomei-usage-not-read = usage not read yet
++kyomei-usage-failed = last read failed ({ $reason })
++kyomei-usage-plan = Plan: { $plan }
++kyomei-usage-minutes = { $count } min
++kyomei-usage-hours = { $count } h
+diff --git a/crates/zeo_i18n/locales/es/claude-accounts.ftl b/crates/zeo_i18n/locales/es/claude-accounts.ftl
+index 95ae91c..a052f46 100644
+--- a/crates/zeo_i18n/locales/es/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/es/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = Cuenta de este proyecto
+ claude-accounts-menu-default = Predeterminada ({ $account })
+ claude-accounts-menu-default-none = Predeterminada (inicio de sesión propio)
+ claude-accounts-menu-own = Inicio de sesión propio
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 h
++kyomei-usage-week = Semana
++kyomei-usage-week-model = Semana · { $model }
++kyomei-usage-window = { $window }: { $percent }%
++kyomei-usage-resets = se reinicia { $time }
++kyomei-usage-ahead = { $points } pts por delante del tiempo
++kyomei-usage-full = se agota el { $time }
++kyomei-usage-extra = Uso extra: { $used } de { $limit } { $currency } ({ $percent }%)
++kyomei-usage-extra-unlimited = Uso extra: { $used } { $currency }
++kyomei-usage-read = leído hace { $age }
++kyomei-usage-not-read = uso aún no leído
++kyomei-usage-failed = la última lectura falló ({ $reason })
++kyomei-usage-plan = Plan: { $plan }
++kyomei-usage-minutes = { $count } min
++kyomei-usage-hours = { $count } h
+diff --git a/crates/zeo_i18n/locales/fr/claude-accounts.ftl b/crates/zeo_i18n/locales/fr/claude-accounts.ftl
+index b106fc2..debd763 100644
+--- a/crates/zeo_i18n/locales/fr/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/fr/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = Compte de ce projet
+ claude-accounts-menu-default = Par défaut ({ $account })
+ claude-accounts-menu-default-none = Par défaut (connexion propre)
+ claude-accounts-menu-own = Connexion propre
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 h
++kyomei-usage-week = Semaine
++kyomei-usage-week-model = Semaine · { $model }
++kyomei-usage-window = { $window } : { $percent } %
++kyomei-usage-resets = réinitialisation { $time }
++kyomei-usage-ahead = { $points } pts d'avance sur le temps
++kyomei-usage-full = épuisé le { $time }
++kyomei-usage-extra = Usage supplémentaire : { $used } sur { $limit } { $currency } ({ $percent } %)
++kyomei-usage-extra-unlimited = Usage supplémentaire : { $used } { $currency }
++kyomei-usage-read = lu il y a { $age }
++kyomei-usage-not-read = usage pas encore lu
++kyomei-usage-failed = dernière lecture échouée ({ $reason })
++kyomei-usage-plan = Forfait : { $plan }
++kyomei-usage-minutes = { $count } min
++kyomei-usage-hours = { $count } h
+diff --git a/crates/zeo_i18n/locales/it/claude-accounts.ftl b/crates/zeo_i18n/locales/it/claude-accounts.ftl
+index 84b7770..507a672 100644
+--- a/crates/zeo_i18n/locales/it/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/it/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = Account di questo progetto
+ claude-accounts-menu-default = Predefinito ({ $account })
+ claude-accounts-menu-default-none = Predefinito (accesso proprio)
+ claude-accounts-menu-own = Accesso proprio
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 h
++kyomei-usage-week = Settimana
++kyomei-usage-week-model = Settimana · { $model }
++kyomei-usage-window = { $window }: { $percent }%
++kyomei-usage-resets = si azzera { $time }
++kyomei-usage-ahead = { $points } pt in anticipo sul tempo
++kyomei-usage-full = esaurito il { $time }
++kyomei-usage-extra = Uso extra: { $used } di { $limit } { $currency } ({ $percent }%)
++kyomei-usage-extra-unlimited = Uso extra: { $used } { $currency }
++kyomei-usage-read = letto { $age } fa
++kyomei-usage-not-read = uso non ancora letto
++kyomei-usage-failed = ultima lettura non riuscita ({ $reason })
++kyomei-usage-plan = Piano: { $plan }
++kyomei-usage-minutes = { $count } min
++kyomei-usage-hours = { $count } h
+diff --git a/crates/zeo_i18n/locales/ja/claude-accounts.ftl b/crates/zeo_i18n/locales/ja/claude-accounts.ftl
+index 1f6987f..734b952 100644
+--- a/crates/zeo_i18n/locales/ja/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/ja/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = このプロジェクトのアカウント
+ claude-accounts-menu-default = デフォルト ({ $account })
+ claude-accounts-menu-default-none = デフォルト (独自のログイン)
+ claude-accounts-menu-own = 独自のログイン
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 時間
++kyomei-usage-week = 週
++kyomei-usage-week-model = 週 · { $model }
++kyomei-usage-window = { $window }: { $percent }%
++kyomei-usage-resets = { $time } にリセット
++kyomei-usage-ahead = 時間より { $points } pt 先行
++kyomei-usage-full = { $time } に上限
++kyomei-usage-extra = 追加利用: { $limit } { $currency } 中 { $used } ({ $percent }%)
++kyomei-usage-extra-unlimited = 追加利用: { $used } { $currency }
++kyomei-usage-read = { $age } 前に取得
++kyomei-usage-not-read = 利用状況は未取得
++kyomei-usage-failed = 最後の取得に失敗 ({ $reason })
++kyomei-usage-plan = プラン: { $plan }
++kyomei-usage-minutes = { $count } 分
++kyomei-usage-hours = { $count } 時間
+diff --git a/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl b/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
+index 5f23d7a..c46d339 100644
+--- a/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = Conta deste projeto
+ claude-accounts-menu-default = Padrão ({ $account })
+ claude-accounts-menu-default-none = Padrão (login próprio)
+ claude-accounts-menu-own = Login próprio
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 h
++kyomei-usage-week = Semana
++kyomei-usage-week-model = Semana · { $model }
++kyomei-usage-window = { $window }: { $percent }%
++kyomei-usage-resets = zera { $time }
++kyomei-usage-ahead = { $points } pts à frente do tempo
++kyomei-usage-full = esgota em { $time }
++kyomei-usage-extra = Uso extra: { $used } de { $limit } { $currency } ({ $percent }%)
++kyomei-usage-extra-unlimited = Uso extra: { $used } { $currency }
++kyomei-usage-read = lido há { $age }
++kyomei-usage-not-read = uso ainda não lido
++kyomei-usage-failed = última leitura falhou ({ $reason })
++kyomei-usage-plan = Plano: { $plan }
++kyomei-usage-minutes = { $count } min
++kyomei-usage-hours = { $count } h
+diff --git a/crates/zeo_i18n/locales/ru/claude-accounts.ftl b/crates/zeo_i18n/locales/ru/claude-accounts.ftl
+index 2ac0c34..ecac069 100644
+--- a/crates/zeo_i18n/locales/ru/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/ru/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = Учётная запись этого проек
+ claude-accounts-menu-default = По умолчанию ({ $account })
+ claude-accounts-menu-default-none = По умолчанию (собственный вход)
+ claude-accounts-menu-own = Собственный вход
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 ч
++kyomei-usage-week = Неделя
++kyomei-usage-week-model = Неделя · { $model }
++kyomei-usage-window = { $window }: { $percent }%
++kyomei-usage-resets = сброс { $time }
++kyomei-usage-ahead = на { $points } п. опережает время
++kyomei-usage-full = исчерпается { $time }
++kyomei-usage-extra = Доп. использование: { $used } из { $limit } { $currency } ({ $percent }%)
++kyomei-usage-extra-unlimited = Доп. использование: { $used } { $currency }
++kyomei-usage-read = прочитано { $age } назад
++kyomei-usage-not-read = использование ещё не прочитано
++kyomei-usage-failed = последнее чтение не удалось ({ $reason })
++kyomei-usage-plan = Тариф: { $plan }
++kyomei-usage-minutes = { $count } мин
++kyomei-usage-hours = { $count } ч
+diff --git a/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl b/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
+index 6a82870..df97103 100644
+--- a/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/claude-accounts.ftl
+@@ -51,3 +51,19 @@ claude-accounts-menu-project = 此项目的账户
+ claude-accounts-menu-default = 默认 ({ $account })
+ claude-accounts-menu-default-none = 默认（自身登录）
+ claude-accounts-menu-own = 自身登录
++# Zeo 0.44.0 (0254): each account's plan and usage on the Claude Accounts page, from kyomei 0.5.0.
++kyomei-usage-five-hour = 5 小时
++kyomei-usage-week = 每周
++kyomei-usage-week-model = 每周 · { $model }
++kyomei-usage-window = { $window }：{ $percent }%
++kyomei-usage-resets = { $time } 重置
++kyomei-usage-ahead = 领先时间 { $points } 点
++kyomei-usage-full = 预计 { $time } 用尽
++kyomei-usage-extra = 额外用量：{ $used } / { $limit } { $currency }（{ $percent }%）
++kyomei-usage-extra-unlimited = 额外用量：{ $used } { $currency }
++kyomei-usage-read = { $age } 前读取
++kyomei-usage-not-read = 尚未读取用量
++kyomei-usage-failed = 上次读取失败（{ $reason }）
++kyomei-usage-plan = 套餐：{ $plan }
++kyomei-usage-minutes = { $count } 分钟
++kyomei-usage-hours = { $count } 小时
+diff --git a/crates/zeo_kyomei/src/backend.rs b/crates/zeo_kyomei/src/backend.rs
+index 289cb9e..c7c3459 100644
+--- a/crates/zeo_kyomei/src/backend.rs
++++ b/crates/zeo_kyomei/src/backend.rs
+@@ -135,4 +135,83 @@ pub trait AccountBackend: Send + Sync {
+ 
+     /// The program and arguments that log a new account in.
+     fn connect_command(&self) -> (PathBuf, Vec<String>);
++
++    /// Each account's plan and usage (0254), from the backend's own cache, or read first when
++    /// `refresh` is set (the backend paces those reads). A backend that keeps no usage -- or a
++    /// kyomei older than 0.5.0 -- answers nothing, and the pages show none.
++    fn usage(
++        &self,
++        _refresh: bool,
++        _executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<Vec<AccountUsageStats>, AccountProblem>> {
++        Box::pin(async { Ok(Vec::new()) })
++    }
++}
++
++/// One account's plan and usage, as `kyomei quota --json` (0.5.0) answers them (0254). Kept apart
++/// from [`KyomeiAccount`], which the jail's patches build field by field.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct AccountUsageStats {
++    pub number: u32,
++    #[serde(default)]
++    pub plan: Option<AccountPlan>,
++    #[serde(default)]
++    pub usage: Option<AccountUsage>,
++}
++
++/// The subscription Claude Code stored for the account.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct AccountPlan {
++    #[serde(default)]
++    pub subscription: Option<String>,
++    #[serde(default)]
++    pub tier: Option<String>,
++}
++
++/// kyomei's last reading of the account's usage, and how that reading went.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct AccountUsage {
++    #[serde(default)]
++    pub windows: Vec<UsageWindow>,
++    #[serde(default)]
++    pub extra: Option<ExtraUsage>,
++    /// RFC 3339; absent when no read ever succeeded.
++    #[serde(default)]
++    pub read_at: Option<String>,
++    /// The last read's failure (`http-429`, `unreachable`, ...); absent after a success.
++    #[serde(default)]
++    pub last_error: Option<String>,
++}
++
++/// One usage window: `five_hour`, `seven_day`, `seven_day_<model>` or `model:<name>`.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct UsageWindow {
++    pub name: String,
++    pub percent: f64,
++    #[serde(default)]
++    pub resets_at: Option<String>,
++    /// How many points the use runs ahead of the time passed in the window.
++    #[serde(default)]
++    pub pace_points: Option<f64>,
++    /// When the window fills at its pace so far (RFC 3339).
++    #[serde(default)]
++    pub projected_full_at: Option<String>,
++}
++
++/// Paid extra usage, in the account's currency.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct ExtraUsage {
++    pub used: f64,
++    #[serde(default)]
++    pub limit: f64,
++    #[serde(default)]
++    pub unlimited: bool,
++    pub percent: f64,
++    #[serde(default)]
++    pub currency: String,
+ }
+diff --git a/crates/zeo_kyomei/src/kyomei.rs b/crates/zeo_kyomei/src/kyomei.rs
+index b1ae4e3..12569ef 100644
+--- a/crates/zeo_kyomei/src/kyomei.rs
++++ b/crates/zeo_kyomei/src/kyomei.rs
+@@ -12,7 +12,7 @@ use futures::{AsyncReadExt as _, FutureExt as _};
+ use gpui::BackgroundExecutor;
+ use serde::Deserialize;
+ 
+-use crate::backend::{AccountBackend, AccountProblem, Delivered, KyomeiAccount};
++use crate::backend::{AccountBackend, AccountProblem, AccountUsageStats, Delivered, KyomeiAccount};
+ 
+ /// A delivery may renew the account first, which is one HTTPS round trip to Anthropic; kyomei
+ /// bounds that at 30 s, and its lock waits at 9 s each.
+@@ -35,6 +35,13 @@ struct ListAnswer {
+     accounts: Vec<KyomeiAccount>,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct QuotaAnswer {
++    schema_version: u32,
++    accounts: Vec<AccountUsageStats>,
++}
++
+ #[derive(Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct DeliverAnswer {
+@@ -135,6 +142,31 @@ impl AccountBackend for KyomeiCli {
+     fn connect_command(&self) -> (PathBuf, Vec<String>) {
+         (self.path.clone(), vec!["add".into()])
+     }
++
++    /// `kyomei quota --json` (0.5.0): the cache, or with `--refresh` the due accounts read first
++    /// -- at most one request per account, paced by kyomei. A kyomei without the command fails,
++    /// which the page shows as no usage.
++    fn usage(
++        &self,
++        refresh: bool,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<Vec<AccountUsageStats>, AccountProblem>> {
++        let mut args = vec!["quota".into(), "--json".into()];
++        if refresh {
++            args.push("--refresh".into());
++        }
++        let run = self.run(args, DELIVER_TIMEOUT, executor);
++        async move { parse_quota(&run.await?) }.boxed()
++    }
++}
++
++pub(crate) fn parse_quota(stdout: &[u8]) -> Result<Vec<AccountUsageStats>, AccountProblem> {
++    let answer: QuotaAnswer =
++        serde_json::from_slice(stdout).map_err(|_| AccountProblem::Unreadable)?;
++    if answer.schema_version != SCHEMA_VERSION {
++        return Err(AccountProblem::Unreadable);
++    }
++    Ok(answer.accounts)
+ }
+ 
+ pub(crate) fn parse_list(stdout: &[u8]) -> Result<Vec<KyomeiAccount>, AccountProblem> {
+diff --git a/crates/zeo_kyomei/src/kyomei_tests.rs b/crates/zeo_kyomei/src/kyomei_tests.rs
+index b554bc5..f40098b 100644
+--- a/crates/zeo_kyomei/src/kyomei_tests.rs
++++ b/crates/zeo_kyomei/src/kyomei_tests.rs
+@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
+ use gpui::TestAppContext;
+ 
+ use crate::backend::{AccountBackend as _, AccountProblem, KyomeiAccount};
+-use crate::kyomei::{KyomeiCli, exit_problem, parse_deliver, parse_list};
++use crate::kyomei::{KyomeiCli, exit_problem, parse_deliver, parse_list, parse_quota};
+ use crate::test_support::fake_kyomei_script;
+ 
+ #[test]
+@@ -153,3 +153,43 @@ fn a_dropped_run_lets_kyomei_finish() {
+         "kyomei was killed when its run was dropped"
+     );
+ }
++
++/// 0254: what `kyomei quota --json` (0.5.0) answers, as kyomei wrote it on 2026-12-03 for a real
++/// vault, the e-mails replaced: a weekly window at 100 % with its pace, a per-model limit, and an
++/// account whose last read drew a 429.
++#[test]
++fn the_usage_is_read_by_its_schema_version() {
++    let answer = br#"{"schemaVersion":1,"accounts":[
++      {"number":1,"email":"a@example.invalid","plan":{"subscription":"max","tier":"default_claude_max_20x"},
++       "usage":{"windows":[],"lastError":"http-429","lastErrorAt":"2026-12-03T16:05:57Z","nextReadAt":"2026-12-03T16:15:57Z"}},
++      {"number":2,"email":"b@example.invalid","plan":{"subscription":"max"},
++       "usage":{"windows":[{"name":"seven_day","percent":100,"resetsAt":"2026-12-06T14:00:00Z","pacePoints":41.6},
++                           {"name":"model:Fable","percent":0,"resetsAt":"2026-12-06T14:00:00Z"}],
++                "readAt":"2026-12-03T16:05:57Z"}},
++      {"number":3,"email":"c@example.invalid"}
++    ]}"#;
++    let stats = parse_quota(answer).expect("read");
++    assert_eq!(stats.len(), 3);
++    assert_eq!(
++        stats[0]
++            .usage
++            .as_ref()
++            .and_then(|u| u.last_error.as_deref()),
++        Some("http-429")
++    );
++    let two = stats[1].usage.as_ref().expect("usage");
++    assert_eq!(two.windows[0].name, "seven_day");
++    assert_eq!(two.windows[0].pace_points, Some(41.6));
++    assert_eq!(
++        stats[1]
++            .plan
++            .as_ref()
++            .and_then(|p| p.subscription.as_deref()),
++        Some("max")
++    );
++    assert!(stats[2].usage.is_none() && stats[2].plan.is_none());
++    assert_eq!(
++        parse_quota(br#"{"schemaVersion":2,"accounts":[]}"#),
++        Err(AccountProblem::Unreadable)
++    );
++}
+diff --git a/crates/zeo_kyomei/src/zeo_kyomei.rs b/crates/zeo_kyomei/src/zeo_kyomei.rs
+index b9de98e..642b8fc 100644
+--- a/crates/zeo_kyomei/src/zeo_kyomei.rs
++++ b/crates/zeo_kyomei/src/zeo_kyomei.rs
+@@ -23,7 +23,10 @@ mod listed;
+ mod seed;
+ mod settings;
+ 
+-pub use backend::{AccountBackend, AccountProblem, Delivered, KyomeiAccount};
++pub use backend::{
++    AccountBackend, AccountPlan, AccountProblem, AccountUsage, AccountUsageStats, Delivered,
++    ExtraUsage, KyomeiAccount, UsageWindow,
++};
+ pub use connect::connect_in_terminal;
+ pub use delivered::DeliveredAccounts;
+ pub use kyomei::{KyomeiCli, locate_kyomei};

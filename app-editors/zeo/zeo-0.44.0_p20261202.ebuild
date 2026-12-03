@@ -2592,6 +2592,14 @@ src_prepare() {
 			"${FILESDIR}/0248-zeo-kyomei-agent-ui-a-new-thread-does-not-reuse-an-adapter-started-on-an-account-the-project-left.patch"
 			# 0249 (0.42.2): a usage-limit error offers another kyomei account and resumes on it.
 			"${FILESDIR}/0249-agent-ui-a-usage-limit-error-offers-another-kyomei-account-and-resumes-on-it.patch"
+			# 0252 (0.44.0): one kyomei delivery per folder, never killed mid-write, a blocked one tried again.
+			"${FILESDIR}/0252-zeo-kyomei-one-delivery-per-folder-never-killed-mid-write-a-blocked-one-tried-again.patch"
+			# 0253 (0.44.0): the agent menu's Claude Accounts… and Account for This Project.
+			"${FILESDIR}/0253-agent-ui-the-agent-menu-opens-the-claude-accounts-page-and-picks-the-project-s-account.patch"
+			# 0254 (0.44.0): each account's plan and usage on the Claude Accounts page (kyomei 0.5.0).
+			"${FILESDIR}/0254-settings-ui-each-kyomei-account-s-plan-and-usage-on-the-claude-accounts-page.patch"
+			# 0255 (0.44.0): the automatic swap's policy per project, handed to kyomei, and its warning.
+			"${FILESDIR}/0255-zeo-kyomei-the-automatic-account-swap-s-policy-per-project-and-its-warning.patch"
 		)
 	fi
 
