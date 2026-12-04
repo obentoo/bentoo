@@ -78,24 +78,19 @@ EAPI=8
 # select a version for the requirement `url = "^2.4"` (locked to 2.5.9)".
 # Topped up inline the same way; checked against the lock's registry
 # entries: 525 in the lock, all in the tarball or below, nothing else missing.
-CRATES="
-	form_urlencoded@1.2.3
-	libz-sys@1.1.33
-	quinn-udp@0.5.16
-	rustix@1.1.6
-	url@2.5.9
-	win-custody@0.1.2
-"
+#
+# 3.6.7 regenerated the tarball: upstream dropped the zip2 git pin for
+# crates.io's zip 9.9.0 and the lock moved candle 0.11.0 -> 0.11.1,
+# tokenizers 0.22 -> 0.23, fancy-regex, regex-automata/-syntax, zeroize and
+# typed-path, added daachorse, nix 0.31 and constant_time_eq, and dropped
+# onig (525 -> 528). That retires the six inline top-ups above. Checked
+# against the lock's registry entries: 528 = 528 in both directions.
+CRATES=""
 
-# 3.1.0 replaced crates.io's zip with a [patch.crates-io] git pin on the
-# v8.6.0 release commit: crates.io yanked every zip 8.x compatible with
-# candle 0.11. 3.2.10 moved the pin to upstream's 8.x security backport for
-# GHSA-m665-v7pm-7grj; the guard in src_prepare dies when it moves again.
-# The 3.4.0 crates tarball has no registry zip at all (the lock resolves zip
-# from git only). Remove this entry once upstream drops the patch.
-declare -A GIT_CRATES=(
-	[zip]='https://github.com/zip-rs/zip2;507c5c76ddd4cde767e64832fc6f848c51a99e44;zip2-%commit%'
-)
+# 3.1.0 through 3.6.5 pinned zip to a zip2 git commit through upstream's
+# [patch.crates-io] (crates.io had yanked every zip 8.x compatible with candle
+# 0.11), carried here as a GIT_CRATES entry plus a src_prepare sed. 3.6.7
+# moved to crates.io's zip 9.9.0 and dropped the patch, so both are gone.
 
 # Version of the crates tarball to fetch, which is NOT always ${PV}: when a
 # bump leaves the external crate set untouched, the previous artifact is
@@ -142,7 +137,7 @@ declare -A GIT_CRATES=(
 # (516 -> 526), and the build died with "failed to select a version for the
 # requirement `thiserror = "^2"` (locked to 2.0.21)". Regenerated: 526 = 526
 # against the lock in both directions.
-CRATES_PV="3.4.5"
+CRATES_PV="3.6.7"
 
 # Upstream pins channel 1.95 in rust-toolchain.toml; the workspace is
 # edition 2024 and declares rust-version = "1.95".
@@ -233,16 +228,10 @@ src_prepare() {
 		|| die "Cargo.toml no longer sets strip = \"symbols\"; drop this sed"
 	sed -i '/^strip = "symbols"$/d' Cargo.toml || die
 
-	# zip comes from upstream's own [patch.crates-io] as a git dependency,
-	# and cargo never applies a patch to a patch: the [patch."<url>"] that
-	# cargo.eclass writes for GIT_CRATES is ignored and the offline build
-	# dies with "can't checkout from 'https://github.com/zip-rs/zip2'".
-	# Point the upstream patch at the unpacked GIT_CRATES tarball instead.
-	local zip_git='zip = { git = "https://github.com/zip-rs/zip2", rev = "507c5c76ddd4cde767e64832fc6f848c51a99e44" }'
-	grep -qxF "${zip_git}" Cargo.toml \
-		|| die "Cargo.toml no longer pins zip to zip2@507c5c76; update GIT_CRATES and this sed"
-	sed -i "s|^zip = { git = .*|zip = { path = \"${WORKDIR}/zip2-507c5c76ddd4cde767e64832fc6f848c51a99e44\" }|" \
-		Cargo.toml || die
+	# Upstream dropped its zip git pin in 3.6.7; fail loudly if it returns,
+	# because the offline build cannot fetch a git dependency.
+	grep -q '^zip = { git = ' Cargo.toml \
+		&& die "Cargo.toml pins zip to git again; restore GIT_CRATES and the path sed"
 
 	# crates/ai-memory-web/build.rs copies the VENDORED stylesheet into
 	# OUT_DIR and only reaches the network when TAILWIND_BUILD=1, which this
