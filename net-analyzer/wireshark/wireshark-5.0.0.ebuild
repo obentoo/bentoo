@@ -303,7 +303,7 @@ src_install() {
 	if use gui ; then
 		local s
 
-		for s in 16 32 48 64 128 256 512 1024 ; do
+		for s in 16 24 32 48 64 256 ; do
 			insinto /usr/share/icons/hicolor/${s}x${s}/apps
 			newins resources/icons/wsicon${s}.png wireshark.png
 		done
