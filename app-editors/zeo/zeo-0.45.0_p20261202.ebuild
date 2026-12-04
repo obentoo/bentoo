@@ -2600,6 +2600,12 @@ src_prepare() {
 			"${FILESDIR}/0254-settings-ui-each-kyomei-account-s-plan-and-usage-on-the-claude-accounts-page.patch"
 			# 0255 (0.44.0): the automatic swap's policy per project, handed to kyomei, and its warning.
 			"${FILESDIR}/0255-zeo-kyomei-the-automatic-account-swap-s-policy-per-project-and-its-warning.patch"
+			# 0256 (0.45.0): the page is "AI Accounts (kyomei)"; kyomei's strings name no single provider.
+			"${FILESDIR}/0256-settings-ui-the-kyomei-page-is-ai-accounts-kyomei-and-kyomei-s-strings-name-no-single-provider.patch"
+			# 0257 (0.45.0): the page sets the automatic swap, handed to kyomei at once.
+			"${FILESDIR}/0257-settings-ui-the-ai-accounts-page-sets-the-automatic-swap-and-a-change-reaches-kyomei-at-once.patch"
+			# 0258 (0.45.0): the agent menu sets the project's automatic swap.
+			"${FILESDIR}/0258-agent-ui-the-agent-menu-sets-the-project-s-automatic-swap-the-default-off-or-its-own.patch"
 		)
 	fi
 
@@ -2613,6 +2619,8 @@ src_prepare() {
 			"${FILESDIR}/0247-agent-sandbox-a-jail-s-account-refusal-is-scoped-named-recorded-and-cleared.patch"
 			# 0250 (0.42.2): the jail's side of 0248 -- a jailed start records its account.
 			"${FILESDIR}/0250-agent-sandbox-a-jail-s-account-is-recorded-so-a-change-of-it-starts-a-fresh-jail.patch"
+			# 0259 (0.45.0): a jailed start hands kyomei the project's swap policy.
+			"${FILESDIR}/0259-agent-sandbox-a-jailed-project-s-folder-gets-the-automatic-swap-too.patch"
 		)
 	fi
 
