@@ -47,7 +47,10 @@ KEYWORDS="-* ~amd64"
 # kyomei: the prebuilt binary always carries the Claude Accounts (kyomei) page (0219) and,
 # since 0.38.0, delivers an account to every project, jailed or not (0223), so the flag only
 # installs the program and needs no other flag.
-IUSE="+kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
+# azukari: since 0.46.0 the binary starts an MCP server whose env holds secret:// references
+# through azukari (0270) and, on Linux, finds keys left in plain text on the Secrets page (0271);
+# the flag only installs the program (operator, 2026-12-04).
+IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
 
@@ -78,6 +81,7 @@ RDEPEND="
 	)
 	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( app-crypt/kyomei )
+	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	voice? ( app-accessibility/whisper-models[base] )
 	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
