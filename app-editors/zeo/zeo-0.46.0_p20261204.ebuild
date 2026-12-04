@@ -1116,7 +1116,7 @@ CRATES="
 	system-configuration@0.5.1
 	system-configuration@0.8.0
 	system-deps@7.0.7
-	taffy@0.15.0
+	taffy@0.16.1
 	tagptr@0.2.0
 	target-lexicon@0.13.5
 	target-spec@3.7.0
@@ -1575,7 +1575,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="a95b361b224c3066dedbe6a08a55de2807076af7"
+EGIT_COMMIT="2ef6b6b415f0c2c76484b4b08fd54501533432e0"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1712,7 +1712,7 @@ KEYWORDS="~amd64"
 # neovim only serves the vim tests, so it needs test.
 IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 	+claude-code-ide +devtools-bridge +devtools-panel +epic +extensions-cli inspector
-	+kekkai +kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
+	+azukari +kekkai +kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
 	+voice +wayland"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
 # from the X and wayland flags this overlay adds (see the IUSE tag). ::gentoo
@@ -1814,6 +1814,7 @@ RDEPEND="
 	!app-editors/zeo-bin
 	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( app-crypt/kyomei )
+	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
 	claude-code-ide? ( dev-util/claude-code )
@@ -1975,6 +1976,18 @@ src_prepare() {
 		"${FILESDIR}/0202-zeo-i18n-simplified-chinese-zh-cn-zed-s-strings-and-zeo-s-own-screens.patch"
 		# 0203: the Language page marks a translation no native speaker has reviewed.
 		"${FILESDIR}/0203-zeo-i18n-the-language-page-marks-machine-translated-languages.patch"
+		# 0261: Headline and a Callout's description ask the catalog too.
+		"${FILESDIR}/0261-ui-zeo-i18n-headline-and-a-callout-s-description-ask-the-catalog-too.patch"
+		# 0262: the catalog gains 427 strings the extractor had missed.
+		"${FILESDIR}/0262-zeo-i18n-the-catalog-gains-427-strings-the-extractor-had-missed.patch"
+		# 0263-0269: ko, zh-TW, pl, tr, cs, uk, pt-PT (Zed strings as Lara drafts, Zeo screens revised).
+		"${FILESDIR}/0263-zeo-i18n-ko-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
+		"${FILESDIR}/0264-zeo-i18n-zh-tw-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
+		"${FILESDIR}/0265-zeo-i18n-pl-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
+		"${FILESDIR}/0266-zeo-i18n-tr-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
+		"${FILESDIR}/0267-zeo-i18n-cs-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
+		"${FILESDIR}/0268-zeo-i18n-uk-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
+		"${FILESDIR}/0269-zeo-i18n-pt-pt-zed-s-strings-as-lara-drafts-zeo-s-own-screens-revised.patch"
 		# 0237/0238 (0.41.0): one Claude folder per project, jailed or not (claude_home) -- asked
 		# once, never overwriting; the launch hook moves here from 0223. Ungrouped: the jail and
 		# the accounts each register with it.
@@ -2433,6 +2446,8 @@ src_prepare() {
 			# story's run-model: before sending; never mid-thread, never over the operator's pick.
 			"${FILESDIR}/0220-agent-ui-a-story-run-s-first-message-switches-the-thread-to-the-story-s-model.patch"
 			"${FILESDIR}/0222-agent-ui-agent-tasks-panel-one-task-tag-that-follows-the-execution.patch"
+			# 0260: the plan card's eye hides its completed items (operator, 2026-12-04).
+			"${FILESDIR}/0260-agent-ui-the-plan-card-hides-its-completed-items-so-a-long-plan-shrinks.patch"
 		)
 	fi
 
@@ -2687,6 +2702,16 @@ src_prepare() {
 			"${FILESDIR}/0050-project-revive-three-upstream-git-tests.patch"
 			"${FILESDIR}/0051-agent-e2e-suites-run-against-Claude-Agent-Plus.patch"
 		)
+	fi
+
+	# azukari (operator, 2026-12-04): secret:// references in an MCP server's env are resolved
+	# by azukari at start (0270); with kekkai's vault, the Secrets page also finds keys left in
+	# plain text and moves them (0271).
+	if use azukari; then
+		PATCHES+=( "${FILESDIR}/0270-project-an-mcp-server-whose-env-holds-secret-references-is-started-through-azukari.patch" )
+	fi
+	if use azukari && use kekkai; then
+		PATCHES+=( "${FILESDIR}/0271-settings-ui-the-secrets-page-finds-keys-left-in-plain-text-and-moves-them-to-the-vault.patch" )
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary
