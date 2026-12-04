@@ -33,7 +33,7 @@ inherit kernel-build llvm-r2 rust toolchain-funcs verify-sig
 # not exist yet when CachyOS ships the series), every INTEL_PATCHES entry,
 # the ".autoupdate/packages.toml" pattern, and sys-kernel/bentoo-kernel-bin,
 # which has to be rebuilt from this ebuild (scripts/build-bentoo-kernel-bin.sh).
-CACHY_REL=1
+CACHY_REL=2
 MY_P=cachyos-${PV}-${CACHY_REL}
 # Keep these four in step with sys-kernel/gentoo-kernel-${PV}.
 PATCHSET=linux-gentoo-patches-7.3.7
@@ -250,11 +250,6 @@ src_prepare() {
 			eapply "${DISTDIR}/${PN}-${BIGK_COMMIT:0:8}-${p}"
 		fi
 	done
-
-	# cachyos-7.3.7-1 broke a string literal in arch/x86/kernel/cpu/amd.c
-	# (its "\n" became a real newline) and does not compile; drop with the
-	# CachyOS respin that fixes it. Keep in step with the other ebuild.
-	eapply "${FILESDIR}/${PV}-cachyos-amd-rdseed-newline.patch"
 
 	default
 
