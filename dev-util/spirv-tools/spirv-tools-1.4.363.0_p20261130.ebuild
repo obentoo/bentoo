@@ -41,7 +41,7 @@ RESTRICT="!test? ( test )"
 # precedent. Corrected 2026-09-04: this paragraph used to describe that -r1 in
 # the present tense. It no longer exists and EGIT_COMMIT has moved since --
 # what survives is the mechanism, which applies to every future header bump.
-DEPEND=">=dev-util/spirv-headers-1.4.357.0_p20260909"
+DEPEND=">=dev-util/spirv-headers-1.4.363.0_p20261125"
 # RDEPEND=""
 BDEPEND="${PYTHON_DEPS}"
 

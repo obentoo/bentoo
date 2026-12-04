@@ -89,6 +89,7 @@ PATCHES=(
 	"${FILESDIR}/${PN}-1.85.1-system-gtest.patch"
 	"${FILESDIR}/${PN}-1.85.1-fix-missing-__stop_linkarr_upb_AllExts.patch"
 	"${FILESDIR}/${PN}-1.85.1-negotiated-group-name.patch"
+	"${FILESDIR}/${PN}-1.86.0-openssl4-const-x509-name.patch"
 )
 
 python_check_deps() {
