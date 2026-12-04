@@ -26,7 +26,7 @@ inherit kernel-install toolchain-funcs unpacker verify-sig
 # for patch: keep CACHY_REL, PATCHSET, BORE_COMMIT, BIGK_COMMIT, BIGK_DIR,
 # INTEL_PATCHES and INTEL_PATCHES_REBASED (and the files/ they name)
 # identical to sys-kernel/bentoo-kernel-${PV}.
-CACHY_REL=1
+CACHY_REL=2
 MY_P=cachyos-${PV}-${CACHY_REL}
 PATCHSET=linux-gentoo-patches-7.3.7
 BORE_COMMIT=f3770b16d069a1bce8dfa63841042137f8b43434
@@ -45,7 +45,7 @@ INTEL_PATCHES_REBASED=()
 # BINPKG is ${PF} of the source ebuild, the directory inside the gpkg;
 # BINPKG_ID is Portage's build id, which only the file name carries. A
 # rebuild of the same ebuild bumps the id, a revbump of it changes BINPKG.
-BINPKG=bentoo-kernel-${PV}
+BINPKG=bentoo-kernel-${PVR}
 BINPKG_ID=1
 BINPKG_FILE=${BINPKG}-${BINPKG_ID}.amd64.gpkg.tar
 
@@ -134,11 +134,6 @@ src_prepare() {
 			eapply "${DISTDIR}/bentoo-kernel-${BIGK_COMMIT:0:8}-${p}"
 		fi
 	done
-
-	# cachyos-7.3.7-1 broke a string literal in arch/x86/kernel/cpu/amd.c
-	# (its "\n" became a real newline) and does not compile; drop with the
-	# CachyOS respin that fixes it. Keep in step with the other ebuild.
-	eapply "${FILESDIR}/${PV}-cachyos-amd-rdseed-newline.patch"
 
 	default
 }
