@@ -8,10 +8,11 @@
 
 EAPI=8
 
-# Mirrored from ::gentoo pyside-6.12.0-r1 for one change; drop this copy once
-# ::gentoo has PySide 6.12.1 (or relaxes the pin itself):
-#  - Qt dependencies accept any 6.12.x and rebuild on its sub-slot, so the
-#    Qt 6.12.1 update is not blocked by the exact =6.12.0* pin.
+# Copy of ::gentoo's pyside-6.12.1 kept for one change (QT_PV below): the Qt
+# dependencies accept any 6.12.x and rebuild on its sub-slot (=6.12*:6=)
+# instead of ::gentoo's exact =6.12.1*:6, so a Qt 6.12 patch release can be
+# installed before the matching PySide exists (Qt 6.12.1 was blocked by the
+# same pin on pyside-6.12.0). Drop this copy once ::gentoo relaxes the pin.
 
 PYTHON_COMPAT=( python3_{12..15} )
 LLVM_COMPAT=( {18..23} )
@@ -156,10 +157,12 @@ for requirement in "${!QT_REQUIREMENTS[@]}"; do
 done
 
 # Minimal supported version of Qt.
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
-# BENTOO-DIVERGENCE: RDEPEND - Qt bound to the 6.12 series with a sub-slot rebuild
-# (=6.12*:6=) instead of the exact patch release (=6.12.0*:6), so Qt 6.12.1 can be
-# installed before PySide 6.12.1 exists.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only, the overlay baseline (amd64,
+# x86-64-v3), kept from the copy that preceded ::gentoo's 6.12.1.
+# BENTOO-DIVERGENCE: DEPEND - Qt bound to the 6.12 series with a sub-slot rebuild
+# (=6.12*:6=) instead of the exact patch release (=6.12.1*:6), so a Qt 6.12.x
+# release can be installed before the matching PySide exists.
+# BENTOO-DIVERGENCE: RDEPEND - same QT_PV relaxation as DEPEND (RDEPEND reuses it).
 QT_PV="$(ver_cut 1-2)*:${QT_SLOT}="
 
 # USE="tools" is heavily automagic based on what other qt tools are installed at build time.

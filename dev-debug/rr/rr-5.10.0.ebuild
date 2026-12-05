@@ -3,20 +3,15 @@
 
 EAPI=8
 
-# Based on ::gentoo's 5.9.0-r1 ebuild, bumped to 5.10.0; python3_15 added.
-# The glibc-2.42 termio patch is upstream in 5.10.0 and is dropped (as in
-# ::gentoo's rr-9999); dependencies (capnproto, zlib, zstd) are unchanged.
-# ::gentoo's own 5.10.0 lists python3_15 since 2026-11; this copy stays for
-# the OpenRC init script it installs (files/rr-zen_workaround.initd, the
-# counterpart of rr-zen_workaround.service), which ::gentoo does not ship.
-# No BENTOO-DIVERGENCE tag covers it: src_install is not a metadata axis.
-# BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT.
-# BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT.
-# BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT.
-# BENTOO-DIVERGENCE: RDEPEND - python3_15 added to PYTHON_COMPAT.
-# BENTOO-DIVERGENCE: PATCHES - the glibc-2.42 termio patch is upstream in 5.10.0.
-# BENTOO-DIVERGENCE: KEYWORDS - bumped past ::gentoo, so overlay baseline ~amd64 only.
-PYTHON_COMPAT=( python3_{11..15} )
+# Copy of ::gentoo's rr-5.10.0 (PYTHON_COMPAT included) kept for one reason:
+# src_install also installs files/rr-zen_workaround.initd, the OpenRC
+# counterpart of rr-zen_workaround.service (overlay rule: every unit has
+# one), which ::gentoo does not ship. No BENTOO-DIVERGENCE tag covers it:
+# src_install is not a metadata axis. Drop this copy once ::gentoo installs
+# an OpenRC script for rr-zen_workaround.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only, the overlay baseline (amd64,
+# x86-64-v3), kept from the 5.10.0 bump that preceded ::gentoo's.
+PYTHON_COMPAT=( python3_{12..15} )
 CMAKE_BUILD_TYPE=Release
 
 inherit cmake linux-info python-single-r1 systemd
