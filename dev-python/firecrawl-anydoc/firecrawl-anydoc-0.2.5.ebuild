@@ -29,12 +29,14 @@ CRATES="
 	cc@1.4.0
 	cfb@0.14.0
 	cfg-if@1.0.4
+	cfg_aliases@0.2.2
 	chacha20@0.10.1
 	chrono@0.4.45
 	cipher@0.4.4
 	colorchoice@1.0.5
 	console@0.16.4
 	const-oid@0.10.2
+	constant_time_eq@0.6.1
 	convert_case@0.11.0
 	core-foundation-sys@0.8.7
 	cpufeatures@0.2.17
@@ -108,6 +110,7 @@ CRATES="
 	napi-derive@3.6.2
 	napi-sys@3.3.0
 	napi@3.12.0
+	nix@0.31.3
 	nohash-hasher@0.2.0
 	nom@8.0.0
 	num-conv@0.2.2
@@ -165,7 +168,7 @@ CRATES="
 	tinyvec@1.12.0
 	tinyvec_macros@0.1.1
 	ttf-parser@0.25.1
-	typed-path@0.12.3
+	typed-path@0.13.0
 	typenum@1.20.1
 	unicode-bidi@0.3.18
 	unicode-ident@1.0.24
@@ -188,7 +191,9 @@ CRATES="
 	windows-result@0.4.1
 	windows-strings@0.5.1
 	windows-sys@0.61.2
-	zip@8.6.0
+	zeroize@1.9.1
+	zeroize_derive@1.5.0
+	zip@9.5.1
 	zlib-rs@0.6.6
 	zopfli@0.8.3
 "
