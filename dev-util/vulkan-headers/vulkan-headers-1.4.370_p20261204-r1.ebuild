@@ -24,6 +24,26 @@ SLOT="0"
 IUSE="test"
 RESTRICT="!test? ( test )"
 
+src_prepare() {
+	cmake_src_prepare
+
+	# BENTOO-DIVERGENCE: src_prepare - Vulkan-Docs 1.4.370 dropped the beta
+	# VK_KHR_portability_subset extension from vulkan_beta.h, but FFmpeg's
+	# libavutil/hwcontext_vulkan.c (ffmpeg, ffmpeg-chromium) still lists its
+	# name string in optional_device_exts, so every USE=vulkan build fails with
+	# "VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME undeclared". Only the name
+	# string is restored -- no structs: FFmpeg never touches them. Exit: drop
+	# this once FFmpeg stops referencing the macro (or ::gentoo ships >=1.4.370
+	# with its own answer).
+	cat >> include/vulkan/vulkan_beta.h <<-'EOF' || die
+
+		/* Bentoo compat: name string of VK_KHR_portability_subset, removed in 1.4.370. */
+		#ifndef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+		#define VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME "VK_KHR_portability_subset"
+		#endif
+	EOF
+}
+
 src_configure() {
 	local mycmakeargs=(
 		-DVULKAN_HEADERS_ENABLE_MODULE=OFF
