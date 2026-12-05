@@ -416,7 +416,8 @@ src_configure() {
 	! use temporal && myconf+=( --v8-disable-temporal-support )
 	# 26.14.0: configure.py links the shared nghttp3/ngtcp2 only together with
 	# --experimental-quic and otherwise just warns about the --shared-* flags.
-	# USE=quic is ::gentoo's 26.14.0 flag, carried as it stands.
+	# USE=quic is ::gentoo's 26.14.0-r1 change (IUSE + this line, nothing else),
+	# carried as it stands since #162, so no -r1 is needed here.
 	use quic && myconf+=( --experimental-quic )
 
 	local myarch=""
