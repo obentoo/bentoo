@@ -590,8 +590,13 @@ src_install() {
 		mv "${ED}/usr/$(get_libdir)/${PN}/${dir}" "${ED}/usr/share/" || die "mv failed"
 	done
 
-	rm -r "${ED}/usr/$(get_libdir)/${PN}/include/E57Format" || die "failed to drop unneeded include directory E57Format"
-	rmdir "${ED}/usr/$(get_libdir)/${PN}/include/" || die "failed to drop unneeded include directory"
+	# Bundled E57Format and Clipper2 (new in 26.3) install development files
+	# under FreeCAD's private prefix; only the Clipper2 shared library is used.
+	rm -r "${ED}/usr/$(get_libdir)/${PN}/include" || die "failed to drop unneeded include directory"
+	rm -r "${ED}/usr/$(get_libdir)/${PN}/$(get_libdir)/cmake/clipper2" \
+		"${ED}/usr/$(get_libdir)/${PN}/$(get_libdir)/pkgconfig/Clipper2Z.pc" \
+		|| die "failed to drop Clipper2 development files"
+	rmdir "${ED}/usr/$(get_libdir)/${PN}/$(get_libdir)/pkgconfig" || die
 
 	python_optimize "${ED}/usr/share/${PN}/data/Mod/Start/" "${ED}/usr/$(get_libdir)/${PN}/"{Ext,Mod}/
 	# compile main package in python site-packages as well
