@@ -1578,7 +1578,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="c486b4eb19163ba5718b8062cf1b2926adb55fec"
+EGIT_COMMIT="344bcda06a42124147911e689684d48a8853ef6b"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -2014,6 +2014,26 @@ src_prepare() {
 		# 0275: Wayland axis_stop ends a finger scroll, the hold gesture catches a fling.
 		"${FILESDIR}/0274-gpui-a-wheel-notch-glides-and-a-touchpad-fling-coasts.patch"
 		"${FILESDIR}/0275-gpui-linux-a-wayland-touchpad-scroll-ends-and-a-hold-catches-a-fling.patch"
+		# 0278: the catalog follows Zed 344bcda0 -- the terminal's two new menu entries in
+		# sixteen languages, six non-prose strings in en-US, four gone ones dropped.
+		"${FILESDIR}/0278-zeo-i18n-the-catalog-follows-zed-344bcda0-10-new-strings-4-gone-in-sixteen-languages.patch"
+		# 0280-0287 (2026-12-06), none needing an adapter: the default icon theme knows more
+		# files (0280); svg_preview.open_svg_files_in_preview, off by default (0281); a thread's
+		# sidebar row shows its primary tag and a "+" (0282); four upstream PRs carried until
+		# they land -- zed #67928 file drop after a key press (0283), #66837 shortcuts on dead
+		# keys (0284), #67745 an external agent's unsent prompt survives a restart (0285),
+		# #66544 Nautilus drops on X11 (0286); and a local MCP server inherits PATH and the
+		# toolchain homes, nothing else, from the project's shell (0287, before 0270 on purpose).
+		"${FILESDIR}/0280-theme-the-default-icon-theme-knows-more-of-the-files-zed-itself-opens.patch"
+		"${FILESDIR}/0281-svg-preview-an-svg-file-can-open-straight-in-its-preview.patch"
+		"${FILESDIR}/0282-agent-ui-sidebar-ui-a-thread-s-row-shows-its-primary-tag-and-a.patch"
+		"${FILESDIR}/0283-gpui-an-external-file-drop-is-not-ignored-after-a-key-press-zed-67928.patch"
+		"${FILESDIR}/0284-gpui-linux-a-shortcut-on-a-dead-key-works-on-international-layouts-zed-66837.patch"
+		"${FILESDIR}/0285-agent-ui-an-external-agent-thread-keeps-its-unsent-prompt-across-a-restart-zed-67745.patch"
+		"${FILESDIR}/0286-gpui-linux-a-file-dropped-from-nautilus-lands-on-x11-zed-66544.patch"
+		"${FILESDIR}/0287-project-a-local-mcp-server-learns-where-the-tools-are-and-nothing-else-from-the-shell.patch"
+		# 0289: the catalog follows 0281 and 0282 -- six new strings in sixteen languages.
+		"${FILESDIR}/0289-zeo-i18n-the-catalog-follows-0281-and-0282-6-new-strings-in-sixteen-languages.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2462,6 +2482,10 @@ src_prepare() {
 			"${FILESDIR}/0222-agent-ui-agent-tasks-panel-one-task-tag-that-follows-the-execution.patch"
 			# 0260: the plan card's eye hides its completed items (operator, 2026-12-04).
 			"${FILESDIR}/0260-agent-ui-the-plan-card-hides-its-completed-items-so-a-long-plan-shrinks.patch"
+			# 0279: what another thread said arrives as a quotation (Send to Parent, Summarize
+			# Session's New Thread). 0288: 0281's setting carries the Zeo badge (0172's list).
+			"${FILESDIR}/0279-agent-ui-what-another-thread-said-arrives-as-a-quotation.patch"
+			"${FILESDIR}/0288-settings-ui-the-svg-preview-s-setting-carries-the-zeo-badge.patch"
 		)
 	fi
 

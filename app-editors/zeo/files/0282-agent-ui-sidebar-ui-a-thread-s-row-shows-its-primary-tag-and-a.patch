@@ -1,0 +1,1442 @@
+From c477694a6dc57656613a276e37f64ee3e06012b2 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 6 Dec 2026 17:59:36 -0300
+Subject: [PATCH] agent_ui, sidebar, ui: a thread's row shows its primary tag
+ and a "+"
+
+Operator, 2026-12-06. A thread with several tags drew up to three chips
+and "+N" on its sidebar row (0068, R2.2), in the space of the title: in a
+narrow sidebar a tagged thread's title was the part that gave way. The row
+now shows one tag -- the thread's primary one -- and a "+" chip when the
+thread has more. The chips' tooltip still names every tag, primary first.
+
+The primary tag is a choice, and it has a default so nothing has to be
+migrated: until someone chooses, it is the first tag in key order, which
+is the tag every tagged row already drew first.
+
+- thread_organization::primary_tag: the choice, one row per thread in
+  thread_primary_tag(thread_id, tag_key), in a sqlez domain of its own for
+  the reason description and pin_scope give (0048's migration list is
+  appended to by 0063 under a USE flag). primary_first() is the one rule
+  for what is shown: the chosen tag first, the rest in key order; a choice
+  naming a tag the thread does not carry is not a choice.
+- ThreadOrganizationStore::remove_tag clears a choice that names the
+  removed tag, so a tag added back later is a tag like the others. A
+  deleted thread's choice goes with it (forget).
+- The Tags picker is where it is chosen: the secondary confirm
+  (menu::SecondaryConfirm, ctrl-enter) on a tag, or the star at the end of
+  a row the thread carries -- filled on the primary tag, hollow on the
+  others. On a tag the thread does not carry the secondary confirm adds it
+  first, and chooses nothing if the store refuses the tag. On the tag that
+  is already chosen it gives the choice back to the key order.
+- sidebar::thread_tags::tag_chips_for hands the row its tags primary
+  first, and the sidebar redraws when a choice changes.
+- ui ThreadItem: one chip and "+" (MAX_TAG_CHIPS 1, no count: the tooltip
+  has the tags, and a number said nothing it does not).
+
+The `#tag` filter is untouched: it matches every tag of a thread, shown or
+not.
+
+Tests: the store (own migration list, restart, replace, clear, draft
+refused, forgotten with its thread, a removed tag clears only the choice
+naming it, primary_first's three cases); the picker (default is key order
+not insertion order, choose and un-choose, add-and-choose for a carried-by
+-nobody and a carried-by-another tag, removal gives the choice up, a
+refused tag is not chosen); the sidebar (primary first, the neighbour
+untouched, removal restores key order); the row (one chip and "+", no
+second chip, one tag draws no "+"). The picker's existing listing format
+is unchanged, so its other test files stand.
+
+Not in this patch: the two tooltips of the star are English until the
+catalog's next follow-up.
+---
+
+diff --git a/crates/agent_ui/src/thread_organization.rs b/crates/agent_ui/src/thread_organization.rs
+index eaccabb..7ef6b0c 100644
+--- a/crates/agent_ui/src/thread_organization.rs
++++ b/crates/agent_ui/src/thread_organization.rs
+@@ -27,7 +27,9 @@ use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
+ 
+ const MAX_TAG_CHARS: usize = 32;
+ const MAX_LIST_NAME_CHARS: usize = 64;
+-const MAX_TAGS_PER_THREAD: usize = 20;
++pub(crate) const MAX_TAGS_PER_THREAD: usize = 20;
++
++pub mod primary_tag;
+ 
+ struct ThreadOrganizationDb(ThreadSafeConnection);
+ 
+@@ -299,6 +301,7 @@ pub fn init(cx: &mut App) {
+     let db = ThreadOrganizationDb::global(cx);
+     let store = cx.new(|cx| ThreadOrganizationStore::new(db, cx));
+     cx.set_global(GlobalThreadOrganizationStore(store));
++    primary_tag::init(cx);
+ }
+ 
+ /// Called by `ThreadMetadataStore::delete` while that store is being updated, so this must not
+@@ -307,6 +310,7 @@ pub fn forget(thread_id: ThreadId, cx: &mut App) {
+     if let Some(store) = ThreadOrganizationStore::try_global(cx) {
+         store.update(cx, |store, cx| store.forget_thread(thread_id, cx));
+     }
++    primary_tag::forget(thread_id, cx);
+ }
+ 
+ pub struct ThreadOrganizationStore {
+@@ -802,6 +806,8 @@ impl ThreadOrganizationStore {
+             .push(Change::ThreadTag(thread_id, key.clone(), false));
+         self.forget_unused_tag(&key, &mut write);
+         self.commit(write, cx);
++        // A tag the thread no longer carries cannot be its primary one.
++        primary_tag::tag_removed(thread_id, &key, cx);
+         Ok(())
+     }
+ 
+diff --git a/crates/agent_ui/src/thread_organization/primary_tag.rs b/crates/agent_ui/src/thread_organization/primary_tag.rs
+new file mode 100644
+index 0000000..9ccf9ee
+--- /dev/null
++++ b/crates/agent_ui/src/thread_organization/primary_tag.rs
+@@ -0,0 +1,244 @@
++//! A thread's primary tag (operator, 2026-12-06): the one tag its sidebar row shows. A thread
++//! with several tags used to show up to three chips and "+N", which took the room of the
++//! title; now the row shows the primary tag and a "+" when there are more, and the tooltip
++//! still names them all.
++//!
++//! Which tags a thread carries stays where `0048` keeps it. Only the choice lives here, in a
++//! domain of its own for the reason `description` and `pin_scope` give: `0048`'s migration
++//! list is appended to by `0063` under a USE flag, so a step appended by an earlier patch
++//! would sit at a different index with and without the flag. A row in `thread_primary_tag`
++//! names the tag's key; no row -- every thread tagged before this existed -- means nobody
++//! chose, and the first tag in key order is shown, which is the tag that was first in the row
++//! already. Nothing is migrated.
++//!
++//! A choice names a tag the thread carries. Removing that tag from the thread clears the
++//! choice (`tag_removed`), so adding it back later does not silently make it primary again; a
++//! row whose tag the thread no longer carries -- written by a build that removed tags without
++//! this -- is simply not a choice ([`primary_first`]).
++//!
++//! Like the organization, the choice belongs to a saved thread (`admit`), and a deleted
++//! thread's goes with it (`forget`).
++
++use std::collections::HashMap;
++
++use anyhow::{Context as _, Result};
++use db::{
++    sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
++    sqlez_macros::sql,
++};
++use futures::{StreamExt as _, channel::mpsc};
++use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
++
++use super::{OrganizeError, Tag, admit};
++use crate::thread_metadata_store::ThreadId;
++
++pub(crate) struct ThreadPrimaryTagDb(ThreadSafeConnection);
++
++static PRIMARY_TAG_MIGRATIONS: [&str; 1] = ["CREATE TABLE thread_primary_tag(
++    thread_id BLOB PRIMARY KEY NOT NULL,
++    tag_key TEXT NOT NULL
++) STRICT;"];
++
++impl Domain for ThreadPrimaryTagDb {
++    const NAME: &str = stringify!(ThreadPrimaryTagDb);
++    const MIGRATIONS: &[&str] = &PRIMARY_TAG_MIGRATIONS;
++}
++
++db::static_connection!(ThreadPrimaryTagDb, []);
++
++struct GlobalThreadPrimaryTagStore(Entity<ThreadPrimaryTagStore>);
++
++impl Global for GlobalThreadPrimaryTagStore {}
++
++pub fn init(cx: &mut App) {
++    let db = ThreadPrimaryTagDb::global(cx);
++    let store = cx.new(|cx| ThreadPrimaryTagStore::new(db, cx));
++    cx.set_global(GlobalThreadPrimaryTagStore(store));
++}
++
++/// Called with `thread_organization::forget`, inside a `ThreadMetadataStore` update.
++pub fn forget(thread_id: ThreadId, cx: &mut App) {
++    if let Some(store) = ThreadPrimaryTagStore::try_global(cx) {
++        store.update(cx, |store, cx| store.clear(thread_id, None, cx));
++    }
++}
++
++/// Called by `ThreadOrganizationStore::remove_tag` once the thread no longer carries `key`.
++pub(super) fn tag_removed(thread_id: ThreadId, key: &SharedString, cx: &mut App) {
++    if let Some(store) = ThreadPrimaryTagStore::try_global(cx) {
++        store.update(cx, |store, cx| store.clear(thread_id, Some(key), cx));
++    }
++}
++
++/// `tags` with the primary one first and the rest in the order they came (key order, from the
++/// store). `primary` is a tag key; one the thread does not carry, or none, leaves the order
++/// alone -- the first tag in key order is then the one shown.
++pub fn primary_first(mut tags: Vec<Tag>, primary: Option<&SharedString>) -> Vec<Tag> {
++    if let Some(primary) = primary
++        && let Some(ix) = tags.iter().position(|tag| &tag.key == primary)
++    {
++        let tag = tags.remove(ix);
++        tags.insert(0, tag);
++    }
++    tags
++}
++
++/// The thread's tags as its row shows them: primary first. Without the stores there is nowhere
++/// a tag could live.
++pub fn tags_primary_first(thread_id: ThreadId, cx: &App) -> Vec<Tag> {
++    let Some(organization) = super::ThreadOrganizationStore::try_global(cx) else {
++        return Vec::new();
++    };
++    let tags = organization.read(cx).tags(thread_id);
++    let primary = ThreadPrimaryTagStore::try_global(cx)
++        .and_then(|store| store.read(cx).chosen(thread_id).cloned());
++    primary_first(tags, primary.as_ref())
++}
++
++enum Write {
++    Set(ThreadId, SharedString),
++    Clear(ThreadId),
++}
++
++pub struct ThreadPrimaryTagStore {
++    chosen: HashMap<ThreadId, SharedString>,
++    /// `None` when loading failed or the database is the in-memory fallback: the session's
++    /// choices stay in memory.
++    writes: Option<mpsc::UnboundedSender<Write>>,
++    _writer: Task<()>,
++}
++
++impl ThreadPrimaryTagStore {
++    pub fn global(cx: &App) -> Entity<Self> {
++        cx.global::<GlobalThreadPrimaryTagStore>().0.clone()
++    }
++
++    pub fn try_global(cx: &App) -> Option<Entity<Self>> {
++        cx.try_global::<GlobalThreadPrimaryTagStore>()
++            .map(|global| global.0.clone())
++    }
++
++    fn new(db: ThreadPrimaryTagDb, cx: &mut Context<Self>) -> Self {
++        let on_fallback = db::file_db_failure().is_some();
++        Self::with_fallback_flag(db, on_fallback, cx)
++    }
++
++    pub(super) fn with_fallback_flag(
++        db: ThreadPrimaryTagDb,
++        on_fallback: bool,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let mut store = Self {
++            chosen: HashMap::default(),
++            writes: None,
++            _writer: Task::ready(()),
++        };
++        if on_fallback {
++            log::warn!("thread_primary_tag: database unavailable, choices will not persist");
++        }
++        match load(&db) {
++            Ok(chosen) => store.chosen = chosen,
++            Err(error) => {
++                log::warn!(
++                    "thread_primary_tag: loading failed, choices will not persist this \
++                     session: {error:#}"
++                );
++                return store;
++            }
++        }
++        let (writes, mut queue) = mpsc::unbounded::<Write>();
++        store.writes = Some(writes);
++        store._writer = cx.background_spawn(async move {
++            while let Some(write) = queue.next().await {
++                let (operation, thread_id) = match &write {
++                    Write::Set(thread_id, _) => ("set", *thread_id),
++                    Write::Clear(thread_id) => ("clear", *thread_id),
++                };
++                if let Err(error) = db.write(move |connection| apply(connection, write)).await {
++                    // Ids only: a tag's text stays out of the log, as in the tags picker.
++                    log::error!(
++                        "thread_primary_tag: {operation} failed for thread {}: {error:#}",
++                        thread_id.to_key_string()
++                    );
++                }
++            }
++        });
++        store
++    }
++
++    /// The key of the tag chosen as `thread_id`'s primary, if one was. It may name a tag the
++    /// thread no longer carries; [`primary_first`] is what decides what is shown.
++    pub fn chosen(&self, thread_id: ThreadId) -> Option<&SharedString> {
++        self.chosen.get(&thread_id)
++    }
++
++    /// Makes the tag with `key` the primary of a saved thread, or with `None` leaves the choice
++    /// to the key order again. The caller names a tag the thread carries.
++    pub fn set_primary(
++        &mut self,
++        thread_id: ThreadId,
++        key: Option<SharedString>,
++        cx: &mut Context<Self>,
++    ) -> Result<(), OrganizeError> {
++        admit(thread_id, cx)?;
++        match key {
++            Some(key) => {
++                if self.chosen.get(&thread_id) != Some(&key) {
++                    self.chosen.insert(thread_id, key.clone());
++                    self.commit(Write::Set(thread_id, key), cx);
++                }
++            }
++            None => self.clear(thread_id, None, cx),
++        }
++        Ok(())
++    }
++
++    /// Drops the thread's choice; with `only`, just when it names that key.
++    fn clear(&mut self, thread_id: ThreadId, only: Option<&SharedString>, cx: &mut Context<Self>) {
++        let names_it = match (self.chosen.get(&thread_id), only) {
++            (None, _) => false,
++            (Some(_), None) => true,
++            (Some(chosen), Some(only)) => chosen == only,
++        };
++        if names_it {
++            self.chosen.remove(&thread_id);
++            self.commit(Write::Clear(thread_id), cx);
++        }
++    }
++
++    fn commit(&mut self, write: Write, cx: &mut Context<Self>) {
++        if let Some(writes) = &self.writes
++            && let Err(error) = writes.unbounded_send(write)
++        {
++            log::error!("thread_primary_tag: the writer stopped, a change was not saved: {error}");
++        }
++        cx.notify();
++    }
++}
++
++fn apply(connection: &db::sqlez::connection::Connection, write: Write) -> Result<()> {
++    match write {
++        Write::Set(thread_id, key) => connection.exec_bound::<(ThreadId, String)>(sql!(
++            INSERT INTO thread_primary_tag(thread_id, tag_key) VALUES (?, ?)
++            ON CONFLICT(thread_id) DO UPDATE SET tag_key = excluded.tag_key
++        ))?((thread_id, key.to_string())),
++        Write::Clear(thread_id) => connection.exec_bound::<ThreadId>(sql!(
++            DELETE FROM thread_primary_tag WHERE thread_id = ?
++        ))?(thread_id),
++    }
++}
++
++fn load(db: &ThreadPrimaryTagDb) -> Result<HashMap<ThreadId, SharedString>> {
++    let rows = db.select::<(ThreadId, String)>(sql!(
++        SELECT thread_id, tag_key FROM thread_primary_tag
++    ))?()
++    .context("reading thread_primary_tag")?;
++    Ok(rows
++        .into_iter()
++        .map(|(thread_id, key)| (thread_id, key.into()))
++        .collect())
++}
++
++#[cfg(test)]
++#[path = "primary_tag_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/thread_organization/primary_tag_tests.rs b/crates/agent_ui/src/thread_organization/primary_tag_tests.rs
+new file mode 100644
+index 0000000..009ac79
+--- /dev/null
++++ b/crates/agent_ui/src/thread_organization/primary_tag_tests.rs
+@@ -0,0 +1,201 @@
++// A thread's primary tag (operator, 2026-12-06). Filter:
++// `thread_organization::primary_tag::tests`. The picker's side -- choosing, and a removed tag
++// giving the choice up through the real stores -- is in `thread_tags_picker_primary_tests.rs`.
++
++use db::sqlez::connection::Connection;
++use gpui::{Entity, TestAppContext};
++
++use super::super::ThreadOrganizationDb;
++use super::super::test_helpers::{PROJECT_A, delete_thread, draft_in, init, thread};
++use super::*;
++
++async fn open_db(name: &'static str) -> ThreadPrimaryTagDb {
++    ThreadPrimaryTagDb::open_test_db(name).await
++}
++
++fn open_store(db: &ThreadPrimaryTagDb, cx: &mut TestAppContext) -> Entity<ThreadPrimaryTagStore> {
++    let db = db.clone();
++    let store = cx.new(|cx| ThreadPrimaryTagStore::with_fallback_flag(db, false, cx));
++    cx.run_until_parked();
++    store
++}
++
++fn set(
++    store: &Entity<ThreadPrimaryTagStore>,
++    thread_id: ThreadId,
++    key: Option<&'static str>,
++    cx: &mut TestAppContext,
++) -> Result<(), OrganizeError> {
++    let result = store.update(cx, |store, cx| {
++        store.set_primary(thread_id, key.map(SharedString::from), cx)
++    });
++    cx.run_until_parked();
++    result
++}
++
++fn chosen(
++    store: &Entity<ThreadPrimaryTagStore>,
++    id: ThreadId,
++    cx: &TestAppContext,
++) -> Option<String> {
++    store.read_with(cx, |store, _| store.chosen(id).map(|key| key.to_string()))
++}
++
++fn reopen(
++    store: Entity<ThreadPrimaryTagStore>,
++    db: &ThreadPrimaryTagDb,
++    cx: &mut TestAppContext,
++) -> Entity<ThreadPrimaryTagStore> {
++    cx.run_until_parked();
++    drop(store);
++    open_store(db, cx)
++}
++
++fn tags(keys: &[&'static str]) -> Vec<Tag> {
++    keys.iter()
++        .map(|key| Tag {
++            key: SharedString::from(*key),
++            display: SharedString::from(key.to_uppercase()),
++        })
++        .collect()
++}
++
++fn keys(tags: Vec<Tag>) -> Vec<String> {
++    tags.into_iter().map(|tag| tag.key.to_string()).collect()
++}
++
++/// Hostile: the choice must not share 0048's migration list, whose steps land at different
++/// indexes with and without the `devtools-panel` USE flag (0063).
++#[test]
++fn the_primary_tag_has_a_migration_list_of_its_own() {
++    assert_ne!(ThreadPrimaryTagDb::NAME, ThreadOrganizationDb::NAME);
++    assert!(
++        ThreadOrganizationDb::MIGRATIONS
++            .iter()
++            .all(|step| !step.contains("primary_tag")),
++        "no step of thread_organization mentions it"
++    );
++    let connection = Connection::open_memory(Some("thread_primary_tag_migration"));
++    connection
++        .migrate(
++            ThreadPrimaryTagDb::NAME,
++            ThreadPrimaryTagDb::MIGRATIONS,
++            &mut |_, _, _| false,
++        )
++        .expect("the primary tag migration applies");
++}
++
++#[test]
++fn the_primary_goes_first_and_the_rest_keep_their_order() {
++    let chosen = SharedString::from("mid");
++    assert_eq!(
++        keys(primary_first(
++            tags(&["alpha", "mid", "zeta"]),
++            Some(&chosen)
++        )),
++        ["mid", "alpha", "zeta"]
++    );
++    let first = SharedString::from("alpha");
++    assert_eq!(
++        keys(primary_first(tags(&["alpha", "mid"]), Some(&first))),
++        ["alpha", "mid"],
++        "already first"
++    );
++}
++
++/// Hostile: no choice, and a choice naming a tag the thread does not carry, both leave the key
++/// order alone -- the first tag in key order is then the one shown.
++#[test]
++fn without_a_tag_it_names_the_order_is_the_key_order() {
++    assert_eq!(
++        keys(primary_first(tags(&["alpha", "mid"]), None)),
++        ["alpha", "mid"]
++    );
++    let gone = SharedString::from("removed");
++    assert_eq!(
++        keys(primary_first(tags(&["alpha", "mid"]), Some(&gone))),
++        ["alpha", "mid"]
++    );
++    assert!(primary_first(Vec::new(), Some(&gone)).is_empty());
++}
++
++#[gpui::test]
++async fn a_choice_survives_a_restart_and_none_clears_it(cx: &mut TestAppContext) {
++    init(cx);
++    let db = open_db("primary_tag_restart").await;
++    let store = open_store(&db, cx);
++    let thread_id = thread(cx);
++    assert_eq!(chosen(&store, thread_id, cx), None, "nobody chose yet");
++
++    set(&store, thread_id, Some("web"), cx).expect("a saved thread");
++    let store = reopen(store, &db, cx);
++    assert_eq!(chosen(&store, thread_id, cx).as_deref(), Some("web"));
++
++    // A second choice replaces the first: one row per thread.
++    set(&store, thread_id, Some("api"), cx).expect("a saved thread");
++    let store = reopen(store, &db, cx);
++    assert_eq!(chosen(&store, thread_id, cx).as_deref(), Some("api"));
++
++    set(&store, thread_id, None, cx).expect("back to the key order");
++    let store = reopen(store, &db, cx);
++    assert_eq!(chosen(&store, thread_id, cx), None, "cleared on disk");
++}
++
++/// Hostile: a draft is refused, as the organization refuses it.
++#[gpui::test]
++async fn a_draft_has_no_primary_tag(cx: &mut TestAppContext) {
++    init(cx);
++    let db = open_db("primary_tag_draft").await;
++    let store = open_store(&db, cx);
++    let draft = draft_in(PROJECT_A, cx);
++    assert!(matches!(
++        set(&store, draft, Some("web"), cx),
++        Err(OrganizeError::Draft { .. })
++    ));
++    assert_eq!(chosen(&store, draft, cx), None);
++}
++
++/// A removed tag takes the choice with it only when the choice names that tag.
++#[gpui::test]
++async fn a_removed_tag_clears_the_choice_that_names_it_and_no_other(cx: &mut TestAppContext) {
++    init(cx);
++    let db = open_db("primary_tag_removed").await;
++    let store = open_store(&db, cx);
++    let thread_id = thread(cx);
++    set(&store, thread_id, Some("web"), cx).expect("a saved thread");
++
++    let other = SharedString::from("api");
++    store.update(cx, |store, cx| store.clear(thread_id, Some(&other), cx));
++    cx.run_until_parked();
++    assert_eq!(
++        chosen(&store, thread_id, cx).as_deref(),
++        Some("web"),
++        "another tag left the thread"
++    );
++
++    let web = SharedString::from("web");
++    store.update(cx, |store, cx| store.clear(thread_id, Some(&web), cx));
++    let store = reopen(store, &db, cx);
++    assert_eq!(chosen(&store, thread_id, cx), None, "and from disk");
++}
++
++/// A deleted thread's choice goes with it, through thread_organization::forget.
++#[gpui::test]
++async fn a_deleted_threads_primary_tag_is_forgotten(cx: &mut TestAppContext) {
++    init(cx);
++    let db = open_db("primary_tag_forget").await;
++    let store = open_store(&db, cx);
++    cx.update(|cx| cx.set_global(GlobalThreadPrimaryTagStore(store.clone())));
++    let thread_id = thread(cx);
++    set(&store, thread_id, Some("web"), cx).expect("a saved thread");
++    assert!(
++        chosen(&store, thread_id, cx).is_some(),
++        "precondition: there is something to forget"
++    );
++    delete_thread(thread_id, cx);
++    assert_eq!(chosen(&store, thread_id, cx), None);
++    drop(store);
++    cx.update(|cx| cx.remove_global::<GlobalThreadPrimaryTagStore>());
++    let store = open_store(&db, cx);
++    assert_eq!(chosen(&store, thread_id, cx), None, "and from disk");
++}
+diff --git a/crates/agent_ui/src/thread_tags_picker.rs b/crates/agent_ui/src/thread_tags_picker.rs
+index ad4772a..55827de 100644
+--- a/crates/agent_ui/src/thread_tags_picker.rs
++++ b/crates/agent_ui/src/thread_tags_picker.rs
+@@ -1,6 +1,11 @@
+ //! The Tags picker (story 037): a keyboard picker over every existing tag that toggles one
+ //! thread's tags. It stays open across confirms, so several tags can be set in one visit, and
+ //! Escape keeps whatever was already confirmed (R1.5, R1.6, R1.11).
++//!
++//! It is also where the thread's primary tag is chosen (operator, 2026-12-06) -- the one its
++//! sidebar row shows: the secondary confirm (`menu::SecondaryConfirm`) on a tag, or the star at
++//! the end of a row the thread carries. On a tag the thread does not carry yet it adds the tag
++//! first; on the tag that is already primary it gives the choice back to the key order.
+ 
+ use std::sync::Arc;
+ 
+@@ -9,11 +14,12 @@ use gpui::{
+     Subscription, Task, Window,
+ };
+ use picker::{Picker, PickerDelegate};
+-use ui::{ListItem, ListItemSpacing, prelude::*};
++use ui::{IconButton, ListItem, ListItemSpacing, Tooltip, prelude::*};
+ use workspace::ModalView;
+ 
+ use crate::thread_metadata_store::ThreadId;
+-use crate::thread_organization::{Tag, ThreadOrganizationStore, normalize_tag};
++use crate::thread_organization::primary_tag::{ThreadPrimaryTagStore, primary_first};
++use crate::thread_organization::{OrganizeError, Tag, ThreadOrganizationStore, normalize_tag};
+ 
+ pub struct ThreadTagsPicker {
+     picker: Entity<Picker<ThreadTagsPickerDelegate>>,
+@@ -46,6 +52,13 @@ impl ThreadTagsPicker {
+                     .update(cx, |picker, cx| picker.refresh(window, cx));
+             }));
+         }
++        // The primary mark is the other store's: a choice made on another window shows here.
++        if let Some(store) = ThreadPrimaryTagStore::try_global(cx) {
++            subscriptions.push(cx.observe_in(&store, window, |this, _, window, cx| {
++                this.picker
++                    .update(cx, |picker, cx| picker.refresh(window, cx));
++            }));
++        }
+ 
+         Self {
+             picker,
+@@ -81,6 +94,8 @@ enum TagEntry {
+     Existing {
+         tag: Tag,
+         applied: bool,
++        /// The tag the thread's row shows: the chosen one, or the first in key order.
++        primary: bool,
+     },
+ }
+ 
+@@ -112,7 +127,11 @@ impl ThreadTagsPickerDelegate {
+         self.entries.clear();
+         if let Some(store) = ThreadOrganizationStore::try_global(cx) {
+             let store = store.read(cx);
+-            let applied = store.tags(self.thread_id);
++            let chosen = ThreadPrimaryTagStore::try_global(cx)
++                .and_then(|primary| primary.read(cx).chosen(self.thread_id).cloned());
++            // Primary first, so its key is the head: the same rule the sidebar row follows.
++            let applied = primary_first(store.tags(self.thread_id), chosen.as_ref());
++            let primary_key = applied.first().map(|tag| tag.key.clone());
+             let mut known = store.all_tags();
+             known.sort_by(|left, right| left.key.cmp(&right.key));
+             if let Ok((key, display)) = &normalized
+@@ -129,7 +148,12 @@ impl ThreadTagsPickerDelegate {
+                     .filter(|tag| tag.key.contains(needle.as_str()))
+                     .map(|tag| {
+                         let applied = applied.iter().any(|own| own.key == tag.key);
+-                        TagEntry::Existing { tag, applied }
++                        let primary = primary_key.as_ref() == Some(&tag.key);
++                        TagEntry::Existing {
++                            tag,
++                            applied,
++                            primary,
++                        }
+                     }),
+             );
+         }
+@@ -138,6 +162,53 @@ impl ThreadTagsPickerDelegate {
+             .min(self.entries.len().saturating_sub(1));
+     }
+ 
++    /// Makes the entry's tag the thread's primary one, adding the tag first when the thread
++    /// does not carry it. On the tag that was chosen already, the choice goes back to the key
++    /// order -- which may leave the same tag shown, when it is also the first.
++    fn make_primary(&mut self, ix: usize, cx: &mut Context<Picker<Self>>) {
++        let Some(entry) = self.entries.get(ix) else {
++            return;
++        };
++        let (Some(tags), Some(primary)) = (
++            ThreadOrganizationStore::try_global(cx),
++            ThreadPrimaryTagStore::try_global(cx),
++        ) else {
++            return;
++        };
++        let thread_id = self.thread_id;
++        let key = Self::entry_key(entry).clone();
++        let carried = matches!(entry, TagEntry::Existing { applied: true, .. });
++        let display = match entry {
++            TagEntry::Add { display, .. } => display.clone(),
++            TagEntry::Existing { tag, .. } => tag.display.clone(),
++        };
++        let was_chosen = primary.read(cx).chosen(thread_id) == Some(&key);
++        let result: Result<(), OrganizeError> = (|| {
++            if !carried {
++                tags.update(cx, |store, cx| store.add_tag(thread_id, &display, cx))?;
++            }
++            let choice = (!was_chosen).then(|| key.clone());
++            primary.update(cx, |store, cx| store.set_primary(thread_id, choice, cx))
++        })();
++        self.rebuild(cx);
++        if let Some(ix) = self
++            .entries
++            .iter()
++            .position(|entry| Self::entry_key(entry) == &key)
++        {
++            self.selected_index = ix;
++        }
++        if let Err(error) = result {
++            // Ids only (Q13), as in `confirm`.
++            log::warn!(
++                "thread_tags_picker: the store refused a primary tag on thread {}: {error:?}",
++                thread_id.to_key_string()
++            );
++            self.message = Some(error.to_string().into());
++        }
++        cx.notify();
++    }
++
+     fn entry_key(entry: &TagEntry) -> &SharedString {
+         match entry {
+             TagEntry::Add { key, .. } => key,
+@@ -158,13 +229,26 @@ impl ThreadTagsPickerDelegate {
+             .iter()
+             .map(|entry| match entry {
+                 TagEntry::Add { .. } => format!("+ {}", Self::entry_label(entry)),
+-                TagEntry::Existing { tag, applied } => {
++                TagEntry::Existing { tag, applied, .. } => {
+                     format!("[{}] {}", if *applied { "x" } else { " " }, tag.display)
+                 }
+             })
+             .collect()
+     }
+ 
++    /// The listed tag carrying the filled star, in its first spelling.
++    #[cfg(test)]
++    pub(crate) fn test_primary(&self) -> Option<String> {
++        self.entries.iter().find_map(|entry| match entry {
++            TagEntry::Existing {
++                tag,
++                applied: true,
++                primary: true,
++            } => Some(tag.display.to_string()),
++            _ => None,
++        })
++    }
++
+     #[cfg(test)]
+     pub(crate) fn test_message(&self) -> Option<SharedString> {
+         self.message.clone()
+@@ -216,7 +300,11 @@ impl PickerDelegate for ThreadTagsPickerDelegate {
+         Task::ready(())
+     }
+ 
+-    fn confirm(&mut self, _: bool, _: &mut Window, cx: &mut Context<Picker<Self>>) {
++    fn confirm(&mut self, secondary: bool, _: &mut Window, cx: &mut Context<Picker<Self>>) {
++        if secondary {
++            self.make_primary(self.selected_index, cx);
++            return;
++        }
+         let Some(entry) = self.entries.get(self.selected_index) else {
+             return;
+         };
+@@ -232,12 +320,13 @@ impl PickerDelegate for ThreadTagsPickerDelegate {
+             // The spelling, never the key: the store re-validates its argument, and a key can be
+             // longer than the 32 characters its spelling was checked against (`İ` lowercases to
+             // `i` + U+0307).
+-            TagEntry::Existing { tag, applied: true } => {
+-                store.remove_tag(thread_id, &tag.display, cx)
+-            }
++            TagEntry::Existing {
++                tag, applied: true, ..
++            } => store.remove_tag(thread_id, &tag.display, cx),
+             TagEntry::Existing {
+                 tag,
+                 applied: false,
++                ..
+             } => store.add_tag(thread_id, &tag.display, cx),
+         });
+         self.rebuild(cx);
+@@ -285,7 +374,7 @@ impl PickerDelegate for ThreadTagsPickerDelegate {
+         ix: usize,
+         selected: bool,
+         _: &mut Window,
+-        _: &mut Context<Picker<Self>>,
++        cx: &mut Context<Picker<Self>>,
+     ) -> Option<Self::ListItem> {
+         let entry = self.entries.get(ix)?;
+         let icon = match entry {
+@@ -297,13 +386,47 @@ impl PickerDelegate for ThreadTagsPickerDelegate {
+                 Icon::new(IconName::Hash).color(Color::Muted)
+             }
+         };
++        // The star: filled on the tag the row shows, hollow -- and a button -- on the other
++        // tags the thread carries. A tag it does not carry has none: the secondary confirm
++        // adds and chooses in one step, and a star there would promise a tag it lacks.
++        let star = match entry {
++            TagEntry::Existing {
++                applied: true,
++                primary,
++                ..
++            } => {
++                let (icon, tooltip) = if *primary {
++                    (
++                        IconName::StarFilled,
++                        "Primary tag: the one the thread's row shows",
++                    )
++                } else {
++                    (IconName::Star, "Make this the primary tag")
++                };
++                Some(
++                    IconButton::new(("thread-tag-primary", ix), icon)
++                        .icon_size(IconSize::Small)
++                        .icon_color(if *primary {
++                            Color::Accent
++                        } else {
++                            Color::Muted
++                        })
++                        .tooltip(Tooltip::text(tooltip))
++                        .on_click(cx.listener(move |picker, _, _, cx| {
++                            picker.delegate.make_primary(ix, cx);
++                        })),
++                )
++            }
++            _ => None,
++        };
+         Some(
+             ListItem::new(ix)
+                 .inset(true)
+                 .spacing(ListItemSpacing::Sparse)
+                 .toggle_state(selected)
+                 .start_slot(icon.size(IconSize::Small))
+-                .child(Label::new(Self::entry_label(entry))),
++                .child(Label::new(Self::entry_label(entry)))
++                .end_slot::<IconButton>(star),
+         )
+     }
+ }
+@@ -323,3 +446,7 @@ mod thread_tags_picker_unicode_tests;
+ #[cfg(test)]
+ #[path = "thread_tags_picker_layout_tests.rs"]
+ mod thread_tags_picker_layout_tests;
++
++#[cfg(test)]
++#[path = "thread_tags_picker_primary_tests.rs"]
++mod thread_tags_picker_primary_tests;
+diff --git a/crates/agent_ui/src/thread_tags_picker_primary_tests.rs b/crates/agent_ui/src/thread_tags_picker_primary_tests.rs
+new file mode 100644
+index 0000000..12682e8
+--- /dev/null
++++ b/crates/agent_ui/src/thread_tags_picker_primary_tests.rs
+@@ -0,0 +1,312 @@
++// The primary tag in the Tags picker (operator, 2026-12-06): the secondary confirm chooses the
++// tag a thread's sidebar row shows. Filter: `cargo test -p agent_ui thread_tags_picker`.
++//
++// Mounted at the end of `crates/agent_ui/src/thread_tags_picker.rs`, beside the other picker
++// files (a child module, so the tests reach the modal's private `picker` field). Their helpers
++// are private, so the minimal setup is repeated here, as the selection file does. Seams: the
++// delegate's `test_entries()` (unchanged: the primary mark is not part of it, so the other
++// files' expectations stand) and `test_primary()`, the listed tag carrying the filled star.
++//
++// Hostile halves first: with nobody choosing, the primary is the first tag in KEY order, not
++// the first added; the secondary confirm on a tag the thread lacks adds it and chooses it, and
++// must not choose a tag the store refused; removing the chosen tag gives the choice up, so
++// adding it back does not make it primary again; another thread's choice is not this one's.
++
++use std::path::Path;
++
++use agent_client_protocol::v2::schema as acp;
++use chrono::Utc;
++use fs::FakeFs;
++use gpui::{Entity, TestAppContext, VisualTestContext};
++use pretty_assertions::assert_eq;
++use project::Project;
++use serde_json::json;
++use workspace::{MultiWorkspace, PathList, Workspace};
++
++use super::ThreadTagsPicker;
++use crate::thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore, WorktreePaths};
++use crate::thread_organization::ThreadOrganizationStore;
++use crate::thread_organization::primary_tag::ThreadPrimaryTagStore;
++
++const PROJECT: &str = "/project-a";
++
++// ── Setup (as 4.1's file) ──────────────────────────────────────────────────
++
++async fn setup(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
++    crate::test_support::init_test(cx);
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(PROJECT, json!({ "src": {} })).await;
++    cx.update(|cx| {
++        <dyn fs::Fs>::set_global(fs.clone(), cx);
++        prompt_store::init(cx);
++        language_model::LanguageModelRegistry::test(cx);
++        agent::ThreadStore::init_global(cx);
++        ThreadMetadataStore::init_global(cx);
++    });
++    cx.run_until_parked();
++    cx.update(crate::thread_organization::init);
++    cx.run_until_parked();
++    let project = Project::test(fs, [Path::new(PROJECT)], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++    let workspace =
++        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
++    cx.run_until_parked();
++    (workspace, cx)
++}
++
++/// A thread with a sent message (it has a session) in `PROJECT`.
++fn thread(title: &str, cx: &mut VisualTestContext) -> ThreadId {
++    let now = Utc::now();
++    let thread_id = ThreadId::new();
++    let metadata = ThreadMetadata {
++        thread_id,
++        session_id: Some(acp::SessionId::new(format!(
++            "session-{}",
++            thread_id.to_key_string()
++        ))),
++        agent_id: agent::ZED_AGENT_ID.clone(),
++        title: Some(title.to_string().into()),
++        title_override: None,
++        updated_at: now,
++        created_at: Some(now),
++        interacted_at: None,
++        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[Path::new(PROJECT)])),
++        remote_connection: None,
++        archived: false,
++    };
++    cx.update(|_, cx| {
++        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))
++    });
++    cx.run_until_parked();
++    thread_id
++}
++
++/// Fixture write through the store (not the code under test).
++fn tag(thread_id: ThreadId, tag: &str, cx: &mut VisualTestContext) {
++    cx.update(|_, cx| {
++        ThreadOrganizationStore::global(cx)
++            .update(cx, |store, cx| store.add_tag(thread_id, tag, cx))
++    })
++    .expect("fixture: the store accepts a valid tag on a thread with a message");
++    cx.run_until_parked();
++}
++
++fn stored(thread_id: ThreadId, cx: &mut VisualTestContext) -> Vec<String> {
++    cx.update(|_, cx| {
++        ThreadOrganizationStore::global(cx)
++            .read(cx)
++            .tags(thread_id)
++            .into_iter()
++            .map(|tag| tag.display.to_string())
++            .collect()
++    })
++}
++
++// ── Driving the picker ─────────────────────────────────────────────────────
++
++fn open_picker(
++    workspace: &Entity<Workspace>,
++    thread_id: ThreadId,
++    cx: &mut VisualTestContext,
++) -> Entity<ThreadTagsPicker> {
++    workspace.update_in(cx, |workspace, window, cx| {
++        workspace.toggle_modal(window, cx, |window, cx| {
++            ThreadTagsPicker::new(thread_id, window, cx)
++        })
++    });
++    cx.run_until_parked();
++    workspace
++        .read_with(cx, |workspace, cx| {
++            workspace.active_modal::<ThreadTagsPicker>(cx)
++        })
++        .expect("the Tags picker is the active modal")
++}
++
++fn type_query(modal: &Entity<ThreadTagsPicker>, text: &str, cx: &mut VisualTestContext) {
++    let picker = modal.read_with(cx, |modal, _| modal.picker.clone());
++    picker.update_in(cx, |picker, window, cx| picker.set_query(text, window, cx));
++    cx.run_until_parked();
++}
++
++fn listed(modal: &Entity<ThreadTagsPicker>, cx: &mut VisualTestContext) -> Vec<String> {
++    modal.read_with(cx, |modal, cx| {
++        modal.picker.read(cx).delegate.test_entries()
++    })
++}
++
++/// The entry the picker highlights — what Enter acts on.
++fn selected(modal: &Entity<ThreadTagsPicker>, cx: &mut VisualTestContext) -> String {
++    modal.read_with(cx, |modal, cx| {
++        let delegate = &modal.picker.read(cx).delegate;
++        let entries = delegate.test_entries();
++        entries
++            .get(delegate.selected_index)
++            .cloned()
++            .unwrap_or_else(|| panic!("index {} out of {entries:?}", delegate.selected_index))
++    })
++}
++
++/// Selects the entry listed as `entry`, as a user does with the arrows.
++fn select(modal: &Entity<ThreadTagsPicker>, entry: &str, cx: &mut VisualTestContext) {
++    let ix = listed(modal, cx)
++        .iter()
++        .position(|listed| listed == entry)
++        .unwrap_or_else(|| panic!("{entry:?} is not listed: {:?}", listed(modal, cx)));
++    let picker = modal.read_with(cx, |modal, _| modal.picker.clone());
++    picker.update_in(cx, |picker, window, cx| {
++        picker.set_selected_index(ix, None, true, window, cx)
++    });
++    cx.run_until_parked();
++}
++
++/// Enter on whatever is selected — no re-selection in between.
++fn press_enter(cx: &mut VisualTestContext) {
++    cx.dispatch_action(menu::Confirm);
++    cx.run_until_parked();
++}
++
++fn add_entry(text: &str) -> String {
++    format!("+ Add tag “{text}”")
++}
++
++// ═══ R1.12 — hostile halves ═══════════════════════════════════════════════
++
++// Wrong collapse: "ui" is new, offered first at index 0. Adding it re-sorts the list by key to
++// [build-ui, ui, web-ui]; the selection must follow `ui` to index 1, not stay at index 0 on
++// `build-ui`, and not jump to the last entry. Then a second Enter removes `ui` — it must not add
++
++fn primary(modal: &Entity<ThreadTagsPicker>, cx: &mut VisualTestContext) -> Option<String> {
++    modal.read_with(cx, |modal, cx| {
++        modal.picker.read(cx).delegate.test_primary()
++    })
++}
++
++/// The key the store holds as the thread's choice, if one was made.
++fn chosen(thread_id: ThreadId, cx: &mut VisualTestContext) -> Option<String> {
++    cx.update(|_, cx| {
++        ThreadPrimaryTagStore::global(cx)
++            .read(cx)
++            .chosen(thread_id)
++            .map(|key| key.to_string())
++    })
++}
++
++/// Selects the entry listed as `entry` and presses the secondary confirm.
++fn make_primary(modal: &Entity<ThreadTagsPicker>, entry: &str, cx: &mut VisualTestContext) {
++    select(modal, entry, cx);
++    cx.dispatch_action(menu::SecondaryConfirm);
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn without_a_choice_the_primary_is_the_first_tag_in_key_order(cx: &mut TestAppContext) {
++    let (workspace, cx) = setup(cx).await;
++    let thread_id = thread("Tagged", cx);
++    // Added last, first in key order.
++    tag(thread_id, "web", cx);
++    tag(thread_id, "api", cx);
++    let modal = open_picker(&workspace, thread_id, cx);
++    assert_eq!(primary(&modal, cx).as_deref(), Some("api"));
++    assert_eq!(
++        chosen(thread_id, cx),
++        None,
++        "showing one is not choosing it"
++    );
++}
++
++#[gpui::test]
++async fn the_secondary_confirm_chooses_a_carried_tag_and_keeps_it(cx: &mut TestAppContext) {
++    let (workspace, cx) = setup(cx).await;
++    let thread_id = thread("Tagged", cx);
++    tag(thread_id, "api", cx);
++    tag(thread_id, "web", cx);
++    let modal = open_picker(&workspace, thread_id, cx);
++
++    make_primary(&modal, "[x] web", cx);
++    assert_eq!(primary(&modal, cx).as_deref(), Some("web"));
++    assert_eq!(chosen(thread_id, cx).as_deref(), Some("web"));
++    assert_eq!(
++        stored(thread_id, cx),
++        ["api", "web"],
++        "choosing a primary toggles nothing"
++    );
++    assert_eq!(selected(&modal, cx), "[x] web", "the selection stays on it");
++
++    // On the chosen tag again: back to the key order.
++    make_primary(&modal, "[x] web", cx);
++    assert_eq!(chosen(thread_id, cx), None);
++    assert_eq!(primary(&modal, cx).as_deref(), Some("api"));
++}
++
++#[gpui::test]
++async fn the_secondary_confirm_on_a_tag_the_thread_lacks_adds_and_chooses_it(
++    cx: &mut TestAppContext,
++) {
++    let (workspace, cx) = setup(cx).await;
++    let thread_id = thread("Tagged", cx);
++    let other = thread("Other", cx);
++    tag(thread_id, "api", cx);
++    tag(other, "web", cx);
++    let modal = open_picker(&workspace, thread_id, cx);
++
++    make_primary(&modal, "[ ] web", cx);
++    assert_eq!(stored(thread_id, cx), ["api", "web"]);
++    assert_eq!(primary(&modal, cx).as_deref(), Some("web"));
++    assert_eq!(chosen(other, cx), None, "the other thread chose nothing");
++
++    // A tag nobody carries yet, typed.
++    type_query(&modal, "Zeta", cx);
++    make_primary(&modal, &add_entry("Zeta"), cx);
++    type_query(&modal, "", cx);
++    assert_eq!(stored(thread_id, cx), ["api", "web", "Zeta"]);
++    assert_eq!(primary(&modal, cx).as_deref(), Some("Zeta"));
++    assert_eq!(chosen(thread_id, cx).as_deref(), Some("zeta"), "the key");
++}
++
++#[gpui::test]
++async fn removing_the_chosen_tag_gives_the_choice_up(cx: &mut TestAppContext) {
++    let (workspace, cx) = setup(cx).await;
++    let thread_id = thread("Tagged", cx);
++    let other = thread("Other", cx);
++    for name in ["api", "web"] {
++        tag(thread_id, name, cx);
++        tag(other, name, cx);
++    }
++    let modal = open_picker(&workspace, thread_id, cx);
++    make_primary(&modal, "[x] web", cx);
++    assert_eq!(chosen(thread_id, cx).as_deref(), Some("web"));
++
++    select(&modal, "[x] web", cx);
++    press_enter(cx);
++    assert_eq!(stored(thread_id, cx), ["api"]);
++    assert_eq!(chosen(thread_id, cx), None, "cleared with the tag");
++    assert_eq!(primary(&modal, cx).as_deref(), Some("api"));
++
++    // Back on the thread, it is a tag like the others: `api` stays first.
++    select(&modal, "[ ] web", cx);
++    press_enter(cx);
++    assert_eq!(stored(thread_id, cx), ["api", "web"]);
++    assert_eq!(primary(&modal, cx).as_deref(), Some("api"));
++}
++
++#[gpui::test]
++async fn a_refused_tag_is_not_chosen(cx: &mut TestAppContext) {
++    let (workspace, cx) = setup(cx).await;
++    let thread_id = thread("Tagged", cx);
++    let other = thread("Other", cx);
++    // The thread is at the store's limit of tags; `spare` lives on another thread.
++    for ix in 0..crate::thread_organization::MAX_TAGS_PER_THREAD {
++        tag(thread_id, &format!("t{ix:02}"), cx);
++    }
++    tag(other, "spare", cx);
++    let modal = open_picker(&workspace, thread_id, cx);
++
++    make_primary(&modal, "[ ] spare", cx);
++    assert_eq!(chosen(thread_id, cx), None, "nothing chosen");
++    assert!(
++        !stored(thread_id, cx).contains(&"spare".to_string()),
++        "and nothing added"
++    );
++    assert_eq!(primary(&modal, cx).as_deref(), Some("t00"));
++}
+diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
+index 74517b4..eec03c6 100644
+--- a/crates/sidebar/src/sidebar.rs
++++ b/crates/sidebar/src/sidebar.rs
+@@ -103,6 +103,8 @@ mod sidebar_organization_filter_tests;
+ #[cfg(test)]
+ mod sidebar_organization_tests;
+ #[cfg(test)]
++mod sidebar_primary_tag_tests;
++#[cfg(test)]
+ mod sidebar_tags_filter_tests;
+ #[cfg(test)]
+ mod sidebar_tags_notify_tests;
+@@ -1162,6 +1164,12 @@ impl Sidebar {
+             })
+             .detach();
+         }
++        // And for primary tags: the chip a row draws is the chosen tag (rows read it at render).
++        if let Some(store) =
++            agent_ui::thread_organization::primary_tag::ThreadPrimaryTagStore::try_global(cx)
++        {
++            cx.observe(&store, |_, _store, cx| cx.notify()).detach();
++        }
+ 
+         cx.observe(&ThreadMetadataStore::global(cx), |this, _store, cx| {
+             this.schedule_update_entries(false, cx);
+diff --git a/crates/sidebar/src/sidebar_primary_tag_tests.rs b/crates/sidebar/src/sidebar_primary_tag_tests.rs
+new file mode 100644
+index 0000000..11964ba
+--- /dev/null
++++ b/crates/sidebar/src/sidebar_primary_tag_tests.rs
+@@ -0,0 +1,95 @@
++// The primary tag on a sidebar row (operator, 2026-12-06): a row is given its thread's tags with
++// the primary one first, which is the one `ThreadItem` draws; the "+" stands for the rest.
++// Filter: `cargo test -p sidebar sidebar_primary_tag`.
++//
++// Reuses the `pub(super)` fixtures of `sidebar_tags_tests.rs` (that file is at the 500-line
++// limit). Seam: `chips_of()`, the list a row is given.
++//
++// Hostile halves first: with nobody choosing, the order is the key order, not the order the
++// tags were added in; a choice moves ONE tag to the front and leaves the others in key order;
++// a choice on one thread reorders no other thread's row; giving the choice up restores the
++// key order.
++
++use super::*;
++use crate::sidebar_tags_tests::*;
++use agent_ui::thread_organization::primary_tag::ThreadPrimaryTagStore;
++use gpui::{SharedString, TestAppContext, VisualTestContext};
++use pretty_assertions::assert_eq;
++
++/// Fixture write through the store (the picker is what an operator uses; it has its own tests).
++fn choose(thread_id: ThreadId, key: Option<&'static str>, cx: &mut VisualTestContext) {
++    cx.update(|_, cx| {
++        ThreadPrimaryTagStore::global(cx).update(cx, |store, cx| {
++            store.set_primary(thread_id, key.map(SharedString::from), cx)
++        })
++    })
++    .expect("fixture: a saved thread accepts a primary tag");
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn a_row_is_given_its_primary_tag_first(cx: &mut TestAppContext) {
++    let (_multi_workspace, sidebar, cx) = two_projects(true, cx).await;
++    let tagged = save("a1", "Fix login", ALPHA, 2, cx);
++    let neighbour = save("a2", "Login page", ALPHA, 1, cx);
++    for name in ["Zeta", "alpha", "Mid"] {
++        tag(tagged, name, cx);
++        tag(neighbour, name, cx);
++    }
++    assert_eq!(
++        chips_of(tagged, cx),
++        vec!["alpha", "Mid", "Zeta"],
++        "nobody chose: the key order, so `alpha` is the one drawn"
++    );
++
++    choose(tagged, Some("zeta"), cx);
++    assert_eq!(
++        chips_of(tagged, cx),
++        vec!["Zeta", "alpha", "Mid"],
++        "the chosen tag first, the rest still by key"
++    );
++    assert_eq!(
++        chips_of(neighbour, cx),
++        vec!["alpha", "Mid", "Zeta"],
++        "another thread's row is as it was"
++    );
++
++    choose(tagged, None, cx);
++    assert_eq!(chips_of(tagged, cx), vec!["alpha", "Mid", "Zeta"]);
++
++    // `chips_drawn_on` answers for the first chips the window drew, so it is asked once one
++    // row only carries tags: the neighbour gives its tags up first.
++    choose(tagged, Some("zeta"), cx);
++    for name in ["Zeta", "alpha", "Mid"] {
++        untag(neighbour, name, cx);
++    }
++    let ix = group_row_ix(&sidebar, tagged, cx);
++    assert!(
++        chips_drawn_on(&sidebar, ix, cx),
++        "a row with a chosen tag still draws its chips"
++    );
++}
++
++// The choice is cleared with its tag by the organization store, so the row falls back to the
++// key order at once and the tag, added again, is a tag like the others.
++#[gpui::test]
++async fn removing_the_primary_tag_puts_the_row_back_in_key_order(cx: &mut TestAppContext) {
++    let (_multi_workspace, _sidebar, cx) = two_projects(true, cx).await;
++    let tagged = save("a1", "Fix login", ALPHA, 1, cx);
++    let keeper = save("a2", "Login page", ALPHA, 2, cx);
++    for name in ["alpha", "zeta"] {
++        tag(tagged, name, cx);
++        tag(keeper, name, cx);
++    }
++    choose(tagged, Some("zeta"), cx);
++    assert_eq!(chips_of(tagged, cx), vec!["zeta", "alpha"]);
++
++    untag(tagged, "zeta", cx);
++    assert_eq!(chips_of(tagged, cx), vec!["alpha"]);
++    tag(tagged, "zeta", cx);
++    assert_eq!(
++        chips_of(tagged, cx),
++        vec!["alpha", "zeta"],
++        "added back, it is not primary again"
++    );
++}
+diff --git a/crates/sidebar/src/sidebar_tags_tests.rs b/crates/sidebar/src/sidebar_tags_tests.rs
+index 2d60b19..34666b2 100644
+--- a/crates/sidebar/src/sidebar_tags_tests.rs
++++ b/crates/sidebar/src/sidebar_tags_tests.rs
+@@ -15,7 +15,8 @@
+ // ONE place below, adjust there if it moved:
+ //   - `chips_of()`: `thread_tags::tag_chips_for(thread_id, cx) -> Vec<SharedString>` (task 5.1
+ //     Objective; `pub(crate)` at least), the full list a row is given, in first spelling,
+-//     ordered by key (`ThreadItem` draws three plus "+N", task 2.1);
++//     ordered by key, the primary tag first when one was chosen (`ThreadItem` draws the first plus
++//     a "+", 0282; it drew three plus "+N", task 2.1);
+ //   - `CHIPS_SELECTOR`: the debug selector task 2.1 puts on a row's chips, so a test can tell
+ //     that a row DRAWS its chips, not only that a function returns them;
+ //   - `TAGS_MENU_ITEM`: the menu entry "Tags…" (U+2026, as in R1.1), read through the
+@@ -31,7 +32,7 @@
+ // Hostile halves first: no chip drawn anywhere while no thread carries a tag, and none on the
+ // untagged neighbour, before the tagged row draws its own; a second spelling of a tag ("rust"
+ // after "Rust") is not a second chip; the picker opened from one row never tags its neighbour;
+-// the tooltip lists the tags hidden behind "+N", and never another thread's tag.
++// the tooltip lists the tags hidden behind the "+", and never another thread's tag.
+ // `tags_entry_is_absent_without_the_store` also passes on the series tip (a regression guard).
+ //
+ // NOT covered here: R2.7 (chips after a restart) — the store's persistence (0048) plus the GUI
+@@ -457,7 +458,7 @@ fn tooltip_lists(display: &'static str, cx: &mut VisualTestContext) -> bool {
+ }
+ 
+ // R2.3 — resting the pointer on the chips shows, after the hover delay, a tooltip listing EVERY
+-// tag: the two hidden behind "+2" too. Hostile halves first: no tooltip before the delay, and
++// tag: the ones hidden behind the "+" too. Hostile halves first: no tooltip before the delay, and
+ // never a tag only another thread carries.
+ #[gpui::test]
+ async fn the_chips_tooltip_lists_every_tag_of_the_thread(cx: &mut TestAppContext) {
+diff --git a/crates/sidebar/src/thread_tags.rs b/crates/sidebar/src/thread_tags.rs
+index 64e0577..5bb315a 100644
+--- a/crates/sidebar/src/thread_tags.rs
++++ b/crates/sidebar/src/thread_tags.rs
+@@ -6,6 +6,7 @@ use std::sync::Arc;
+ 
+ use agent_ui::ThreadId;
+ use agent_ui::thread_organization::ThreadOrganizationStore;
++use agent_ui::thread_organization::primary_tag::tags_primary_first;
+ use agent_ui::thread_tag_filter::TagQuery;
+ use agent_ui::thread_tags_picker::ThreadTagsPicker;
+ use gpui::{App, Entity, SharedString, WeakEntity};
+@@ -13,15 +14,12 @@ use ui::ContextMenu;
+ 
+ use crate::{Sidebar, TerminalEntry, ThreadEntry};
+ 
+-/// Every tag of the thread in its first spelling. The store keeps a thread's keys sorted, which
+-/// is the order R2.1 asks for. Empty without the store: there is nowhere a tag could live.
++/// Every tag of the thread in its first spelling, the primary one first: the row draws the
++/// first as its chip and a "+" for the rest (operator, 2026-12-06). The others keep the key
++/// order the store gives, which is also the order when nobody chose a primary. Empty without
++/// the store: there is nowhere a tag could live.
+ pub(crate) fn tag_chips_for(thread_id: ThreadId, cx: &App) -> Vec<SharedString> {
+-    let Some(store) = ThreadOrganizationStore::try_global(cx) else {
+-        return Vec::new();
+-    };
+-    store
+-        .read(cx)
+-        .tags(thread_id)
++    tags_primary_first(thread_id, cx)
+         .into_iter()
+         .map(|tag| tag.display)
+         .collect()
+diff --git a/crates/ui/src/components/ai/thread_item.rs b/crates/ui/src/components/ai/thread_item.rs
+index d580460..b7f3a94 100644
+--- a/crates/ui/src/components/ai/thread_item.rs
++++ b/crates/ui/src/components/ai/thread_item.rs
+@@ -268,15 +268,17 @@ impl ThreadItem {
+     }
+ }
+ 
+-// R2.2: three chips keep a narrow sidebar row readable; the rest collapse into one "+N" chip,
+-// and the chips' tooltip still names every tag.
+-const MAX_TAG_CHIPS: usize = 3;
++// The row shows one tag -- the first of `tags`, which the caller puts the primary in -- and a
++// "+" chip when the thread has more; the chips' tooltip still names every tag. Three chips and
++// "+N" (R2.2) took the title's room in a narrow sidebar (operator, 2026-12-06), and the count
++// said nothing the tooltip does not.
++const MAX_TAG_CHIPS: usize = 1;
++const MORE_TAGS_LABEL: &str = "+";
+ 
+ fn tag_chip_labels(tags: &[SharedString]) -> Vec<SharedString> {
+     let mut labels: Vec<SharedString> = tags.iter().take(MAX_TAG_CHIPS).cloned().collect();
+-    let hidden = tags.len().saturating_sub(MAX_TAG_CHIPS);
+-    if hidden > 0 {
+-        labels.push(format!("+{hidden}").into());
++    if tags.len() > MAX_TAG_CHIPS {
++        labels.push(MORE_TAGS_LABEL.into());
+     }
+     labels
+ }
+diff --git a/crates/ui/src/components/ai/thread_item_badge_tests.rs b/crates/ui/src/components/ai/thread_item_badge_tests.rs
+index 8ac3231..62c00ad 100644
+--- a/crates/ui/src/components/ai/thread_item_badge_tests.rs
++++ b/crates/ui/src/components/ai/thread_item_badge_tests.rs
+@@ -1,7 +1,8 @@
+ // Story 055, task 14.1 (ui half) — `ThreadItem::badge(icon, tooltip)`, a builder drawn after the
+ // title (design.md §B8). Requirement: R8.1 (Q2, Q5).
+ // Story 037, task 2.1 — the badge became a list (`badges`, in call order) and the row gained tag
+-// chips (`tags`), drawn after every badge, at most three plus "+N", with a tooltip naming every
++// chips (`tags`), drawn after every badge: the first tag plus a "+" for the rest (operator,
++// 2026-12-06; it was three plus "+N"), with a tooltip naming every
+ // tag. Requirements: R3.1, R3.3, R3.4, R2.2, R2.4, R2.5.
+ //
+ // Mounted in `crates/ui/src/components/ai/thread_item.rs`, beside `mod tests`:
+@@ -85,21 +86,21 @@ fn tags_are_recorded_in_the_given_order() {
+     assert_eq!(item.tags, shared(&["zeta", "alpha", "mid"]));
+ }
+ 
++// Operator, 2026-12-06: the row shows the primary tag -- the first given -- and a "+" when the
++// thread has more, whatever their number. It was three chips and "+N" (R2.2).
+ #[test]
+-fn four_tags_make_three_chips_and_plus_one() {
++fn several_tags_make_one_chip_and_a_plus() {
+     assert_eq!(
+-        tag_chip_labels(&shared(&["a", "b", "c", "d"])),
+-        shared(&["a", "b", "c", "+1"]),
+-        "R2.2"
+-    );
+-    assert_eq!(
+-        tag_chip_labels(&shared(&["a", "b", "c"])),
+-        shared(&["a", "b", "c"])
++        tag_chip_labels(&shared(&["zeta", "alpha"])),
++        shared(&["zeta", "+"]),
++        "the first given, not the first in the alphabet: the caller orders them"
+     );
+     assert_eq!(
+         tag_chip_labels(&shared(&["a", "b", "c", "d", "e", "f"])),
+-        shared(&["a", "b", "c", "+3"])
++        shared(&["a", "+"]),
++        "no count"
+     );
++    assert_eq!(tag_chip_labels(&shared(&["a"])), shared(&["a"]));
+     assert!(tag_chip_labels(&[]).is_empty());
+ }
+ 
+@@ -259,7 +260,7 @@ fn chips_are_drawn_after_every_badge(cx: &mut TestAppContext) {
+ }
+ 
+ #[gpui::test]
+-fn four_tags_draw_three_chips_and_a_plus_chip(cx: &mut TestAppContext) {
++fn four_tags_draw_one_chip_and_a_plus_chip(cx: &mut TestAppContext) {
+     let (_view, cx) = open(
+         cx,
+         Row {
+@@ -267,15 +268,13 @@ fn four_tags_draw_three_chips_and_a_plus_chip(cx: &mut TestAppContext) {
+             ..Row::default()
+         },
+     );
+-    for selector in [
+-        "THREAD_ITEM_TAG_CHIP_0",
+-        "THREAD_ITEM_TAG_CHIP_1",
+-        "THREAD_ITEM_TAG_CHIP_2",
+-        "THREAD_ITEM_TAG_MORE",
+-    ] {
+-        assert!(cx.debug_bounds(selector).is_some(), "R2.2: {selector}");
++    for selector in ["THREAD_ITEM_TAG_CHIP_0", "THREAD_ITEM_TAG_MORE"] {
++        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+     }
+-    assert!(cx.debug_bounds("THREAD_ITEM_TAG_CHIP_3").is_none());
++    assert!(
++        cx.debug_bounds("THREAD_ITEM_TAG_CHIP_1").is_none(),
++        "only the primary tag is a chip"
++    );
+     assert!(
+         cx.debug_bounds("THREAD_ITEM_BADGE").is_none(),
+         "chips alone draw no badge container"
+@@ -296,15 +295,15 @@ fn four_tags_draw_three_chips_and_a_plus_chip(cx: &mut TestAppContext) {
+ }
+ 
+ #[gpui::test]
+-fn three_tags_draw_no_plus_chip(cx: &mut TestAppContext) {
++fn one_tag_draws_no_plus_chip(cx: &mut TestAppContext) {
+     let (_view, cx) = open(
+         cx,
+         Row {
+-            tags: shared(&["a", "b", "c"]),
++            tags: shared(&["a"]),
+             ..Row::default()
+         },
+     );
+-    assert!(cx.debug_bounds("THREAD_ITEM_TAG_CHIP_2").is_some());
++    assert!(cx.debug_bounds("THREAD_ITEM_TAG_CHIP_0").is_some());
+     assert!(cx.debug_bounds("THREAD_ITEM_TAG_MORE").is_none());
+ }
+ 

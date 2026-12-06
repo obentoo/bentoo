@@ -1,0 +1,358 @@
+From 1f0db3c160a17e32cf9a8b8e4a4a0c737d0360db Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 6 Dec 2026 18:15:36 -0300
+Subject: [PATCH] project: a local MCP server learns where the tools are, and
+ nothing else, from the shell
+
+Operator, 2026-12-06. Started from the desktop, Zeo has the session's
+environment and not the login shell's, so `npx`, `uvx` or `node` installed
+by a version manager are not on its PATH: an MCP server configured as
+`npx -y some-server` never starts and times out. Zed PR #60801 (by
+counterfactual5, head 17cca722603f, open at Zed 344bcda0, idle since July)
+fixes it by loading the project directory's shell environment and merging
+all of it into the server's.
+
+That PR did not pass Zeo's review as written, for two reasons:
+
+- the shell environment of a project is where tokens live -- exported in a
+  profile, or by the project's .envrc -- and an MCP server is often
+  third-party code fetched at start. Zed's stdio transport already lets a
+  server inherit Zeo's own environment; the PR adds the shell's on top;
+- merged before 0270's azukari wrapper, a `secret://` reference exported
+  in the shell would be named to azukari and resolved for every server --
+  the thing azukari's "only named variables are resolved" rule prevents.
+
+So Zeo takes the mechanism (the same Project::environment() call, for a
+Custom server without a launcher and for an extension's server, on a local
+project) and narrows what crosses:
+
+- only an exact allow-list of variables that say where executables and
+  toolchains are: PATH, and the homes of nvm, fnm, Volta, asdf, mise,
+  pnpm, Bun, Deno, pyenv, pipx, rbenv, rustup/cargo, Go, the JDK and
+  SDKMAN. A pattern such as *_HOME would let SOME_TOKEN_HOME in;
+- the server's own `env` wins: a name it sets is never replaced;
+- a shell value that is a `secret://` reference is never copied, and the
+  merge happens after the azukari wrapper is built, so the wrapper's names
+  come from the server's configuration alone.
+
+Anything else a server needs is written in its own `env`, where it can be a
+reference. The log names the variables copied, never a value.
+
+Ungrouped, and before 0270 in the series: this is for every build, with or
+without USE=azukari. So tool_environment spells the secret:// prefix itself
+rather than borrow secret_refs' constant (0270's module, which a build
+without the flag does not have), and 0270 applies on top of it, its wrapper
+block landing above the merge -- the order the third rule needs. Without
+0270 there is no wrapper and the merge is simply the last change to the
+command.
+
+Tests (project, filter tool_environment): a token exported in the shell is
+not copied, nor a name that only looks allow-listed; the server's own value
+wins; a reference in the shell is not copied even under an allow-listed
+name; an empty shell environment invents none; the list is sorted, unique
+and holds no name that reads like a credential. The wiring in
+create_context_server has no test of its own: it is the upstream PR's
+three steps, and the proof is a server that starts with Zeo opened from
+the launcher.
+---
+
+diff --git a/crates/project/src/context_server_store.rs b/crates/project/src/context_server_store.rs
+index 92a2457..c21a0bc 100644
+--- a/crates/project/src/context_server_store.rs
++++ b/crates/project/src/context_server_store.rs
+@@ -1,5 +1,6 @@
+ pub mod extension;
+ pub mod registry;
++mod tool_environment;
+ 
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+@@ -1019,6 +1020,38 @@ impl ContextServerStore {
+                 None
+             };
+ 
++        // Zeo (operator, 2026-12-06; the narrowed form of Zed PR #60801): a server started on
++        // this machine learns where the tools are from the project's shell environment, so
++        // `npx` or `uvx` is found when Zeo was started from the desktop. Only the allow-listed
++        // variables are taken (`tool_environment`). A server with a launcher runs elsewhere.
++        let is_local_stdio = !is_remote_project
++            && matches!(
++                configuration.as_ref(),
++                ContextServerConfiguration::Custom { launcher: None, .. }
++                    | ContextServerConfiguration::Extension { .. }
++            );
++        let shell_environment = if is_local_stdio {
++            let project = this.update(cx, |this, _| {
++                this.project.as_ref().and_then(|project| project.upgrade())
++            })?;
++            match project {
++                Some(project) => {
++                    let environment = project.update(cx, |project, cx| {
++                        project.environment().update(cx, |environment, cx| {
++                            match root_path.clone() {
++                                Some(path) => environment.directory_environment(path, cx),
++                                None => environment.default_environment(cx),
++                            }
++                        })
++                    });
++                    environment.await
++                }
++                None => None,
++            }
++        } else {
++            None
++        };
++
+         let server: Arc<ContextServer> = this.update(cx, |this, cx| {
+             let global_timeout = this.timeout_for_server(&id, cx);
+ 
+@@ -1068,6 +1101,23 @@ impl ContextServerStore {
+                             .min(MAX_TIMEOUT_SECS),
+                     );
+ 
++                    // Last, on the command as it will be started. A build that starts a
++                    // server through azukari (USE=azukari) builds that wrapper before this
++                    // point, never after it: the names azukari is given come from the server's
++                    // configuration alone, and none from the shell.
++                    if stdin_prefix.is_none()
++                        && let Some(shell_environment) = shell_environment.as_ref()
++                    {
++                        let copied =
++                            tool_environment::add_tool_environment(&mut command, shell_environment);
++                        if !copied.is_empty() {
++                            log::info!(
++                                "{id}: tool environment from the project's shell: {}",
++                                copied.join(", ")
++                            );
++                        }
++                    }
++
+                     // Don't pass remote paths as working directory for locally-spawned processes
+                     let working_directory = if is_remote_project { None } else { root_path };
+                     anyhow::Ok(Arc::new(ContextServer::stdio(
+diff --git a/crates/project/src/context_server_store/tool_environment.rs b/crates/project/src/context_server_store/tool_environment.rs
+new file mode 100644
+index 0000000..d5beb23
+--- /dev/null
++++ b/crates/project/src/context_server_store/tool_environment.rs
+@@ -0,0 +1,91 @@
++//! A local stdio MCP server finds its interpreter even when Zeo was started from the desktop.
++//!
++//! Started from a launcher, Zeo has the session's environment, not the login shell's: `npx`,
++//! `uvx` or `node` installed by a version manager are not on its `PATH`, and a server configured
++//! as `npx -y some-server` times out without ever starting. Zed PR #60801 (open at Zed 344bcda0)
++//! fixes that by loading the project directory's shell environment and merging ALL of it into
++//! the server's.
++//!
++//! Zeo takes the idea and not the whole environment (operator, 2026-12-06, after the review of
++//! that PR). The shell environment of a project is where tokens live -- exported in a profile,
++//! or by the project's `.envrc` -- and an MCP server is often third-party code fetched at
++//! start. So a server is handed only the variables that say WHERE the tools are
++//! ([`TOOL_ENVIRONMENT_NAMES`]): `PATH` and the homes of the usual version managers and
++//! toolchains. Anything else the server needs is written in its own `env`, where it can be a
++//! `secret://` reference.
++//!
++//! Three rules keep this from widening what a server sees:
++//! - the server's own `env` wins: a name it sets is never replaced;
++//! - a shell value that is a `secret://` reference is not copied. In a build that starts such
++//!   servers through azukari (the `secret_refs` module, USE=azukari), a copied reference could
++//!   be one azukari is made to resolve though the server's configuration never named it, which
++//!   azukari's own rule ("only named variables are resolved") exists to prevent; in a build
++//!   without it, a reference is still not the shell's to hand to a server. The caller also
++//!   merges last, after any such wrapper is built, so a wrapper's names come from the
++//!   configuration alone;
++//! - names are an exact allow-list, not a pattern: `*_HOME` would let `SOME_TOKEN_HOME` in.
++
++use collections::HashMap;
++use context_server::ContextServerCommand;
++
++/// The prefix of a secret reference (azukari's README: `secret://SERVICE/ACCOUNT`). Spelled
++/// here, not taken from `secret_refs`: that module is the azukari wrapper's and exists only in
++/// a build with USE=azukari, while this rule holds with or without it.
++const SECRET_REFERENCE_PREFIX: &str = "secret://";
++
++/// The shell variables a server may inherit: where executables and toolchains are, nothing
++/// that authenticates. Sorted, and checked to be so by a test, so a review reads it once.
++pub(crate) const TOOL_ENVIRONMENT_NAMES: &[&str] = &[
++    "ASDF_DATA_DIR",
++    "ASDF_DIR",
++    "BUN_INSTALL",
++    "CARGO_HOME",
++    "DENO_INSTALL",
++    "FNM_DIR",
++    "FNM_MULTISHELL_PATH",
++    "GOBIN",
++    "GOPATH",
++    "GOROOT",
++    "JAVA_HOME",
++    "MISE_DATA_DIR",
++    "NVM_BIN",
++    "NVM_DIR",
++    "PATH",
++    "PIPX_BIN_DIR",
++    "PIPX_HOME",
++    "PNPM_HOME",
++    "PYENV_ROOT",
++    "RBENV_ROOT",
++    "RUSTUP_HOME",
++    "SDKMAN_DIR",
++    "VOLTA_HOME",
++];
++
++/// Copies the allow-listed variables of `shell_environment` into `command`'s environment,
++/// keeping every variable the command already sets. Returns the names copied, sorted -- names
++/// only, for the log; a value is never logged.
++pub(crate) fn add_tool_environment(
++    command: &mut ContextServerCommand,
++    shell_environment: &HashMap<String, String>,
++) -> Vec<String> {
++    let mut copied = Vec::new();
++    for name in TOOL_ENVIRONMENT_NAMES {
++        let Some(value) = shell_environment.get(*name) else {
++            continue;
++        };
++        if value.is_empty() || value.trim_start().starts_with(SECRET_REFERENCE_PREFIX) {
++            continue;
++        }
++        let env = command.env.get_or_insert_with(HashMap::default);
++        if env.contains_key(*name) {
++            continue;
++        }
++        env.insert((*name).to_string(), value.clone());
++        copied.push((*name).to_string());
++    }
++    copied
++}
++
++#[cfg(test)]
++#[path = "tool_environment_tests.rs"]
++mod tests;
+diff --git a/crates/project/src/context_server_store/tool_environment_tests.rs b/crates/project/src/context_server_store/tool_environment_tests.rs
+new file mode 100644
+index 0000000..cb1d94c
+--- /dev/null
++++ b/crates/project/src/context_server_store/tool_environment_tests.rs
+@@ -0,0 +1,123 @@
++// A local stdio MCP server inherits where the tools are, and nothing else, from the project's
++// shell environment (operator, 2026-12-06; the narrowed form of Zed PR #60801).
++// Filter: `tool_environment`.
++//
++// Hostile halves first: a token exported in the shell is NOT copied, whatever its name looks
++// like; the server's own value for an allow-listed name is NOT replaced; a `secret://`
++// reference in the shell is NOT copied even under an allow-listed name; a name that merely
++// ends like an allow-listed one is NOT copied.
++
++use collections::HashMap;
++use std::path::PathBuf;
++
++use super::*;
++
++fn command(env: Option<&[(&str, &str)]>) -> ContextServerCommand {
++    ContextServerCommand {
++        path: PathBuf::from("npx"),
++        args: vec!["-y".into(), "some-server".into()],
++        env: env.map(|env| {
++            env.iter()
++                .map(|(k, v)| (k.to_string(), v.to_string()))
++                .collect::<HashMap<_, _>>()
++        }),
++        timeout: None,
++    }
++}
++
++fn shell(env: &[(&str, &str)]) -> HashMap<String, String> {
++    env.iter()
++        .map(|(k, v)| (k.to_string(), v.to_string()))
++        .collect()
++}
++
++fn value<'a>(command: &'a ContextServerCommand, name: &str) -> Option<&'a str> {
++    command.env.as_ref()?.get(name).map(String::as_str)
++}
++
++#[test]
++fn the_shell_s_tokens_are_not_handed_to_the_server() {
++    let mut command = command(None);
++    let copied = add_tool_environment(
++        &mut command,
++        &shell(&[
++            ("PATH", "/home/u/.nvm/versions/node/v24/bin:/usr/bin"),
++            ("NVM_DIR", "/home/u/.nvm"),
++            ("GITHUB_TOKEN", "ghp_not_for_servers"),
++            ("AWS_SECRET_ACCESS_KEY", "not-for-servers"),
++            ("ANTHROPIC_API_KEY", "not-for-servers"),
++            ("SOME_TOKEN_HOME", "/looks/like/a/home"),
++            ("XPATH", "/not/path"),
++            ("HOME", "/home/u"),
++        ]),
++    );
++    assert_eq!(copied, ["NVM_DIR", "PATH"], "names only, sorted");
++    assert_eq!(
++        value(&command, "PATH"),
++        Some("/home/u/.nvm/versions/node/v24/bin:/usr/bin")
++    );
++    assert_eq!(value(&command, "NVM_DIR"), Some("/home/u/.nvm"));
++    let env = command.env.expect("an environment was made");
++    assert_eq!(env.len(), 2, "nothing else came along: {:?}", env.keys());
++}
++
++#[test]
++fn the_server_s_own_value_wins() {
++    let mut command = command(Some(&[("PATH", "/opt/server/bin"), ("API_KEY", "its-own")]));
++    let copied = add_tool_environment(
++        &mut command,
++        &shell(&[("PATH", "/usr/bin"), ("CARGO_HOME", "/home/u/.cargo")]),
++    );
++    assert_eq!(copied, ["CARGO_HOME"]);
++    assert_eq!(value(&command, "PATH"), Some("/opt/server/bin"));
++    assert_eq!(value(&command, "API_KEY"), Some("its-own"));
++}
++
++// Where a server is started through azukari (USE=azukari), azukari resolves only the variables
++// its wrapper names, and the wrapper names the references of the server's own configuration. A
++// reference exported in the shell must not get in by the side: copied, a later start could
++// name it. Without azukari it is still not copied.
++#[test]
++fn a_reference_exported_in_the_shell_is_not_copied() {
++    let mut command = command(Some(&[("FIGMA_API_KEY", "secret://figma/api-key")]));
++    let copied = add_tool_environment(
++        &mut command,
++        &shell(&[
++            ("PATH", "secret://shell/path"),
++            ("JAVA_HOME", "  secret://shell/java"),
++            ("GOPATH", "/home/u/go"),
++        ]),
++    );
++    assert_eq!(copied, ["GOPATH"]);
++    assert_eq!(value(&command, "PATH"), None);
++    assert_eq!(value(&command, "JAVA_HOME"), None);
++    assert_eq!(
++        value(&command, "FIGMA_API_KEY"),
++        Some("secret://figma/api-key"),
++        "the server's own reference is untouched"
++    );
++}
++
++#[test]
++fn an_empty_or_absent_shell_environment_adds_nothing() {
++    let mut bare = command(None);
++    assert!(add_tool_environment(&mut bare, &shell(&[])).is_empty());
++    assert!(bare.env.is_none(), "no empty environment is invented");
++    assert!(add_tool_environment(&mut bare, &shell(&[("PATH", "")])).is_empty());
++    assert!(bare.env.is_none());
++}
++
++// The list is read by a reviewer, not generated: sorted, without a duplicate, and holding no
++// name that reads like a credential.
++#[test]
++fn the_allow_list_is_sorted_unique_and_names_no_credential() {
++    let mut sorted = TOOL_ENVIRONMENT_NAMES.to_vec();
++    sorted.sort_unstable();
++    sorted.dedup();
++    assert_eq!(sorted, TOOL_ENVIRONMENT_NAMES);
++    for name in TOOL_ENVIRONMENT_NAMES {
++        for marker in ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "AUTH"] {
++            assert!(!name.contains(marker), "{name} looks like a credential");
++        }
++    }
++}
