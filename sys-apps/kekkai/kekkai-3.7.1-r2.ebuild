@@ -180,11 +180,16 @@ inherit cargo desktop xdg-utils
 # against this file with scripts/check-sync.sh.
 MY_PN="ai-jail"
 MY_P="${MY_PN}-${PV}"
+# The series, as the release asset scripts/release-tarball.sh builds from the tag v${PVR}:
+# the patches and `series` under ${MY_PATCHES}/. One archive per revision, so a revision
+# bump fetches its own series and files/ holds no patch.
+MY_PATCHES="${PN}-${PVR}-patches"
 
 DESCRIPTION="Sandbox for AI coding agents: ai-jail with the kekkai patch series"
 HOMEPAGE="https://github.com/akitaonrails/ai-jail"
 SRC_URI="
 	https://github.com/akitaonrails/ai-jail/archive/refs/tags/v${PV}.tar.gz -> ${MY_P}.tar.gz
+	https://github.com/zeo-workspace/kekkai/releases/download/v${PVR}/${MY_PATCHES}.tar.xz
 	${CARGO_CRATE_URIS}
 "
 S="${WORKDIR}/${MY_P}"
@@ -214,47 +219,47 @@ DOCS=( README.md docs )
 
 # The packaging patch: upstream's desktop launcher runs the browser with no
 # network and no display socket (see the patch header).
-PATCHES=( "${FILESDIR}"/ai-jail-chromium-launcher-caps.patch )
+PATCHES=( "${WORKDIR}/${MY_PATCHES}"/ai-jail-chromium-launcher-caps.patch )
 
 # Zeo's jail (Zeo next proposal §6.54): whole-sandbox cgroup limits, then
 # --state-root.
 PATCHES+=(
-	"${FILESDIR}"/ai-jail-resource-limits.patch
-	"${FILESDIR}"/ai-jail-state-root.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-resource-limits.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-state-root.patch
 )
 
 # Hiding the host (§6.63): --mask-host and its layers, each on the one above:
 # the identity layer and --overlay-system, --syscall-view, --minimal-etc,
 # --hostname.
 PATCHES+=(
-	"${FILESDIR}"/ai-jail-mask-host.patch
-	"${FILESDIR}"/ai-jail-host-view-extra.patch
-	"${FILESDIR}"/ai-jail-syscall-view.patch
-	"${FILESDIR}"/ai-jail-minimal-etc.patch
-	"${FILESDIR}"/ai-jail-hostname.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-mask-host.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-host-view-extra.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-syscall-view.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-minimal-etc.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-hostname.patch
 )
 
 # Egress (§6.9, §6.53, the 2026-11-27 review): explicit ports in --allow-host,
 # --secret into HTTPS through a per-launch CA (adds rcgen to CRATES), SSH
 # through filtered egress, scoped secret substitution.
 PATCHES+=(
-	"${FILESDIR}"/ai-jail-host-ports.patch
-	"${FILESDIR}"/ai-jail-secret-https.patch
-	"${FILESDIR}"/ai-jail-ssh-proxy.patch
-	"${FILESDIR}"/ai-jail-secret-scope.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-host-ports.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-secret-https.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-ssh-proxy.patch
+	"${WORKDIR}/${MY_PATCHES}"/ai-jail-secret-scope.patch
 )
 
 # Maps: a read-only --map nested directly inside a --rw-map stays read-only
 # instead of the writable parent being dropped; deeper, missing or symlinked
 # children still refuse the parent. Written against ai-jail (an upstream
 # candidate). -r1 also adds a trust-store test to ai-jail-secret-https.patch.
-PATCHES+=( "${FILESDIR}"/ai-jail-nested-ro-maps.patch )
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/ai-jail-nested-ro-maps.patch )
 
 # kekkai's own: under --mask-host, /sys as a tmpfs with an allow-list instead of
 # the host's whole sysfs, /proc/{modules,devices,misc} emptied and /proc/driver
 # hidden, and --kernel-release. Written against ai-jail (an upstream candidate),
 # so it comes before the rename.
-PATCHES+=( "${FILESDIR}"/kekkai-sys-allowlist.patch )
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-sys-allowlist.patch )
 
 # kekkai's own, from reading a -r1 jail from the inside (-r2): under
 # --mask-host the boot line, /proc's bus/irq/sound trees and machine files,
@@ -263,15 +268,15 @@ PATCHES+=( "${FILESDIR}"/kekkai-sys-allowlist.patch )
 # also answers statfs(2)/fstatfs(2) (df) and the 32-bit/x32 uname calls;
 # --claude-dir takes SRC:DEST. Upstream candidates, so before the rename.
 PATCHES+=(
-	"${FILESDIR}"/kekkai-mask-host-leaks.patch
-	"${FILESDIR}"/kekkai-syscall-view-statfs.patch
-	"${FILESDIR}"/kekkai-claude-dir-dest.patch
+	"${WORKDIR}/${MY_PATCHES}"/kekkai-mask-host-leaks.patch
+	"${WORKDIR}/${MY_PATCHES}"/kekkai-syscall-view-statfs.patch
+	"${WORKDIR}/${MY_PATCHES}"/kekkai-claude-dir-dest.patch
 )
 
 # The rename, last: binary and package kekkai, the trusted store and data
 # directory under the new name with the ai-jail ones still read, KEKKAI_QUIET
 # before AI_JAIL_QUIET, the kekkai-chromium launcher.
-PATCHES+=( "${FILESDIR}"/kekkai-rename.patch )
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-rename.patch )
 
 src_prepare() {
 	default
