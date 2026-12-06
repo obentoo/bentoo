@@ -162,6 +162,7 @@ declare -A ALLOWLIST=(
 	[gnome-base/gvfs]=$'every user unit is D-Bus activated: gvfs-daemon, gvfs-metadata and\nthe five volume monitors are all Type=dbus with a BusName, each paired with an\norg.gtk.vfs.*.service session bus activation file the package installs. The\nsession bus starts them on demand under OpenRC.\nGNOME 51 mirror (2026-10-03); ::gentoo ships none either.'
 	[gnome-base/gnome-session]=$'its user units are the systemd flavour of the GNOME session\nitself (gnome-session-manager@, -monitor, -signal-init, -restart-dbus). The\nOpenRC flavour is a separate package by design: gnome-base/gnome-session-openrc\n(the session leader plus its user-scope OpenRC scripts), which this ebuild\nRDEPENDs on under !systemd. The counterpart exists; it lives one package over.'
 	[gnome-base/gdm]=$'its system unit is covered by gui-libs/display-manager-init, which\nthis ebuild RDEPENDs on unconditionally (bentoo addition, 2026-10-03):\nDISPLAYMANAGER=gdm in /etc/conf.d/display-manager plus rc-update add\ndisplay-manager starts gdm under OpenRC. KNOWN GAP, kept visible here on\npurpose: the user unit gnome-headless-session@.service (remote headless login,\nsee net-misc/gnome-remote-desktop) has no OpenRC equivalent.'
+	[sys-fs/zfs]=$'a false positive of the classifier: the OpenRC scripts come from\nupstream\'s own make install, not from newinitd/doinitd. The ebuild configures\n--enable-sysvinit and --with-vendor=gentoo, so etc/init.d/Makefile.am installs\nzfs-import, zfs-load-key, zfs-mount, zfs-share and zfs-zed into /etc/init.d --\nverified in the 2.4.5 image (2026-12-05). Mirrored from ::gentoo one release\nahead for Linux 7.3 support.'
 	[app-admin/system-config-printer]=$'its unit is a udev-triggered template, not a daemon:\nconfigure-printer@.service runs udev-configure-printer add once per plugged\nUSB printer, started through SYSTEMD_WANTS in 70-printers.rules. An init\nscript cannot stand in for a per-device template. Without systemd the add\ntrigger does not fire (the remove rule uses RUN and still works), exactly as\nin ::gentoo; closing that would take an extra udev rule, not an init script.\nCarried only as a python3_15 mirror (2026-11-04).'
 	[sys-auth/polkit]=$'its unit is D-Bus activated, not supervised: polkit.service has\nBusName=org.freedesktop.PolicyKit1, and the package installs\n/usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service with\nExec=/usr/lib/polkit-1/polkitd. dbus-daemon starts polkitd on demand on\nOpenRC too, so an init script would only race the bus activation, as for\nupower. Carried as a python3_15 copy, bumped past ::gentoo to 128 on 2026-11-04.'
 	[media-video/pipewire]=$'its system unit is built only with USE=system-service, which\n::gentoo ties to systemd (REQUIRED_USE system-service? ( systemd )): the\nsystem-wide mode cannot be selected without systemd at all. The normal\nper-user mode is covered by its /etc/user/init.d scripts, which the\nclassifier sees. Carried only as a python3_15 mirror (2026-11-04).'
@@ -1365,9 +1366,11 @@ self_test_assertions() {
 	# and bluez, all carried as python3_15 mirrors (reasons in their entries).
 	# 14 since 2026-11-20: dev-lang/php, whose php-fpm OpenRC script ships in
 	# app-eselect/eselect-php[fpm].
+	# 15 since 2026-12-05: sys-fs/zfs, whose OpenRC scripts come from upstream's
+	# make install.
 	assert_eq A12 \
 		'a run with no system-scope gap exits 0 and prints the allowlist (was R3.5)' \
-		'exit=0 rows=1 findings=1 allowlisted=14' \
+		'exit=0 rows=1 findings=1 allowlisted=15' \
 		"$(full_run "${SELF_TEST_SCRATCH}")"
 
 	# --- exit 2: nothing was compared ---------------------------------
