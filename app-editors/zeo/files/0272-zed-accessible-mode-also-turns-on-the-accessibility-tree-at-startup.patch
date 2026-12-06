@@ -1,0 +1,473 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 5 Dec 2026 13:53:23 -0300
+Subject: [PATCH] zed: accessible_mode also turns on the accessibility tree, at
+ startup
+
+GPUI has carried AccessKit since zed PR #56065 (2026-05-27), but Zed builds
+its application with Application::new_inaccessible unless
+ZED_EXPERIMENTAL_A11Y=1 is in the environment (crates/zed/src/main.rs,
+still so at c486b4eb). A screen-reader user had no way to find that: a
+variable read before anything is drawn, named "experimental", documented
+nowhere a user looks. zed issue #41138 (Windows: screen reader
+accessibility missing completely) is still open for the same reason.
+
+zed PR #60397 (2026-07-13) added the setting such a user does look for,
+`accessible_mode`, with a settings page entry -- but it only keeps menus
+shown. This patch makes the same setting decide AccessKit too, rather than
+adding a second, Zeo-only key: one switch for "I use assistive
+technology", default off as upstream's.
+
+AccessKit is fixed when the Application is built, before the settings
+store exists, and GPUI exposes no way to change it later
+(accessibility_force_disabled is pub(crate) and read per window at
+creation). So the user settings file is read directly at that point
+(accessibility_startup.rs) and a change needs a restart; the settings
+page description and default.json say so. Only the file's top level is
+read: a key nested under a platform or profile block is not seen at
+startup. The environment variable stays as an override, now both ways
+(1 on, 0 off), so upstream's launch recipe keeps working and a user can
+start once without it. One INFO line records the decision and its source.
+
+Cost when off: none, the branch is upstream's. When on, AccessKit builds
+the tree only while an assistive client is active (a11y_active_flag in
+gpui's window.rs); with none listening, the cost is registering on the
+accessibility bus at window creation.
+
+The description change moves the string's catalog id (zed-87c86d1a51a047b3
+-> zed-ca4cfddf5560cf00); each language keeps its translation and gains
+one drafted sentence for the restart, pending native review.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index ba25761..9ab620a 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -300,6 +300,11 @@
+   "window_decorations": "client",
+   // Whether to optimize Zed's interface for assistive technology such as screen
+   // readers.
++  //
++  // It also exposes the accessibility tree screen readers read (AccessKit). That
++  // part is decided at startup, from the user settings file's top level, so it
++  // needs a restart; the ZED_EXPERIMENTAL_A11Y environment variable overrides it
++  // (1 on, 0 off).
+   "accessible_mode": false,
+   // Whether to use the system provided dialogs for Open and Save As.
+   // When set to false, Zed will use the built-in keyboard-first pickers.
+diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
+index 1850731..a884214 100644
+--- a/crates/settings_ui/src/page_data.rs
++++ b/crates/settings_ui/src/page_data.rs
+@@ -142,7 +142,7 @@ fn general_page(cx: &App) -> SettingsPage {
+             SettingsPageItem::SectionHeader("General Settings"),
+             SettingsPageItem::SettingItem(SettingItem {
+                 title: "Accessible Mode",
+-                description: "Optimize Zeo's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable.",
++                description: "Optimize Zeo's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable, and screen readers can read Zeo after a restart.",
+                 field: Box::new(SettingField {
+                     organization_override: None,
+                     json_path: Some("accessible_mode"),
+diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
+index 03eb2b3..94bd4af 100644
+--- a/crates/zed/src/main.rs
++++ b/crates/zed/src/main.rs
+@@ -93,7 +93,23 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ 
+ fn build_application() -> Application {
+     let platform = gpui_platform::current_platform(false);
+-    if std::env::var("ZED_EXPERIMENTAL_A11Y").as_deref() == Ok("1") {
++    // GPUI fixes AccessKit when the application is built, before the settings store
++    // exists, so `accessible_mode` is read from the user file here: a change of it
++    // reaches the accessibility tree on the next start.
++    let accessibility = zed::accessibility_startup::accessibility_at_startup(
++        std::env::var(zed::accessibility_startup::ACCESSIBILITY_ENV_OVERRIDE)
++            .ok()
++            .as_deref(),
++        std::fs::read_to_string(paths::settings_file())
++            .ok()
++            .as_deref(),
++    );
++    log::info!(
++        "event=accessibility_startup enabled={} source={:?}",
++        accessibility.enabled,
++        accessibility.source
++    );
++    if accessibility.enabled {
+         Application::with_platform(platform)
+     } else {
+         Application::new_inaccessible(platform)
+diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
+index 82b38de..882e992 100644
+--- a/crates/zed/src/zed.rs
++++ b/crates/zed/src/zed.rs
+@@ -1,3 +1,4 @@
++pub mod accessibility_startup;
+ mod app_menus;
+ pub mod edit_prediction_registry;
+ #[cfg(target_os = "macos")]
+diff --git a/crates/zed/src/zed/accessibility_startup.rs b/crates/zed/src/zed/accessibility_startup.rs
+new file mode 100644
+index 0000000..699f094
+--- /dev/null
++++ b/crates/zed/src/zed/accessibility_startup.rs
+@@ -0,0 +1,75 @@
++//! Whether Zeo builds its application with the accessibility tree (AccessKit) on.
++//!
++//! GPUI decides this once, when the `Application` is built, before the settings store
++//! exists, so the user settings file is read here directly. Upstream gates AccessKit
++//! behind `ZED_EXPERIMENTAL_A11Y=1` (zed PR #56065); Zeo also turns it on from
++//! `accessible_mode` (zed PR #60397), the setting a screen-reader user already looks for.
++
++use serde_json::Value;
++
++/// The environment variable that overrides the setting: `1` turns AccessKit on, `0` off.
++/// Upstream's name, kept so existing launch scripts keep working.
++pub const ACCESSIBILITY_ENV_OVERRIDE: &str = "ZED_EXPERIMENTAL_A11Y";
++
++/// The user setting read at startup (top level of the user settings file only).
++pub const ACCESSIBILITY_SETTING_KEY: &str = "accessible_mode";
++
++/// Where the startup decision came from, for the log line main.rs writes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum AccessibilityStartupSource {
++    Environment,
++    Setting,
++    Default,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct AccessibilityStartup {
++    pub enabled: bool,
++    pub source: AccessibilityStartupSource,
++}
++
++/// Decides AccessKit at startup. `env_value` is `ZED_EXPERIMENTAL_A11Y`'s value, if set;
++/// `user_settings` is the user settings file's text, if it could be read. A file that
++/// does not parse, or holds no boolean `accessible_mode`, leaves AccessKit off: the
++/// default stays upstream's, which costs nothing when nobody needs it.
++pub fn accessibility_at_startup(
++    env_value: Option<&str>,
++    user_settings: Option<&str>,
++) -> AccessibilityStartup {
++    match env_value.map(str::trim) {
++        Some("1") => {
++            return AccessibilityStartup {
++                enabled: true,
++                source: AccessibilityStartupSource::Environment,
++            };
++        }
++        Some("0") => {
++            return AccessibilityStartup {
++                enabled: false,
++                source: AccessibilityStartupSource::Environment,
++            };
++        }
++        _ => {}
++    }
++    let from_setting = user_settings
++        .and_then(|text| settings::parse_json_with_comments::<Value>(text).ok())
++        .and_then(|value| {
++            value
++                .get(ACCESSIBILITY_SETTING_KEY)
++                .and_then(Value::as_bool)
++        });
++    match from_setting {
++        Some(enabled) => AccessibilityStartup {
++            enabled,
++            source: AccessibilityStartupSource::Setting,
++        },
++        None => AccessibilityStartup {
++            enabled: false,
++            source: AccessibilityStartupSource::Default,
++        },
++    }
++}
++
++#[cfg(test)]
++#[path = "accessibility_startup_tests.rs"]
++mod accessibility_startup_tests;
+diff --git a/crates/zed/src/zed/accessibility_startup_tests.rs b/crates/zed/src/zed/accessibility_startup_tests.rs
+new file mode 100644
+index 0000000..f9b8e91
+--- /dev/null
++++ b/crates/zed/src/zed/accessibility_startup_tests.rs
+@@ -0,0 +1,70 @@
++use super::{AccessibilityStartup, AccessibilityStartupSource, accessibility_at_startup};
++
++fn startup(enabled: bool, source: AccessibilityStartupSource) -> AccessibilityStartup {
++    AccessibilityStartup { enabled, source }
++}
++
++#[test]
++fn accessibility_is_off_without_env_or_setting() {
++    assert_eq!(
++        accessibility_at_startup(None, None),
++        startup(false, AccessibilityStartupSource::Default)
++    );
++    assert_eq!(
++        accessibility_at_startup(None, Some("{ \"theme\": \"One Dark\" }")),
++        startup(false, AccessibilityStartupSource::Default)
++    );
++}
++
++#[test]
++fn accessible_mode_setting_turns_accessibility_on() {
++    let settings = r#"
++        // the user's file carries comments and trailing commas
++        {
++            "accessible_mode": true,
++        }
++    "#;
++    assert_eq!(
++        accessibility_at_startup(None, Some(settings)),
++        startup(true, AccessibilityStartupSource::Setting)
++    );
++    assert_eq!(
++        accessibility_at_startup(None, Some(r#"{ "accessible_mode": false }"#)),
++        startup(false, AccessibilityStartupSource::Setting)
++    );
++}
++
++#[test]
++fn env_override_wins_over_the_setting() {
++    let on = r#"{ "accessible_mode": true }"#;
++    let off = r#"{ "accessible_mode": false }"#;
++    assert_eq!(
++        accessibility_at_startup(Some("0"), Some(on)),
++        startup(false, AccessibilityStartupSource::Environment)
++    );
++    assert_eq!(
++        accessibility_at_startup(Some("1"), Some(off)),
++        startup(true, AccessibilityStartupSource::Environment)
++    );
++    // Any other value is not an override: the setting decides, as upstream ignored it.
++    assert_eq!(
++        accessibility_at_startup(Some("yes"), Some(on)),
++        startup(true, AccessibilityStartupSource::Setting)
++    );
++}
++
++#[test]
++fn unreadable_settings_leave_accessibility_off() {
++    for text in ["", "{ not json", r#"{ "accessible_mode": "true" }"#, "[]"] {
++        assert_eq!(
++            accessibility_at_startup(None, Some(text)),
++            startup(false, AccessibilityStartupSource::Default),
++            "{text:?}"
++        );
++    }
++    // A nested key (a profile, a platform block) is not read at startup.
++    assert_eq!(
++        accessibility_at_startup(None, Some(r#"{ "linux": { "accessible_mode": true } }"#)),
++        startup(false, AccessibilityStartupSource::Default)
++    );
++}
+diff --git a/crates/zeo_i18n/locales/cs/zed-core.ftl b/crates/zeo_i18n/locales/cs/zed-core.ftl
+index aa1758d..9bff1e4 100644
+--- a/crates/zeo_i18n/locales/cs/zed-core.ftl
++++ b/crates/zeo_i18n/locales/cs/zed-core.ftl
+@@ -5063,7 +5063,7 @@ zed-6432e5bd1d479368 = Otevřít soubory Markdown v náhledu
+ zed-462eb57f34ebf888 = Otevírat nabídky při najetí kurzorem
+ zed-bdfd8c8f57a0c062 = Otevřete nastavení z okna Zeo a uspořádejte tlačítka panelu.
+ zed-b769e3acc4831624 = Otevře %1
+-zed-87c86d1a51a047b3 = Optimalizovat rozhraní Zeo pro asistenční technologie, jako jsou čtečky obrazovky. Když je tato možnost zapnutá, jinak sbalené ovládací prvky zůstávají rozbalené a přístupné z klávesnice.
++zed-ca4cfddf5560cf00 = Optimalizovat rozhraní Zeo pro asistenční technologie, jako jsou čtečky obrazovky. Když je tato možnost zapnutá, jinak sbalené ovládací prvky zůstávají rozbalené a přístupné z klávesnice. Čtečky obrazovky mohou Zeo číst po restartu.
+ zed-3db81f9f1a0eebd1 = Možnost jako Meta
+ zed-c634f6343a5ba02a = Volitelné OAuth client ID
+ zed-461c83c0c9e4b50f = Volitelné OAuth client ID používané k ověření vůči serveru.
+diff --git a/crates/zeo_i18n/locales/de/zed-core.ftl b/crates/zeo_i18n/locales/de/zed-core.ftl
+index f76b304..4efef2e 100644
+--- a/crates/zeo_i18n/locales/de/zed-core.ftl
++++ b/crates/zeo_i18n/locales/de/zed-core.ftl
+@@ -4693,7 +4693,7 @@ zed-6432e5bd1d479368 = Markdown-Dateien in der Vorschau öffnen
+ zed-462eb57f34ebf888 = Menüs beim Überfahren öffnen
+ zed-bdfd8c8f57a0c062 = Die Einstellungen aus einem Zeo-Fenster öffnen, um dessen Panel-Schaltflächen anzuordnen.
+ zed-b769e3acc4831624 = Öffnet %1
+-zed-87c86d1a51a047b3 = Die Oberfläche von Zeo für assistive Technologien wie Screenreader optimieren. Wenn aktiviert, bleiben sonst eingeklappte Bedienelemente aufgeklappt und per Tastatur erreichbar.
++zed-ca4cfddf5560cf00 = Die Oberfläche von Zeo für assistive Technologien wie Screenreader optimieren. Wenn aktiviert, bleiben sonst eingeklappte Bedienelemente aufgeklappt und per Tastatur erreichbar. Nach einem Neustart können Screenreader Zeo lesen.
+ zed-3db81f9f1a0eebd1 = Option als Meta
+ zed-c634f6343a5ba02a = Optionale OAuth-Client-ID
+ zed-461c83c0c9e4b50f = Optionale OAuth-Client-ID zur Authentifizierung beim Server.
+diff --git a/crates/zeo_i18n/locales/en-US/zed-core.ftl b/crates/zeo_i18n/locales/en-US/zed-core.ftl
+index 65a9dec..6d87bdf 100644
+--- a/crates/zeo_i18n/locales/en-US/zed-core.ftl
++++ b/crates/zeo_i18n/locales/en-US/zed-core.ftl
+@@ -11461,7 +11461,7 @@ zed-cdf03a02c6b456a3 = OpenAI
+ # settings_ui
+ zed-b769e3acc4831624 = Opens %1
+ # settings_ui
+-zed-87c86d1a51a047b3 = Optimize Zeo's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable.
++zed-ca4cfddf5560cf00 = Optimize Zeo's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable, and screen readers can read Zeo after a restart.
+ # settings_ui
+ zed-3db81f9f1a0eebd1 = Option As Meta
+ # settings_ui
+diff --git a/crates/zeo_i18n/locales/es/zed-core.ftl b/crates/zeo_i18n/locales/es/zed-core.ftl
+index d7e0c5a..1a3b626 100644
+--- a/crates/zeo_i18n/locales/es/zed-core.ftl
++++ b/crates/zeo_i18n/locales/es/zed-core.ftl
+@@ -4749,7 +4749,7 @@ zed-6432e5bd1d479368 = Abrir archivos Markdown en vista previa
+ zed-462eb57f34ebf888 = Abrir los menús al pasar el ratón por encima
+ zed-bdfd8c8f57a0c062 = Abre los ajustes desde una ventana de Zeo para ordenar los botones de sus paneles.
+ zed-b769e3acc4831624 = Abre %1
+-zed-87c86d1a51a047b3 = Optimizar la interfaz de Zeo para tecnologías de asistencia como los lectores de pantalla. Cuando está habilitada, los controles que de otro modo estarían contraídos permanecen expandidos y accesibles con el teclado.
++zed-ca4cfddf5560cf00 = Optimizar la interfaz de Zeo para tecnologías de asistencia como los lectores de pantalla. Cuando está habilitada, los controles que de otro modo estarían contraídos permanecen expandidos y accesibles con el teclado. Tras un reinicio, los lectores de pantalla pueden leer Zeo.
+ zed-3db81f9f1a0eebd1 = Option como Meta
+ zed-c634f6343a5ba02a = ID de cliente OAuth opcional
+ zed-461c83c0c9e4b50f = ID de cliente OAuth opcional utilizado para autenticarse con el servidor.
+diff --git a/crates/zeo_i18n/locales/fr/zed-core.ftl b/crates/zeo_i18n/locales/fr/zed-core.ftl
+index 195ee74..d3201be 100644
+--- a/crates/zeo_i18n/locales/fr/zed-core.ftl
++++ b/crates/zeo_i18n/locales/fr/zed-core.ftl
+@@ -4724,7 +4724,7 @@ zed-6432e5bd1d479368 = Ouvrir les fichiers Markdown en aperçu
+ zed-462eb57f34ebf888 = Ouvrir les menus au survol
+ zed-bdfd8c8f57a0c062 = Ouvrez les paramètres depuis une fenêtre Zeo pour ordonner les boutons de ses panneaux.
+ zed-b769e3acc4831624 = Ouvre %1
+-zed-87c86d1a51a047b3 = Optimiser l'interface de Zeo pour les technologies d'assistance comme les lecteurs d'écran. Une fois activé, les contrôles normalement repliés restent développés et accessibles au clavier.
++zed-ca4cfddf5560cf00 = Optimiser l'interface de Zeo pour les technologies d'assistance comme les lecteurs d'écran. Une fois activé, les contrôles normalement repliés restent développés et accessibles au clavier. Après un redémarrage, les lecteurs d'écran peuvent lire Zeo.
+ zed-3db81f9f1a0eebd1 = Option comme Meta
+ zed-c634f6343a5ba02a = ID client OAuth facultatif
+ zed-461c83c0c9e4b50f = ID client OAuth facultatif utilisé pour s'authentifier auprès du serveur.
+diff --git a/crates/zeo_i18n/locales/it/zed-core.ftl b/crates/zeo_i18n/locales/it/zed-core.ftl
+index e45a5dd..0118f3c 100644
+--- a/crates/zeo_i18n/locales/it/zed-core.ftl
++++ b/crates/zeo_i18n/locales/it/zed-core.ftl
+@@ -4737,7 +4737,7 @@ zed-6432e5bd1d479368 = Aprire i file Markdown in anteprima
+ zed-462eb57f34ebf888 = Aprire i menu al passaggio del mouse
+ zed-bdfd8c8f57a0c062 = Aprire le impostazioni da una finestra di Zeo per ordinare i pulsanti dei pannelli.
+ zed-b769e3acc4831624 = Apre %1
+-zed-87c86d1a51a047b3 = Ottimizza l'interfaccia di Zeo per le tecnologie assistive come i lettori di schermo. Se attiva, i controlli altrimenti compressi restano espansi e raggiungibili da tastiera.
++zed-ca4cfddf5560cf00 = Ottimizza l'interfaccia di Zeo per le tecnologie assistive come i lettori di schermo. Se attiva, i controlli altrimenti compressi restano espansi e raggiungibili da tastiera. Dopo un riavvio, i lettori di schermo possono leggere Zeo.
+ zed-3db81f9f1a0eebd1 = Option come Meta
+ zed-c634f6343a5ba02a = ID client OAuth facoltativo
+ zed-461c83c0c9e4b50f = ID client OAuth facoltativo usato per l'autenticazione con il server.
+diff --git a/crates/zeo_i18n/locales/ja/zed-core.ftl b/crates/zeo_i18n/locales/ja/zed-core.ftl
+index 0d7de4e..d3bdf67 100644
+--- a/crates/zeo_i18n/locales/ja/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ja/zed-core.ftl
+@@ -4758,7 +4758,7 @@ zed-6432e5bd1d479368 = Markdown ファイルをプレビューで開く
+ zed-462eb57f34ebf888 = ホバーでメニューを開く
+ zed-bdfd8c8f57a0c062 = パネルボタンを並べ替えるには、Zeo のウィンドウから設定を開いてください。
+ zed-b769e3acc4831624 = %1 を開く
+-zed-87c86d1a51a047b3 = スクリーンリーダーなどの支援技術向けに Zeo のインターフェースを最適化します。有効にすると、通常は折りたたまれるコントロールが展開されたままになり、キーボードで操作できます。
++zed-ca4cfddf5560cf00 = スクリーンリーダーなどの支援技術向けに Zeo のインターフェースを最適化します。有効にすると、通常は折りたたまれるコントロールが展開されたままになり、キーボードで操作できます。再起動後、スクリーンリーダーが Zeo を読み上げられるようになります。
+ zed-3db81f9f1a0eebd1 = Option を Meta として使用
+ zed-c634f6343a5ba02a = OAuth クライアント ID（任意）
+ zed-461c83c0c9e4b50f = サーバーとの認証に使う OAuth クライアント ID（任意）。
+diff --git a/crates/zeo_i18n/locales/ko/zed-core.ftl b/crates/zeo_i18n/locales/ko/zed-core.ftl
+index 360e23f..2863fab 100644
+--- a/crates/zeo_i18n/locales/ko/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ko/zed-core.ftl
+@@ -5087,7 +5087,7 @@ zed-6432e5bd1d479368 = Markdown 파일을 미리 보기에서 열기
+ zed-462eb57f34ebf888 = 마우스 오버 시 메뉴 열기
+ zed-bdfd8c8f57a0c062 = Zeo 창에서 설정을 열어 패널 버튼의 순서를 정하세요.
+ zed-b769e3acc4831624 = %1 열기
+-zed-87c86d1a51a047b3 = 스크린 리더와 같은 보조 기술에 맞게 Zeo의 인터페이스를 최적화합니다. 이 옵션을 활성화하면, 기본적으로 접힌 컨트롤이 펼쳐진 상태로 유지되고 키보드로 접근할 수 있습니다.
++zed-ca4cfddf5560cf00 = 스크린 리더와 같은 보조 기술에 맞게 Zeo의 인터페이스를 최적화합니다. 이 옵션을 활성화하면, 기본적으로 접힌 컨트롤이 펼쳐진 상태로 유지되고 키보드로 접근할 수 있습니다. 다시 시작하면 스크린 리더가 Zeo를 읽을 수 있습니다.
+ zed-3db81f9f1a0eebd1 = Option 키를 Meta 키로 사용
+ zed-c634f6343a5ba02a = 선택 사항: OAuth 클라이언트 ID
+ zed-461c83c0c9e4b50f = 서버 인증에 사용되는 선택적 OAuth client ID.
+diff --git a/crates/zeo_i18n/locales/pl/zed-core.ftl b/crates/zeo_i18n/locales/pl/zed-core.ftl
+index 68ec375..ae980dc 100644
+--- a/crates/zeo_i18n/locales/pl/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pl/zed-core.ftl
+@@ -5062,7 +5062,7 @@ zed-6432e5bd1d479368 = Otwórz pliki Markdown w podglądzie
+ zed-462eb57f34ebf888 = Otwieraj menu po najechaniu kursorem
+ zed-bdfd8c8f57a0c062 = Otwórz ustawienia z okna Zeo, aby uporządkować przyciski panelu.
+ zed-b769e3acc4831624 = Otwiera %1
+-zed-87c86d1a51a047b3 = Zoptymalizuj interfejs Zeo pod kątem technologii wspomagających, takich jak czytniki ekranu. Po włączeniu elementy sterujące, które normalnie są zwinięte, pozostają rozwinięte i dostępne z klawiatury.
++zed-ca4cfddf5560cf00 = Zoptymalizuj interfejs Zeo pod kątem technologii wspomagających, takich jak czytniki ekranu. Po włączeniu elementy sterujące, które normalnie są zwinięte, pozostają rozwinięte i dostępne z klawiatury. Po ponownym uruchomieniu czytniki ekranu mogą odczytywać Zeo.
+ zed-3db81f9f1a0eebd1 = Opcja jako Meta
+ zed-c634f6343a5ba02a = Opcjonalny identyfikator klienta OAuth
+ zed-461c83c0c9e4b50f = Opcjonalny identyfikator klienta OAuth używany do uwierzytelniania na serwerze.
+diff --git a/crates/zeo_i18n/locales/pt-BR/zed-core.ftl b/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
+index 05fa582..27ff8ea 100644
+--- a/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
+@@ -4712,7 +4712,7 @@ zed-6432e5bd1d479368 = Abrir arquivos Markdown na prévia
+ zed-462eb57f34ebf888 = Abrir menus ao passar o mouse
+ zed-bdfd8c8f57a0c062 = Abra as configurações em uma janela do Zeo para ordenar os botões do painel.
+ zed-b769e3acc4831624 = Abre %1
+-zed-87c86d1a51a047b3 = Otimiza a interface do Zeo para tecnologias assistivas, como leitores de tela. Quando ativado, controles que ficariam recolhidos permanecem expandidos e acessíveis pelo teclado.
++zed-ca4cfddf5560cf00 = Otimiza a interface do Zeo para tecnologias assistivas, como leitores de tela. Quando ativado, controles que ficariam recolhidos permanecem expandidos e acessíveis pelo teclado. Após reiniciar, leitores de tela podem ler o Zeo.
+ zed-3db81f9f1a0eebd1 = Option como Meta
+ zed-c634f6343a5ba02a = ID de cliente OAuth opcional
+ zed-461c83c0c9e4b50f = ID de cliente OAuth opcional usado para autenticar no servidor.
+diff --git a/crates/zeo_i18n/locales/pt-PT/zed-core.ftl b/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
+index e049ce2..322cb7f 100644
+--- a/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
+@@ -5079,7 +5079,7 @@ zed-6432e5bd1d479368 = Abrir ficheiros Markdown na pré-visualização
+ zed-462eb57f34ebf888 = Abrir menus ao passar o rato
+ zed-bdfd8c8f57a0c062 = Abra as definições a partir de uma janela do Zeo para ordenar os botões do painel.
+ zed-b769e3acc4831624 = Abre %1
+-zed-87c86d1a51a047b3 = Otimizar a interface do Zeo para tecnologias de assistência, como leitores de ecrã. Quando ativado, os controlos que de outra forma estariam recolhidos permanecem expandidos e acessíveis por teclado.
++zed-ca4cfddf5560cf00 = Otimizar a interface do Zeo para tecnologias de assistência, como leitores de ecrã. Quando ativado, os controlos que de outra forma estariam recolhidos permanecem expandidos e acessíveis por teclado. Após reiniciar, os leitores de ecrã podem ler o Zeo.
+ zed-3db81f9f1a0eebd1 = Opção como Meta
+ zed-c634f6343a5ba02a = ID de cliente OAuth opcional
+ zed-461c83c0c9e4b50f = ID de cliente OAuth opcional utilizado para autenticar no servidor.
+diff --git a/crates/zeo_i18n/locales/ru/zed-core.ftl b/crates/zeo_i18n/locales/ru/zed-core.ftl
+index 397fcf2..6cd7685 100644
+--- a/crates/zeo_i18n/locales/ru/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ru/zed-core.ftl
+@@ -4758,7 +4758,7 @@ zed-6432e5bd1d479368 = Открывать файлы Markdown в предпро
+ zed-462eb57f34ebf888 = Открывать меню при наведении
+ zed-bdfd8c8f57a0c062 = Чтобы упорядочить кнопки панелей, откройте настройки из окна Zeo.
+ zed-b769e3acc4831624 = Открывает %1
+-zed-87c86d1a51a047b3 = Оптимизировать интерфейс Zeo для вспомогательных технологий, например программ чтения с экрана. Если включено, обычно свёрнутые элементы управления остаются развёрнутыми и доступными с клавиатуры.
++zed-ca4cfddf5560cf00 = Оптимизировать интерфейс Zeo для вспомогательных технологий, например программ чтения с экрана. Если включено, обычно свёрнутые элементы управления остаются развёрнутыми и доступными с клавиатуры. После перезапуска программы чтения с экрана смогут читать Zeo.
+ zed-3db81f9f1a0eebd1 = Option как Meta
+ zed-c634f6343a5ba02a = Необязательный OAuth client ID
+ zed-461c83c0c9e4b50f = Необязательный OAuth client ID для аутентификации на сервере.
+diff --git a/crates/zeo_i18n/locales/tr/zed-core.ftl b/crates/zeo_i18n/locales/tr/zed-core.ftl
+index 7c1aec7..cc584b0 100644
+--- a/crates/zeo_i18n/locales/tr/zed-core.ftl
++++ b/crates/zeo_i18n/locales/tr/zed-core.ftl
+@@ -5079,7 +5079,7 @@ zed-6432e5bd1d479368 = Markdown dosyalarını ön izlemede aç
+ zed-462eb57f34ebf888 = Fareyle Üzerine Gelindiğinde Menüleri Aç
+ zed-bdfd8c8f57a0c062 = Panel düğmelerini sıralamak için bir Zeo penceresinden ayarları açın.
+ zed-b769e3acc4831624 = %1 öğesini açar
+-zed-87c86d1a51a047b3 = Zeo'nun arayüzünü ekran okuyucuları gibi yardımcı teknolojiler için optimize edin. Etkinleştirildiğinde, normalde daraltılmış olan kontroller genişletilmiş halde kalır ve klavyeyle erişilebilir olur.
++zed-ca4cfddf5560cf00 = Zeo'nun arayüzünü ekran okuyucuları gibi yardımcı teknolojiler için optimize edin. Etkinleştirildiğinde, normalde daraltılmış olan kontroller genişletilmiş halde kalır ve klavyeyle erişilebilir olur. Yeniden başlattıktan sonra ekran okuyucular Zeo'yu okuyabilir.
+ zed-3db81f9f1a0eebd1 = Option tuşunu Meta olarak kullan
+ zed-c634f6343a5ba02a = İsteğe bağlı OAuth istemci kimliği
+ zed-461c83c0c9e4b50f = Sunucuda kimlik doğrulaması için kullanılan isteğe bağlı OAuth client ID'si.
+diff --git a/crates/zeo_i18n/locales/uk/zed-core.ftl b/crates/zeo_i18n/locales/uk/zed-core.ftl
+index 2c33171..a8a19e0 100644
+--- a/crates/zeo_i18n/locales/uk/zed-core.ftl
++++ b/crates/zeo_i18n/locales/uk/zed-core.ftl
+@@ -5123,7 +5123,7 @@ zed-6432e5bd1d479368 = Відкривати файли Markdown у режимі
+ zed-462eb57f34ebf888 = Відкривати меню під час наведення курсора
+ zed-bdfd8c8f57a0c062 = Відкрийте налаштування у вікні Zeo, щоб упорядкувати кнопки панелі.
+ zed-b769e3acc4831624 = Відкриває %1
+-zed-87c86d1a51a047b3 = Оптимізувати інтерфейс Zeo для допоміжних технологій, як-от екранних зчитувачів. Коли ввімкнено, елементи керування, які зазвичай згортаються, залишаються розгорнутими та доступними з клавіатури.
++zed-ca4cfddf5560cf00 = Оптимізувати інтерфейс Zeo для допоміжних технологій, як-от екранних зчитувачів. Коли ввімкнено, елементи керування, які зазвичай згортаються, залишаються розгорнутими та доступними з клавіатури. Після перезапуску екранні зчитувачі можуть читати Zeo.
+ zed-3db81f9f1a0eebd1 = Option як Meta
+ zed-c634f6343a5ba02a = Необов’язковий ідентифікатор OAuth-клієнта
+ zed-461c83c0c9e4b50f = Необов’язковий ідентифікатор OAuth-клієнта, що використовується для автентифікації на сервері.
+diff --git a/crates/zeo_i18n/locales/zh-CN/zed-core.ftl b/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
+index c398e03..55d8b7f 100644
+--- a/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
+@@ -4771,7 +4771,7 @@ zed-6432e5bd1d479368 = 在预览中打开Markdown文件
+ zed-462eb57f34ebf888 = 悬停时打开菜单
+ zed-bdfd8c8f57a0c062 = 请从Zeo窗口打开设置以排列其面板按钮。
+ zed-b769e3acc4831624 = 打开%1
+-zed-87c86d1a51a047b3 = 针对屏幕阅读器等辅助技术优化Zeo界面。启用后，原本折叠的控件将保持展开，并可通过键盘访问。
++zed-ca4cfddf5560cf00 = 针对屏幕阅读器等辅助技术优化Zeo界面。启用后，原本折叠的控件将保持展开，并可通过键盘访问。重启后，屏幕阅读器即可读取Zeo。
+ zed-3db81f9f1a0eebd1 = Option用作Meta
+ zed-c634f6343a5ba02a = 可选的OAuth客户端ID
+ zed-461c83c0c9e4b50f = 用于向服务器进行身份验证的可选OAuth客户端ID。
+diff --git a/crates/zeo_i18n/locales/zh-TW/zed-core.ftl b/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
+index 59cf7fc..b09cd0c 100644
+--- a/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
+@@ -5152,7 +5152,7 @@ zed-6432e5bd1d479368 = 在預覽模式中開啟 Markdown 檔案
+ zed-462eb57f34ebf888 = 滑鼠懸停時開啟選單
+ zed-bdfd8c8f57a0c062 = 從 Zeo 視窗開啟設定，以排序其面板按鈕。
+ zed-b769e3acc4831624 = 開啟 %1
+-zed-87c86d1a51a047b3 = 針對輔助技術（如螢幕閱讀器）最佳化 Zeo 的介面。啟用時，原本會摺疊的控制項會保持展開狀態，並可透過鍵盤操作。
++zed-ca4cfddf5560cf00 = 針對輔助技術（如螢幕閱讀器）最佳化 Zeo 的介面。啟用時，原本會摺疊的控制項會保持展開狀態，並可透過鍵盤操作。重新啟動後，螢幕閱讀器即可讀取 Zeo。
+ zed-3db81f9f1a0eebd1 = 將 Option 鍵視為 Meta 鍵
+ zed-c634f6343a5ba02a = 選用的 OAuth 用戶端 ID
+ zed-461c83c0c9e4b50f = 用於向伺服器進行驗證的選用 OAuth 用戶端 ID。

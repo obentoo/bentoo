@@ -1,0 +1,2183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 5 Dec 2026 17:05:50 -0300
+Subject: [PATCH] gpui: a wheel notch glides and a touchpad fling coasts --
+ smooth and kinetic scrolling at the event level
+
+The operator approved smooth and kinetic scrolling on 2026-12-05, phases 1 and
+2 of the design in zeo-workspace docs/SMOOTH-SCROLL-DESIGN.md, on by default
+with a 120 ms glide. This is phase 1; 0275 is phase 2 (Wayland).
+
+Why at the event level. GPUI already ships a momentum engine for
+touchscreens (gestures.rs: Momentum, ScrollPhysics, VelocityTracker), ticked
+by the window one frame at a time while a fling runs. A new module,
+gpui/src/scroll_smoothing.rs, puts a PointerScrollAnimator in front of every
+pointer ScrollEvent the window dispatches: it answers with the event to
+dispatch now and keeps the rest for later frames. div, uniform_list, list
+(and 0205's pixel offsets) and the editor all scroll smoothly with no change
+to any of them; each still applies its own line height, sensitivity and
+clamping to every step, so a glide lands exactly where the jump did.
+
+- Wheel (Lines): the notch goes to a remainder, still in lines; each frame
+  sends remaining * (1 - e^(-dt/tau)), tau = duration/4, and the deadline
+  sends the exact rest. The first step goes out at once, as one 60 Hz
+  frame's share: upstream closed #31671 and #44827 because a glide that
+  waits a frame "feels slower" than none. A notch in the same direction
+  adds; a reversed one drops the remainder.
+- Kinetic (Pixels with phases): deltas feed VelocityTracker; an Ended above
+  250 px/s starts a Momentum with ScrollPhysics::ios(), along the dominant
+  axis. Velocity is the quadratic fit at the newest sample (the early-brake
+  complaint on upstream PR #55857). An Ended more than 40 ms after the last
+  delta never flings.
+- Stops: a key, a click, a touch, the pointer leaving or the window losing
+  focus; a new Started or wheel notch; a fling step that invalidates nothing
+  (the editor's edge); reduce motion or the setting turned off.
+- Zero idle cost: the window asks for a frame only while a glide or fling
+  runs, once per frame (the schedule_touch_momentum_tick pattern). Curves are
+  functions of elapsed time, so they do not depend on the frame rate.
+- Pass-through: GPUI's default is off (App::set_scroll_smoothing, shaped like
+  set_reduce_motion), so plain GPUI apps and every existing test see the
+  platform's events; modified scrolls (ctrl/alt/super: zoom, fast scroll)
+  and touchscreen pans pass through; reduce motion passes everything.
+
+Setting, applied like init_reduce_motion: "smooth_scroll": {"wheel": true,
+"duration_ms": 120, "kinetic": true} in default.json, three rows at the end of
+the editor page's Scrolling section, their six strings in the zed-core
+catalog (en-US where the extractor puts them; the fifteen languages as Lara
+drafts, terms aligned by hand, NOT reviewed by a native speaker). The VS Code
+importer leaves it unset.
+
+Deviations from the design, each for a reason:
+- Kinetic only where the platform has no momentum of its own
+  (KINETIC_PLATFORM: Linux, FreeBSD). macOS sends its momentum as more
+  events after Ended, and Windows' precision touchpad coasts before its
+  Ended; the design relied on the late-Ended rule alone for Windows.
+- The minimum fling speed is 250 px/s, not the touchscreen's 50: Wayland
+  scales touchpad deltas x3, and 50 turned a careful slow lift into a creep.
+- Only a fling stops at "a step that invalidated nothing"; a glide ends by
+  itself within its duration, and a container that redraws late must not
+  cut one short. And it catches only containers that skip a notify when
+  nothing moved -- the editor does; list and div notify even when clamped,
+  so a fling at their end coasts out its curve (about 3 s of frames that
+  draw the same thing).
+- Steps hit-test where the pointer is now (the design's risk note), so a
+  fling at a nested container's edge can carry into its parent.
+
+Also: dev::InjectFling {vx, vy} (debug builds only) starts a fling where the
+pointer is -- the Xvfb proof's stand-in for a touchpad. Tests:
+VisualTestContext::run_frame / run_scroll_animation drive frames on the test
+clock; scroll_smoothing_tests.rs (FakeFrameClock at 8.3/16.7/33 ms),
+scroll_smoothing_window_tests.rs (div, ListState, a key and a click, focus
+loss, a fling to the list's end, reduce motion) and the editor's
+editor_smooth_scroll_tests.rs (scroll_position lands where the instant notch
+does; a fling against the top stops at once).
+
+Rebase notes: open upstream PRs #55857 (Wayland kinetic) and #64534 (scroll
+gestures stay with their content) touch the same files; window.rs carries
+only the hooks (a field, the intake in the Scroll arm, the cancels, and
+dispatch_mouse_event made pub(crate)), the rest is in the new files.
+
+UNGROUPED, after 0273: gpui, settings and the catalog are in every build.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 9ab620ac..8a80104f 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -353,6 +353,18 @@
+   // 2. Never reduce motion:
+   //    "off"
+   "reduce_motion": "off",
++  // How scrolling moves (Zeo). A mouse wheel notch glides to where it would
++  // have jumped, sending its first step at once so nothing feels slower; a
++  // touchpad scroll on Wayland keeps coasting after the fingers lift, and
++  // touching the pad again stops it. "reduce_motion": "on" turns both off.
++  "smooth_scroll": {
++    // Whether a mouse wheel notch glides instead of jumping.
++    "wheel": true,
++    // How long a notch's glide lasts, in milliseconds.
++    "duration_ms": 120,
++    // Whether a touchpad scroll keeps coasting after the fingers lift.
++    "kinetic": true,
++  },
+   // The language of Zeo's own interface, as a BCP 47 tag such as "pt-BR".
+   // null follows the system's languages, falling back to English; "en-XA" is
+   // a pseudo-locale (accented, lengthened English) for checking layouts.
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+index 678013c9..3b999d15 100644
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -57,6 +57,8 @@ mod edit_prediction_tests;
+ #[cfg(test)]
+ mod editor_block_comment_tests;
+ #[cfg(test)]
++mod editor_smooth_scroll_tests;
++#[cfg(test)]
+ mod editor_tests;
+ mod signature_help;
+ #[cfg(any(test, feature = "test-support"))]
+diff --git a/crates/editor/src/editor_smooth_scroll_tests.rs b/crates/editor/src/editor_smooth_scroll_tests.rs
+new file mode 100644
+index 00000000..b5e64ee4
+--- /dev/null
++++ b/crates/editor/src/editor_smooth_scroll_tests.rs
+@@ -0,0 +1,93 @@
++//! Smooth wheel scrolling (gpui's `ScrollSmoothing`) through a real editor:
++//! a glided notch must land on the scroll position the instant notch does,
++//! with the editor's own line height and sensitivity applied to every step.
++
++use std::time::Duration;
++
++use gpui::{ScrollDelta, ScrollEvent, ScrollSmoothing, ScrollSource, TestAppContext, TouchPhase};
++
++use crate::{editor_tests::init_test, test::editor_test_context::EditorTestContext};
++
++const FRAME: Duration = Duration::from_micros(16_667);
++
++/// Where one, then a second, three-line notch leaves the editor; the scroll
++/// position seen right after the first notch; and the frames the glide took.
++async fn land(
++    smoothing: ScrollSmoothing,
++    cx: &mut TestAppContext,
++) -> (gpui::Point<f64>, gpui::Point<f64>, usize) {
++    let mut cx = EditorTestContext::new(cx).await;
++    cx.update(|_, cx| cx.set_scroll_smoothing(smoothing));
++    cx.set_state(&format!("ˇ{}", "line\n".repeat(400)));
++    cx.run_frame(FRAME);
++    let position = cx
++        .update_editor(|editor, _, _| editor.last_bounds().expect("the editor was drawn").center());
++    let notch = ScrollEvent {
++        position,
++        delta: ScrollDelta::Lines(gpui::point(0., -3.)),
++        touch_phase: TouchPhase::Moved,
++        source: ScrollSource::Pointer,
++        ..ScrollEvent::default()
++    };
++    let scroll_position = |cx: &mut EditorTestContext| {
++        cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position())
++    };
++    cx.simulate_event(notch.clone());
++    let after_first = scroll_position(&mut cx);
++    cx.run_frame(FRAME);
++    cx.simulate_event(notch);
++    let frames = cx.run_scroll_animation(FRAME);
++    (scroll_position(&mut cx), after_first, frames)
++}
++
++#[gpui::test]
++async fn test_smooth_wheel_lands_where_the_instant_wheel_does(cx: &mut TestAppContext) {
++    init_test(cx, |_| {});
++    let (expected, after_first_instant, _) = land(ScrollSmoothing::OFF, cx).await;
++    assert!(expected.y > 5., "two notches scrolled to {expected:?}");
++    assert!(
++        after_first_instant.y > 2.9,
++        "the instant notch moved {after_first_instant:?}"
++    );
++
++    let smooth = ScrollSmoothing {
++        smooth_wheel: true,
++        wheel_duration: Duration::from_millis(120),
++        kinetic: true,
++    };
++    let (landed, after_first, frames) = land(smooth, cx).await;
++    assert!(
++        after_first.y > 0. && after_first.y < after_first_instant.y,
++        "the first notch's first step is partial: {after_first:?}"
++    );
++    assert!(frames >= 2, "the glide took {frames} frames");
++    assert!(
++        (landed.y - expected.y).abs() < 1e-3 && (landed.x - expected.x).abs() < 1e-3,
++        "smooth landed at {landed:?}, instant at {expected:?}"
++    );
++}
++
++#[gpui::test]
++async fn test_a_fling_at_the_editor_top_stops_at_once(cx: &mut TestAppContext) {
++    init_test(cx, |_| {});
++    let mut cx = EditorTestContext::new(cx).await;
++    cx.update(|_, cx| {
++        cx.set_scroll_smoothing(ScrollSmoothing {
++            smooth_wheel: true,
++            wheel_duration: Duration::from_millis(120),
++            kinetic: true,
++        })
++    });
++    cx.set_state(&format!("ˇ{}", "line\n".repeat(400)));
++    cx.run_frame(FRAME);
++    let position = cx
++        .update_editor(|editor, _, _| editor.last_bounds().expect("the editor was drawn").center());
++    cx.simulate_mouse_move(position, None::<gpui::MouseButton>, Default::default());
++    // Upwards at the top: the editor's scroll position cannot change, it skips
++    // the notify, and the window ends the fling on that first empty step.
++    cx.update(|window, cx| window.inject_pointer_fling(gpui::point(0., 4_000.), cx));
++    let frames = cx.run_scroll_animation(FRAME);
++    assert!(frames <= 2, "coasted {frames} frames against the top");
++    let top = cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position());
++    assert_eq!(top, gpui::Point::new(0., 0.));
++}
+diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+index 838cc40e..88030ea7 100644
+--- a/crates/gpui/src/app.rs
++++ b/crates/gpui/src/app.rs
+@@ -58,9 +58,9 @@ use crate::{
+     Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
+     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
+-    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
+-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
++    Reservation, ScreenCaptureSource, ScrollSmoothing, SharedString, SubscriberSet, Subscription,
++    SvgRenderer, SystemNotification, SystemNotificationResponse, Task, TextRenderingMode,
++    TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+     WindowInvalidator, WindowingRequest,
+     colors::{Colors, GlobalColors},
+     hash, init_app_menus,
+@@ -1058,6 +1058,7 @@ pub struct App {
+     pub(crate) mode: GpuiMode,
+     pub(crate) cursor_hide_mode: CursorHideMode,
+     pub(crate) reduce_motion: bool,
++    pub(crate) scroll_smoothing: ScrollSmoothing,
+     /// Origin of the shared clock that phase-locks synced repeating animations.
+     pub(crate) synced_animation_epoch: Instant,
+     power_mode: PowerMode,
+@@ -1177,6 +1178,7 @@ impl App {
+                 quitting: false,
+                 cursor_hide_mode: CursorHideMode::default(),
+                 reduce_motion: false,
++                scroll_smoothing: ScrollSmoothing::OFF,
+                 synced_animation_epoch,
+                 power_mode,
+                 accessibility_force_disabled: false,
+@@ -1528,6 +1530,17 @@ impl App {
+         }
+     }
+ 
++    /// How windows smooth wheel and touchpad scrolling; off unless set.
++    pub fn scroll_smoothing(&self) -> ScrollSmoothing {
++        self.scroll_smoothing
++    }
++
++    /// Sets how windows smooth wheel and touchpad scrolling. A glide or fling
++    /// already running stops at its next frame when this turns it off.
++    pub fn set_scroll_smoothing(&mut self, scroll_smoothing: ScrollSmoothing) {
++        self.scroll_smoothing = scroll_smoothing;
++    }
++
+     /// Schedules all windows in the application to be redrawn. This can be called
+     /// multiple times in an update cycle and still result in a single redraw.
+     pub fn refresh_windows(&mut self) {
+diff --git a/crates/gpui/src/app/test_context.rs b/crates/gpui/src/app/test_context.rs
+index 2a48c828..8277f54a 100644
+--- a/crates/gpui/src/app/test_context.rs
++++ b/crates/gpui/src/app/test_context.rs
+@@ -1110,6 +1110,33 @@ impl VisualTestContext {
+         self.background_executor.run_until_parked();
+     }
+ 
++    /// Delivers one unthrottled frame, `frame` of test-clock time after the
++    /// last: what drives a wheel glide or a fling (Zeo smooth scrolling).
++    pub fn run_frame(&mut self, frame: Duration) {
++        self.background_executor.advance_clock(frame);
++        self.test_window(self.window)
++            .simulate_frame_request(crate::RequestFrameOptions {
++                require_presentation: true,
++                ..Default::default()
++            });
++        self.background_executor.run_until_parked();
++    }
++
++    /// Runs frames `frame` apart until the window's wheel glide or fling has
++    /// settled; returns how many it took. Panics past ten seconds of frames.
++    pub fn run_scroll_animation(&mut self, frame: Duration) -> usize {
++        let mut frames = 0;
++        while self.update(|window, _| window.is_scroll_animating()) {
++            assert!(
++                frame * frames as u32 <= Duration::from_secs(10),
++                "scroll animation still running after {frames} frames"
++            );
++            self.run_frame(frame);
++            frames += 1;
++        }
++        frames
++    }
++
+     /// Simulates the user blurring the window.
+     pub fn deactivate_window(&mut self) {
+         if Some(self.window) == self.test_platform.active_window() {
+diff --git a/crates/gpui/src/gestures.rs b/crates/gpui/src/gestures.rs
+index 665da3dd..263f8803 100644
+--- a/crates/gpui/src/gestures.rs
++++ b/crates/gpui/src/gestures.rs
+@@ -191,7 +191,7 @@ impl ScrollPhysics {
+ 
+     /// How long a fling released at `speed` pixels per second coasts before
+     /// it stops.
+-    fn fling_duration(self, speed: f32) -> Duration {
++    pub(crate) fn fling_duration(self, speed: f32) -> Duration {
+         match self {
+             Self::Exponential { decay_per_ms } => {
+                 if speed <= MOMENTUM_STOP_VELOCITY {
+@@ -217,7 +217,7 @@ impl ScrollPhysics {
+     /// Distance traveled `elapsed` into a fling released at `speed` pixels
+     /// per second, in pixels along the fling direction. Evaluated in closed
+     /// form so the trajectory is independent of tick timing.
+-    fn fling_distance(self, speed: f32, elapsed: Duration) -> f32 {
++    pub(crate) fn fling_distance(self, speed: f32, elapsed: Duration) -> f32 {
+         let duration = self.fling_duration(speed);
+         if duration.is_zero() {
+             return 0.;
+@@ -494,7 +494,7 @@ impl PlatformGestures for NullPlatformGestures {}
+ 
+ /// Ceiling on recognized fling velocity, in pixels per second (matches
+ /// Flutter's `kMaxFlingVelocity`).
+-const MAX_FLING_VELOCITY: f32 = 8000.;
++pub(crate) const MAX_FLING_VELOCITY: f32 = 8000.;
+ 
+ /// Momentum below this speed, in pixels per second, is imperceptible. The
+ /// exponential model, which never mathematically stops, treats reaching this
+@@ -510,7 +510,7 @@ const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
+ /// anything before the pause describes an earlier motion, not the release
+ /// (Flutter's `kAssumePointerMoveStoppedMilliseconds`). Touch hardware
+ /// reports movement every 8–16ms while the finger is in motion.
+-const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
++pub(crate) const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
+ 
+ const VELOCITY_MAX_SAMPLES: usize = 20;
+ 
+@@ -599,18 +599,18 @@ struct CompletedTap {
+ /// time — each tick evaluates it and emits the increment — so the fling is
+ /// exactly frame-rate independent: a stalled frame simply resumes further
+ /// along the same curve.
+-struct Momentum {
++pub(crate) struct Momentum {
+     /// Where the pan started; synthesized scroll events keep hit-testing
+     /// there so momentum stays with the container the gesture began on.
+-    position: Point<Pixels>,
++    pub(crate) position: Point<Pixels>,
+     /// Unit vector of the release velocity.
+-    direction: Point<f32>,
++    pub(crate) direction: Point<f32>,
+     /// Release speed in pixels per second.
+-    speed: f32,
+-    started_at: Instant,
+-    duration: Duration,
++    pub(crate) speed: f32,
++    pub(crate) started_at: Instant,
++    pub(crate) duration: Duration,
+     /// Distance already emitted along `direction`, in pixels.
+-    emitted_distance: f32,
++    pub(crate) emitted_distance: f32,
+ }
+ 
+ impl TouchGestureRecognizer {
+@@ -1083,19 +1083,19 @@ fn scroll_event(
+ 
+ /// Estimates the velocity a touch had at its newest sample.
+ #[derive(Default)]
+-struct VelocityTracker {
++pub(crate) struct VelocityTracker {
+     samples: VecDeque<(Instant, Point<Pixels>)>,
+ }
+ 
+ impl VelocityTracker {
+-    fn push(&mut self, time: Instant, position: Point<Pixels>) {
++    pub(crate) fn push(&mut self, time: Instant, position: Point<Pixels>) {
+         self.samples.push_back((time, position));
+         while self.samples.len() > VELOCITY_MAX_SAMPLES {
+             self.samples.pop_front();
+         }
+     }
+ 
+-    fn latest_sample_time(&self) -> Option<Instant> {
++    pub(crate) fn latest_sample_time(&self) -> Option<Instant> {
+         self.samples.back().map(|(time, _)| *time)
+     }
+ 
+@@ -1107,7 +1107,7 @@ impl VelocityTracker {
+     /// endpoint difference over the same window would report the window's
+     /// *average* speed, which for a flick — still accelerating at lift-off —
+     /// is roughly half the speed the finger actually had at release.
+-    fn velocity(&self) -> Point<f32> {
++    pub(crate) fn velocity(&self) -> Point<f32> {
+         let Some((newest_time, _)) = self.samples.back() else {
+             return Point::default();
+         };
+diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
+index 6fe0a396..eb00a99a 100644
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -48,6 +48,7 @@ mod path_winding;
+ mod platform;
+ mod platform_scheduler;
+ mod scene;
++mod scroll_smoothing;
+ mod shared_uri;
+ mod spring;
+ mod style;
+@@ -140,6 +141,7 @@ pub use platform::*;
+ pub use profiler::*;
+ pub use refineable::*;
+ pub use scene::*;
++pub use scroll_smoothing::ScrollSmoothing;
+ pub use shared_uri::*;
+ pub use spring::*;
+ pub use style::*;
+diff --git a/crates/gpui/src/scroll_smoothing.rs b/crates/gpui/src/scroll_smoothing.rs
+new file mode 100644
+index 00000000..9a6ceca7
+--- /dev/null
++++ b/crates/gpui/src/scroll_smoothing.rs
+@@ -0,0 +1,448 @@
++//! Smooth wheel scrolling and kinetic touchpad scrolling, decided per window
++//! at the event level (Zeo; design in zeo-workspace `docs/SMOOTH-SCROLL-DESIGN.md`).
++//!
++//! The window hands every pointer [`ScrollEvent`] to a [`PointerScrollAnimator`]
++//! before dispatch, and the animator answers with the event to dispatch now;
++//! the rest of a wheel notch, or a fling after the fingers lift, comes out one
++//! frame at a time from [`PointerScrollAnimator::tick_at`]. Working on events
++//! rather than inside containers is what lets div, uniform_list, list and the
++//! editor all scroll smoothly with no change to any of them: each keeps its
++//! own line height, sensitivity and clamping.
++//!
++//! Everything here takes the current time as an argument (`_at(now)`), so the
++//! curves are tested frame by frame with a fake clock, and the window passes
++//! the executor's clock, which tests can advance.
++
++use std::time::Duration;
++
++use scheduler::Instant;
++
++use crate::{
++    Axis, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
++    gestures::{
++        MAX_FLING_VELOCITY, Momentum, ScrollPhysics, VELOCITY_ASSUME_STOPPED_GAP, VelocityTracker,
++    },
++    point, px,
++};
++
++/// How a window smooths pointer scrolling. GPUI's default is everything off,
++/// so an application (and every existing test) sees the platform's events
++/// unchanged until it opts in with [`App::set_scroll_smoothing`](crate::App::set_scroll_smoothing).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ScrollSmoothing {
++    /// A wheel notch glides over [`Self::wheel_duration`] instead of jumping.
++    pub smooth_wheel: bool,
++    /// How long a notch's glide lasts. The curve is exponential with a time
++    /// constant of a quarter of this, so the last ~2% lands at the deadline.
++    pub wheel_duration: Duration,
++    /// A touchpad scroll keeps coasting after the fingers lift. Needs a
++    /// platform that reports where a touchpad gesture ends and none of its
++    /// own momentum, which today is Linux (see [`KINETIC_PLATFORM`]).
++    pub kinetic: bool,
++}
++
++impl ScrollSmoothing {
++    /// Platform events pass through untouched.
++    pub const OFF: Self = Self {
++        smooth_wheel: false,
++        wheel_duration: Duration::from_millis(120),
++        kinetic: false,
++    };
++}
++
++impl Default for ScrollSmoothing {
++    fn default() -> Self {
++        Self::OFF
++    }
++}
++
++/// Whether this platform needs GPUI's own fling. macOS sends its momentum as
++/// more scroll events after `Ended`, and Windows' precision touchpad coasts
++/// through DirectManipulation before its `Ended` arrives, so a fling of ours
++/// there would coast twice. Wayland and X11 send none.
++pub(crate) const KINETIC_PLATFORM: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
++
++/// The wheel's first step is sent at once, as if one 60 Hz frame had passed:
++/// upstream Zed closed two smooth-wheel PRs (#31671, #44827) because a glide
++/// that waits a frame before moving "feels slower" than no glide at all.
++const FIRST_STEP_LEAD: Duration = Duration::from_micros(16_667);
++
++/// Touchpad deltas on Wayland are already scaled ×3 (gpui_linux's axis
++/// handler), so GPUI's touchscreen threshold of 50 px/s would turn the slow
++/// lift that ends a careful placement into a 25 px creep. 250 px/s is a lift
++/// that was still moving on purpose.
++const POINTER_MIN_FLING_VELOCITY: f32 = 250.;
++
++/// Whether `event` is input that should stop a glide or fling where it is:
++/// the user is doing something else now, and content still moving under a
++/// click or a keystroke would put it somewhere they did not aim.
++pub(crate) fn interrupts_scroll_animation(event: &PlatformInput) -> bool {
++    match event {
++        PlatformInput::KeyDown(_) | PlatformInput::MouseDown(_) | PlatformInput::MouseExited(_) => {
++            true
++        }
++        PlatformInput::Touch(touch) => touch.phase == TouchPhase::Started,
++        _ => false,
++    }
++}
++
++/// The scrolls the animator leaves alone: zoom and fast-scroll gestures read
++/// one event per notch (the editor's font zoom steps once per event), and a
++/// touchscreen pan already has GPUI's own momentum.
++fn passes_through(event: &ScrollEvent) -> bool {
++    let modifiers = &event.modifiers;
++    event.source != ScrollSource::Pointer
++        || modifiers.control
++        || modifiers.alt
++        || modifiers.platform
++        || modifiers.function
++}
++
++struct WheelGlide {
++    /// Lines still to scroll, in f64 so the steps sum back to the notches.
++    remaining: Point<f64>,
++    last_step: Instant,
++    last_notch: Instant,
++    template: ScrollEvent,
++}
++
++struct TouchpadTrack {
++    /// Running sum of the gesture's deltas: the "finger position" the
++    /// velocity tracker fits.
++    position: Point<Pixels>,
++    tracker: VelocityTracker,
++}
++
++struct Fling {
++    momentum: Momentum,
++    template: ScrollEvent,
++}
++
++/// One window's glide and fling state. Idle unless a wheel glide or a fling
++/// is running, and only then does the window ask for frames.
++pub(crate) struct PointerScrollAnimator {
++    wheel: Option<WheelGlide>,
++    track: Option<TouchpadTrack>,
++    fling: Option<Fling>,
++    physics: ScrollPhysics,
++    kinetic_platform: bool,
++    tick_scheduled: bool,
++}
++
++impl PointerScrollAnimator {
++    pub(crate) fn new() -> Self {
++        Self::with_platform(KINETIC_PLATFORM)
++    }
++
++    pub(crate) fn with_platform(kinetic_platform: bool) -> Self {
++        Self {
++            wheel: None,
++            track: None,
++            fling: None,
++            physics: ScrollPhysics::ios(),
++            kinetic_platform,
++            tick_scheduled: false,
++        }
++    }
++
++    /// Whether a glide or fling is in progress.
++    pub(crate) fn is_active(&self) -> bool {
++        self.wheel.is_some() || self.fling.is_some()
++    }
++
++    /// Whether a fling (rather than a wheel glide) is the one running.
++    #[cfg(test)]
++    pub(crate) fn is_flinging(&self) -> bool {
++        self.fling.is_some()
++    }
++
++    /// Stops any glide or fling where it is, and forgets the touchpad
++    /// gesture so its late `Ended` cannot fling.
++    pub(crate) fn cancel(&mut self) {
++        self.wheel = None;
++        self.track = None;
++        self.fling = None;
++    }
++
++    /// True once per frame while active: the window schedules one tick for
++    /// it. Repeated notches within a frame share that tick.
++    pub(crate) fn wants_frame(&mut self) -> bool {
++        if self.is_active() && !self.tick_scheduled {
++            self.tick_scheduled = true;
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Takes a platform scroll event; returns the event to dispatch now.
++    pub(crate) fn on_scroll_at(
++        &mut self,
++        event: ScrollEvent,
++        config: ScrollSmoothing,
++        reduce_motion: bool,
++        now: Instant,
++    ) -> ScrollEvent {
++        if reduce_motion || config == ScrollSmoothing::OFF || passes_through(&event) {
++            self.cancel();
++            return event;
++        }
++        match event.delta {
++            ScrollDelta::Lines(lines) => self.on_wheel(event, lines, config, now),
++            ScrollDelta::Pixels(delta) => {
++                self.on_touchpad(&event, delta, config, now);
++                event
++            }
++        }
++    }
++
++    fn on_wheel(
++        &mut self,
++        event: ScrollEvent,
++        lines: Point<f32>,
++        config: ScrollSmoothing,
++        now: Instant,
++    ) -> ScrollEvent {
++        self.track = None;
++        self.fling = None;
++        if !config.smooth_wheel || (lines.x == 0. && lines.y == 0.) {
++            self.wheel = None;
++            return event;
++        }
++        let notch = point(f64::from(lines.x), f64::from(lines.y));
++        let mut remaining = match self.wheel.take() {
++            // A reversed notch means "stop and go back", not "go back less".
++            Some(glide) if glide.remaining.x * notch.x + glide.remaining.y * notch.y >= 0. => {
++                glide.remaining
++            }
++            _ => point(0., 0.),
++        };
++        remaining.x += notch.x;
++        remaining.y += notch.y;
++        let tau = time_constant(config);
++        let first = scale(remaining, glide_fraction(FIRST_STEP_LEAD, tau));
++        remaining.x -= first.x;
++        remaining.y -= first.y;
++        self.wheel = Some(WheelGlide {
++            remaining,
++            last_step: now,
++            last_notch: now,
++            template: event.clone(),
++        });
++        lines_step(&event, first, TouchPhase::Moved)
++    }
++
++    fn on_touchpad(
++        &mut self,
++        event: &ScrollEvent,
++        delta: Point<Pixels>,
++        config: ScrollSmoothing,
++        now: Instant,
++    ) {
++        self.wheel = None;
++        match event.touch_phase {
++            TouchPhase::Started => {
++                self.fling = None;
++                let mut tracker = VelocityTracker::default();
++                tracker.push(now, delta);
++                self.track = Some(TouchpadTrack {
++                    position: delta,
++                    tracker,
++                });
++            }
++            TouchPhase::Moved => {
++                // Fingers moving again catch the fling, on platforms that
++                // send no Started (Wayland before its axis_stop handling).
++                self.fling = None;
++                let track = self.track.get_or_insert_with(|| TouchpadTrack {
++                    position: Point::default(),
++                    tracker: VelocityTracker::default(),
++                });
++                track.position += delta;
++                track.tracker.push(now, track.position);
++            }
++            TouchPhase::Ended => {
++                let track = self.track.take();
++                if config.kinetic
++                    && self.kinetic_platform
++                    && let Some(track) = track
++                {
++                    self.fling = start_fling(&track, event, self.physics, now);
++                }
++            }
++            TouchPhase::Cancelled => self.cancel(),
++        }
++    }
++
++    /// Advances the glide or fling to `now`; the step to dispatch, if any.
++    /// A fling's last step carries `Ended`, closing its scroll stream.
++    pub(crate) fn tick_at(
++        &mut self,
++        config: ScrollSmoothing,
++        reduce_motion: bool,
++        now: Instant,
++    ) -> Option<ScrollEvent> {
++        self.tick_scheduled = false;
++        if reduce_motion || config == ScrollSmoothing::OFF {
++            self.cancel();
++            return None;
++        }
++        if let Some(glide) = self.wheel.as_mut() {
++            // The deadline sends whatever is left, so a glide always sums to
++            // its notches (about 2% of the last one at tau = duration / 4).
++            let deadline = now.duration_since(glide.last_notch) >= config.wheel_duration;
++            let step = if deadline {
++                glide.remaining
++            } else {
++                let dt = now.duration_since(glide.last_step);
++                scale(glide.remaining, glide_fraction(dt, time_constant(config)))
++            };
++            glide.remaining.x -= step.x;
++            glide.remaining.y -= step.y;
++            glide.last_step = now;
++            let event = lines_step(&glide.template, step, TouchPhase::Moved);
++            if deadline {
++                self.wheel = None;
++            }
++            return (step.x != 0. || step.y != 0.).then_some(event);
++        }
++        let fling = self.fling.as_mut()?;
++        let momentum = &mut fling.momentum;
++        let elapsed = now.duration_since(momentum.started_at);
++        let distance = self.physics.fling_distance(momentum.speed, elapsed);
++        let step = (distance - momentum.emitted_distance).max(0.);
++        momentum.emitted_distance = momentum.emitted_distance.max(distance);
++        let delta = point(
++            px(momentum.direction.x * step),
++            px(momentum.direction.y * step),
++        );
++        let finished = elapsed >= momentum.duration;
++        let phase = if finished {
++            TouchPhase::Ended
++        } else {
++            TouchPhase::Moved
++        };
++        let event = ScrollEvent {
++            delta: ScrollDelta::Pixels(delta),
++            touch_phase: phase,
++            ..fling.template.clone()
++        };
++        if finished {
++            self.fling = None;
++        }
++        (step > 0. || finished).then_some(event)
++    }
++
++    /// Starts a fling at `velocity` (pixels per second, in scroll-delta
++    /// direction) as if a touchpad gesture had just been released at that
++    /// speed: the Xvfb proof's stand-in for a touchpad it does not have.
++    pub(crate) fn inject_fling_at(
++        &mut self,
++        velocity: Point<f32>,
++        template: ScrollEvent,
++        config: ScrollSmoothing,
++        reduce_motion: bool,
++        now: Instant,
++    ) {
++        self.cancel();
++        if reduce_motion || !config.kinetic {
++            return;
++        }
++        self.fling = fling_from_velocity(velocity, &template, self.physics, now);
++    }
++}
++
++fn time_constant(config: ScrollSmoothing) -> f64 {
++    (config.wheel_duration.as_secs_f64() / 4.).max(1e-3)
++}
++
++/// The share of what is left that an exponential glide covers in `dt`.
++/// Frame-rate independent: two half frames cover what one whole frame does.
++fn glide_fraction(dt: Duration, tau: f64) -> f64 {
++    1. - (-dt.as_secs_f64() / tau).exp()
++}
++
++fn scale(lines: Point<f64>, factor: f64) -> Point<f64> {
++    point(lines.x * factor, lines.y * factor)
++}
++
++fn lines_step(template: &ScrollEvent, lines: Point<f64>, phase: TouchPhase) -> ScrollEvent {
++    ScrollEvent {
++        delta: ScrollDelta::Lines(point(lines.x as f32, lines.y as f32)),
++        touch_phase: phase,
++        ..template.clone()
++    }
++}
++
++fn start_fling(
++    track: &TouchpadTrack,
++    released: &ScrollEvent,
++    physics: ScrollPhysics,
++    now: Instant,
++) -> Option<Fling> {
++    // A release long after the last movement means the fingers had stopped
++    // before lifting (or, on Windows, that the OS already coasted): no fling.
++    let latest = track.tracker.latest_sample_time()?;
++    if now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP {
++        return None;
++    }
++    // The quadratic fit at the newest sample (gestures.rs), not the window's
++    // average: the early-brake complaint on upstream PR #55857.
++    fling_from_velocity(track.tracker.velocity(), released, physics, now)
++}
++
++fn fling_from_velocity(
++    mut velocity: Point<f32>,
++    template: &ScrollEvent,
++    physics: ScrollPhysics,
++    now: Instant,
++) -> Option<Fling> {
++    // Coast along the dominant axis only, as a touchscreen pan does: a
++    // vertical flick that drifted a few pixels sideways must not slide the
++    // view sideways for two seconds.
++    let axis = if velocity.x.abs() > velocity.y.abs() {
++        Axis::Horizontal
++    } else {
++        Axis::Vertical
++    };
++    match axis {
++        Axis::Horizontal => velocity.y = 0.,
++        Axis::Vertical => velocity.x = 0.,
++    }
++    let speed = velocity.x.abs().max(velocity.y.abs());
++    if speed < POINTER_MIN_FLING_VELOCITY {
++        return None;
++    }
++    let direction = point(velocity.x / speed, velocity.y / speed);
++    let speed = speed.min(MAX_FLING_VELOCITY);
++    let duration = physics.fling_duration(speed);
++    if duration.is_zero() {
++        return None;
++    }
++    Some(Fling {
++        momentum: Momentum {
++            position: template.position,
++            direction,
++            speed,
++            started_at: now,
++            duration,
++            emitted_distance: 0.,
++        },
++        template: ScrollEvent {
++            delta: ScrollDelta::Pixels(Point::default()),
++            touch_phase: TouchPhase::Moved,
++            ..template.clone()
++        },
++    })
++}
++
++#[path = "scroll_smoothing_window.rs"]
++mod window_hooks;
++
++#[cfg(test)]
++#[path = "scroll_smoothing_tests.rs"]
++mod tests;
++
++#[cfg(test)]
++#[path = "scroll_smoothing_window_tests.rs"]
++mod window_tests;
+diff --git a/crates/gpui/src/scroll_smoothing_tests.rs b/crates/gpui/src/scroll_smoothing_tests.rs
+new file mode 100644
+index 00000000..2c5abc4d
+--- /dev/null
++++ b/crates/gpui/src/scroll_smoothing_tests.rs
+@@ -0,0 +1,418 @@
++//! The animator alone, frame by frame on a fake clock: what a wheel glide
++//! and a fling emit, at 120, 60 and 30 Hz.
++
++use std::time::Duration;
++
++use scheduler::Instant;
++
++use super::*;
++use crate::{
++    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
++    MouseMoveEvent, TouchEvent, TouchId,
++};
++
++const RATES: [Duration; 3] = [
++    Duration::from_micros(8_333),
++    Duration::from_micros(16_667),
++    Duration::from_micros(33_333),
++];
++
++/// A display's frame clock, stepping exactly one frame per tick.
++struct FakeFrameClock {
++    now: Instant,
++    frame: Duration,
++}
++
++impl FakeFrameClock {
++    fn new(frame: Duration) -> Self {
++        Self {
++            now: Instant::now(),
++            frame,
++        }
++    }
++
++    fn tick(&mut self) -> Instant {
++        self.now += self.frame;
++        self.now
++    }
++
++    fn wait(&mut self, duration: Duration) -> Instant {
++        self.now += duration;
++        self.now
++    }
++}
++
++fn on() -> ScrollSmoothing {
++    ScrollSmoothing {
++        smooth_wheel: true,
++        wheel_duration: Duration::from_millis(120),
++        kinetic: true,
++    }
++}
++
++fn wheel(lines_y: f32) -> ScrollEvent {
++    ScrollEvent {
++        delta: ScrollDelta::Lines(point(0., lines_y)),
++        source: ScrollSource::Pointer,
++        ..ScrollEvent::default()
++    }
++}
++
++fn pad(dy: f32, phase: TouchPhase) -> ScrollEvent {
++    ScrollEvent {
++        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
++        touch_phase: phase,
++        source: ScrollSource::Pointer,
++        ..ScrollEvent::default()
++    }
++}
++
++fn lines_y(event: &ScrollEvent) -> f64 {
++    match event.delta {
++        ScrollDelta::Lines(lines) => f64::from(lines.y),
++        ScrollDelta::Pixels(_) => panic!("expected a wheel step, got {event:?}"),
++    }
++}
++
++fn pixels_y(event: &ScrollEvent) -> f32 {
++    match event.delta {
++        ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
++        ScrollDelta::Lines(_) => panic!("expected a fling step, got {event:?}"),
++    }
++}
++
++/// Ticks until the animator is idle; every step it emitted, in order.
++fn run(animator: &mut PointerScrollAnimator, clock: &mut FakeFrameClock) -> Vec<ScrollEvent> {
++    let mut steps = Vec::new();
++    for _ in 0..2_000 {
++        if !animator.is_active() {
++            return steps;
++        }
++        steps.extend(animator.tick_at(on(), false, clock.tick()));
++    }
++    panic!("animation never settled");
++}
++
++/// A touchpad gesture moving `dy` pixels every 8 ms for `samples` samples,
++/// left with the fingers still moving (no Ended yet).
++fn swipe(
++    animator: &mut PointerScrollAnimator,
++    clock: &mut FakeFrameClock,
++    dy: f32,
++    samples: usize,
++) {
++    animator.on_scroll_at(pad(0., TouchPhase::Started), on(), false, clock.now);
++    for _ in 0..samples {
++        let now = clock.wait(Duration::from_millis(8));
++        animator.on_scroll_at(pad(dy, TouchPhase::Moved), on(), false, now);
++    }
++}
++
++#[test]
++fn wheel_steps_sum_to_the_notch_at_every_frame_rate() {
++    for frame in RATES {
++        let mut clock = FakeFrameClock::new(frame);
++        let mut animator = PointerScrollAnimator::with_platform(true);
++        let first = animator.on_scroll_at(wheel(-3.), on(), false, clock.now);
++        let steps = run(&mut animator, &mut clock);
++        let total = lines_y(&first) + steps.iter().map(lines_y).sum::<f64>();
++        assert!((total + 3.).abs() < 1e-5, "{frame:?}: summed to {total}");
++        let frames = steps.len() as u32;
++        assert!(
++            frame * frames <= Duration::from_millis(120) + frame,
++            "{frame:?}: {frames} frames outlast the 120 ms glide"
++        );
++    }
++}
++
++#[test]
++fn wheel_first_step_is_immediate_and_partial() {
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    let first = animator.on_scroll_at(wheel(-3.), on(), false, Instant::now());
++    let first = lines_y(&first);
++    // One 60 Hz frame of a 30 ms time constant: 1 - e^(-16.667/30) of it.
++    assert!((first + 3. * 0.4262).abs() < 1e-3, "first step {first}");
++    assert!(animator.is_active());
++}
++
++#[test]
++fn wheel_glide_is_frame_rate_independent() {
++    let travelled_by_100ms = |frame: Duration| {
++        let mut clock = FakeFrameClock::new(frame);
++        let start = clock.now;
++        let deadline = start + Duration::from_micros(100_010);
++        let mut animator = PointerScrollAnimator::with_platform(true);
++        let mut total = lines_y(&animator.on_scroll_at(wheel(-3.), on(), false, start));
++        while clock.now + clock.frame <= deadline {
++            total += animator
++                .tick_at(on(), false, clock.tick())
++                .map_or(0., |step| lines_y(&step));
++        }
++        total
++    };
++    let reference = travelled_by_100ms(RATES[0]);
++    for frame in RATES {
++        let total = travelled_by_100ms(frame);
++        assert!(
++            (total - reference).abs() < 0.05,
++            "{frame:?}: {total} vs {reference}"
++        );
++    }
++}
++
++#[test]
++fn a_second_notch_adds_to_the_glide() {
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    let mut total = lines_y(&animator.on_scroll_at(wheel(-3.), on(), false, clock.now));
++    for _ in 0..2 {
++        total += lines_y(&animator.tick_at(on(), false, clock.tick()).unwrap());
++    }
++    total += lines_y(&animator.on_scroll_at(wheel(-3.), on(), false, clock.now));
++    total += run(&mut animator, &mut clock)
++        .iter()
++        .map(lines_y)
++        .sum::<f64>();
++    assert!((total + 6.).abs() < 1e-5, "summed to {total}");
++}
++
++#[test]
++fn a_reversed_notch_discards_the_remainder() {
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    let mut before = lines_y(&animator.on_scroll_at(wheel(-3.), on(), false, clock.now));
++    for _ in 0..2 {
++        before += lines_y(&animator.tick_at(on(), false, clock.tick()).unwrap());
++    }
++    assert!(before > -3. && before < 0.);
++    let mut after = lines_y(&animator.on_scroll_at(wheel(3.), on(), false, clock.now));
++    after += run(&mut animator, &mut clock)
++        .iter()
++        .map(lines_y)
++        .sum::<f64>();
++    assert!((after - 3.).abs() < 1e-5, "the reversal scrolled {after}");
++}
++
++#[test]
++fn off_and_reduce_motion_pass_events_through() {
++    let now = Instant::now();
++    for (config, reduce_motion) in [(ScrollSmoothing::OFF, false), (on(), true)] {
++        let mut animator = PointerScrollAnimator::with_platform(true);
++        let out = animator.on_scroll_at(wheel(-3.), config, reduce_motion, now);
++        assert_eq!(lines_y(&out), -3.);
++        assert!(!animator.is_active());
++
++        let mut clock = FakeFrameClock::new(RATES[1]);
++        animator.on_scroll_at(pad(0., TouchPhase::Started), config, reduce_motion, now);
++        for _ in 0..10 {
++            let now = clock.wait(Duration::from_millis(8));
++            animator.on_scroll_at(pad(-40., TouchPhase::Moved), config, reduce_motion, now);
++        }
++        let out =
++            animator.on_scroll_at(pad(0., TouchPhase::Ended), config, reduce_motion, clock.now);
++        assert_eq!(pixels_y(&out), 0.);
++        assert!(!animator.is_active());
++    }
++}
++
++#[test]
++fn a_glide_stops_when_reduce_motion_turns_on() {
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    animator.on_scroll_at(wheel(-3.), on(), false, clock.now);
++    assert!(animator.tick_at(on(), true, clock.tick()).is_none());
++    assert!(!animator.is_active());
++}
++
++#[test]
++fn zoom_and_fast_scroll_modifiers_pass_through() {
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    for modifiers in [Modifiers::control(), Modifiers::alt(), Modifiers::command()] {
++        let event = ScrollEvent {
++            modifiers,
++            ..wheel(-3.)
++        };
++        let out = animator.on_scroll_at(event, on(), false, Instant::now());
++        assert_eq!(lines_y(&out), -3.);
++        assert!(!animator.is_active());
++    }
++}
++
++#[test]
++fn fling_distance_is_frame_rate_independent() {
++    let mut totals = Vec::new();
++    for frame in RATES {
++        let mut clock = FakeFrameClock::new(frame);
++        let mut animator = PointerScrollAnimator::with_platform(true);
++        // 20 px every 8 ms: 2,500 px/s, scrolling down.
++        swipe(&mut animator, &mut clock, -20., 12);
++        animator.on_scroll_at(pad(0., TouchPhase::Ended), on(), false, clock.now);
++        assert!(animator.is_flinging(), "{frame:?}: no fling");
++        let steps = run(&mut animator, &mut clock);
++        assert_eq!(steps.last().unwrap().touch_phase, TouchPhase::Ended);
++        assert!(steps.iter().all(|step| pixels_y(step) <= 0.));
++        totals.push(steps.iter().map(pixels_y).sum::<f32>());
++    }
++    let physics = ScrollPhysics::ios();
++    let expected = -physics.fling_distance(2_500., physics.fling_duration(2_500.));
++    for total in totals {
++        assert!(
++            (total - expected).abs() < 1.,
++            "coasted {total}, expected {expected}"
++        );
++    }
++}
++
++#[test]
++fn a_slow_release_does_not_fling() {
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    // 1 px every 8 ms: 125 px/s, a careful placement.
++    swipe(&mut animator, &mut clock, -1., 12);
++    animator.on_scroll_at(pad(0., TouchPhase::Ended), on(), false, clock.now);
++    assert!(!animator.is_active());
++}
++
++#[test]
++fn a_late_ended_does_not_fling() {
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    swipe(&mut animator, &mut clock, -20., 12);
++    // Windows sends Ended after its own inertia, long after the last delta
++    // that was still fast; the fingers had stopped before that, too.
++    let late = clock.wait(Duration::from_millis(100));
++    animator.on_scroll_at(pad(0., TouchPhase::Ended), on(), false, late);
++    assert!(!animator.is_active());
++}
++
++#[test]
++fn no_fling_without_kinetic_or_on_a_platform_with_its_own() {
++    for (config, platform) in [
++        (
++            ScrollSmoothing {
++                kinetic: false,
++                ..on()
++            },
++            true,
++        ),
++        (on(), false),
++    ] {
++        let mut clock = FakeFrameClock::new(RATES[1]);
++        let mut animator = PointerScrollAnimator::with_platform(platform);
++        swipe(&mut animator, &mut clock, -20., 12);
++        animator.on_scroll_at(pad(0., TouchPhase::Ended), config, false, clock.now);
++        assert!(!animator.is_active());
++    }
++}
++
++#[test]
++fn touching_the_pad_or_a_notch_catches_the_fling() {
++    let start_fling = |animator: &mut PointerScrollAnimator, clock: &mut FakeFrameClock| {
++        swipe(animator, clock, -20., 12);
++        animator.on_scroll_at(pad(0., TouchPhase::Ended), on(), false, clock.now);
++        animator.tick_at(on(), false, clock.tick());
++        assert!(animator.is_flinging());
++    };
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++
++    start_fling(&mut animator, &mut clock);
++    animator.on_scroll_at(pad(0., TouchPhase::Started), on(), false, clock.now);
++    assert!(!animator.is_active());
++
++    start_fling(&mut animator, &mut clock);
++    animator.on_scroll_at(pad(-2., TouchPhase::Moved), on(), false, clock.now);
++    assert!(!animator.is_active());
++
++    start_fling(&mut animator, &mut clock);
++    animator.on_scroll_at(wheel(3.), on(), false, clock.now);
++    assert!(!animator.is_flinging());
++    assert!(animator.is_active(), "the notch glides instead");
++}
++
++#[test]
++fn keys_clicks_touches_and_leaving_the_window_interrupt() {
++    let key = PlatformInput::KeyDown(KeyDownEvent {
++        keystroke: Keystroke::parse("a").unwrap(),
++        is_held: false,
++        prefer_character_input: false,
++    });
++    let click = PlatformInput::MouseDown(MouseDownEvent {
++        button: MouseButton::Left,
++        ..MouseDownEvent::default()
++    });
++    let exit = PlatformInput::MouseExited(MouseExitEvent::default());
++    let touch = PlatformInput::Touch(TouchEvent {
++        id: TouchId(1),
++        phase: TouchPhase::Started,
++        ..TouchEvent::default()
++    });
++    for event in [key, click, exit, touch] {
++        assert!(interrupts_scroll_animation(&event), "{event:?}");
++    }
++    let mouse_move = PlatformInput::MouseMove(MouseMoveEvent::default());
++    assert!(!interrupts_scroll_animation(&mouse_move));
++
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    animator.on_scroll_at(wheel(-3.), on(), false, Instant::now());
++    animator.cancel();
++    assert!(!animator.is_active());
++}
++
++#[test]
++fn an_idle_animator_asks_for_no_frames() {
++    let mut clock = FakeFrameClock::new(RATES[1]);
++    let mut animator = PointerScrollAnimator::with_platform(true);
++    assert!(!animator.wants_frame());
++    animator.on_scroll_at(pad(-5., TouchPhase::Moved), on(), false, clock.now);
++    assert!(
++        !animator.wants_frame(),
++        "a passed-through delta needs no frame"
++    );
++
++    animator.on_scroll_at(wheel(-3.), on(), false, clock.now);
++    animator.on_scroll_at(wheel(-3.), on(), false, clock.now);
++    assert!(animator.wants_frame());
++    assert!(
++        !animator.wants_frame(),
++        "two notches in one frame share its tick"
++    );
++
++    // Drive it as the window does: a tick only on frames it asked for (the
++    // first one was asked for just above).
++    let (mut ticks, mut settled, mut requested) = (0, false, true);
++    for _ in 0..60 {
++        if requested {
++            assert!(!settled, "a frame was requested after the glide settled");
++            animator.tick_at(on(), false, clock.tick());
++            ticks += 1;
++        } else {
++            settled = true;
++            clock.tick();
++        }
++        requested = animator.wants_frame();
++    }
++    assert!(settled && !animator.is_active());
++    assert!(ticks <= 8, "{ticks} frames for a 120 ms glide at 60 Hz");
++    assert!(animator.tick_at(on(), false, clock.tick()).is_none());
++}
++
++#[test]
++fn an_injected_fling_honors_the_kinetic_setting() {
++    let now = Instant::now();
++    let mut animator = PointerScrollAnimator::with_platform(false);
++    let template = ScrollEvent::default();
++    animator.inject_fling_at(point(0., -3_000.), template.clone(), on(), false, now);
++    assert!(
++        animator.is_flinging(),
++        "the proof's fling ignores the platform"
++    );
++    let off = ScrollSmoothing {
++        kinetic: false,
++        ..on()
++    };
++    animator.inject_fling_at(point(0., -3_000.), template.clone(), off, false, now);
++    assert!(!animator.is_active());
++    animator.inject_fling_at(point(0., -3_000.), template, on(), true, now);
++    assert!(!animator.is_active());
++}
+diff --git a/crates/gpui/src/scroll_smoothing_window.rs b/crates/gpui/src/scroll_smoothing_window.rs
+new file mode 100644
+index 00000000..a1e868ac
+--- /dev/null
++++ b/crates/gpui/src/scroll_smoothing_window.rs
+@@ -0,0 +1,81 @@
++//! The window's side of smooth scrolling, kept out of `window.rs` so that
++//! file carries only the hooks (upstream PRs #55857 and #64534 touch it).
++
++use crate::{App, ScrollDelta, ScrollEvent, Window};
++
++impl Window {
++    /// dispatch_event's Scroll arm: what to dispatch for a platform scroll
++    /// now, scheduling frames for whatever the animator keeps for later.
++    pub(crate) fn smooth_pointer_scroll(&mut self, event: ScrollEvent, cx: &App) -> ScrollEvent {
++        let now = cx.background_executor().now();
++        let event = self.scroll_animator.on_scroll_at(
++            event,
++            cx.scroll_smoothing(),
++            cx.reduce_motion(),
++            now,
++        );
++        self.schedule_scroll_animation_frame();
++        event
++    }
++
++    /// One tick per frame while a glide or fling runs, none when idle (the
++    /// touch momentum's `schedule_touch_momentum_tick` pattern).
++    fn schedule_scroll_animation_frame(&mut self) {
++        if !self.scroll_animator.wants_frame() {
++            return;
++        }
++        self.on_next_frame(|window, cx| {
++            let now = cx.background_executor().now();
++            let step =
++                window
++                    .scroll_animator
++                    .tick_at(cx.scroll_smoothing(), cx.reduce_motion(), now);
++            if let Some(mut step) = step {
++                // Each step hit-tests where the pointer is now, like a fresh
++                // platform event would.
++                step.position = window.mouse_position();
++                let fling_step = matches!(step.delta, ScrollDelta::Pixels(_));
++                let updates_before = window.invalidator.update_count();
++                cx.propagate_event = true;
++                window.dispatch_mouse_event(&step, cx);
++                // A fling step that moved nothing hit the container's edge:
++                // stop, instead of coasting for seconds of invisible frames.
++                // (Glides end within their duration anyway, and a container
++                // that redraws late must not cut one short.)
++                if fling_step && window.invalidator.update_count() == updates_before {
++                    window.scroll_animator.cancel();
++                }
++            }
++            window.schedule_scroll_animation_frame();
++        });
++    }
++
++    /// Starts a touchpad-style fling at `velocity` (pixels per second, in
++    /// scroll-delta direction: negative y scrolls down) where the pointer
++    /// is, as the `dev::InjectFling` action does for the Xvfb proof, which
++    /// has no touchpad. Honors the kinetic setting and reduce motion.
++    #[cfg(any(debug_assertions, feature = "test-support"))]
++    pub fn inject_pointer_fling(&mut self, velocity: crate::Point<f32>, cx: &App) {
++        let template = ScrollEvent {
++            position: self.mouse_position(),
++            modifiers: self.modifiers(),
++            source: crate::ScrollSource::Pointer,
++            ..ScrollEvent::default()
++        };
++        let now = cx.background_executor().now();
++        self.scroll_animator.inject_fling_at(
++            velocity,
++            template,
++            cx.scroll_smoothing(),
++            cx.reduce_motion(),
++            now,
++        );
++        self.schedule_scroll_animation_frame();
++    }
++
++    /// Whether a wheel glide or fling is running in this window.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn is_scroll_animating(&self) -> bool {
++        self.scroll_animator.is_active()
++    }
++}
+diff --git a/crates/gpui/src/scroll_smoothing_window_tests.rs b/crates/gpui/src/scroll_smoothing_window_tests.rs
+new file mode 100644
+index 00000000..da947630
+--- /dev/null
++++ b/crates/gpui/src/scroll_smoothing_window_tests.rs
+@@ -0,0 +1,200 @@
++//! Smooth scrolling through a real window: platform scroll events in, frames
++//! driven on the test clock, and containers that must land exactly where
++//! they land with smoothing off.
++
++use std::time::Duration;
++
++use crate::{
++    Context, ListAlignment, ListState, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
++    ScrollHandle, ScrollSmoothing, ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
++    Window, div, list, point, prelude::*, px,
++};
++
++const FRAME: Duration = Duration::from_micros(16_667);
++
++fn on() -> ScrollSmoothing {
++    ScrollSmoothing {
++        smooth_wheel: true,
++        wheel_duration: Duration::from_millis(120),
++        kinetic: true,
++    }
++}
++
++fn notch(lines: f32) -> ScrollEvent {
++    ScrollEvent {
++        position: point(px(50.), px(50.)),
++        delta: ScrollDelta::Lines(point(0., lines)),
++        touch_phase: TouchPhase::Moved,
++        source: ScrollSource::Pointer,
++        ..ScrollEvent::default()
++    }
++}
++
++struct Rows {
++    handle: ScrollHandle,
++}
++
++impl Render for Rows {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .id("rows")
++            .size_full()
++            .overflow_y_scroll()
++            .track_scroll(&self.handle)
++            .children((0..200).map(|_| div().h(px(20.)).w_full()))
++    }
++}
++
++struct Items {
++    state: ListState,
++}
++
++impl Render for Items {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        list(self.state.clone(), |_, _, _| {
++            div().h(px(20.)).w_full().into_any()
++        })
++        .size_full()
++    }
++}
++
++fn div_window(
++    smoothing: ScrollSmoothing,
++    cx: &mut TestAppContext,
++) -> (ScrollHandle, &mut VisualTestContext) {
++    let handle = ScrollHandle::new();
++    let (_, cx) = cx.add_window_view({
++        let handle = handle.clone();
++        |_, _| Rows { handle }
++    });
++    cx.update(|_, cx| cx.set_scroll_smoothing(smoothing));
++    cx.run_frame(FRAME);
++    (handle, cx)
++}
++
++fn list_window(
++    smoothing: ScrollSmoothing,
++    rows: usize,
++    cx: &mut TestAppContext,
++) -> (ListState, &mut VisualTestContext) {
++    // Measured up front, so the scroll range is the whole list from the first frame.
++    let state = ListState::new(rows, ListAlignment::Top, px(10.)).measure_all();
++    let (_, cx) = cx.add_window_view({
++        let state = state.clone();
++        |_, _| Items { state }
++    });
++    cx.update(|_, cx| cx.set_scroll_smoothing(smoothing));
++    cx.run_frame(FRAME);
++    (state, cx)
++}
++
++fn assert_close(actual: Point<Pixels>, expected: Point<Pixels>) {
++    assert!(
++        (actual.x - expected.x).abs() < px(0.01) && (actual.y - expected.y).abs() < px(0.01),
++        "landed at {actual:?}, smoothing off lands at {expected:?}"
++    );
++}
++
++#[crate::test]
++fn a_div_lands_where_it_lands_without_smoothing(cx: &mut TestAppContext) {
++    let (instant, cx_off) = div_window(ScrollSmoothing::OFF, cx);
++    cx_off.simulate_event(notch(-3.));
++    cx_off.simulate_event(notch(-3.));
++    let expected = instant.offset();
++    assert!(expected.y < px(0.));
++
++    let (smooth, cx_on) = div_window(on(), cx);
++    cx_on.simulate_event(notch(-3.));
++    cx_on.run_frame(FRAME);
++    cx_on.simulate_event(notch(-3.));
++    let mid = smooth.offset();
++    assert!(mid.y < px(0.) && mid.y > expected.y, "mid-glide at {mid:?}");
++    let frames = cx_on.run_scroll_animation(FRAME);
++    assert!((2..=10).contains(&frames), "{frames} frames");
++    assert_close(smooth.offset(), expected);
++}
++
++#[crate::test]
++fn a_list_lands_where_it_lands_without_smoothing(cx: &mut TestAppContext) {
++    let (instant, cx_off) = list_window(ScrollSmoothing::OFF, 200, cx);
++    cx_off.simulate_event(notch(-5.));
++    cx_off.run_frame(FRAME);
++    let expected = instant.scroll_top_pixel_offset();
++    assert!(expected > px(0.));
++
++    let (smooth, cx_on) = list_window(on(), 200, cx);
++    cx_on.simulate_event(notch(-5.));
++    let mid = smooth.scroll_top_pixel_offset();
++    assert!(
++        mid > px(0.) && mid < expected,
++        "mid-glide at {mid:?}, the jump lands at {expected:?}"
++    );
++    cx_on.run_scroll_animation(FRAME);
++    assert_eq!(smooth.logical_scroll_top(), instant.logical_scroll_top());
++    assert!((smooth.scroll_top_pixel_offset() - expected).abs() < px(0.01));
++}
++
++#[crate::test]
++fn a_key_or_a_click_stops_a_glide_where_it_is(cx: &mut TestAppContext) {
++    let (handle, cx) = div_window(on(), cx);
++    cx.simulate_event(notch(-3.));
++    cx.simulate_keystrokes("a");
++    let stopped = handle.offset();
++    assert!(!cx.update(|window, _| window.is_scroll_animating()));
++    cx.run_frame(FRAME);
++    assert_eq!(handle.offset(), stopped);
++
++    cx.simulate_event(notch(-3.));
++    cx.simulate_mouse_down(
++        point(px(50.), px(50.)),
++        MouseButton::Left,
++        Default::default(),
++    );
++    assert!(!cx.update(|window, _| window.is_scroll_animating()));
++}
++
++#[crate::test]
++fn losing_focus_stops_a_glide(cx: &mut TestAppContext) {
++    let (_, cx) = div_window(on(), cx);
++    let window = cx.update(|window, _| window.window_handle());
++    cx.simulate_event(notch(-3.));
++    cx.test_window(window).simulate_active_status_change(false);
++    cx.run_until_parked();
++    assert!(!cx.update(|window, _| window.is_scroll_animating()));
++}
++
++#[crate::test]
++fn a_fling_coasts_to_the_list_end_and_settles(cx: &mut TestAppContext) {
++    // 120 rows of 20 px: the end is 2,400 px minus the window away, inside the
++    // ~4,000 px an 8,000 px/s fling coasts.
++    let (state, cx) = list_window(on(), 120, cx);
++    cx.simulate_mouse_move(
++        point(px(50.), px(50.)),
++        None::<MouseButton>,
++        Default::default(),
++    );
++    cx.update(|window, cx| window.inject_pointer_fling(point(0., -8_000.), cx));
++    cx.run_frame(FRAME);
++    let coasting = state.scroll_top_pixel_offset();
++    assert!(coasting > px(0.), "the fling moved the list");
++    let frames = cx.run_scroll_animation(FRAME);
++    // The list notifies on every scroll, even clamped, so it coasts out the
++    // curve (~3 s); the editor, which does not, stops at its edge at once
++    // (editor_smooth_scroll_tests.rs).
++    assert!(frames <= 200, "{frames} frames");
++    let end = px(2_400.) - state.viewport_bounds().size.height;
++    assert!((state.scroll_top_pixel_offset() - end).abs() < px(0.01));
++}
++
++#[crate::test]
++fn reduce_motion_scrolls_at_once(cx: &mut TestAppContext) {
++    let (instant, cx_off) = div_window(ScrollSmoothing::OFF, cx);
++    cx_off.simulate_event(notch(-3.));
++    let expected = instant.offset();
++
++    let (handle, cx) = div_window(on(), cx);
++    cx.update(|_, cx| cx.set_reduce_motion(true));
++    cx.simulate_event(notch(-3.));
++    assert!(!cx.update(|window, _| window.is_scroll_animating()));
++    assert_close(handle.offset(), expected);
++}
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 73cd01db..bc70eec4 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -30,6 +30,7 @@ use crate::{
+ 
+ use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
+ use crate::interactive::TouchEvent;
++use crate::scroll_smoothing::{PointerScrollAnimator, interrupts_scroll_animation};
+ use anyhow::{Context as _, Result, anyhow};
+ use derive_more::{Deref, DerefMut};
+ use futures::channel::oneshot;
+@@ -1519,6 +1520,7 @@ pub struct Window {
+     pub(crate) window_profiler: profiler::WindowProfiler,
+     last_input_modality: InputModality,
+     touch_gestures: TouchGestureRecognizer,
++    pub(crate) scroll_animator: PointerScrollAnimator,
+     touch_prediction_enabled: bool,
+     long_press_timer: Option<Task<()>>,
+     long_press_capture: Option<EntityId>,
+@@ -2455,6 +2457,9 @@ impl Window {
+                 handle
+                     .update(&mut cx, |_, window, cx| {
+                         window.active.set(active);
++                        if !active {
++                            window.scroll_animator.cancel();
++                        }
+                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
+                             SystemWindowTabController::sync_tab_group(cx, tabs);
+                         }
+@@ -2721,6 +2726,7 @@ impl Window {
+                     .gestures()
+                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
+             ),
++            scroll_animator: PointerScrollAnimator::new(),
+             touch_prediction_enabled: true,
+             long_press_timer: None,
+             long_press_capture: None,
+@@ -6564,6 +6570,9 @@ impl Window {
+         // Handlers may set this to true by calling `prevent_default`.
+         self.default_prevented = false;
+ 
++        if interrupts_scroll_animation(&event) {
++            self.scroll_animator.cancel();
++        }
+         let event = match event {
+             // Track the mouse position with our own state, since accessing the platform
+             // API for the mouse position can only occur on the main thread.
+@@ -6597,7 +6606,7 @@ impl Window {
+             PlatformInput::Scroll(scroll_wheel) => {
+                 self.mouse_position = scroll_wheel.position;
+                 self.modifiers = scroll_wheel.modifiers;
+-                PlatformInput::Scroll(scroll_wheel)
++                PlatformInput::Scroll(self.smooth_pointer_scroll(scroll_wheel, cx))
+             }
+             PlatformInput::Pinch(pinch) => {
+                 self.mouse_position = pinch.position;
+@@ -6888,7 +6897,7 @@ impl Window {
+         });
+     }
+ 
+-    fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
++    pub(crate) fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+ 
+         #[cfg(any(feature = "inspector", debug_assertions))]
+diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
+index 31953f5e..d00dfb3e 100644
+--- a/crates/settings/src/vscode_import.rs
++++ b/crates/settings/src/vscode_import.rs
+@@ -233,6 +233,7 @@ impl VsCodeSettings {
+             repl: None,
+             server_url: None,
+             session: None,
++            smooth_scroll: None,
+             status_bar: self.status_bar_settings_content(),
+             tab_bar: self.tab_bar_settings_content(),
+             tab_switcher: None,
+diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
+index 5df6ea74..42a02174 100644
+--- a/crates/settings_content/src/settings_content.rs
++++ b/crates/settings_content/src/settings_content.rs
+@@ -334,6 +334,27 @@ pub enum ReduceMotionMode {
+     Off,
+ }
+ 
++/// How scrolling moves: a mouse wheel notch glides instead of jumping, and a
++/// touchpad scroll keeps coasting after the fingers lift. Reduce motion
++/// turns both off.
++#[with_fallible_options]
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
++pub struct SmoothScrollContent {
++    /// Whether a mouse wheel notch glides instead of jumping.
++    ///
++    /// Default: true
++    pub wheel: Option<bool>,
++    /// How long a wheel notch's glide lasts, in milliseconds.
++    ///
++    /// Default: 120
++    pub duration_ms: Option<u64>,
++    /// Whether a touchpad scroll keeps coasting after the fingers lift
++    /// (Wayland; other systems coast on their own).
++    ///
++    /// Default: true
++    pub kinetic: Option<bool>,
++}
++
+ #[with_fallible_options]
+ #[derive(Debug, PartialEq, Default, Clone, Serialize, JsonSchema, MergeFrom)]
+ pub struct SettingsContent {
+@@ -457,6 +478,9 @@ pub struct SettingsContent {
+     /// Default: off
+     pub reduce_motion: Option<ReduceMotionMode>,
+ 
++    /// How scrolling moves: wheel glides and touchpad coasting.
++    pub smooth_scroll: Option<SmoothScrollContent>,
++
+     /// The language of Zeo's own interface, as a BCP 47 tag such as "pt-BR".
+     /// Null follows the system's languages; "en-XA" is a pseudo-locale for
+     /// checking layouts. Zed's own strings stay in English.
+@@ -587,7 +611,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
+         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
+         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
+         ui_language,
+-        node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
++        node, proxy, reduce_motion, smooth_scroll, server_url, credentials_url, session, telemetry, terminal,
+         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
+         instrumentation,
+     },
+diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
+index a884214b..c09be38a 100644
+--- a/crates/settings_ui/src/page_data.rs
++++ b/crates/settings_ui/src/page_data.rs
+@@ -2057,7 +2057,7 @@ fn editor_page() -> SettingsPage {
+         ]
+     }
+ 
+-    fn scrolling_section() -> [SettingsPageItem; 9] {
++    fn scrolling_section() -> [SettingsPageItem; 12] {
+         [
+             SettingsPageItem::SectionHeader("Scrolling"),
+             SettingsPageItem::SettingItem(SettingItem {
+@@ -2190,6 +2190,69 @@ fn editor_page() -> SettingsPage {
+                 metadata: None,
+                 files: USER,
+             }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Smooth Wheel Scrolling",
++                description: "Whether a mouse wheel notch glides instead of jumping, in every scrollable view.",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("smooth_scroll.wheel"),
++                    pick: |settings_content| {
++                        settings_content
++                            .smooth_scroll
++                            .as_ref()
++                            .and_then(|smooth_scroll| smooth_scroll.wheel.as_ref())
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content.smooth_scroll.get_or_insert_default().wheel = value;
++                    },
++                }),
++                metadata: None,
++                files: USER,
++            }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Smooth Scroll Duration",
++                description: "How long a wheel notch's glide lasts, in milliseconds.",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("smooth_scroll.duration_ms"),
++                    pick: |settings_content| {
++                        settings_content
++                            .smooth_scroll
++                            .as_ref()
++                            .and_then(|smooth_scroll| smooth_scroll.duration_ms.as_ref())
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content
++                            .smooth_scroll
++                            .get_or_insert_default()
++                            .duration_ms = value;
++                    },
++                }),
++                metadata: None,
++                files: USER,
++            }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Kinetic Scrolling",
++                description: "Whether a touchpad scroll keeps coasting after the fingers lift (Wayland).",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("smooth_scroll.kinetic"),
++                    pick: |settings_content| {
++                        settings_content
++                            .smooth_scroll
++                            .as_ref()
++                            .and_then(|smooth_scroll| smooth_scroll.kinetic.as_ref())
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content
++                            .smooth_scroll
++                            .get_or_insert_default()
++                            .kinetic = value;
++                    },
++                }),
++                metadata: None,
++                files: USER,
++            }),
+         ]
+     }
+ 
+diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
+index 882e9925..b9dfe9fc 100644
+--- a/crates/zed/src/zed.rs
++++ b/crates/zed/src/zed.rs
+@@ -436,6 +436,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
+     init_cursor_hide_mode(cx);
+     init_app_appearance(cx);
+     init_reduce_motion(cx);
++    init_smooth_scroll(cx);
+     init_global_config_error_notifications(cx);
+ 
+     cx.observe_new(|_multi_workspace: &mut MultiWorkspace, window, cx| {
+@@ -1425,6 +1426,11 @@ fn register_actions(
+ 
+     workspace.register_action(sidebar::dump_workspace_info);
+ 
++    #[cfg(debug_assertions)]
++    workspace.register_action(|_, action: &zed_actions::dev::InjectFling, window, cx| {
++        window.inject_pointer_fling(gpui::point(action.vx, action.vy), cx);
++    });
++
+     #[cfg(debug_assertions)]
+     workspace.register_action(|workspace, _: &ShowWorkspaceError, _, cx| {
+         struct DebugError;
+@@ -2230,6 +2236,35 @@ fn init_reduce_motion(cx: &mut App) {
+     cx.observe_global::<SettingsStore>(apply).detach();
+ }
+ 
++#[derive(Copy, Clone, Debug, settings::RegisterSetting)]
++struct SmoothScrollSetting(gpui::ScrollSmoothing);
++
++impl Settings for SmoothScrollSetting {
++    fn from_settings(content: &settings::SettingsContent) -> Self {
++        let smooth_scroll = content.smooth_scroll.clone().unwrap_or_default();
++        let off = gpui::ScrollSmoothing::OFF;
++        Self(gpui::ScrollSmoothing {
++            smooth_wheel: smooth_scroll.wheel.unwrap_or(off.smooth_wheel),
++            wheel_duration: smooth_scroll
++                .duration_ms
++                .map_or(off.wheel_duration, std::time::Duration::from_millis),
++            kinetic: smooth_scroll.kinetic.unwrap_or(off.kinetic),
++        })
++    }
++}
++
++/// Smooth wheel and kinetic touchpad scrolling (gpui's `ScrollSmoothing`),
++/// applied like `init_reduce_motion`; gpui passes events through whenever
++/// reduce motion is on.
++fn init_smooth_scroll(cx: &mut App) {
++    let apply = |cx: &mut App| {
++        let smoothing = SmoothScrollSetting::get_global(cx).0;
++        cx.set_scroll_smoothing(smoothing);
++    };
++    apply(cx);
++    cx.observe_global::<SettingsStore>(apply).detach();
++}
++
+ /// Starts watching `~/.config/zed/AGENTS.md` (or the platform equivalent) and
+ /// surfaces any read errors using the same notification UI as settings errors.
+ ///
+diff --git a/crates/zed_actions/src/lib.rs b/crates/zed_actions/src/lib.rs
+index 414aa32d..3d416ca0 100644
+--- a/crates/zed_actions/src/lib.rs
++++ b/crates/zed_actions/src/lib.rs
+@@ -259,6 +259,18 @@ pub mod dev {
+             OpenKeyContextView
+         ]
+     );
++
++    /// Starts a touchpad-style fling where the pointer is, at `vx`/`vy`
++    /// pixels per second (negative `vy` scrolls down). Debug builds only: the
++    /// Xvfb proof's stand-in for the touchpad it does not have.
++    #[cfg(debug_assertions)]
++    #[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
++    #[action(namespace = dev)]
++    #[serde(deny_unknown_fields)]
++    pub struct InjectFling {
++        pub vx: f32,
++        pub vy: f32,
++    }
+ }
+ 
+ pub mod remote_debug {
+diff --git a/crates/zeo_i18n/locales/cs/zed-core.ftl b/crates/zeo_i18n/locales/cs/zed-core.ftl
+index 4e2abd7b..1b404bf1 100644
+--- a/crates/zeo_i18n/locales/cs/zed-core.ftl
++++ b/crates/zeo_i18n/locales/cs/zed-core.ftl
+@@ -7287,3 +7287,11 @@ zed-d685c85b245c6e9f = Skrýt podrobnosti
+ zed-9ecaf02620ffdfa9 = Další požadavek
+ zed-fb675cc7d8e4952f = Vyžadováno oprávnění
+ zed-7bc8c4e696df48c9 = Předchozí požadavek
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Jak dlouho trvá plynulý posun po jednom kroku kolečka, v milisekundách.
++zed-d1c804057f08f92b = Kinetické posouvání
++zed-43c59f7ebb3c9ff4 = Doba trvání plynulého posouvání
++zed-33410369e6c6c7db = Plynulé posouvání kolečkem
++zed-5e65b9670222a826 = Zda krok kolečka myši v každém posouvatelném zobrazení plynule klouže místo skoku.
++zed-699d0ea3c27cf9d5 = Zda posouvání touchpadem pokračuje setrvačností i po zvednutí prstů (Wayland).
+diff --git a/crates/zeo_i18n/locales/de/zed-core.ftl b/crates/zeo_i18n/locales/de/zed-core.ftl
+index 0053d072..23bcdfa0 100644
+--- a/crates/zeo_i18n/locales/de/zed-core.ftl
++++ b/crates/zeo_i18n/locales/de/zed-core.ftl
+@@ -7270,3 +7270,11 @@ zed-d685c85b245c6e9f = Details ausblenden
+ zed-9ecaf02620ffdfa9 = Nächste Anfrage
+ zed-fb675cc7d8e4952f = Berechtigung erforderlich
+ zed-7bc8c4e696df48c9 = Vorherige Anfrage
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Wie lange das Gleiten einer Mausrad-Raste dauert, in Millisekunden.
++zed-d1c804057f08f92b = Kinetisches Scrolling
++zed-43c59f7ebb3c9ff4 = Dauer des sanften Scrollens
++zed-33410369e6c6c7db = Geschmeidiges Scrollen mit dem Mausrad
++zed-5e65b9670222a826 = Ob eine Stufe des Mausrads in jeder scrollbaren Ansicht gleitet, anstatt zu springen.
++zed-699d0ea3c27cf9d5 = Ob das Scrollen mit dem Touchpad nach dem Abheben der Finger weitergleitet (Wayland).
+diff --git a/crates/zeo_i18n/locales/en-US/zed-core.ftl b/crates/zeo_i18n/locales/en-US/zed-core.ftl
+index 48b1aec4..7533ec1b 100644
+--- a/crates/zeo_i18n/locales/en-US/zed-core.ftl
++++ b/crates/zeo_i18n/locales/en-US/zed-core.ftl
+@@ -11189,6 +11189,8 @@ zed-350d93179a917fb2 = How entry statuses are displayed.
+ # settings_ui
+ zed-011b76b1c966b7f6 = How line endings should be handled for new files and during format and save operations.
+ # settings_ui
++zed-e0df03bed6d55fa6 = How long a wheel notch's glide lasts, in milliseconds.
++# settings_ui
+ zed-fb4dbb1c8777c00b = How long to wait between automatic fetches, in seconds. (min: 15)
+ # settings_ui
+ zed-a5bf4b00be58b3a9 = How long to wait for the server to respond before timing out.
+@@ -11301,6 +11303,8 @@ zed-4a5a0b50a280b792 = Keybindings
+ # settings_ui
+ zed-2becc073e708a672 = Keymap
+ # settings_ui
++zed-d1c804057f08f92b = Kinetic Scrolling
++# settings_ui
+ zed-169e7c4757bf3142 = LLM Providers
+ # settings_ui
+ zed-25a4bc19b91c1be8 = LSP
+@@ -12093,6 +12097,10 @@ zed-cda59db049f1325b = Skill Content
+ # settings_ui
+ zed-6059c8676e7699cc = Skip Focus For Active In Search
+ # settings_ui
++zed-43c59f7ebb3c9ff4 = Smooth Scroll Duration
++# settings_ui
++zed-33410369e6c6c7db = Smooth Wheel Scrolling
++# settings_ui
+ zed-b7217fe77a3eda96 = Snippet Sort Order
+ # settings_ui
+ zed-156e4787410625b7 = Soft Wrap
+@@ -12523,6 +12531,10 @@ zed-7acce4d3fad30da6 = Where to show LSP results that can contain multiple locat
+ # settings_ui
+ zed-2be9ee5641a34177 = Where to show the minimap in the editor.
+ # settings_ui
++zed-5e65b9670222a826 = Whether a mouse wheel notch glides instead of jumping, in every scrollable view.
++# settings_ui
++zed-699d0ea3c27cf9d5 = Whether a touchpad scroll keeps coasting after the fingers lift (Wayland).
++# settings_ui
+ zed-07e17be3d4449fd9 = Whether alternate scroll mode is active by default (converts mouse scroll to arrow keys in apps like Vim).
+ # settings_ui
+ zed-64a6ad273089b9f6 = Whether an external agent that supports MCP over ACP (Claude Agent (Plus)) gets zeo-lsp: the project's language servers as read-only tools (diagnostics, definition, references, hover, symbols). Applies to threads started or reopened afterwards.
+@@ -16093,6 +16105,8 @@ zed-642c48e1107208e3 = increase buffer font size
+ # zed_actions
+ zed-f6864b1452c5e5b3 = increase ui font size
+ # zed_actions
++zed-1f8021bd1d43cd6a = inject fling
++# zed_actions
+ zed-a1ee2b0dc09cdbcb = inline assist
+ # zed_actions
+ zed-0a2f6be394012fd5 = interrupt kernel
+diff --git a/crates/zeo_i18n/locales/es/zed-core.ftl b/crates/zeo_i18n/locales/es/zed-core.ftl
+index f205bfdb..d552521c 100644
+--- a/crates/zeo_i18n/locales/es/zed-core.ftl
++++ b/crates/zeo_i18n/locales/es/zed-core.ftl
+@@ -7344,3 +7344,11 @@ zed-d685c85b245c6e9f = Ocultar detalles
+ zed-9ecaf02620ffdfa9 = Siguiente solicitud
+ zed-fb675cc7d8e4952f = Se requiere permiso
+ zed-7bc8c4e696df48c9 = Solicitud anterior
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Duración del deslizamiento de una muesca de la rueda, en milisegundos.
++zed-d1c804057f08f92b = Desplazamiento cinético
++zed-43c59f7ebb3c9ff4 = Duración del desplazamiento suave
++zed-33410369e6c6c7db = Desplazamiento suave con la rueda
++zed-5e65b9670222a826 = Si el escalón de la rueda del ratón se desliza en lugar de saltar, en todas las vistas desplazables.
++zed-699d0ea3c27cf9d5 = Si el desplazamiento con el touchpad sigue inercialmente después de levantar los dedos (Wayland).
+diff --git a/crates/zeo_i18n/locales/fr/zed-core.ftl b/crates/zeo_i18n/locales/fr/zed-core.ftl
+index 2d0bc560..c1b92ccb 100644
+--- a/crates/zeo_i18n/locales/fr/zed-core.ftl
++++ b/crates/zeo_i18n/locales/fr/zed-core.ftl
+@@ -7298,3 +7298,11 @@ zed-d685c85b245c6e9f = Masquer les détails
+ zed-9ecaf02620ffdfa9 = Demande suivante
+ zed-fb675cc7d8e4952f = Autorisation requise
+ zed-7bc8c4e696df48c9 = Demande précédente
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Durée du glissement d’un cran de molette, en millisecondes.
++zed-d1c804057f08f92b = Défilement cinétique
++zed-43c59f7ebb3c9ff4 = Durée du défilement fluide
++zed-33410369e6c6c7db = Défilement fluide à la molette
++zed-5e65b9670222a826 = Indique si un cran de la molette de la souris glisse au lieu de sauter, dans chaque vue défilante.
++zed-699d0ea3c27cf9d5 = Indique si le défilement au pavé tactile continue par inertie après le retrait des doigts (Wayland).
+diff --git a/crates/zeo_i18n/locales/it/zed-core.ftl b/crates/zeo_i18n/locales/it/zed-core.ftl
+index 447456f8..2171e3bd 100644
+--- a/crates/zeo_i18n/locales/it/zed-core.ftl
++++ b/crates/zeo_i18n/locales/it/zed-core.ftl
+@@ -7313,3 +7313,11 @@ zed-d685c85b245c6e9f = Nascondi dettagli
+ zed-9ecaf02620ffdfa9 = Richiesta successiva
+ zed-fb675cc7d8e4952f = Autorizzazione richiesta
+ zed-7bc8c4e696df48c9 = Richiesta precedente
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Durata dello scorrimento di uno scatto della rotellina, in millisecondi.
++zed-d1c804057f08f92b = Scorrimento cinetico
++zed-43c59f7ebb3c9ff4 = Durata dello scorrimento fluido
++zed-33410369e6c6c7db = Scorrimento fluido con la rotellina
++zed-5e65b9670222a826 = Se lo scatto della rotellina del mouse scorre in modo fluido anziché a scatti, in ogni visualizzazione scorrevole.
++zed-699d0ea3c27cf9d5 = Se lo scorrimento del touchpad continua per inerzia dopo aver sollevato le dita (Wayland).
+diff --git a/crates/zeo_i18n/locales/ja/zed-core.ftl b/crates/zeo_i18n/locales/ja/zed-core.ftl
+index 7d45b417..b5864b29 100644
+--- a/crates/zeo_i18n/locales/ja/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ja/zed-core.ftl
+@@ -7356,3 +7356,11 @@ zed-d685c85b245c6e9f = 詳細を非表示
+ zed-9ecaf02620ffdfa9 = 次のリクエスト
+ zed-fb675cc7d8e4952f = 権限が必要です
+ zed-7bc8c4e696df48c9 = 前のリクエスト
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = ホイールのノッチ1回分のスクロールが続く時間（ミリ秒）。
++zed-d1c804057f08f92b = キネティックスクロール
++zed-43c59f7ebb3c9ff4 = スムーズスクロールの持続時間
++zed-33410369e6c6c7db = スムーズなホイールスクロール
++zed-5e65b9670222a826 = すべてのスクロール可能なビューにおいて、マウスホイールのノッチがジャンプではなくグライドするかどうか。
++zed-699d0ea3c27cf9d5 = 指を離した後もタッチパッドのスクロールが惰性で続くかどうか（Wayland）。
+diff --git a/crates/zeo_i18n/locales/ko/zed-core.ftl b/crates/zeo_i18n/locales/ko/zed-core.ftl
+index c5bdde42..ee3219fb 100644
+--- a/crates/zeo_i18n/locales/ko/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ko/zed-core.ftl
+@@ -7326,3 +7326,11 @@ zed-d685c85b245c6e9f = 세부 정보 숨기기
+ zed-9ecaf02620ffdfa9 = 다음 요청
+ zed-fb675cc7d8e4952f = 권한 필요
+ zed-7bc8c4e696df48c9 = 이전 요청
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = 휠 한 눈금의 글라이드가 지속되는 시간(밀리초).
++zed-d1c804057f08f92b = 키네틱 스크롤링
++zed-43c59f7ebb3c9ff4 = 부드러운 스크롤 지속 시간
++zed-33410369e6c6c7db = 부드러운 휠 스크롤
++zed-5e65b9670222a826 = 모든 스크롤 가능한 뷰에서 마우스 휠의 한 노치가 점프 대신 글라이드할지 여부입니다.
++zed-699d0ea3c27cf9d5 = 손가락을 뗀 후에도 터치패드 스크롤이 계속 움직이는지 여부(Wayland).
+diff --git a/crates/zeo_i18n/locales/pl/zed-core.ftl b/crates/zeo_i18n/locales/pl/zed-core.ftl
+index 52f34012..8a987690 100644
+--- a/crates/zeo_i18n/locales/pl/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pl/zed-core.ftl
+@@ -7287,3 +7287,11 @@ zed-d685c85b245c6e9f = Ukryj szczegóły
+ zed-9ecaf02620ffdfa9 = Następne żądanie
+ zed-fb675cc7d8e4952f = Wymagane uprawnienie
+ zed-7bc8c4e696df48c9 = Poprzednie żądanie
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Czas trwania przesunięcia po jednym skoku kółka myszy, w milisekundach.
++zed-d1c804057f08f92b = Przewijanie kinetyczne
++zed-43c59f7ebb3c9ff4 = Czas trwania płynnego przewijania
++zed-33410369e6c6c7db = Płynne przewijanie kółkiem
++zed-5e65b9670222a826 = Czy w każdym przewijanym widoku skok kółka myszy jest płynny zamiast skokowy.
++zed-699d0ea3c27cf9d5 = Czy przewijanie touchpadem kontynuuje ruch po uniesieniu palców (Wayland).
+diff --git a/crates/zeo_i18n/locales/pt-BR/zed-core.ftl b/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
+index 6e193e5e..fb1eccc8 100644
+--- a/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
+@@ -7290,3 +7290,11 @@ zed-d685c85b245c6e9f = Ocultar detalhes
+ zed-9ecaf02620ffdfa9 = Próxima solicitação
+ zed-fb675cc7d8e4952f = Permissão necessária
+ zed-7bc8c4e696df48c9 = Solicitação anterior
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Duração do deslizamento de um passo da roda do mouse, em milissegundos.
++zed-d1c804057f08f92b = Rolagem cinética
++zed-43c59f7ebb3c9ff4 = Duração da rolagem suave
++zed-33410369e6c6c7db = Rolagem suave com a roda do mouse
++zed-5e65b9670222a826 = Se um passo da roda do mouse desliza em vez de saltar, em todas as visualizações com rolagem.
++zed-699d0ea3c27cf9d5 = Se a rolagem do touchpad continua por inércia depois que os dedos são levantados (Wayland).
+diff --git a/crates/zeo_i18n/locales/pt-PT/zed-core.ftl b/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
+index 2fad3ee9..c477e654 100644
+--- a/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
+@@ -7303,3 +7303,11 @@ zed-d685c85b245c6e9f = Ocultar detalhes
+ zed-9ecaf02620ffdfa9 = Próximo pedido
+ zed-fb675cc7d8e4952f = Permissão necessária
+ zed-7bc8c4e696df48c9 = Pedido anterior
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Duração do deslizamento de um passo da roda do rato, em milissegundos.
++zed-d1c804057f08f92b = Scroll cinético
++zed-43c59f7ebb3c9ff4 = Duração do scroll suave
++zed-33410369e6c6c7db = Scroll suave com a roda
++zed-5e65b9670222a826 = Se um passo da roda do rato desliza em vez de saltar, em todas as vistas com scroll.
++zed-699d0ea3c27cf9d5 = Se o scroll do touchpad continua por inércia depois de levantar os dedos (Wayland).
+diff --git a/crates/zeo_i18n/locales/ru/zed-core.ftl b/crates/zeo_i18n/locales/ru/zed-core.ftl
+index b72ba6b0..2b71693e 100644
+--- a/crates/zeo_i18n/locales/ru/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ru/zed-core.ftl
+@@ -7360,3 +7360,11 @@ zed-d685c85b245c6e9f = Скрыть детали
+ zed-9ecaf02620ffdfa9 = Следующий запрос
+ zed-fb675cc7d8e4952f = Требуется разрешение
+ zed-7bc8c4e696df48c9 = Предыдущий запрос
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Продолжительность скольжения при одном делении колеса, в миллисекундах.
++zed-d1c804057f08f92b = Кинетическая прокрутка
++zed-43c59f7ebb3c9ff4 = Продолжительность плавной прокрутки
++zed-33410369e6c6c7db = Плавная прокрутка колесом
++zed-5e65b9670222a826 = Определяет, будет ли шаг колеса мыши скользить вместо скачкообразного перемещения в каждой прокручиваемой области.
++zed-699d0ea3c27cf9d5 = Продолжает ли прокрутка тачпада инерционно двигаться после того, как пальцы отрываются от поверхности (Wayland).
+diff --git a/crates/zeo_i18n/locales/tr/zed-core.ftl b/crates/zeo_i18n/locales/tr/zed-core.ftl
+index 1d1f5224..844ac412 100644
+--- a/crates/zeo_i18n/locales/tr/zed-core.ftl
++++ b/crates/zeo_i18n/locales/tr/zed-core.ftl
+@@ -7320,3 +7320,11 @@ zed-d685c85b245c6e9f = Ayrıntıları gizle
+ zed-9ecaf02620ffdfa9 = Sonraki istek
+ zed-fb675cc7d8e4952f = İzin gerekiyor
+ zed-7bc8c4e696df48c9 = Önceki istek
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Tekerlek kademesinin kayma süresi (milisaniye).
++zed-d1c804057f08f92b = Kinetik Kaydırma
++zed-43c59f7ebb3c9ff4 = Akıcı Kaydırma Süresi
++zed-33410369e6c6c7db = Akıcı Fare Tekerleği Kaydırma
++zed-5e65b9670222a826 = Her kaydırılabilir görünümde fare tekerleği kademesinin atlama yerine kayma yapıp yapmadığı.
++zed-699d0ea3c27cf9d5 = Dokunmatik yüzeyde kaydırma, parmaklar kalktıktan sonra kaymaya devam edip etmeyeceği (Wayland).
+diff --git a/crates/zeo_i18n/locales/uk/zed-core.ftl b/crates/zeo_i18n/locales/uk/zed-core.ftl
+index 121b6ccd..8d0a3c48 100644
+--- a/crates/zeo_i18n/locales/uk/zed-core.ftl
++++ b/crates/zeo_i18n/locales/uk/zed-core.ftl
+@@ -7381,3 +7381,11 @@ zed-d685c85b245c6e9f = Приховати подробиці
+ zed-9ecaf02620ffdfa9 = Наступний запит
+ zed-fb675cc7d8e4952f = Потрібен дозвіл
+ zed-7bc8c4e696df48c9 = Попередній запит
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = Тривалість ковзання після одного кроку коліщатка миші, у мілісекундах.
++zed-d1c804057f08f92b = Кінетичне прокручування
++zed-43c59f7ebb3c9ff4 = Тривалість плавного прокручування
++zed-33410369e6c6c7db = Плавне прокручування коліщатком
++zed-5e65b9670222a826 = Чи має крок коліщатка миші ковзати замість стрибків у кожному елементі з можливістю прокручування.
++zed-699d0ea3c27cf9d5 = Чи продовжує прокручування тачпада інерційно рухатися після підняття пальців (Wayland).
+diff --git a/crates/zeo_i18n/locales/zh-CN/zed-core.ftl b/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
+index f025d1d2..bca7a011 100644
+--- a/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
+@@ -7380,3 +7380,11 @@ zed-d685c85b245c6e9f = 隐藏详情
+ zed-9ecaf02620ffdfa9 = 下一个请求
+ zed-fb675cc7d8e4952f = 需要权限
+ zed-7bc8c4e696df48c9 = 上一个请求
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = 滚轮刻度滑动的持续时间，以毫秒为单位。
++zed-d1c804057f08f92b = 惯性滚动
++zed-43c59f7ebb3c9ff4 = 平滑滚动时长
++zed-33410369e6c6c7db = 平滑滚轮滚动
++zed-5e65b9670222a826 = 在每个可滚动视图中，鼠标滚轮刻度是否采用平滑滚动而非跳跃式滚动。
++zed-699d0ea3c27cf9d5 = 触控板滚动在手指抬起后是否继续惯性滚动（Wayland）。
+diff --git a/crates/zeo_i18n/locales/zh-TW/zed-core.ftl b/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
+index 1d77d8e4..ec601f5a 100644
+--- a/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
+@@ -7424,3 +7424,11 @@ zed-d685c85b245c6e9f = 隱藏詳細資訊
+ zed-9ecaf02620ffdfa9 = 下一個請求
+ zed-fb675cc7d8e4952f = 需要權限
+ zed-7bc8c4e696df48c9 = 上一個請求
++# Round 0274 (2026-12-05): smooth and kinetic scrolling's settings; Lara drafts
++# (no_trace), terms aligned with this catalog by hand, NOT reviewed by a native speaker.
++zed-e0df03bed6d55fa6 = 滾輪刻度滑動的持續時間，以毫秒為單位。
++zed-d1c804057f08f92b = 慣性捲動
++zed-43c59f7ebb3c9ff4 = 平滑捲動持續時間
++zed-33410369e6c6c7db = 平滑滾輪捲動
++zed-5e65b9670222a826 = 在每個可捲動的檢視中，滑鼠滾輪的刻度是否以平滑滑動而非跳躍方式移動。
++zed-699d0ea3c27cf9d5 = 觸控板捲動在手指離開後是否持續滑行（Wayland）。

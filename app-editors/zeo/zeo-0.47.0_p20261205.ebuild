@@ -266,6 +266,7 @@ CRATES="
 	crypto-bigint@0.7.11
 	crypto-common@0.1.6
 	crypto-common@0.2.2
+	crypto-primes@0.7.2
 	cssparser-macros@0.7.1
 	cssparser@0.37.0
 	cssparser@0.38.0
@@ -816,6 +817,7 @@ CRATES="
 	pin-utils@0.1.0
 	piper@0.2.5
 	pkcs1@0.7.5
+	pkcs1@0.8.0
 	pkcs8@0.10.2
 	pkcs8@0.11.0
 	pkg-config@0.3.32
@@ -942,6 +944,7 @@ CRATES="
 	roxmltree@0.20.0
 	roxmltree@0.21.2
 	rpassword@7.5.2
+	rsa@0.10.0
 	rsa@0.9.10
 	rtoolbox@0.0.3
 	rtrb@0.3.5
@@ -1575,7 +1578,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="2ef6b6b415f0c2c76484b4b08fd54501533432e0"
+EGIT_COMMIT="c486b4eb19163ba5718b8062cf1b2926adb55fec"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1815,6 +1818,7 @@ RDEPEND="
 	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( app-crypt/kyomei )
 	azukari? ( app-crypt/azukari )
+	browser-extension? ( www-plugins/zeo-browser )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
 	claude-code-ide? ( dev-util/claude-code )
@@ -2000,6 +2004,16 @@ src_prepare() {
 		# question as three verbs and a jail switch, older folders offered for removal.
 		"${FILESDIR}/0242-claude-home-every-project-asked-history-by-cwd-one-shared-source.patch"
 		"${FILESDIR}/0243-agent-ui-the-claude-folder-question-verbs-a-jail-switch-older-folders.patch"
+		# 0272: accessible_mode also turns on the accessibility tree (AccessKit), read at startup;
+		# ZED_EXPERIMENTAL_A11Y=1/0 overrides it. Off by default, as upstream.
+		"${FILESDIR}/0272-zed-accessible-mode-also-turns-on-the-accessibility-tree-at-startup.patch"
+		# 0273: the catalog follows Zed c486b4eb -- 42 new strings, en-US and fifteen Lara-drafted
+		# translations.
+		"${FILESDIR}/0273-zeo-i18n-the-catalog-follows-zed-c486b4eb-42-new-strings-in-sixteen-languages.patch"
+		# 0274: smooth wheel and kinetic touchpad scrolling (gpui), the smooth_scroll setting;
+		# 0275: Wayland axis_stop ends a finger scroll, the hold gesture catches a fling.
+		"${FILESDIR}/0274-gpui-a-wheel-notch-glides-and-a-touchpad-fling-coasts.patch"
+		"${FILESDIR}/0275-gpui-linux-a-wayland-touchpad-scroll-ends-and-a-hold-catches-a-fling.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2529,6 +2543,8 @@ src_prepare() {
 			"${FILESDIR}/0188-agent-ui-the-lock-s-small-modal-opens-under-the-lock-turning-the-jail.patch"
 			# 0190: a repository a jailed agent can write runs none of its own git drivers.
 			"${FILESDIR}/0190-agent-sandbox-git-a-repository-a-jailed-agent-can-write-runs-none-of-its.patch"
+			# 0277: project config a jailed agent can write is held back (nested .zed, .vscode).
+			"${FILESDIR}/0277-project-agent-sandbox-project-config-a-jailed-agent-can-write-is-held-back.patch"
 			# 0206: a secret declares the variable a jail sees and the hosts its value may reach.
 			"${FILESDIR}/0206-secret-vault-settings-ui-a-secret-declares-the-variable-a-jail-sees.patch"
 			"${FILESDIR}/0207-agent-sandbox-a-jail-receives-the-vault-secrets-its-project-chose.patch"
@@ -2650,6 +2666,8 @@ src_prepare() {
 		PATCHES+=(
 			"${FILESDIR}/0058-browser-extension.patch"
 			"${FILESDIR}/0084-browser-cancel-answers-after-the-outcome.patch"
+			# 0276: the sidebar's permission card is sent the call's kind and parameters.
+			"${FILESDIR}/0276-agent-ui-the-browser-s-permission-card-is-sent-the-call-s-kind-and-parameters.patch"
 		)
 	fi
 
@@ -3076,10 +3094,11 @@ pkg_postinst() {
 		elog ""
 		elog "The browser sidebar (zeo-browser) talks to this Zeo through"
 		elog "/usr/libexec/zeo-browser-host, installed with its Chrome and Chromium"
-		elog "host manifests. Build the extension and load it unpacked:"
+		elog "host manifests. www-plugins/zeo-browser installs the extension unpacked;"
+		elog "load it once in Chrome or Chromium:"
 		elog ""
-		elog "    cd zeo-browser && npm ci && npm run build"
-		elog "    chrome://extensions -> Developer mode -> Load unpacked -> dist/chrome"
+		elog "    chrome://extensions -> Developer mode -> Load unpacked"
+		elog "    -> ${EPREFIX}/usr/share/zeo-browser/chrome"
 		elog ""
 		elog "The first connection asks in Zeo: Allow or Deny. Palette command"
 		elog "'devtools bridge: revoke browser access' forgets every browser allowed."

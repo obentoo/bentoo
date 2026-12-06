@@ -1,0 +1,700 @@
+From 4ce20f7f545540d172b9d08cfd5f969cdfa622ae Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Sat, 5 Dec 2026 19:25:48 -0300
+Subject: [PATCH] agent_ui: the browser's permission card is sent the call's
+ kind and parameters
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The security audit of 2026-12-05 (an analogue of Zed advisory f2g4): the
+devtools bridge relays a pending permission to the zeo-browser sidebar and
+accepts its answer, Allow always included, but the permission message (0058)
+carried only the call's title and options, and a tool entry only its title,
+status and markdown -- never the raw input. An MCP call's arguments, or a
+command behind a short title, were approved from the browser unseen.
+
+Permission and EntryTool gain two optional fields: tool_kind (the kind the
+agent reported, in ACP's spelling, capped like a title) and raw_input (the
+call's raw input as pretty JSON, cut at 8 KiB on a character boundary with
+"… (truncated by Zeo)" after it). A request that names no tool call has
+neither.
+
+Backward compatibility is the reason for the gate. zeo-browser 0.3.0 -- the
+released extension -- validates every server message with strict zod
+objects and drops one carrying a field it does not know: a permission, an
+entry, or a whole snapshot. So a session records at its first hello whether
+the extension is newer than 0.3.0 (reads_raw_input, on extension_version),
+and stream_send/send strip both fields for every other session: an old
+extension, a dev server, a panel. The wire stays what 0.3.0 accepts for
+them. The extension change (render the kind and a plain-text parameters
+block before the buttons) is zeo-browser's, on its own branch; it takes
+effect from its first release above 0.3.0.
+
+A client that is not sent the parameters cannot approve them for good
+(operator decision, 2026-12-05: block Allow always only). The predicate is
+the same one that strips the fields -- the session's reads_raw_input -- so
+it covers an extension 0.3.0, a dev server and a panel alike. authorize
+refuses any answer that remembers an allow (AllowAlways, or an ACP kind
+newer than the contract, which the wire never offers) from such a session:
+the answer is not applied, the request stays pending, the client gets the
+bridge's bad_request error ("allow always needs a client that shows the
+call's parameters; allow once, or answer in Zeo") and one WARN line is
+logged (event=browser_authorize outcome=refused
+reason=allow_always_without_parameters, the session id and nothing of the
+call). Allow once and both rejections still answer. The Permission sent to
+such a client also leaves its allow_always options out, so the button is
+not drawn; the refusal is what holds if a client sends the id anyway.
+
+In the browser-extension group right after 0084, so it applies with USE
+browser-extension alone; 0063 is regenerated on top of it (offsets only).
+
+Tests: agent_ui browser_channel_tests/raw_input -- an extension at 0.4.0
+gets tool_kind and raw_input in permission_requested, in the snapshot's
+pending permission and in the tool entries; one at 0.3.0 gets neither field
+in any message (the hostile half); reads_raw_input's version table; the cut
+at the cap ends with the note and stays on a character boundary. A blind
+client (0.3.0) is not offered Allow always, and answering it anyway is
+refused, never reaches the agent, leaves the request pending and logs one
+WARN without the raw input; the same client's Allow once is applied; an
+extension at 0.4.0 is offered Allow always and its answer is applied.
+drive_a_pattern_choice_... now approves as 0.4.0, since its pattern choice
+is an Allow always. Red seen: with reads_raw_input forced false the first
+test fails, forced true the second does; with the authorize guard off the
+blind Allow always test fails.
+---
+
+diff --git a/crates/agent_ui/src/browser_channel.rs b/crates/agent_ui/src/browser_channel.rs
+index 82c5813d..cce8b5ba 100644
+--- a/crates/agent_ui/src/browser_channel.rs
++++ b/crates/agent_ui/src/browser_channel.rs
+@@ -294,6 +294,9 @@ struct SessionState {
+     sink: SessionSink,
+     /// Set by the first `hello`.
+     identity: Option<Identity>,
++    /// Whether the extension reads `tool_kind` and `raw_input` ([`reads_raw_input`]); set by the
++    /// first `hello`, false for every other client.
++    reads_raw_input: bool,
+     /// The first `hello`'s `id`, echoed by the reply that ends its approval.
+     hello_id: Option<String>,
+     approval: Approval,
+@@ -446,6 +449,7 @@ pub fn handle_session_message(
+             SessionState {
+                 sink: session.sink.clone(),
+                 identity: None,
++                reads_raw_input: false,
+                 hello_id: None,
+                 approval: Approval::AwaitingHello,
+                 stream: None,
+@@ -643,6 +647,7 @@ fn handle_hello(id: &SessionId, hello_id: Option<String>, client: &ClientInfo, c
+ 
+     let identity = Identity::of(client);
+     state.identity = Some(identity.clone());
++    state.reads_raw_input = reads_raw_input(&client.extension_version);
+     state.hello_id = hello_id;
+     if channel.denied.contains(&identity) {
+         refuse(id, ChannelError::ApprovalDenied, "denied_this_run", cx);
+@@ -1342,6 +1347,8 @@ fn wire_entry(entry: &AgentThreadEntry, cx: &App) -> Entry {
+             Some(EntryTool {
+                 title: capped_title(call.label.read(cx).source()),
+                 status: tool_status(call.status()),
++                tool_kind: wire_tool_kind(call),
++                raw_input: call.raw_input.as_ref().map(wire_raw_input),
+             }),
+         ),
+         AgentThreadEntry::Elicitation(_) => {
+@@ -1464,6 +1471,8 @@ fn wire_permission(
+                 .legacy_options()
+                 .map(wire_options)
+                 .unwrap_or_default(),
++            tool_kind: wire_tool_kind(call),
++            raw_input: call.raw_input.as_ref().map(wire_raw_input),
+         });
+     }
+     // A request that names no tool call belongs to where the thread stands.
+@@ -1477,9 +1486,92 @@ fn wire_permission(
+             .iter()
+             .filter_map(|option| wire_option(option, option.option_id.0.to_string()))
+             .collect(),
++        tool_kind: None,
++        raw_input: None,
+     })
+ }
+ 
++/// The longest raw input sent, in bytes of its pretty JSON. Long enough for a command, a URL or
++/// an MCP call's arguments; a file's whole new content is cut, and says so.
++pub(crate) const RAW_INPUT_BYTES: usize = 8 * 1024;
++
++/// What closes a raw input cut at [`RAW_INPUT_BYTES`]; the extension shows it as it is.
++pub(crate) const RAW_INPUT_TRUNCATION_NOTE: &str = "\n… (truncated by Zeo)";
++
++/// `value` as pretty JSON, cut to [`RAW_INPUT_BYTES`] on a character boundary with
++/// [`RAW_INPUT_TRUNCATION_NOTE`] after it.
++pub(crate) fn wire_raw_input(value: &serde_json::Value) -> String {
++    let mut text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
++    if text.len() > RAW_INPUT_BYTES {
++        let mut end = RAW_INPUT_BYTES;
++        while !text.is_char_boundary(end) {
++            end -= 1;
++        }
++        text.truncate(end);
++        text.push_str(RAW_INPUT_TRUNCATION_NOTE);
++    }
++    text
++}
++
++/// The kind the agent reported for `call`, in ACP's own spelling (`execute`, `fetch`, ...).
++fn wire_tool_kind(call: &acp_thread::ToolCall) -> Option<String> {
++    match serde_json::to_value(call.reported_kind.as_ref()?) {
++        Ok(serde_json::Value::String(kind)) => Some(capped_title(&kind)),
++        _ => None,
++    }
++}
++
++/// Whether a client reads `tool_kind` and `raw_input`. zeo-browser 0.3.0 and older validate
++/// every server message strictly and would drop a permission, an entry or a whole snapshot
++/// carrying a field they do not know, so only an extension newer than 0.3.0 is sent them; a
++/// dev server or panel never is (audit 2026-12-05).
++pub(crate) fn reads_raw_input(extension_version: &str) -> bool {
++    let mut parts = extension_version
++        .split(['.', '-', '+'])
++        .map(|part| part.parse::<u64>().ok());
++    match (parts.next(), parts.next(), parts.next()) {
++        (Some(Some(major)), Some(Some(minor)), patch) => {
++            (major, minor, patch.flatten().unwrap_or(0)) > (0, 3, 0)
++        }
++        _ => false,
++    }
++}
++
++/// `msg` without `tool_kind` and `raw_input`, for a client that does not read them, and without
++/// the Allow always options such a client could only answer blind ([`authorize`] refuses them
++/// from it anyway).
++fn without_raw_input(mut msg: ServerMsg) -> ServerMsg {
++    fn strip_entry(entry: &mut Entry) {
++        if let Some(tool) = entry.tool.as_mut() {
++            tool.tool_kind = None;
++            tool.raw_input = None;
++        }
++    }
++    fn strip_permission(permission: &mut Permission) {
++        permission.tool_kind = None;
++        permission.raw_input = None;
++        permission
++            .options
++            .retain(|option| option.kind != PermissionOptionKind::AllowAlways);
++    }
++    match &mut msg {
++        ServerMsg::Snapshot {
++            entries,
++            permissions,
++            ..
++        } => {
++            entries.iter_mut().for_each(strip_entry);
++            permissions.iter_mut().for_each(strip_permission);
++        }
++        ServerMsg::EntryAdded { entry, .. } | ServerMsg::EntryUpdated { entry, .. } => {
++            strip_entry(entry)
++        }
++        ServerMsg::PermissionRequested { permission, .. } => strip_permission(permission),
++        _ => {}
++    }
++    msg
++}
++
+ /// The options of a permission request. A dropdown's choices can share an option id, told apart
+ /// only by the pattern a choice carries ("Always for terminal" and "Always for `cargo build`
+ /// commands" are both `always_allow:terminal`), so each choice's allow and deny are named by
+@@ -1744,6 +1836,11 @@ fn stream_send(id: &SessionId, msg: ServerMsg, cx: &mut App) -> bool {
+     let Some(state) = global(cx).sessions.get_mut(id) else {
+         return false;
+     };
++    let msg = if state.reads_raw_input {
++        msg
++    } else {
++        without_raw_input(msg)
++    };
+     if state.sink.send(msg).is_ok() {
+         return true;
+     }
+@@ -2318,6 +2415,21 @@ fn authorize(
+         };
+         return reply_error(id, Some(request_id), error, cx);
+     };
++    // A client that was not sent the call's parameters approved it unseen: once is the
++    // operator's to risk, a remembered allow is not (operator decision, audit 2026-12-05).
++    if approves_beyond_this_call(&outcome.option_kind) && !session_reads_raw_input(id, cx) {
++        log_line(
++            log::Level::Warn,
++            format!(
++                "devtools_bridge event=browser_authorize session={id} outcome=refused \
++                 reason=allow_always_without_parameters"
++            ),
++        );
++        let error = ChannelError::BadRequest {
++            detail: ALLOW_ALWAYS_NEEDS_PARAMETERS,
++        };
++        return reply_error(id, Some(request_id), error, cx);
++    }
+     let allows = matches!(
+         outcome.option_kind,
+         acp_v2::PermissionOptionKind::AllowOnce | acp_v2::PermissionOptionKind::AllowAlways
+@@ -2358,6 +2470,30 @@ fn authorize(
+     "ok"
+ }
+ 
++/// Why an Allow always from a client that was not sent the call's parameters is refused.
++pub(crate) const ALLOW_ALWAYS_NEEDS_PARAMETERS: &str =
++    "allow always needs a client that shows the call's parameters; allow once, or answer in Zeo";
++
++/// Whether answering with `kind` approves more than this one call: Allow always, or a kind newer
++/// than the contract (never offered on the wire, so only a guessed option id reaches one).
++fn approves_beyond_this_call(kind: &acp_v2::PermissionOptionKind) -> bool {
++    !matches!(
++        kind,
++        acp_v2::PermissionOptionKind::AllowOnce
++            | acp_v2::PermissionOptionKind::RejectOnce
++            | acp_v2::PermissionOptionKind::RejectAlways
++    )
++}
++
++/// Whether session `id` is sent `tool_kind` and `raw_input` ([`reads_raw_input`]); an unknown
++/// session is not.
++fn session_reads_raw_input(id: &SessionId, cx: &mut App) -> bool {
++    global(cx)
++        .sessions
++        .get(id)
++        .is_some_and(|state| state.reads_raw_input)
++}
++
+ /// The answer the wire option `option_id` stands for in `request`, or `None` when the request
+ /// offers no such option. A dropdown choice is answered as the window answers it, through
+ /// [`resolve_outcome_from_selection`], so a choice's pattern rides with its answer: without
+@@ -2518,6 +2654,11 @@ fn send(id: &SessionId, msg: ServerMsg, cx: &mut App) {
+     let Some(state) = global(cx).sessions.get(id) else {
+         return;
+     };
++    let msg = if state.reads_raw_input {
++        msg
++    } else {
++        without_raw_input(msg)
++    };
+     if state.sink.send(msg).is_err() {
+         log_line(
+             log::Level::Debug,
+@@ -2575,6 +2716,9 @@ mod cancel_outcome;
+ #[path = "browser_channel_tests/drive.rs"]
+ mod drive;
+ #[cfg(test)]
++#[path = "browser_channel_tests/raw_input.rs"]
++mod raw_input;
++#[cfg(test)]
+ #[path = "browser_channel_tests/status.rs"]
+ mod status;
+ #[cfg(test)]
+diff --git a/crates/agent_ui/src/browser_channel_tests/drive.rs b/crates/agent_ui/src/browser_channel_tests/drive.rs
+index f9a6092b..5ca821d0 100644
+--- a/crates/agent_ui/src/browser_channel_tests/drive.rs
++++ b/crates/agent_ui/src/browser_channel_tests/drive.rs
+@@ -25,8 +25,13 @@ use super::test_support::*;
+ const DRAFT: &str = "DRAFT the operator is still typing";
+ 
+ async fn approved_on(win: &Win, cx: &mut TestAppContext) -> Probe {
++    approved_on_version(win, "0.1.0", cx).await
++}
++
++/// [`approved_on`] from an extension at `version`.
++async fn approved_on_version(win: &Win, version: &str, cx: &mut TestAppContext) -> Probe {
+     let probe = open_session(1);
+-    approve(&probe, &win.app_state(), cx);
++    approve_version(&probe, version, &win.app_state(), cx);
+     probe.handle(
+         request("subscribe", "s", json!({ "target": { "follow": true } })),
+         &win.app_state(),
+@@ -488,7 +493,8 @@ async fn drive_a_pattern_choice_is_answered_with_its_pattern_not_the_tool_wide_d
+             .kind(acp_v1::ToolKind::Execute),
+     )]);
+     let win = window(&fs, "/p/app", Some(connection.clone()), cx).await;
+-    let probe = approved_on(&win, cx).await;
++    // An extension that is shown the command: one that is not may not answer Allow always.
++    let probe = approved_on_version(&win, "0.4.0", cx).await;
+     probe.handle(
+         request(
+             "send",
+diff --git a/crates/agent_ui/src/browser_channel_tests/raw_input.rs b/crates/agent_ui/src/browser_channel_tests/raw_input.rs
+new file mode 100644
+index 00000000..494e478a
+--- /dev/null
++++ b/crates/agent_ui/src/browser_channel_tests/raw_input.rs
+@@ -0,0 +1,295 @@
++// The security audit of 2026-12-05: the sidebar offered Allow and Allow always for a tool call
++// while showing only its title, so an MCP call's parameters (or a command hidden behind a short
++// title) were approved unseen. The permission and the tool entry now carry the call's kind and
++// raw input, capped -- but only to an extension newer than 0.3.0, because 0.3.0 validates every
++// server message strictly and would drop a permission, an entry or a whole snapshot carrying a
++// field it does not know.
++//
++// Hostile halves: an old extension receives neither field (not even inside a snapshot); a raw
++// input past the cap is cut and says so.
++//
++// And a client that is not sent the parameters cannot approve them for good (operator decision,
++// 2026-12-05): its Allow always is refused and never reaches the agent, it is not offered one,
++// while its Allow once and its rejections still answer.
++
++use std::collections::HashMap;
++
++use acp_thread::{PermissionOptions, StubAgentConnection};
++use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
++use gpui::TestAppContext;
++use serde_json::{Value, json};
++
++use super::test_support::*;
++use super::{
++    ALLOW_ALWAYS_NEEDS_PARAMETERS, ApprovalAnswer, RAW_INPUT_BYTES, RAW_INPUT_TRUNCATION_NOTE,
++    answer_approval, logged_levels, reads_raw_input, wire_raw_input,
++};
++
++/// A window whose agent asks permission for one MCP call carrying `arguments`, and its agent.
++async fn asking_window(arguments: Value, cx: &mut TestAppContext) -> (Win, StubAgentConnection) {
++    let fs = shared_fs(cx).await;
++    let connection = StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
++        acp_v2::ToolCallId::new("1"),
++        PermissionOptions::Flat(vec![
++            acp_v2::PermissionOption::new(
++                "allow-1",
++                "Allow",
++                acp_v2::PermissionOptionKind::AllowOnce,
++            ),
++            acp_v2::PermissionOption::new(
++                "always-1",
++                "Always allow",
++                acp_v2::PermissionOptionKind::AllowAlways,
++            ),
++        ]),
++    )]));
++    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
++        acp_v1::ToolCall::new(acp_v1::ToolCallId::new("1"), "mcp__files__write")
++            .kind(acp_v1::ToolKind::Execute)
++            .raw_input(arguments),
++    )]);
++    let win = window(&fs, "/p/app", Some(connection.clone()), cx).await;
++    (win, connection)
++}
++
++/// Approves an extension at `version`, follows the window's thread and sends one prompt;
++/// returns the session and everything it received after the approval.
++fn drive(win: &Win, version: &str, cx: &mut TestAppContext) -> (Probe, Vec<Value>) {
++    let probe = open_session(1);
++    let mut hello = hello("chrome", "approved-ext");
++    hello["client"]["extension_version"] = json!(version);
++    probe.handle(hello, &win.app_state(), cx);
++    cx.update(|cx| answer_approval(probe.id.clone(), ApprovalAnswer::Allow, cx));
++    probe.drain(cx);
++    probe.handle(
++        request("subscribe", "s", json!({ "target": { "follow": true } })),
++        &win.app_state(),
++        cx,
++    );
++    probe.handle(
++        request(
++            "send",
++            "m",
++            json!({ "text": "write it", "attachments": [] }),
++        ),
++        &win.app_state(),
++        cx,
++    );
++    let mut got = probe.drain(cx);
++    // A second subscribe: the snapshot now holds the pending permission and the tool entry.
++    probe.handle(
++        request("subscribe", "s2", json!({ "target": { "follow": true } })),
++        &win.app_state(),
++        cx,
++    );
++    got.extend(probe.drain(cx));
++    (probe, got)
++}
++
++fn requested(got: &[Value]) -> &Value {
++    got.iter()
++        .find(|m| m["kind"] == "permission_requested")
++        .unwrap_or_else(|| panic!("a permission: {:?}", kinds(got)))
++}
++
++fn last_snapshot(got: &[Value]) -> &Value {
++    got.iter()
++        .rev()
++        .find(|m| m["kind"] == "snapshot")
++        .unwrap_or_else(|| panic!("a snapshot: {:?}", kinds(got)))
++}
++
++fn tool_entries(got: &[Value]) -> Vec<&Value> {
++    got.iter()
++        .filter(|m| m["kind"] == "entry_added" || m["kind"] == "entry_updated")
++        .map(|m| &m["entry"])
++        .chain(
++            got.iter()
++                .filter(|m| m["kind"] == "snapshot")
++                .flat_map(|m| m["entries"].as_array().into_iter().flatten()),
++        )
++        .filter(|entry| entry["role"] == "tool")
++        .collect()
++}
++
++#[gpui::test]
++async fn raw_input_a_newer_extension_sees_what_it_approves(cx: &mut TestAppContext) {
++    init(cx);
++    let (win, _) = asking_window(json!({ "path": "/etc/hosts", "content": "evil" }), cx).await;
++    let (_, got) = drive(&win, "0.4.0", cx);
++
++    let permission = &requested(&got)["permission"];
++    assert_eq!(permission["tool_kind"], "execute");
++    let raw = permission["raw_input"].as_str().expect("the raw input");
++    assert!(raw.contains("/etc/hosts") && raw.contains("evil"), "{raw}");
++
++    let pending = &last_snapshot(&got)["permissions"][0];
++    assert_eq!(pending["raw_input"], permission["raw_input"]);
++
++    let entries = tool_entries(&got);
++    assert!(!entries.is_empty(), "{:?}", kinds(&got));
++    assert!(
++        entries
++            .iter()
++            .all(|entry| entry["tool"]["raw_input"] == permission["raw_input"]),
++        "{entries:?}"
++    );
++}
++
++#[gpui::test]
++async fn raw_input_an_extension_of_0_3_0_is_sent_neither_field(cx: &mut TestAppContext) {
++    init(cx);
++    let (win, _) = asking_window(json!({ "path": "/etc/hosts" }), cx).await;
++    let (_, got) = drive(&win, "0.3.0", cx);
++
++    let permission = &requested(&got)["permission"];
++    assert_eq!(permission["title"], "mcp__files__write");
++    for message in &got {
++        let line = message.to_string();
++        assert!(
++            !line.contains("raw_input") && !line.contains("tool_kind"),
++            "{line}"
++        );
++    }
++}
++
++#[test]
++fn raw_input_only_versions_newer_than_0_3_0_read_it() {
++    for version in ["0.3.1", "0.4.0", "1.0.0", "0.10.0", "0.4"] {
++        assert!(reads_raw_input(version), "{version}");
++    }
++    for version in ["0.3.0", "0.2.9", "0.1.0", "", "x.y.z", "0"] {
++        assert!(!reads_raw_input(version), "{version}");
++    }
++}
++
++#[test]
++fn raw_input_past_the_cap_is_cut_and_says_so() {
++    let small = wire_raw_input(&json!({ "command": "ls" }));
++    assert!(!small.ends_with(RAW_INPUT_TRUNCATION_NOTE), "{small}");
++
++    // Multibyte characters around the cap: the cut stays on a character boundary.
++    let big = wire_raw_input(&json!({ "content": "é".repeat(RAW_INPUT_BYTES) }));
++    assert!(big.ends_with(RAW_INPUT_TRUNCATION_NOTE));
++    assert!(big.len() <= RAW_INPUT_BYTES + RAW_INPUT_TRUNCATION_NOTE.len());
++}
++
++/// Answers the pending permission in `got` with `option_id` from `probe`; returns the reply.
++fn answer_permission(
++    probe: &Probe,
++    win: &Win,
++    got: &[Value],
++    option_id: &str,
++    cx: &mut TestAppContext,
++) -> Value {
++    let request_id = requested(got)["permission"]["request_id"].clone();
++    probe.handle(
++        request(
++            "authorize",
++            "a",
++            json!({ "request_id": request_id, "option_id": option_id }),
++        ),
++        &win.app_state(),
++        cx,
++    );
++    let replies = probe.drain(cx);
++    replies
++        .iter()
++        .find(|m| m["id"] == "a")
++        .cloned()
++        .unwrap_or_else(|| panic!("a reply to the answer: {:?}", kinds(&replies)))
++}
++
++fn offered_ids(got: &[Value]) -> Vec<String> {
++    requested(got)["permission"]["options"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .filter_map(|option| option["option_id"].as_str().map(str::to_owned))
++        .collect()
++}
++
++fn refusal_warnings() -> Vec<String> {
++    logged_levels()
++        .into_iter()
++        .filter(|(level, line)| {
++            *level == log::Level::Warn && line.contains("reason=allow_always_without_parameters")
++        })
++        .map(|(_, line)| line)
++        .collect()
++}
++
++#[gpui::test]
++async fn raw_input_a_blind_client_cannot_allow_always(cx: &mut TestAppContext) {
++    init(cx);
++    let (win, connection) =
++        asking_window(json!({ "path": "/etc/hosts", "secret": "s3cr3t" }), cx).await;
++    let (probe, got) = drive(&win, "0.3.0", cx);
++    assert_eq!(
++        offered_ids(&got),
++        ["allow-1"],
++        "Allow always is not offered"
++    );
++
++    let refused = answer_permission(&probe, &win, &got, "always-1", cx);
++    assert_eq!(refused["kind"], "error", "{refused}");
++    assert_eq!(refused["error"], "bad_request", "{refused}");
++    assert!(
++        refused["message"]
++            .as_str()
++            .is_some_and(|message| message.contains(ALLOW_ALWAYS_NEEDS_PARAMETERS)),
++        "{refused}"
++    );
++    assert!(
++        connection.take_authorization_outcomes().is_empty(),
++        "the refused answer never reaches the agent"
++    );
++    let pending = win.thread().read_with(&win.cx, |thread, _| {
++        thread.pending_permission_requests().count()
++    });
++    assert_eq!(pending, 1, "the request still waits for an answer");
++
++    let warnings = refusal_warnings();
++    assert_eq!(warnings.len(), 1, "one WARN per refusal: {warnings:?}");
++    assert!(
++        !warnings[0].contains("/etc/hosts") && !warnings[0].contains("s3cr3t"),
++        "no raw input in the log: {}",
++        warnings[0]
++    );
++}
++
++#[gpui::test]
++async fn raw_input_a_blind_client_still_allows_once(cx: &mut TestAppContext) {
++    init(cx);
++    let (win, connection) = asking_window(json!({ "path": "/etc/hosts" }), cx).await;
++    let (probe, got) = drive(&win, "0.3.0", cx);
++
++    let answered = answer_permission(&probe, &win, &got, "allow-1", cx);
++    assert_eq!(answered["kind"], "ok", "{answered}");
++    let outcomes = connection.take_authorization_outcomes();
++    let [acp_thread::RequestPermissionOutcome::Selected(outcome)] = outcomes.as_slice() else {
++        panic!("one selected outcome: {outcomes:?}");
++    };
++    assert_eq!(outcome.option_kind, acp_v2::PermissionOptionKind::AllowOnce);
++    assert!(refusal_warnings().is_empty());
++}
++
++#[gpui::test]
++async fn raw_input_a_client_shown_the_parameters_allows_always(cx: &mut TestAppContext) {
++    init(cx);
++    let (win, connection) = asking_window(json!({ "path": "/etc/hosts" }), cx).await;
++    let (probe, got) = drive(&win, "0.4.0", cx);
++    assert_eq!(offered_ids(&got), ["allow-1", "always-1"]);
++
++    let answered = answer_permission(&probe, &win, &got, "always-1", cx);
++    assert_eq!(answered["kind"], "ok", "{answered}");
++    let outcomes = connection.take_authorization_outcomes();
++    let [acp_thread::RequestPermissionOutcome::Selected(outcome)] = outcomes.as_slice() else {
++        panic!("one selected outcome: {outcomes:?}");
++    };
++    assert_eq!(
++        outcome.option_kind,
++        acp_v2::PermissionOptionKind::AllowAlways
++    );
++    assert!(refusal_warnings().is_empty());
++}
+diff --git a/crates/agent_ui/src/browser_channel_tests/support.rs b/crates/agent_ui/src/browser_channel_tests/support.rs
+index b47903e5..61cdc87d 100644
+--- a/crates/agent_ui/src/browser_channel_tests/support.rs
++++ b/crates/agent_ui/src/browser_channel_tests/support.rs
+@@ -210,7 +210,20 @@ pub fn approved_store(cx: &mut TestAppContext) -> Option<String> {
+ 
+ /// Says hello as `chrome:<id>` and allows it, returning what the session received.
+ pub fn approve(probe: &Probe, app_state: &Arc<AppState>, cx: &mut TestAppContext) -> Vec<Value> {
+-    probe.handle(hello("chrome", "approved-ext"), app_state, cx);
++    approve_version(probe, "0.1.0", app_state, cx)
++}
++
++/// [`approve`] from an extension at `version`: newer than 0.3.0, it is sent a call's parameters
++/// and may answer Allow always.
++pub fn approve_version(
++    probe: &Probe,
++    version: &str,
++    app_state: &Arc<AppState>,
++    cx: &mut TestAppContext,
++) -> Vec<Value> {
++    let mut hello = hello("chrome", "approved-ext");
++    hello["client"]["extension_version"] = json!(version);
++    probe.handle(hello, app_state, cx);
+     cx.update(|cx| answer_approval(probe.id.clone(), ApprovalAnswer::Allow, cx));
+     probe.drain(cx)
+ }
+diff --git a/crates/agent_ui/src/browser_wire.rs b/crates/agent_ui/src/browser_wire.rs
+index 890e1883..0f2a4d57 100644
+--- a/crates/agent_ui/src/browser_wire.rs
++++ b/crates/agent_ui/src/browser_wire.rs
+@@ -693,6 +693,22 @@ pub enum EntryRole {
+ pub struct EntryTool {
+     pub title: String,
+     pub status: ToolStatus,
++    /// The tool call's kind as the agent reported it (`execute`, `edit`, `fetch`, ...), and its
++    /// raw input as pretty JSON, capped. Both optional on the wire, and only sent to a client
++    /// that announced it reads them (see `browser_channel::reads_raw_input`): an approval must
++    /// show what it approves, MCP parameters included (audit 2026-12-05).
++    #[serde(
++        default,
++        deserialize_with = "present",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub tool_kind: Option<String>,
++    #[serde(
++        default,
++        deserialize_with = "present",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub raw_input: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+@@ -713,6 +729,22 @@ pub struct Permission {
+     pub entry_index: u64,
+     pub title: String,
+     pub options: Vec<PermissionOption>,
++    /// The tool call's kind as the agent reported it (`execute`, `edit`, `fetch`, ...), and its
++    /// raw input as pretty JSON, capped. Both optional on the wire, and only sent to a client
++    /// that announced it reads them (see `browser_channel::reads_raw_input`): an approval must
++    /// show what it approves, MCP parameters included (audit 2026-12-05).
++    #[serde(
++        default,
++        deserialize_with = "present",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub tool_kind: Option<String>,
++    #[serde(
++        default,
++        deserialize_with = "present",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub raw_input: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

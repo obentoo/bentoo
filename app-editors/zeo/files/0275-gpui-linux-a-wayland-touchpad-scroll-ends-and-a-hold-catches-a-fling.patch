@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 5 Dec 2026 17:05:50 -0300
+Subject: [PATCH] gpui_linux: a Wayland touchpad scroll ends with Ended, and
+ touching the pad catches a fling
+
+Phase 2 of smooth scrolling (zeo-workspace docs/SMOOTH-SCROLL-DESIGN.md,
+approved 2026-12-05). 0274's kinetic scrolling coasts after a touchpad
+scroll's Ended, but on Wayland none ever came: finger and continuous axis
+events were dispatched as Pixels with the phase always Moved, and
+wl_pointer.axis_stop fell into the `_ => {}` arm.
+
+- axis_stop with source Finger, while a finger scroll is under way, ends the
+  frame with a zero-delta Pixels Ended (after the frame's own delta, if it
+  carried one). The first finger axis after a stop is Started.
+- pointer-gestures' hold gesture (protocol version 3, bound only when the
+  compositor offers it) begins as a zero Started scroll, which is what
+  catches a running fling when fingers rest on the pad; a hold released
+  without scrolling closes with Ended, and a cancelled hold (it became a
+  scroll) sends nothing, since its axis events follow.
+
+Wheel (discrete) and continuous (non-finger) sources keep their Moved-only
+events. Event timestamps are still not used: the animator stamps samples
+when the window receives them.
+
+Upstream context: open PR #55857 adds the same Wayland hunks. If it merges,
+drop this patch and keep 0274's KINETIC_PLATFORM honest about whether the
+compositor's events already coast.
+
+Not provable on Xvfb (X11, no touchpad): owed a manual check on a real
+touchpad under Wayland -- a fast two-finger flick coasts, a slow lift does
+not, and resting two fingers on the pad stops the coast.
+
+UNGROUPED, after 0274.
+---
+
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index 955e8a43..87d2c87b 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -44,7 +44,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
+     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+ };
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
++    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+ };
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+     self, ZwpPrimarySelectionOfferV1,
+@@ -365,6 +365,8 @@ pub(crate) struct WaylandClientState {
+     wl_pointer: Option<wl_pointer::WlPointer>,
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+     pinch_scale: f32,
++    /// Fingers resting on the touchpad: what stops a kinetic scroll (Zeo).
++    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+     data_device: Option<wl_data_device::WlDataDevice>,
+@@ -400,6 +402,10 @@ pub(crate) struct WaylandClientState {
+     vertical_modifier: f32,
+     horizontal_modifier: f32,
+     scroll_event_received: bool,
++    /// A finger scroll is under way: its next frame is `Moved`, not `Started`.
++    finger_scroll_active: bool,
++    /// This frame carried `axis_stop` for a finger scroll: it ends in `Ended`.
++    finger_axis_stopped: bool,
+     enter_token: Option<()>,
+     button_pressed: Option<MouseButton>,
+     mouse_focused_window: Option<WaylandWindowStatePtr>,
+@@ -1071,6 +1077,7 @@ impl WaylandConnection {
+             wl_keyboard: None,
+             pinch_gesture: None,
+             pinch_scale: 1.0,
++            hold_gesture: None,
+             cursor_shape_device: None,
+             data_device,
+             primary_selection,
+@@ -1116,6 +1123,8 @@ impl WaylandConnection {
+             },
+             capslock: Capslock { on: false },
+             scroll_event_received: false,
++            finger_scroll_active: false,
++            finger_axis_stopped: false,
+             axis_source: AxisSource::Wheel,
+             mouse_location: None,
+             continuous_scroll_delta: None,
+@@ -2018,6 +2027,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
+                     },
+                 );
++                // Hold gestures arrived in version 3 of the protocol.
++                state.hold_gesture = state
++                    .globals
++                    .gesture_manager
++                    .as_ref()
++                    .filter(|gesture_manager| gesture_manager.version() >= 3)
++                    .map(|gesture_manager| gesture_manager.get_hold_gesture(&pointer, qh, ()));
+ 
+                 if let Some(wl_pointer) = &state.wl_pointer {
+                     wl_pointer.release();
+@@ -2692,22 +2708,51 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     _ => unreachable!(),
+                 }
+             }
++            // The fingers left the touchpad: the scroll's end, which is what
++            // lets gpui coast (Zeo smooth scrolling, the same hunks as upstream
++            // PR #55857). Only finger scrolls are framed in phases.
++            wl_pointer::Event::AxisStop { .. } => {
++                if state.axis_source == AxisSource::Finger && state.finger_scroll_active {
++                    state.finger_axis_stopped = true;
++                    state.scroll_event_received = true;
++                }
++            }
+             wl_pointer::Event::Frame => {
+                 if state.scroll_event_received {
+                     state.scroll_event_received = false;
+                     let continuous = state.continuous_scroll_delta.take();
+                     let discrete = state.discrete_scroll_delta.take();
+-                    if let Some(continuous) = continuous {
+-                        if let Some(window) = state.mouse_focused_window.clone() {
+-                            let input = PlatformInput::Scroll(ScrollEvent {
+-                                position: state.mouse_location.unwrap(),
+-                                delta: ScrollDelta::Pixels(continuous),
+-                                modifiers: state.modifiers,
+-                                touch_phase: TouchPhase::Moved,
+-                                source: ScrollSource::Pointer,
+-                            });
++                    let stopped = std::mem::take(&mut state.finger_axis_stopped);
++                    if continuous.is_some() || stopped {
++                        let finger = state.axis_source == AxisSource::Finger;
++                        let mut events = Vec::with_capacity(2);
++                        if let Some(continuous) = continuous {
++                            let touch_phase = if finger && !state.finger_scroll_active {
++                                TouchPhase::Started
++                            } else {
++                                TouchPhase::Moved
++                            };
++                            state.finger_scroll_active |= finger;
++                            events.push((ScrollDelta::Pixels(continuous), touch_phase));
++                        }
++                        if stopped {
++                            state.finger_scroll_active = false;
++                            events.push((ScrollDelta::Pixels(Point::default()), TouchPhase::Ended));
++                        }
++                        if let Some(window) = state.mouse_focused_window.clone()
++                            && let Some(position) = state.mouse_location
++                        {
++                            let modifiers = state.modifiers;
+                             drop(state);
+-                            window.handle_input(input);
++                            for (delta, touch_phase) in events {
++                                window.handle_input(PlatformInput::Scroll(ScrollEvent {
++                                    position,
++                                    delta,
++                                    modifiers,
++                                    touch_phase,
++                                    source: ScrollSource::Pointer,
++                                }));
++                            }
+                         }
+                     } else if let Some(discrete) = discrete
+                         && let Some(window) = state.mouse_focused_window.clone()
+@@ -2814,6 +2859,43 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+     }
+ }
+ 
++/// Fingers resting on the touchpad stop a kinetic scroll: the hold begins as
++/// a zero `Started` scroll, which gpui reads as the touchpad being touched
++/// again, and a hold released without scrolling closes it with `Ended`.
++impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
++        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        let client = this.get_client();
++        let state = client.borrow_mut();
++        let touch_phase = match event {
++            zwp_pointer_gesture_hold_v1::Event::Begin { .. } => TouchPhase::Started,
++            // Cancelled: the hold became a scroll, whose own axis events follow.
++            zwp_pointer_gesture_hold_v1::Event::End { cancelled: 0, .. } => TouchPhase::Ended,
++            _ => return,
++        };
++        let (Some(window), Some(position)) =
++            (state.mouse_focused_window.clone(), state.mouse_location)
++        else {
++            return;
++        };
++        let input = PlatformInput::Scroll(ScrollEvent {
++            position,
++            delta: ScrollDelta::Pixels(Point::default()),
++            modifiers: state.modifiers,
++            touch_phase,
++            source: ScrollSource::Pointer,
++        });
++        drop(state);
++        window.handle_input(input);
++    }
++}
++
+ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ObjectId> for WaylandClientStatePtr {
+     fn event(
+         this: &mut Self,
