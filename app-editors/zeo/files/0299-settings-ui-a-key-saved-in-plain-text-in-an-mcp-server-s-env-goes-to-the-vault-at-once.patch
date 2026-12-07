@@ -1,0 +1,265 @@
+From 41aa3a91a20e080a57aa88d6e7ae6dd9098f9111 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 7 Dec 2026 14:17:51 -0300
+Subject: [PATCH] settings_ui: a key saved in plain text in an MCP server's env
+ goes to the vault at once
+
+The operator's decision of 2026-12-06: "save-time interception to the vault". 0271 found keys
+written in plain text in an MCP server's `env` and offered "Move to Vault" on the Secrets page,
+one click each; until that click the key sat in `settings.json`. 0298 makes it pressing: its
+one-time import brings the host's servers over as they are, six of them with a key in `env`.
+
+Every change of Zeo's settings -- the MCP server form, `settings.json` edited by hand, 0298's
+import -- is now looked at (`observe_global::<SettingsStore>`), and each variable 0271's
+`looks_like_secret` names is moved exactly as its button does: the value is stored in the
+Secret Service under `secret://zeo-mcp/<server>.<variable>` (0271's `reference_for`) and the
+variable then holds the reference, which Zeo resolves through azukari when it starts the server
+(0270).
+
+- Only when an executable `azukari` is on `PATH`: without one a `secret://` value cannot be
+  resolved and 0270 refuses to start the server, so the key stays where it is (logged once,
+  `plaintext_secret_kept reason=no_azukari`) and the Secrets page still lists it.
+- The variable is rewritten only if it still holds the value that was stored: an edit made
+  meanwhile wins. A pair being moved is not stored twice when the settings change again.
+- Not in a test's app (`cfg(test)` or `test-support`): it would write the real keyring.
+- The value is never logged; the reference is.
+
+Declared with the plain-text panel (`plaintext_secrets_panel.rs`) and started from
+`settings_ui::init`, after the update queue it shares nothing with.
+
+Logged: `settings_ui event=plaintext_secret_intercepted server= variable= reference=`, and
+`plaintext_secret_kept` at warn with its reason.
+
+Tests: `plaintext_autovault_finds_only_an_executable_azukari` (no PATH, a directory named
+azukari, a file that cannot run, then an executable one). The move itself is 0271's code path,
+covered there; its keyring half needs a Secret Service and is the operator's live check.
+---
+
+diff --git a/crates/settings_ui/src/pages.rs b/crates/settings_ui/src/pages.rs
+index a7f482c9..919f2e25 100644
+--- a/crates/settings_ui/src/pages.rs
++++ b/crates/settings_ui/src/pages.rs
+@@ -60,3 +60,6 @@ pub use tool_permissions_setup::{
+     render_move_path_tool_config, render_skill_tool_config, render_terminal_tool_config,
+     render_web_search_tool_config, render_write_file_tool_config,
+ };
++
++// 0.50.0: started from `settings_ui::init`; declared with the Secrets page's plain-text panel.
++pub(crate) use plaintext_secrets_panel::start_plaintext_autovault;
+diff --git a/crates/settings_ui/src/pages/plaintext_autovault.rs b/crates/settings_ui/src/pages/plaintext_autovault.rs
+new file mode 100644
+index 00000000..555b12d6
+--- /dev/null
++++ b/crates/settings_ui/src/pages/plaintext_autovault.rs
+@@ -0,0 +1,144 @@
++//! A key saved in plain text in an MCP server's `env` goes to the vault at once (0.50.0; the
++//! operator's decision of 2026-12-06: "save-time interception to the vault").
++//!
++//! 0271 found such keys and offered "Move to Vault" on the Secrets page, one click each; until the
++//! click the key sat in `settings.json`. Now every change of Zeo's settings -- the MCP server
++//! form, `settings.json` edited by hand, 0298's import of the host's servers -- is looked at, and
++//! each variable [`looks_like_secret`](super::super::plaintext_secrets::looks_like_secret) is moved
++//! as that button does: the value is stored in the Secret Service under
++//! `secret://zeo-mcp/<server>.<variable>` and the variable then holds the reference, which Zeo
++//! resolves through azukari when it starts the server (0270).
++//!
++//! Only when azukari is on `PATH`: without it a `secret://` value cannot be resolved and the
++//! server would not start (0270 refuses it), so the key is left where it is and the Secrets page
++//! still lists it. The variable is rewritten only if it still holds the value that was stored --
++//! an edit made meanwhile wins. The value is never logged.
++
++use std::collections::BTreeSet;
++use std::path::Path;
++
++use fs::Fs;
++use gpui::{App, AppContext as _, Global};
++use settings::{ContextServerSettingsContent, SettingsStore};
++
++use super::super::plaintext_secrets::{Finding, reference_for};
++use super::zeo_settings_findings;
++
++/// The `(server, variable)` pairs being moved now, so a settings change seen twice does not store
++/// the same key twice; and whether the missing azukari was already logged.
++#[derive(Default)]
++struct AutovaultState {
++    in_flight: BTreeSet<(String, String)>,
++    warned_no_azukari: bool,
++}
++
++impl Global for AutovaultState {}
++
++/// Whether an executable named `azukari` is in one of `path`'s directories.
++pub(crate) fn azukari_in(path: Option<&std::ffi::OsStr>) -> bool {
++    path.is_some_and(|path| {
++        std::env::split_paths(path).any(|dir| is_executable(&dir.join("azukari")))
++    })
++}
++
++fn is_executable(path: &Path) -> bool {
++    use std::os::unix::fs::PermissionsExt as _;
++    std::fs::metadata(path)
++        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
++}
++
++/// Starts watching Zeo's settings. Not in a test's app: it would write the real keyring.
++pub(crate) fn start(cx: &mut App) {
++    if cfg!(any(test, feature = "test-support")) {
++        return;
++    }
++    cx.observe_global::<SettingsStore>(intercept).detach();
++}
++
++fn intercept(cx: &mut App) {
++    let findings: Vec<Finding> = {
++        let state = cx.default_global::<AutovaultState>();
++        let in_flight = state.in_flight.clone();
++        zeo_settings_findings(cx)
++            .into_iter()
++            .filter(|f| !in_flight.contains(&(f.server.clone(), f.variable.clone())))
++            .collect()
++    };
++    if findings.is_empty() {
++        return;
++    }
++    if !azukari_in(std::env::var_os("PATH").as_deref()) {
++        let state = cx.default_global::<AutovaultState>();
++        if !state.warned_no_azukari {
++            state.warned_no_azukari = true;
++            log::warn!(
++                "settings_ui event=plaintext_secret_kept reason=no_azukari count={}",
++                findings.len()
++            );
++        }
++        return;
++    }
++    let fs = <dyn Fs>::global(cx);
++    for finding in findings {
++        let reference = match reference_for(&finding.server, &finding.variable) {
++            Ok(reference) => reference,
++            Err(error) => {
++                log::warn!(
++                    "settings_ui event=plaintext_secret_kept server={} variable={} reason={error:#}",
++                    finding.server,
++                    finding.variable
++                );
++                continue;
++            }
++        };
++        let key = (finding.server.clone(), finding.variable.clone());
++        cx.default_global::<AutovaultState>()
++            .in_flight
++            .insert(key.clone());
++        let uri = reference.uri();
++        let value = finding.value.clone();
++        let store =
++            cx.background_spawn(async move { secret_vault::store(&reference, None, &value).await });
++        let fs = fs.clone();
++        cx.spawn(async move |cx| {
++            let stored = store.await;
++            cx.update(|cx| {
++                match stored {
++                    Ok(()) => {
++                        let (server, variable, plaintext, written) = (
++                            finding.server.clone(),
++                            finding.variable.clone(),
++                            finding.value,
++                            uri.clone(),
++                        );
++                        settings::update_settings_file(fs, cx, move |content, _| {
++                            if let Some(ContextServerSettingsContent::Stdio { command, .. }) =
++                                content.project.context_servers.get_mut(server.as_str())
++                                && let Some(env) = command.env.as_mut()
++                                && env.get(&variable) == Some(&plaintext)
++                            {
++                                env.insert(variable, written);
++                            }
++                        });
++                        log::info!(
++                            "settings_ui event=plaintext_secret_intercepted server={} variable={} reference={uri}",
++                            key.0,
++                            key.1
++                        );
++                    }
++                    Err(error) => log::warn!(
++                        "settings_ui event=plaintext_secret_kept server={} variable={} reason={error:#}",
++                        key.0,
++                        key.1
++                    ),
++                }
++                cx.default_global::<AutovaultState>().in_flight.remove(&key);
++            });
++        })
++        .detach();
++    }
++}
++
++#[cfg(test)]
++#[path = "plaintext_autovault_tests.rs"]
++mod plaintext_autovault_tests;
+diff --git a/crates/settings_ui/src/pages/plaintext_autovault_tests.rs b/crates/settings_ui/src/pages/plaintext_autovault_tests.rs
+new file mode 100644
+index 00000000..38da424e
+--- /dev/null
++++ b/crates/settings_ui/src/pages/plaintext_autovault_tests.rs
+@@ -0,0 +1,32 @@
++//! 0.50.0: a key saved in plain text moves to the vault, only when azukari can resolve it.
++//! Hostile halves first: no PATH, a directory named azukari and a file that cannot run are not
++//! azukari.
++
++use super::azukari_in;
++
++#[test]
++fn plaintext_autovault_finds_only_an_executable_azukari() {
++    use std::os::unix::fs::PermissionsExt as _;
++    let tmp = tempfile::tempdir().unwrap();
++    let (empty, plain, bin) = (
++        tmp.path().join("empty"),
++        tmp.path().join("plain"),
++        tmp.path().join("bin"),
++    );
++    for dir in [&empty, &plain, &bin] {
++        std::fs::create_dir_all(dir).unwrap();
++    }
++    std::fs::create_dir(empty.join("azukari")).unwrap();
++    std::fs::write(plain.join("azukari"), "").unwrap();
++    std::fs::write(bin.join("azukari"), "#!/bin/sh\n").unwrap();
++    std::fs::set_permissions(bin.join("azukari"), std::fs::Permissions::from_mode(0o755)).unwrap();
++
++    assert!(!azukari_in(None), "no PATH");
++    let without = std::env::join_paths([&empty, &plain]).unwrap();
++    assert!(
++        !azukari_in(Some(&without)),
++        "a directory and a file that cannot run"
++    );
++    let with = std::env::join_paths([&empty, &bin]).unwrap();
++    assert!(azukari_in(Some(&with)));
++}
+diff --git a/crates/settings_ui/src/pages/plaintext_secrets_panel.rs b/crates/settings_ui/src/pages/plaintext_secrets_panel.rs
+index a340e43c..c5c596a9 100644
+--- a/crates/settings_ui/src/pages/plaintext_secrets_panel.rs
++++ b/crates/settings_ui/src/pages/plaintext_secrets_panel.rs
+@@ -323,6 +323,11 @@ impl Render for PlaintextSecretsPanel {
+     }
+ }
+ 
++/// 0.50.0: the same move, done at every settings change instead of on a click.
++#[path = "plaintext_autovault.rs"]
++mod plaintext_autovault;
++pub(crate) use plaintext_autovault::start as start_plaintext_autovault;
++
+ #[cfg(test)]
+ #[path = "plaintext_secrets_panel_tests.rs"]
+ mod plaintext_secrets_panel_tests;
+diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
+index df536f6a..6446afe4 100644
+--- a/crates/settings_ui/src/settings_ui.rs
++++ b/crates/settings_ui/src/settings_ui.rs
+@@ -454,6 +454,8 @@ pub fn init(cx: &mut App) {
+     init_renderers(cx);
+     let queue = ProjectSettingsUpdateQueue::new(cx);
+     cx.set_global(queue);
++    // 0.50.0: a key saved in plain text in an MCP server's env goes to the vault at once.
++    pages::start_plaintext_autovault(cx);
+ 
+     cx.on_action(|_: &OpenSettings, cx| {
+         open_settings_editor(None, None, None, cx);

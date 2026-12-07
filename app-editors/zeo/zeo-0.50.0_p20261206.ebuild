@@ -1726,7 +1726,10 @@ IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 # top of that one and applies with or without kekkai's (since 0.38.0); the jail's
 # side, 0218, is applied only when both kyomei and kekkai are on.
 # browser-extension? requires devtools-bridge: the browser reaches Zeo through
-# 0052's bridge socket, and 0058 is generated on top of it.
+# 0052's bridge socket, and 0058 is generated on top of it -- and kekkai since
+# 0.50.0: 0058's agent_ui.rs hunk is generated on top of kekkai's group, and
+# without it does not apply (found by the USE-combination check, 2026-12-07:
+# 32 combinations broken since well before 0.50.0).
 # devtools-panel? requires browser-extension: 0063 extends 0058's session code
 # and is generated on top of it.
 # epic? requires claude-agent-acp-plus: 0066 is generated on top of that group.
@@ -1739,7 +1742,7 @@ REQUIRED_USE="
 	neovim? ( test )
 	kekkai? ( claude-agent-acp-plus devtools-bridge )
 	kyomei? ( claude-agent-acp-plus )
-	browser-extension? ( devtools-bridge )
+	browser-extension? ( devtools-bridge kekkai )
 	devtools-panel? ( browser-extension )
 	devtools-bridge? ( claude-agent-acp-plus )
 	epic? ( claude-agent-acp-plus )
@@ -1816,7 +1819,7 @@ RDEPEND="
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
 	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
-	kyomei? ( app-crypt/kyomei )
+	kyomei? ( >=app-crypt/kyomei-0.7.0 )
 	azukari? ( app-crypt/azukari )
 	browser-extension? ( www-plugins/zeo-browser )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
@@ -2034,6 +2037,8 @@ src_prepare() {
 		"${FILESDIR}/0287-project-a-local-mcp-server-learns-where-the-tools-are-and-nothing-else-from-the-shell.patch"
 		# 0289: the catalog follows 0281 and 0282 -- six new strings in sixteen languages.
 		"${FILESDIR}/0289-zeo-i18n-the-catalog-follows-0281-and-0282-6-new-strings-in-sixteen-languages.patch"
+		# 0300 (0.50.0): a colour per project tints its window's title bar and status bar.
+		"${FILESDIR}/0300-workspace-platform-title-bar-sidebar-a-colour-per-project-tints-its-window-s-bars.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2486,6 +2491,8 @@ src_prepare() {
 			# Session's New Thread). 0288: 0281's setting carries the Zeo badge (0172's list).
 			"${FILESDIR}/0279-agent-ui-what-another-thread-said-arrives-as-a-quotation.patch"
 			"${FILESDIR}/0288-settings-ui-the-svg-preview-s-setting-carries-the-zeo-badge.patch"
+			# 0295 (0.50.0): the Zeo badge covers ui_language and every setting under smooth_scroll.
+			"${FILESDIR}/0295-settings-ui-the-zeo-badge-covers-the-interface-language-and-smooth-scrolling.patch"
 		)
 	fi
 
@@ -2612,6 +2619,10 @@ src_prepare() {
 			# agent_sandbox.kekkai_path (ai_jail_path still read); this USE flag and group, ai-jail until
 			# 0.40.0. On 0230.
 			"${FILESDIR}/0235-agent-sandbox-settings-ui-zeo-runs-kekkai-and-ai-jail-for-one-release.patch"
+			# 0296 (0.50.0): the Secrets page names each secret's uses and lists the keyring's other items.
+			"${FILESDIR}/0296-settings-ui-secret-vault-the-secrets-page-says-where-each-secret-is-used-and-lists-the-keyring-s-other-items.patch"
+			# 0297 (0.50.0): a jail sees the project's .env files as empty files (mask_env_files).
+			"${FILESDIR}/0297-agent-sandbox-settings-ui-a-jail-sees-the-project-s-env-files-as-empty-files.patch"
 			# 0236 (0.40.0): the operator's read-only folders (agent_sandbox.ro_maps) stay mapped with Skills
 			# off -- since 0221 they were chained into the skills' maps and a project without skills dropped
 			# both. On 0235.
@@ -2622,6 +2633,8 @@ src_prepare() {
 			"${FILESDIR}/0244-agent-sandbox-a-jail-reads-the-shared-claude-config-and-saves-the-switch.patch"
 			# 0251 (0.43.0): strictMcpConfig for a jailed session -- only the MCP servers Zeo hands it load.
 			"${FILESDIR}/0251-agent-servers-a-jailed-session-loads-only-the-mcp-servers-zeo-hands-it.patch"
+			# 0298 (0.50.0): Zeo is the one source of MCP servers -- import, strictMcpConfig, copies retired.
+			"${FILESDIR}/0298-agent-ui-agent-servers-claude-home-zeo-becomes-the-one-source-of-its-claude-sessions-mcp-servers.patch"
 		)
 	fi
 
@@ -2664,6 +2677,11 @@ src_prepare() {
 			# 0290 (0.49.0): a change of the project's account is delivered into the running
 			# adapter's folder instead of restarting it; Zeo names the account the folder holds.
 			"${FILESDIR}/0290-zeo-kyomei-agent-ui-a-change-of-the-project-s-account-reaches-the-running-adapter-in-place.patch"
+			# 0292 (0.50.0): a one-year setup token as an opt-in on the AI Accounts page, off by
+			# default, with its warning; needs kyomei >= 0.7.0 (add --setup-token).
+			"${FILESDIR}/0292-zeo-kyomei-settings-ui-a-one-year-setup-token-is-an-opt-in-of-the-ai-accounts-page.patch"
+			# 0294 (0.50.0): the context ring takes kyomei's cached five-hour reading when newer.
+			"${FILESDIR}/0294-zeo-kyomei-agent-ui-the-context-ring-reads-kyomei-s-usage-during-a-long-turn.patch"
 		)
 	fi
 
@@ -2681,6 +2699,8 @@ src_prepare() {
 			"${FILESDIR}/0259-agent-sandbox-a-jailed-project-s-folder-gets-the-automatic-swap-too.patch"
 			# 0291 (0.49.0): the jail records its Claude folder, so 0290 switches it in place too.
 			"${FILESDIR}/0291-agent-sandbox-a-jail-s-account-change-is-delivered-into-its-claude-folder-the-jail-goes-on.patch"
+			# 0293 (0.50.0): the jail's test fixtures learn 0292's long_lived field.
+			"${FILESDIR}/0293-agent-sandbox-settings-ui-the-jail-s-account-fixtures-name-long-lived.patch"
 		)
 	fi
 
@@ -2759,6 +2779,8 @@ src_prepare() {
 	fi
 	if use azukari && use kekkai; then
 		PATCHES+=( "${FILESDIR}/0271-settings-ui-the-secrets-page-finds-keys-left-in-plain-text-and-moves-them-to-the-vault.patch" )
+		# 0299 (0.50.0): a key saved in plain text in an MCP server's env goes to the vault at once.
+		"${FILESDIR}/0299-settings-ui-a-key-saved-in-plain-text-in-an-mcp-server-s-env-goes-to-the-vault-at-once.patch"
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary

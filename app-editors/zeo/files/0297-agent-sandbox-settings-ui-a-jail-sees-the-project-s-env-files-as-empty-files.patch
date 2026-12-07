@@ -1,0 +1,758 @@
+From de6cab79cf44734e49b99a6ce1b8d63af3c9171b Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 7 Dec 2026 13:48:54 -0300
+Subject: [PATCH] agent_sandbox, settings_ui: a jail sees the project's .env
+ files as empty files
+
+The operator's decision of 2026-12-06, in the MCP-keys round: mask `.env*` in jails by
+default. A jail maps the project writable, so a key kept in a `.env` was the agent's to read,
+and to send anywhere `allow_hosts` lets it.
+
+kekkai already masks a path (`--mask PATH`: an empty file mounted over it) and takes globs too,
+but it expands a glob by walking the whole project -- every file of `node_modules` and
+`target` -- at every start. So Zeo finds the files itself (`agent_sandbox::env_masks`) and
+passes literal paths, which kekkai mounts without a walk:
+
+- masked: `.env`, `.envrc` (direnv's, which exports variables), `.env.<x>`, `.env-<x>`;
+- left readable: `.env.example`, `.sample`, `.template`, `.dist`, `.defaults` -- names, not
+  keys, which an agent needs to know what a project expects;
+- the walk skips `.git`, `node_modules`, `target`, `vendor`, `dist`, `build`, the Python and JS
+  caches, goes five levels deep, follows no symlink, and stops after 50 000 entries or 64 files
+  (`truncated` in the log); it runs on the background executor, at each jail start.
+
+Only files present at the start are masked: one the agent creates in the jail is its own.
+
+Setting `agent_sandbox.mask_env_files`, default `true`, and a project's own choice under
+`agent_sandbox.projects.<root>.mask_env_files`; the Agent Sandbox page shows it as "Hide the .env
+Files" among the host switches, before Give the GPU. Not a layer of the host view: it applies
+with Hide the Host off, as Give the GPU does. Two strings in sixteen catalogs (native review of
+fifteen owed).
+
+Logged: `agent_sandbox event=env_files_masked count= truncated=` at each jailed start.
+
+Tests (`env_masks_tests`): the names (seven templates and look-alikes kept), the walk (a
+dependency's and a build's `.env`, a symlinked directory and one past the depth are not
+masked; a project's and a package's are), a missing root. The jail page's tab order gains
+the switch.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 3810504d..052fcdd8 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -3265,6 +3265,10 @@
+     // (kekkai --minimal-etc). On by default since 0.40.0 (operator, 2026-12-01); skipped on a
+     // kekkai without the option.
+     "minimal_etc": true,
++    // Show the jail the project's .env files (.env, .envrc, .env.local, ...) as empty files, so
++    // a key kept there stays out of the agent's reach; templates such as .env.example stay
++    // readable. On by default since 0.50.0 (operator, 2026-12-06).
++    "mask_env_files": true,
+     // The kernel release uname(2) reports in a jail that hides the kernel, such as "6.12.0"
+     // (kekkai --kernel-release). `null` leaves kekkai's own.
+     "kernel_release": null,
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 0ff362df..5c0f01b1 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -13,6 +13,7 @@ pub mod control;
+ pub mod cpu_reserve;
+ pub mod disk_watch;
+ pub mod egress_watch;
++pub mod env_masks;
+ pub mod git_reach;
+ pub mod host_view;
+ pub mod jail_hostname;
+diff --git a/crates/agent_sandbox/src/capabilities.rs b/crates/agent_sandbox/src/capabilities.rs
+index ad094700..76df0173 100644
+--- a/crates/agent_sandbox/src/capabilities.rs
++++ b/crates/agent_sandbox/src/capabilities.rs
+@@ -400,6 +400,14 @@ pub fn set_project_minimal_etc(root: &Path, on: bool, cx: &mut App) -> Task<bool
+     write_entry(root, "minimal_etc", write, cx)
+ }
+ 
++/// Sets the project's `mask_env_files` (the page's Hide the .env Files, 0.50.0); a restart
++/// applies it.
++pub fn set_project_mask_env_files(root: &Path, on: bool, cx: &mut App) -> Task<bool> {
++    let write =
++        move |entry: &mut AgentSandboxProjectSettingsContent| entry.mask_env_files = Some(on);
++    write_entry(root, "mask_env_files", write, cx)
++}
++
+ /// Sets the project's `gpu` (ai-jail's --gpu; the page's Give the GPU, 0.40.0); a restart
+ /// applies it.
+ pub fn set_project_gpu(root: &Path, on: bool, cx: &mut App) -> Task<bool> {
+diff --git a/crates/agent_sandbox/src/env_masks.rs b/crates/agent_sandbox/src/env_masks.rs
+new file mode 100644
+index 00000000..a009d9f4
+--- /dev/null
++++ b/crates/agent_sandbox/src/env_masks.rs
+@@ -0,0 +1,131 @@
++//! A jail does not see the project's `.env` files (Zeo 0.50.0; the operator's decision of
++//! 2026-12-06: "mask `.env*` in jails by default").
++//!
++//! A jail maps the project writable, so whatever key a `.env` holds was the agent's to read --
++//! and to send anywhere `allow_hosts` lets it. kekkai already offers `--mask PATH` (an empty file
++//! mounted over it). It also takes globs, but it expands one by walking the whole project, every
++//! file of `node_modules` and `target` included, at every start; so Zeo finds the files itself,
++//! with a walk that skips the trees nobody keeps a `.env` in and stops early, and passes literal
++//! paths, which kekkai mounts without a walk.
++//!
++//! What is masked: `.env`, `.envrc` (direnv's, which exports variables), `.env.<anything>` and
++//! `.env-<anything>`. What is not: the templates a project commits for others to copy --
++//! `.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.defaults` -- which hold
++//! names, not keys, and which an agent needs to read to know what a project expects.
++//!
++//! Only files that exist at the start are masked: one the agent creates in the jail is its own.
++
++use std::fs;
++use std::path::{Path, PathBuf};
++
++/// The kekkai option.
++pub const MASK_OPTION: &str = "--mask";
++
++/// Directories the walk never enters: dependencies, build output and VCS data, where a `.env` is
++/// a package's own fixture rather than the project's key -- and where nearly all of a large
++/// project's entries are.
++const SKIPPED_DIRS: &[&str] = &[
++    ".git",
++    ".hg",
++    ".svn",
++    "node_modules",
++    "target",
++    "vendor",
++    "dist",
++    "build",
++    ".venv",
++    "venv",
++    "__pycache__",
++    ".next",
++    ".nuxt",
++    ".cache",
++    ".turbo",
++    ".gradle",
++];
++
++/// How deep the walk goes below the project root: a monorepo keeps a `.env` per package, a few
++/// levels down (`apps/web/.env`), and nothing a human keeps by hand sits deeper.
++const MAX_DEPTH: usize = 5;
++/// Entries read before the walk stops: a bound on a start's cost, whatever the project holds.
++const MAX_ENTRIES: usize = 50_000;
++/// Files masked at most: each is one mount.
++const MAX_MASKS: usize = 64;
++
++const TEMPLATE_SUFFIXES: &[&str] = &["example", "sample", "template", "dist", "defaults"];
++
++/// Whether a file named `name` is one the jail must not see.
++pub fn is_env_file(name: &str) -> bool {
++    if name == ".env" || name == ".envrc" {
++        return true;
++    }
++    let Some(rest) = name
++        .strip_prefix(".env.")
++        .or_else(|| name.strip_prefix(".env-"))
++    else {
++        return false;
++    };
++    !rest.is_empty()
++        && !TEMPLATE_SUFFIXES
++            .iter()
++            .any(|suffix| rest.eq_ignore_ascii_case(suffix))
++}
++
++/// What the walk found, and whether it stopped before the end.
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct EnvFiles {
++    pub paths: Vec<PathBuf>,
++    /// The walk hit [`MAX_ENTRIES`] or [`MAX_MASKS`]: files past that point stay visible.
++    pub truncated: bool,
++}
++
++/// The project's `.env` files, by a bounded walk from `root` that follows no symlink (a link
++/// out of the project is not the project's file, and the jail resolves it to its own view).
++pub fn find_env_files(root: &Path) -> EnvFiles {
++    let mut found = EnvFiles::default();
++    let mut entries = 0usize;
++    let mut stack = vec![(root.to_path_buf(), 0usize)];
++    while let Some((dir, depth)) = stack.pop() {
++        let Ok(read) = fs::read_dir(&dir) else {
++            continue;
++        };
++        let mut children: Vec<_> = read.filter_map(Result::ok).collect();
++        children.sort_by_key(|entry| entry.file_name());
++        for entry in children {
++            entries += 1;
++            if entries > MAX_ENTRIES || found.paths.len() >= MAX_MASKS {
++                found.truncated = true;
++                return found;
++            }
++            let Ok(kind) = entry.file_type() else {
++                continue;
++            };
++            let name = entry.file_name();
++            let Some(name) = name.to_str() else {
++                continue;
++            };
++            if kind.is_file() && is_env_file(name) {
++                found.paths.push(entry.path());
++            } else if kind.is_dir() && depth < MAX_DEPTH && !SKIPPED_DIRS.contains(&name) {
++                stack.push((entry.path(), depth + 1));
++            }
++        }
++    }
++    found.paths.sort();
++    found
++}
++
++/// kekkai's options for `files`.
++pub fn mask_args(files: &EnvFiles) -> Vec<String> {
++    files
++        .paths
++        .iter()
++        // A path that is not UTF-8 cannot be named on kekkai's command line unchanged; it is
++        // left visible rather than masked under a mangled name.
++        .filter_map(|path| path.to_str())
++        .flat_map(|path| [MASK_OPTION.to_string(), path.to_string()])
++        .collect()
++}
++
++#[cfg(test)]
++#[path = "env_masks_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/env_masks_tests.rs b/crates/agent_sandbox/src/env_masks_tests.rs
+new file mode 100644
+index 00000000..0faa48f6
+--- /dev/null
++++ b/crates/agent_sandbox/src/env_masks_tests.rs
+@@ -0,0 +1,77 @@
++//! 0.50.0: the jail does not see the project's `.env` files. Hostile halves first: a template is
++//! not masked, nothing under `node_modules` is walked, a symlinked directory is not followed, and
++//! the walk stops at its depth.
++
++use std::fs;
++use std::path::Path;
++
++use super::{EnvFiles, find_env_files, is_env_file, mask_args};
++
++#[test]
++fn env_masks_names() {
++    for masked in [
++        ".env",
++        ".envrc",
++        ".env.local",
++        ".env.production",
++        ".env-dev",
++    ] {
++        assert!(is_env_file(masked), "{masked}");
++    }
++    for kept in [
++        ".env.example",
++        ".env.Example",
++        ".env.sample",
++        ".env.template",
++        ".env.dist",
++        ".env.defaults",
++        ".env.",
++        ".environment",
++        "env",
++        "app.env",
++    ] {
++        assert!(!is_env_file(kept), "{kept}");
++    }
++}
++
++fn touch(root: &Path, rel: &str) {
++    let path = root.join(rel);
++    fs::create_dir_all(path.parent().unwrap()).unwrap();
++    fs::write(path, "KEY=value\n").unwrap();
++}
++
++#[test]
++fn env_masks_walk_skips_dependencies_links_and_depth() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path().join("project");
++    touch(&root, ".env");
++    touch(&root, ".env.example");
++    touch(&root, "apps/web/.env.local");
++    touch(&root, "node_modules/pkg/.env");
++    touch(&root, "target/debug/.env");
++    touch(&root, "a/b/c/d/e/f/.env");
++    touch(tmp.path(), "outside/.env");
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("linked")).unwrap();
++
++    let found = find_env_files(&root);
++    assert_eq!(
++        found,
++        EnvFiles {
++            paths: vec![root.join(".env"), root.join("apps/web/.env.local")],
++            truncated: false,
++        }
++    );
++    let args = mask_args(&found);
++    assert_eq!(args.len(), 4);
++    assert_eq!(args[0], "--mask");
++    assert!(args[1].ends_with("/project/.env"), "{}", args[1]);
++}
++
++#[test]
++fn env_masks_missing_root_is_nothing() {
++    assert_eq!(
++        find_env_files(Path::new("/nonexistent/zeo-env-masks")),
++        EnvFiles::default()
++    );
++}
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index d36fbc8b..3040bae7 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -787,7 +787,12 @@ impl LocalLaunch {
+                 (syscall_view, minimal_etc),
+                 layer_required,
+                 reserve_cpus,
+-                (gpu, agents, kernel_release),
++                (
++                    gpu,
++                    agents,
++                    kernel_release,
++                    self.sandbox.mask_env_files_for_key(key.as_deref()),
++                ),
+             )
+             .await
+         {
+@@ -982,7 +987,7 @@ impl LocalLaunch {
+         (syscall_view, minimal_etc): (bool, bool),
+         (syscall_view_required, minimal_etc_required): (bool, bool),
+         reserve_cpus: bool,
+-        (gpu, agents, kernel_release): (bool, bool, Option<String>),
++        (gpu, agents, kernel_release, mask_env_files): (bool, bool, Option<String>, bool),
+     ) -> Result<Checked, Box<(LaunchCause, Option<Version>)>> {
+         let no_version = |cause| Box::new((cause, None));
+         // One scan of the protected folders per launch: every check below shares it.
+@@ -1083,6 +1088,22 @@ impl LocalLaunch {
+             minimal_etc,
+         };
+         let mut host_args = host_view::host_args_for(mask_host, host_layer, Path::exists);
++        // 0.50.0: the project's .env files, found by Zeo's bounded walk (kekkai's own glob walks
++        // the whole tree at every start) and masked by literal path. Off the main thread: it reads
++        // the project's directories.
++        if mask_env_files {
++            let walk_root = canonical_root.clone();
++            let found = self
++                .executor
++                .spawn(async move { crate::env_masks::find_env_files(&walk_root) })
++                .await;
++            log::info!(
++                "agent_sandbox event=env_files_masked count={} truncated={}",
++                found.paths.len(),
++                found.truncated
++            );
++            host_args.extend(crate::env_masks::mask_args(&found));
++        }
+         // 0.40.0: the GPU is the opposite of hiding the host -- device passthrough, asked for
+         // per project -- but it is the same kind of option, about what of the host the jail sees.
+         if gpu {
+diff --git a/crates/agent_sandbox/src/settings.rs b/crates/agent_sandbox/src/settings.rs
+index 5f9c545f..3c5c4f1e 100644
+--- a/crates/agent_sandbox/src/settings.rs
++++ b/crates/agent_sandbox/src/settings.rs
+@@ -79,6 +79,9 @@ pub struct AgentSandboxSettings {
+     /// an allowlist of the host's entries (bug 13 of the operator's list of 2026-11-23). Default:
+     /// `true` since 0.40.0 (operator, 2026-12-01), skipped on an ai-jail without it.
+     pub minimal_etc: bool,
++    /// kekkai's `--mask` over the project's `.env` files (`env_masks`, 0.50.0). Default: `true`
++    /// (operator, 2026-12-06). Not a layer of the host view: it applies with or without it.
++    pub mask_env_files: bool,
+     /// kekkai's `--kernel-release` for every jail that hides the kernel (round 0.40.0); `None`
+     /// leaves kekkai's own release.
+     pub kernel_release: Option<String>,
+@@ -215,6 +218,8 @@ pub struct AgentSandboxProjectSettings {
+     pub syscall_view: Option<bool>,
+     /// `None` follows `agent_sandbox.minimal_etc`.
+     pub minimal_etc: Option<bool>,
++    /// `None` follows `agent_sandbox.mask_env_files`.
++    pub mask_env_files: Option<bool>,
+     /// ai-jail's `--gpu` for this project (0.40.0); `None` is off. Per project only: a GPU in
+     /// every jail would hand each agent the graphics driver's kernel surface.
+     pub gpu: Option<bool>,
+@@ -339,6 +344,13 @@ impl AgentSandboxSettings {
+             .unwrap_or(self.minimal_etc)
+     }
+ 
++    /// Whether the project under `key` hides its `.env` files from the jail (`env_masks`).
++    pub fn mask_env_files_for_key(&self, key: Option<&str>) -> bool {
++        key.and_then(|key| self.projects.get(key))
++            .and_then(|entry| entry.mask_env_files)
++            .unwrap_or(self.mask_env_files)
++    }
++
+     /// The project's own `syscall_view`, if it set one on: as for `overlay_system`, a project
+     /// that asks for it is refused by an ai-jail without it, while the default is skipped there.
+     pub fn syscall_view_set_by_project(&self, key: Option<&str>) -> bool {
+@@ -569,6 +581,8 @@ impl Settings for AgentSandboxSettings {
+             // as it can by default); an ai-jail without them skips the default (launch.rs).
+             syscall_view: sandbox.syscall_view.unwrap_or(true),
+             minimal_etc: sandbox.minimal_etc.unwrap_or(true),
++            // default.json says true (operator, 2026-12-06).
++            mask_env_files: sandbox.mask_env_files.unwrap_or(true),
+             kernel_release: sandbox.kernel_release,
+             claude_ai_connectors: sandbox.claude_ai_connectors.unwrap_or(false),
+             capabilities: {
+@@ -624,6 +638,7 @@ impl Settings for AgentSandboxSettings {
+                         overlay_system: project.overlay_system,
+                         syscall_view: project.syscall_view,
+                         minimal_etc: project.minimal_etc,
++                        mask_env_files: project.mask_env_files,
+                         gpu: project.gpu,
+                         kernel_release: project.kernel_release,
+                         claude_ai_connectors: project.claude_ai_connectors,
+diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
+index 7b7fb9eb..c6441eb1 100644
+--- a/crates/settings_content/src/settings_content.rs
++++ b/crates/settings_content/src/settings_content.rs
+@@ -644,6 +644,12 @@ pub struct AgentSandboxSettingsContent {
+     ///
+     /// Default: true
+     pub minimal_etc: Option<bool>,
++    /// Whether jailed projects see their `.env` files (`.env`, `.envrc`, `.env.local`, ...) as
++    /// empty files, so a key kept in one stays out of the agent's reach. Templates such as
++    /// `.env.example` stay readable. Files the agent creates in the jail are its own.
++    ///
++    /// Default: true
++    pub mask_env_files: Option<bool>,
+     /// The kernel release `uname(2)` reports inside jails that hide the kernel
+     /// (`syscall_view`), such as "6.12.0" -- kekkai's `--kernel-release`. Unset leaves kekkai's
+     /// own choice; an ai-jail or a kekkai without the option ignores it.
+@@ -729,6 +735,8 @@ pub struct AgentSandboxProjectSettingsContent {
+     pub syscall_view: Option<bool>,
+     /// This project's choice of `agent_sandbox.minimal_etc`. Unset follows the default.
+     pub minimal_etc: Option<bool>,
++    /// This project's choice of `agent_sandbox.mask_env_files`. Unset follows the default.
++    pub mask_env_files: Option<bool>,
+     /// This project's `agent_sandbox.kernel_release`. Unset follows the default.
+     pub kernel_release: Option<String>,
+     /// This project's choice of `agent_sandbox.claude_ai_connectors`. Unset follows the default.
+diff --git a/crates/settings_ui/src/pages/agent_jail_host.rs b/crates/settings_ui/src/pages/agent_jail_host.rs
+index 17c75ca6..afde86e3 100644
+--- a/crates/settings_ui/src/pages/agent_jail_host.rs
++++ b/crates/settings_ui/src/pages/agent_jail_host.rs
+@@ -8,6 +8,9 @@
+ //! layer of the host view, so it is disabled while Hide the Host is off; on by default since a
+ //! cargo build measured no cost (operator, 2026-11-23).
+ //!
++//! "Hide the .env Files" (0.50.0, `agent_sandbox::env_masks`) shows the jail the project's
++//! `.env` files as empty files; on by default.
++//!
+ //! "Give the GPU" (ai-jail's --gpu, 0.40.0) is the one switch here that shows more of the host
+ //! rather than less: the render devices, for a project that runs GPU work in its jail. Off unless
+ //! the project turns it on, and not a layer of the host view, so Hide the Host leaves it alone.
+@@ -16,8 +19,8 @@ use std::path::Path;
+ 
+ use agent_sandbox::AgentSandboxSettings;
+ use agent_sandbox::capabilities::{
+-    set_project_gpu, set_project_mask_host, set_project_minimal_etc, set_project_overlay_system,
+-    set_project_syscall_view,
++    set_project_gpu, set_project_mask_env_files, set_project_mask_host, set_project_minimal_etc,
++    set_project_overlay_system, set_project_syscall_view,
+ };
+ use agent_sandbox::confirm::set_project_reserve_cpus;
+ use gpui::{AnyElement, App, Entity, ScrollHandle};
+@@ -168,6 +171,21 @@ pub(crate) fn render_host_switches(
+     )
+     .disabled(switches.overlay_disabled)
+     .tab_index(0);
++    // 0.50.0: not a layer of the host view -- it hides the project's own files, not the host's --
++    // so Hide the Host leaves it alone, as it does Give the GPU.
++    let env_files = SwitchField::new(
++        "agent-jail-mask-env-files",
++        Some(t!("agent-sandbox-hide-env-files")),
++        Some(t!("agent-sandbox-hide-env-files.note").into()),
++        sandbox.mask_env_files_for_key(key),
++        {
++            let root = root.to_path_buf();
++            move |toggle, _, cx| {
++                set_project_mask_env_files(&root, *toggle == ToggleState::Selected, cx).detach();
++            }
++        },
++    )
++    .tab_index(0);
+     let gpu = SwitchField::new(
+         "agent-jail-gpu",
+         Some(t!("agent-sandbox-gpu")),
+@@ -219,6 +237,13 @@ pub(crate) fn render_host_switches(
+             reserve,
+             cx,
+         ))
++        .child(reveal(
++            state,
++            "agent-jail-mask-env-files",
++            scroll_handle,
++            env_files,
++            cx,
++        ))
+         .child(reveal(state, "agent-jail-gpu", scroll_handle, gpu, cx))
+         .into_any_element()
+ }
+diff --git a/crates/settings_ui/src/pages/agent_jail_host_tests.rs b/crates/settings_ui/src/pages/agent_jail_host_tests.rs
+index 058e5af1..51eb0712 100644
+--- a/crates/settings_ui/src/pages/agent_jail_host_tests.rs
++++ b/crates/settings_ui/src/pages/agent_jail_host_tests.rs
+@@ -30,6 +30,7 @@ fn sandbox(
+         overlay_system: false,
+         syscall_view: false,
+         minimal_etc: false,
++        mask_env_files: true,
+         kernel_release: None,
+         capabilities: Default::default(),
+         log: Default::default(),
+diff --git a/crates/settings_ui/src/pages/agent_jail_page_tests.rs b/crates/settings_ui/src/pages/agent_jail_page_tests.rs
+index 7d2845be..29e50f5c 100644
+--- a/crates/settings_ui/src/pages/agent_jail_page_tests.rs
++++ b/crates/settings_ui/src/pages/agent_jail_page_tests.rs
+@@ -665,6 +665,7 @@ mod page {
+             overlay_system: false,
+             syscall_view: false,
+             minimal_etc: false,
++            mask_env_files: true,
+             kernel_release: None,
+             capabilities: Default::default(),
+             log: Default::default(),
+@@ -729,11 +730,13 @@ mod page {
+     /// The controls Tab walks through, in page order, with the selectors their bounds are
+     /// recorded under: the switches, the list inputs, the Capabilities switches, Copy Command, the
+     /// Memory switch, Refresh and one Forget per recent page of the fake ai-memory.
+-    const TAB_ORDER: [&str; 22] = [
++    const TAB_ORDER: [&str; 23] = [
+         "agent-jail-project-enabled",
+         // Operator ask of 2026-11-23 (item 12): writable folders are chosen, never typed.
+         "agent-jail-rw-map-choose",
+         "agent-jail-allow-host-new",
++        // 0.50.0: Hide the .env Files, just before Give the GPU.
++        "agent-jail-mask-env-files",
+         // 0.40.0: Give the GPU, the last of the host switches.
+         "agent-jail-gpu",
+         // §6.64 step 2's Capabilities: zeo-lsp (the fixture has no MCP server), Skills and
+diff --git a/crates/zeo_i18n/locales/cs/agent-sandbox.ftl b/crates/zeo_i18n/locales/cs/agent-sandbox.ftl
+index 8963ac00..09efae8a 100644
+--- a/crates/zeo_i18n/locales/cs/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/cs/agent-sandbox.ftl
+@@ -89,6 +89,9 @@ agent-sandbox-hide-kernel = Skrýt jádro
+     .note = Odpovídat na uname a sysinfo z kekkai, takže verze jádra, paměť, zátěž a doba běhu, které hlásí, odpovídají skrytému hostiteli, a ne tomuto počítači. Každé takové volání znamená cestu tam a zpět do kekkai. Vyžaduje kekkai 3.7.1. Projeví se po restartu agenta.
+ agent-sandbox-hide-system-config = Skrýt konfiguraci systému
+     .note = Ukázat jailu jen ty části /etc, které jeho nástroje potřebují -- účty, DNS, certifikáty, časové pásmo, zavaděč knihoven a spouštění shellu -- místo celé konfigurace tohoto počítače. /usr a /opt zůstávají: žijí v nich toolchainy. Nástroj, který čte jiný soubor z /etc, může selhat. Vyžaduje kekkai 3.7.1. Projeví se po restartu agenta.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Skrýt soubory .env
++    .note = Ukáže jailu soubory .env projektu (.env, .envrc, .env.local, ...) jako prázdné soubory, takže klíč v nich uložený zůstane mimo dosah agenta. Šablony jako .env.example zůstávají čitelné; soubor, který agent v jailu vytvoří, je jeho. Pro použití agenta restartujte.
+ agent-sandbox-host-layer-off = Platí jen při zapnutém „Skrýt hostitele“.
+ agent-sandbox-reserve-cpus = Vyhradit CPU
+     .note = Připnout jail k vlastním jádrům, která nesdílí s žádným jiným vyhrazujícím jailem, dokud je dost volných. Při vypnutí ho omezuje jen kvóta CPU. Projeví se po restartu agenta.
+diff --git a/crates/zeo_i18n/locales/de/agent-sandbox.ftl b/crates/zeo_i18n/locales/de/agent-sandbox.ftl
+index db9091d6..07ef9a7a 100644
+--- a/crates/zeo_i18n/locales/de/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/de/agent-sandbox.ftl
+@@ -95,6 +95,9 @@ agent-sandbox-hide-kernel = Kernel verbergen
+     .note = Beantwortet uname und sysinfo aus kekkai, sodass die gemeldete Kernel-Version, der Arbeitsspeicher, die Last und die Uptime zum verborgenen Host passen statt zu diesem Rechner. Jeder dieser Aufrufe macht einen Umweg über kekkai. Benötigt kekkai 3.7.1. Starten Sie den Agenten neu, um die Änderung anzuwenden.
+ agent-sandbox-hide-system-config = Systemkonfiguration verbergen
+     .note = Zeigt dem Jail nur die Teile von /etc, die seine Werkzeuge brauchen -- Konten, DNS, Zertifikate, Zeitzone, den Bibliothekslader und den Shell-Start -- statt der gesamten Konfiguration dieses Rechners. /usr und /opt bleiben: Dort liegen die Toolchains. Ein Werkzeug, das eine andere /etc-Datei liest, kann fehlschlagen. Benötigt kekkai 3.7.1. Starten Sie den Agenten neu, um die Änderung anzuwenden.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Die .env-Dateien verbergen
++    .note = Zeigt der Jail die .env-Dateien des Projekts (.env, .envrc, .env.local, ...) als leere Dateien, damit ein darin abgelegter Schlüssel außer Reichweite des Agenten bleibt. Vorlagen wie .env.example bleiben lesbar; eine Datei, die der Agent in der Jail anlegt, gehört ihm. Starte den Agenten neu, um es anzuwenden.
+ agent-sandbox-host-layer-off = Gilt nur, solange „Host verbergen“ aktiviert ist.
+ agent-sandbox-reserve-cpus = CPUs reservieren
+     .note = Bindet das Jail an eigene Kerne, die mit keinem anderen reservierenden Jail geteilt werden, solange genug frei sind. Ausgeschaltet begrenzt es nur das CPU-Kontingent. Starten Sie den Agenten neu, um die Änderung anzuwenden.
+diff --git a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+index 3a519c38..8b443458 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+@@ -107,6 +107,9 @@ agent-sandbox-hide-kernel = Hide the Kernel
+     .note = Answer uname and sysinfo from kekkai, so the kernel version, memory, load and uptime they report match the hidden host instead of this machine's. Each of those calls makes a round trip to kekkai. Needs kekkai 3.7.1. Restart the agent to apply.
+ agent-sandbox-hide-system-config = Hide the System Config
+     .note = Show the jail only the parts of /etc its tools need -- accounts, DNS, certificates, time zone, the library loader and the shell's startup -- instead of all of this machine's configuration. /usr and /opt stay: the toolchains live there. A tool that reads another /etc file may fail. Needs kekkai 3.7.1. Restart the agent to apply.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Hide the .env Files
++    .note = Show the jail the project's .env files (.env, .envrc, .env.local, ...) as empty files, so a key kept in one stays out of the agent's reach. Templates such as .env.example stay readable; a file the agent creates in the jail is its own. Restart the agent to apply.
+ agent-sandbox-host-layer-off = Applies only while Hide the Host is on.
+ agent-sandbox-reserve-cpus = Reserve CPUs
+     .note = Pin the jail to cores of its own, none shared with another reserving jail while enough are free. Off, the CPU quota alone limits it. Restart the agent to apply.
+diff --git a/crates/zeo_i18n/locales/es/agent-sandbox.ftl b/crates/zeo_i18n/locales/es/agent-sandbox.ftl
+index 2fe8ba7c..56732523 100644
+--- a/crates/zeo_i18n/locales/es/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/es/agent-sandbox.ftl
+@@ -94,6 +94,9 @@ agent-sandbox-hide-kernel = Ocultar el kernel
+     .note = Responde a uname y sysinfo desde kekkai, de modo que la versión del kernel, la memoria, la carga y el tiempo de actividad que devuelven coincidan con los del host oculto en lugar de los de esta máquina. Cada una de esas llamadas hace un viaje de ida y vuelta a kekkai. Requiere kekkai 3.7.1. Reinicia el agente para aplicar los cambios.
+ agent-sandbox-hide-system-config = Ocultar la configuración del sistema
+     .note = Muestra al jail solo las partes de /etc que necesitan sus herramientas (cuentas, DNS, certificados, zona horaria, el cargador de bibliotecas y el inicio del shell), en lugar de toda la configuración de esta máquina. /usr y /opt se mantienen: las toolchains están allí. Una herramienta que lea otro archivo de /etc puede fallar. Requiere kekkai 3.7.1. Reinicia el agente para aplicar los cambios.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Ocultar los archivos .env
++    .note = Muestra a la jail los archivos .env del proyecto (.env, .envrc, .env.local, ...) como archivos vacíos, para que una clave guardada en ellos quede fuera del alcance del agente. Las plantillas como .env.example siguen legibles; un archivo que el agente crea en la jail es suyo. Reinicia el agente para aplicarlo.
+ agent-sandbox-host-layer-off = Solo se aplica mientras «Ocultar el host» está activado.
+ agent-sandbox-reserve-cpus = Reservar CPU
+     .note = Fija el jail a núcleos propios, sin compartir ninguno con otro jail que reserve núcleos mientras haya suficientes libres. Desactivado, solo lo limita la cuota de CPU. Reinicia el agente para aplicar los cambios.
+diff --git a/crates/zeo_i18n/locales/fr/agent-sandbox.ftl b/crates/zeo_i18n/locales/fr/agent-sandbox.ftl
+index 5c5106bb..92d8c0d3 100644
+--- a/crates/zeo_i18n/locales/fr/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-sandbox.ftl
+@@ -89,6 +89,9 @@ agent-sandbox-hide-kernel = Masquer le noyau
+     .note = Fait répondre uname et sysinfo par kekkai, pour que la version du noyau, la mémoire, la charge et la durée de fonctionnement qu'ils indiquent correspondent à l'hôte masqué et non à cette machine. Chacun de ces appels fait un aller-retour vers kekkai. Nécessite kekkai 3.7.1. Redémarrez l'agent pour appliquer.
+ agent-sandbox-hide-system-config = Masquer la configuration système
+     .note = Ne montre au jail que les parties de /etc dont ses outils ont besoin -- comptes, DNS, certificats, fuseau horaire, chargeur de bibliothèques et démarrage du shell -- au lieu de toute la configuration de cette machine. /usr et /opt restent : les chaînes d'outils s'y trouvent. Un outil qui lit un autre fichier de /etc peut échouer. Nécessite kekkai 3.7.1. Redémarrez l'agent pour appliquer.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Masquer les fichiers .env
++    .note = Montre à la jail les fichiers .env du projet (.env, .envrc, .env.local, ...) comme des fichiers vides, pour qu'une clé qui s'y trouve reste hors de portée de l'agent. Les modèles comme .env.example restent lisibles ; un fichier que l'agent crée dans la jail est le sien. Redémarrez l'agent pour appliquer.
+ agent-sandbox-host-layer-off = Ne s'applique que lorsque « Masquer l'hôte » est activé.
+ agent-sandbox-reserve-cpus = Réserver des CPU
+     .note = Attache le jail à des cœurs qui lui sont propres, qu'il ne partage avec aucun autre jail qui en réserve tant qu'il en reste assez de libres. Désactivé, seul le quota CPU le limite. Redémarrez l'agent pour appliquer.
+diff --git a/crates/zeo_i18n/locales/it/agent-sandbox.ftl b/crates/zeo_i18n/locales/it/agent-sandbox.ftl
+index 5686a5c9..78285ca1 100644
+--- a/crates/zeo_i18n/locales/it/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/it/agent-sandbox.ftl
+@@ -89,6 +89,9 @@ agent-sandbox-hide-kernel = Nascondi il kernel
+     .note = Fa rispondere kekkai a uname e sysinfo, così la versione del kernel, la memoria, il carico e l'uptime che riportano corrispondono all'host nascosto invece che a questa macchina. Ognuna di queste chiamate fa un giro di andata e ritorno verso kekkai. Richiede kekkai 3.7.1. Riavvia l'agente per applicare.
+ agent-sandbox-hide-system-config = Nascondi la configurazione di sistema
+     .note = Mostra al jail solo le parti di /etc di cui i suoi strumenti hanno bisogno -- account, DNS, certificati, fuso orario, il loader delle librerie e l'avvio della shell -- invece di tutta la configurazione di questa macchina. /usr e /opt restano: lì vivono le toolchain. Uno strumento che legge un altro file di /etc può non funzionare. Richiede kekkai 3.7.1. Riavvia l'agente per applicare.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Nascondi i file .env
++    .note = Mostra alla jail i file .env del progetto (.env, .envrc, .env.local, ...) come file vuoti, così una chiave tenuta lì resta fuori dalla portata dell'agente. I modelli come .env.example restano leggibili; un file che l'agente crea nella jail è suo. Riavvia l'agente per applicare.
+ agent-sandbox-host-layer-off = Si applica solo mentre «Nascondi l'host» è attivo.
+ agent-sandbox-reserve-cpus = Riserva CPU
+     .note = Vincola il jail a core propri, non condivisi con un altro jail che li riserva finché ce ne sono abbastanza liberi. Se disattivato, lo limita solo la quota di CPU. Riavvia l'agente per applicare.
+diff --git a/crates/zeo_i18n/locales/ja/agent-sandbox.ftl b/crates/zeo_i18n/locales/ja/agent-sandbox.ftl
+index 6a7b9530..068d897b 100644
+--- a/crates/zeo_i18n/locales/ja/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-sandbox.ftl
+@@ -94,6 +94,9 @@ agent-sandbox-hide-kernel = カーネルを隠す
+     .note = uname と sysinfo に kekkai が応答し、報告されるカーネルバージョン、メモリ、負荷、稼働時間をこのマシンではなく隠されたホストに合わせます。これらの呼び出しのたびに kekkai との往復が発生します。kekkai 3.7.1 が必要です。適用するにはエージェントを再起動してください。
+ agent-sandbox-hide-system-config = システム設定を隠す
+     .note = このマシンの設定全体ではなく、ツールに必要な /etc の部分 (アカウント、DNS、証明書、タイムゾーン、ライブラリローダー、シェルの起動設定) だけを jail に見せます。/usr と /opt はそのままです (ツールチェーンがあるため)。ほかの /etc ファイルを読むツールは失敗する可能性があります。kekkai 3.7.1 が必要です。適用するにはエージェントを再起動してください。
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = .env ファイルを隠す
++    .note = プロジェクトの .env ファイル（.env、.envrc、.env.local など）をジェイルには空のファイルとして見せ、そこに置かれたキーがエージェントの手に届かないようにします。.env.example などのテンプレートは読めるままです。エージェントがジェイル内で作成したファイルはエージェントのものです。適用するにはエージェントを再起動してください。
+ agent-sandbox-host-layer-off = 「ホストを隠す」がオンの場合にのみ適用されます。
+ agent-sandbox-reserve-cpus = CPU を予約
+     .note = 空きが十分ある間は、ほかの予約中の jail と共有しない専用のコアに jail を固定します。オフの場合は CPU クォータだけで制限します。適用するにはエージェントを再起動してください。
+diff --git a/crates/zeo_i18n/locales/ko/agent-sandbox.ftl b/crates/zeo_i18n/locales/ko/agent-sandbox.ftl
+index 914f5904..1be3bfe9 100644
+--- a/crates/zeo_i18n/locales/ko/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/ko/agent-sandbox.ftl
+@@ -94,6 +94,9 @@ agent-sandbox-hide-kernel = 커널 숨기기
+     .note = uname과 sysinfo에 kekkai가 응답하게 하여, 이들이 보고하는 커널 버전, 메모리, 부하, 가동 시간이 이 머신이 아닌 숨겨진 호스트와 일치하게 합니다. 이런 호출마다 kekkai를 한 번 왕복합니다. kekkai 3.7.1이 필요합니다. 적용하려면 에이전트를 다시 시작하세요.
+ agent-sandbox-hide-system-config = 시스템 구성 숨기기
+     .note = 이 머신의 전체 구성 대신 jail의 도구에 필요한 /etc 부분(계정, DNS, 인증서, 시간대, 라이브러리 로더, 셸 시작 파일)만 jail에 보여 줍니다. /usr와 /opt는 그대로 남습니다. 툴체인이 그곳에 있기 때문입니다. 다른 /etc 파일을 읽는 도구는 실패할 수 있습니다. kekkai 3.7.1이 필요합니다. 적용하려면 에이전트를 다시 시작하세요.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = .env 파일 숨기기
++    .note = 프로젝트의 .env 파일(.env, .envrc, .env.local 등)을 jail에는 빈 파일로 보여 주어, 그 안에 둔 키가 에이전트의 손에 닿지 않게 합니다. .env.example 같은 템플릿은 계속 읽을 수 있으며, 에이전트가 jail 안에서 만든 파일은 에이전트의 것입니다. 적용하려면 에이전트를 다시 시작하세요.
+ agent-sandbox-host-layer-off = '호스트 숨기기'가 켜져 있을 때만 적용됩니다.
+ agent-sandbox-reserve-cpus = CPU 예약
+     .note = 사용 가능한 코어가 충분하면 jail을 전용 코어에 고정하여, CPU를 예약하는 다른 jail과 코어를 공유하지 않게 합니다. 끄면 CPU 할당량만으로 제한합니다. 적용하려면 에이전트를 다시 시작하세요.
+diff --git a/crates/zeo_i18n/locales/pl/agent-sandbox.ftl b/crates/zeo_i18n/locales/pl/agent-sandbox.ftl
+index 03aaaa09..6140f318 100644
+--- a/crates/zeo_i18n/locales/pl/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/pl/agent-sandbox.ftl
+@@ -90,6 +90,9 @@ agent-sandbox-hide-kernel = Ukryj jądro
+     .note = Na uname i sysinfo odpowiada kekkai, więc zgłaszane przez nie wersja jądra, pamięć, obciążenie i czas działania odpowiadają ukrytemu hostowi, a nie tej maszynie. Każde z tych wywołań oznacza dodatkową wymianę komunikatów z kekkai. Wymaga kekkai 3.7.1. Zmiana zacznie obowiązywać po ponownym uruchomieniu agenta.
+ agent-sandbox-hide-system-config = Ukryj konfigurację systemu
+     .note = Pokazuje jailowi tylko te części /etc, których potrzebują jego narzędzia -- konta, DNS, certyfikaty, strefę czasową, loader bibliotek i pliki startowe powłoki -- zamiast całej konfiguracji tej maszyny. /usr i /opt zostają: tam znajdują się toolchainy. Narzędzie, które odczytuje inny plik z /etc, może zawieść. Wymaga kekkai 3.7.1. Zmiana zacznie obowiązywać po ponownym uruchomieniu agenta.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Ukryj pliki .env
++    .note = Pokazuje jailowi pliki .env projektu (.env, .envrc, .env.local, ...) jako puste pliki, dzięki czemu przechowywany w nich klucz pozostaje poza zasięgiem agenta. Szablony takie jak .env.example pozostają czytelne; plik utworzony przez agenta w jailu należy do niego. Uruchom agenta ponownie, aby zastosować.
+ agent-sandbox-host-layer-off = Działa tylko wtedy, gdy opcja „Ukryj hosta” jest włączona.
+ agent-sandbox-reserve-cpus = Rezerwuj CPU
+     .note = Przypina jail do własnych rdzeni, niewspółdzielonych z innym rezerwującym jailem, dopóki wystarczająco wiele jest wolnych. Gdy opcja jest wyłączona, ogranicza go tylko limit CPU. Zmiana zacznie obowiązywać po ponownym uruchomieniu agenta.
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+index f59532e0..f35c4d83 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+@@ -107,6 +107,9 @@ agent-sandbox-hide-kernel = Ocultar o kernel
+     .note = Responde uname e sysinfo pelo kekkai, para que a versão do kernel, a memória, a carga e o uptime que informam batam com o host oculto, e não com esta máquina. Cada uma dessas chamadas faz uma ida e volta ao kekkai. Requer o kekkai 3.7.1. Reinicie o agente para aplicar.
+ agent-sandbox-hide-system-config = Ocultar a configuração do sistema
+     .note = Mostra ao jail só as partes do /etc de que suas ferramentas precisam -- contas, DNS, certificados, fuso horário, o carregador de bibliotecas e a inicialização do shell -- em vez de toda a configuração desta máquina. /usr e /opt continuam: as toolchains ficam lá. Uma ferramenta que leia outro arquivo do /etc pode falhar. Requer o kekkai 3.7.1. Reinicie o agente para aplicar.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Ocultar os arquivos .env
++    .note = Mostra ao jail os arquivos .env do projeto (.env, .envrc, .env.local, ...) como arquivos vazios, para que uma chave guardada neles fique fora do alcance do agente. Modelos como .env.example continuam legíveis; um arquivo que o agente cria no jail é dele. Reinicie o agente para aplicar.
+ agent-sandbox-host-layer-off = Vale só enquanto Ocultar o host estiver ligado.
+ agent-sandbox-reserve-cpus = Reservar CPUs
+     .note = Fixa o jail em núcleos próprios, que nenhum outro jail com reserva compartilha enquanto houver núcleos livres suficientes. Desligado, só a cota de CPU o limita. Reinicie o agente para aplicar.
+diff --git a/crates/zeo_i18n/locales/pt-PT/agent-sandbox.ftl b/crates/zeo_i18n/locales/pt-PT/agent-sandbox.ftl
+index d537877f..38071dfe 100644
+--- a/crates/zeo_i18n/locales/pt-PT/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/agent-sandbox.ftl
+@@ -107,6 +107,9 @@ agent-sandbox-hide-kernel = Ocultar o kernel
+     .note = Responde a uname e sysinfo a partir do kekkai, para que a versão do kernel, a memória, a carga e o uptime que indicam correspondam ao host oculto, e não a esta máquina. Cada uma dessas chamadas faz uma ida e volta ao kekkai. Requer o kekkai 3.7.1. Reinicie o agente para aplicar.
+ agent-sandbox-hide-system-config = Ocultar a configuração do sistema
+     .note = Mostra ao jail só as partes do /etc de que as suas ferramentas precisam -- contas, DNS, certificados, fuso horário, o carregador de bibliotecas e o arranque da shell -- em vez de toda a configuração desta máquina. /usr e /opt mantêm-se: as toolchains estão lá. Uma ferramenta que leia outro ficheiro do /etc pode falhar. Requer o kekkai 3.7.1. Reinicie o agente para aplicar.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Ocultar os ficheiros .env
++    .note = Mostra ao jail os ficheiros .env do projeto (.env, .envrc, .env.local, ...) como ficheiros vazios, para que uma chave guardada neles fique fora do alcance do agente. Modelos como .env.example continuam legíveis; um ficheiro que o agente cria no jail é dele. Reinicie o agente para aplicar.
+ agent-sandbox-host-layer-off = Só se aplica enquanto Ocultar o host estiver ativado.
+ agent-sandbox-reserve-cpus = Reservar CPUs
+     .note = Fixa o jail em núcleos próprios, que nenhum outro jail com reserva partilha enquanto houver núcleos livres suficientes. Desativado, só a quota de CPU o limita. Reinicie o agente para aplicar.
+diff --git a/crates/zeo_i18n/locales/ru/agent-sandbox.ftl b/crates/zeo_i18n/locales/ru/agent-sandbox.ftl
+index c9362c20..2ce8c133 100644
+--- a/crates/zeo_i18n/locales/ru/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-sandbox.ftl
+@@ -89,6 +89,9 @@ agent-sandbox-hide-kernel = Скрыть ядро
+     .note = Отвечать на uname и sysinfo из kekkai, чтобы версия ядра, память, нагрузка и время работы в их ответах соответствовали скрытому хосту, а не этой машине. Каждый такой вызов делает круговой запрос к kekkai. Нужен kekkai 3.7.1. Перезапустите агента, чтобы применить.
+ agent-sandbox-hide-system-config = Скрыть системную конфигурацию
+     .note = Показывать jail только те части /etc, которые нужны его инструментам, -- учетные записи, DNS, сертификаты, часовой пояс, загрузчик библиотек и запуск оболочки, -- вместо всей конфигурации этой машины. /usr и /opt остаются: там живут инструменты сборки. Инструмент, читающий другой файл из /etc, может завершиться ошибкой. Нужен kekkai 3.7.1. Перезапустите агента, чтобы применить.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Скрыть файлы .env
++    .note = Показывает jail файлы .env проекта (.env, .envrc, .env.local, ...) как пустые, чтобы хранящийся в них ключ оставался вне досягаемости агента. Шаблоны вроде .env.example остаются читаемыми; файл, созданный агентом в jail, принадлежит ему. Перезапустите агента, чтобы применить.
+ agent-sandbox-host-layer-off = Действует, только пока включено «Скрыть хост».
+ agent-sandbox-reserve-cpus = Резервировать CPU
+     .note = Закрепить jail за собственными ядрами, не общими с другим резервирующим jail, пока свободных ядер хватает. Если выключено, его ограничивает только квота CPU. Перезапустите агента, чтобы применить.
+diff --git a/crates/zeo_i18n/locales/tr/agent-sandbox.ftl b/crates/zeo_i18n/locales/tr/agent-sandbox.ftl
+index 70aedf6a..c41e52e8 100644
+--- a/crates/zeo_i18n/locales/tr/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/tr/agent-sandbox.ftl
+@@ -94,6 +94,9 @@ agent-sandbox-hide-kernel = Kernel'i gizle
+     .note = uname ve sysinfo çağrılarını kekkai yanıtlar; böylece bildirdikleri kernel sürümü, bellek, yük ve çalışma süresi bu makineninkilerle değil, gizlenen ana makineyle eşleşir. Bu çağrıların her biri kekkai'ye gidip gelir. kekkai 3.7.1 gerektirir. Uygulamak için ajanı yeniden başlatın.
+ agent-sandbox-hide-system-config = Sistem yapılandırmasını gizle
+     .note = Jail'e bu makinenin tüm yapılandırması yerine /etc'nin yalnızca araçlarının ihtiyaç duyduğu kısımlarını gösterir -- hesaplar, DNS, sertifikalar, saat dilimi, kitaplık yükleyicisi ve kabuğun başlangıç dosyaları. /usr ve /opt kalır: araç zincirleri oradadır. Başka bir /etc dosyasını okuyan bir araç başarısız olabilir. kekkai 3.7.1 gerektirir. Uygulamak için ajanı yeniden başlatın.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = .env dosyalarını gizle
++    .note = Projenin .env dosyalarını (.env, .envrc, .env.local, ...) jail'e boş dosyalar olarak gösterir; böylece içlerinde tutulan bir anahtar ajanın erişimi dışında kalır. .env.example gibi şablonlar okunabilir kalır; ajanın jail içinde oluşturduğu dosya kendisinindir. Uygulamak için ajanı yeniden başlatın.
+ agent-sandbox-host-layer-off = Yalnızca Ana makineyi gizle açıkken geçerlidir.
+ agent-sandbox-reserve-cpus = CPU ayır
+     .note = Jail'i, yeterince boş çekirdek olduğu sürece CPU ayıran başka bir jail ile paylaşılmayan kendi çekirdeklerine sabitler. Kapalıyken onu yalnızca CPU kotası sınırlar. Uygulamak için ajanı yeniden başlatın.
+diff --git a/crates/zeo_i18n/locales/uk/agent-sandbox.ftl b/crates/zeo_i18n/locales/uk/agent-sandbox.ftl
+index a0dc8957..8aadc159 100644
+--- a/crates/zeo_i18n/locales/uk/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/uk/agent-sandbox.ftl
+@@ -89,6 +89,9 @@ agent-sandbox-hide-kernel = Приховати ядро
+     .note = Відповідати на uname і sysinfo з kekkai, щоб версія ядра, пам’ять, навантаження й час роботи в їхніх відповідях відповідали прихованому хосту, а не цій машині. Кожен такий виклик робить запит до kekkai й назад. Потрібен kekkai 3.7.1. Перезапустіть агента, щоб застосувати.
+ agent-sandbox-hide-system-config = Приховати системну конфігурацію
+     .note = Показувати jail лише ті частини /etc, які потрібні його інструментам, — облікові записи, DNS, сертифікати, часовий пояс, завантажувач бібліотек і запуск оболонки — замість усієї конфігурації цієї машини. /usr і /opt лишаються: там живуть набори інструментів. Інструмент, що читає інший файл /etc, може дати збій. Потрібен kekkai 3.7.1. Перезапустіть агента, щоб застосувати.
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = Приховати файли .env
++    .note = Показує jail файли .env проєкту (.env, .envrc, .env.local, ...) як порожні, щоб ключ, що в них зберігається, лишався поза досяжністю агента. Шаблони на кшталт .env.example лишаються читабельними; файл, який агент створює в jail, належить йому. Перезапустіть агента, щоб застосувати.
+ agent-sandbox-host-layer-off = Діє, лише поки ввімкнено «Приховати хост».
+ agent-sandbox-reserve-cpus = Резервувати CPU
+     .note = Закріпити за jail власні ядра, не спільні з жодним іншим jail, що резервує ядра, поки вільних достатньо. Якщо вимкнено, його обмежує лише квота CPU. Перезапустіть агента, щоб застосувати.
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl b/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl
+index bcf1dd6c..aa2c2351 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-sandbox.ftl
+@@ -106,6 +106,9 @@ agent-sandbox-hide-kernel = 隐藏内核
+     .note = 由kekkai应答uname和sysinfo，使它们报告的内核版本、内存、负载和运行时间与隐藏后的主机一致，而不是本机的值。每次这类调用都要与kekkai往返一次。需要kekkai 3.7.1。重启智能体以应用。
+ agent-sandbox-hide-system-config = 隐藏系统配置
+     .note = 只向jail展示其工具所需的那部分/etc——账户、DNS、证书、时区、库加载器和shell启动文件——而不是本机的全部配置。/usr和/opt保留：工具链位于其中。读取其他/etc文件的工具可能会失败。需要kekkai 3.7.1。重启智能体以应用。
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = 隐藏 .env 文件
++    .note = 让 jail 看到的项目 .env 文件（.env、.envrc、.env.local 等）为空文件，使其中保存的密钥不在代理的触及范围内。.env.example 等模板仍可读取；代理在 jail 中创建的文件归它自己。重启代理以生效。
+ agent-sandbox-host-layer-off = 仅在“隐藏主机”开启时生效。
+ agent-sandbox-reserve-cpus = 预留CPU
+     .note = 将jail绑定到专属核心；只要空闲核心足够，就不与其他预留核心的jail共享。关闭时仅由CPU配额限制。重启智能体以应用。
+diff --git a/crates/zeo_i18n/locales/zh-TW/agent-sandbox.ftl b/crates/zeo_i18n/locales/zh-TW/agent-sandbox.ftl
+index 338867de..5ac1b579 100644
+--- a/crates/zeo_i18n/locales/zh-TW/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/agent-sandbox.ftl
+@@ -106,6 +106,9 @@ agent-sandbox-hide-kernel = 隱藏核心
+     .note = 由kekkai回應uname和sysinfo，使它們回報的核心版本、記憶體、負載和運作時間與隱藏後的主機一致，而不是本機的值。每次這類呼叫都要與kekkai往返一次。需要kekkai 3.7.1。重新啟動代理程式以套用。
+ agent-sandbox-hide-system-config = 隱藏系統設定
+     .note = 只向jail顯示其工具所需的那部分/etc——帳戶、DNS、憑證、時區、程式庫載入器和shell啟動檔——而不是本機的全部設定。/usr和/opt保留：工具鏈位於其中。讀取其他/etc檔案的工具可能會失敗。需要kekkai 3.7.1。重新啟動代理程式以套用。
++# 0.50.0 (0297): the jail sees the project's .env files as empty files.
++agent-sandbox-hide-env-files = 隱藏 .env 檔案
++    .note = 讓 jail 看到的專案 .env 檔案（.env、.envrc、.env.local 等）為空檔案，使其中保存的金鑰不在代理的觸及範圍內。.env.example 等範本仍可讀取；代理在 jail 中建立的檔案歸它自己。重新啟動代理以套用。
+ agent-sandbox-host-layer-off = 僅在「隱藏主機」開啟時生效。
+ agent-sandbox-reserve-cpus = 保留CPU
+     .note = 將jail綁定到專屬核心；只要可用核心足夠，就不與其他保留核心的jail共用。關閉時僅由CPU配額限制。重新啟動代理程式以套用。

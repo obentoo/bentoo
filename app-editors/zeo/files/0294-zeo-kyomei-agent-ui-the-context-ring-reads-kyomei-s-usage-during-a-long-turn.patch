@@ -1,0 +1,410 @@
+From bdc7ccaf59fa56de2999325feea010b480ccd57c Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 7 Dec 2026 13:24:08 -0300
+Subject: [PATCH] zeo_kyomei, agent_ui: the context ring reads kyomei's usage
+ during a long turn
+
+The operator's report of 2026-12-06: the context ring's five-hour arc shows a stale value
+during a long turn. It is drawn from what the Claude adapter pushes in `_meta`, and 0089
+deliberately asks the adapter nothing while a turn runs (its Stop must not queue behind a
+usage request), so a turn of an hour leaves the arc where it was before the turn.
+
+kyomei already reads every account's usage on its own timer (`kyomei tick`, every minute,
+paced per account). For a project whose adapter runs on a kyomei account, Zeo now keeps
+kyomei's cached readings (`zeo_kyomei::KyomeiUsageCache`, filled by the 60 s read-back loop
+of 0290 with `kyomei quota --json` -- the cache, never `--refresh`: one more reader of the
+usage endpoint on the same token is what produced the 429s of 2026-12-03) and the ring
+draws whichever is newer, the adapter's push (`AcpThread::account_usage_received_at`) or
+kyomei's `readAt`. Right after a turn the adapter's refresh wins again.
+
+kyomei's reading has no `status`, so the arc turns to the warning colour at 80 % -- Zeo's
+own line, written as a constant. An account whose last kyomei read failed drops out of the
+cache rather than keep an old number. The account is the one `DeliveredAccounts::in_use`
+names (what the folder holds); an alias reference is not resolved here.
+
+Not changed: the tooltip's rows still list what the adapter pushed. The ring re-renders as
+a turn streams; idle, nothing redraws it on a cache update, which does not matter since the
+adapter's after-turn value is the newer one then.
+
+Tests: `kyomei_ring` (older reading kept off, unreadable time, newer reading wins, nothing
+from the adapter + a full window flagged) and `usage_cache` (only accounts with a five-hour
+reading; a failed read drops the old value).
+---
+
+diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
+index 2b95bdaf..01b30ffc 100644
+--- a/crates/acp_thread/src/acp_thread.rs
++++ b/crates/acp_thread/src/acp_thread.rs
+@@ -5873,6 +5873,12 @@ impl AcpThread {
+         (!self.account_usage.is_empty()).then_some(&self.account_usage)
+     }
+ 
++    /// When the agent last pushed a quota payload; `None` before the first. Zeo 0.50.0 compares
++    /// it with kyomei's reading of the same account to draw the newer one in the ring.
++    pub fn account_usage_received_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
++        self.account_usage_received_at
++    }
++
+     /// What the quota rows are right now: see [`AccountUsageRefreshStatus`].
+     pub fn account_usage_refresh_status(&self) -> AccountUsageRefreshStatus {
+         if self.running_turn.is_some() {
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index f99fcd71..fa34b354 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -37,6 +37,7 @@ mod entry_view_state;
+ mod external_source_prompt;
+ mod inline_assistant;
+ mod inline_prompt_editor;
++mod kyomei_ring;
+ mod markdown_file_look;
+ mod mention_set;
+ mod message_editor;
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 84a44589..0353b08c 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -7361,7 +7361,19 @@ impl ThreadView {
+         let five_hour = thread
+             .account_usage()
+             .and_then(|usage| usage.window(&acp_thread::AccountUsageWindowKind::FiveHour));
+-        let Some(arc) = five_hour_arc(five_hour) else {
++        // Zeo 0.50.0: on a kyomei account, kyomei's reading when it is the newer -- the adapter
++        // is not asked during a turn (0089), so a long turn left the arc on its old value. The
++        // ring re-renders as the turn streams; idle, the adapter's after-turn refresh is newer.
++        let kyomei = crate::kyomei_ring::kyomei_five_hour(
++            &self.project,
++            thread.account_usage_received_at(),
++            cx,
++        )
++        .map(|kyomei| FiveHourArc {
++            ratio: kyomei.ratio,
++            elevated: kyomei.elevated,
++        });
++        let Some(arc) = kyomei.or_else(|| five_hour_arc(five_hour)) else {
+             return ring.into_any_element();
+         };
+         // The outer arc sits 2 px outside the ring: a 20 px box around a ring of radius
+diff --git a/crates/agent_ui/src/kyomei_ring.rs b/crates/agent_ui/src/kyomei_ring.rs
+new file mode 100644
+index 00000000..aa1e6d15
+--- /dev/null
++++ b/crates/agent_ui/src/kyomei_ring.rs
+@@ -0,0 +1,72 @@
++//! The context ring's five-hour arc from kyomei, for a project running on a kyomei account
++//! (Zeo 0.50.0; see `zeo_kyomei::KyomeiUsageCache` for why).
++//!
++//! The newer reading wins: what the adapter pushed, or what kyomei read. During a long turn the
++//! adapter is not asked (0089), so kyomei's minute-by-minute cache is usually the newer one; right
++//! after a turn the adapter's refresh is.
++
++use std::path::Path;
++
++use chrono::{DateTime, Utc};
++use gpui::{App, WeakEntity};
++use project::Project;
++use zeo_kyomei::{DeliveredAccounts, FiveHourReading, KyomeiUsageCache};
++
++/// kyomei's reading carries no status (the adapter's `allowed_warning`), so the arc turns to the
++/// warning colour at this share of the window -- Zeo's own line, not Anthropic's.
++const ELEVATED_PERCENT: f64 = 80.0;
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub(crate) struct KyomeiFiveHour {
++    pub ratio: f32,
++    pub elevated: bool,
++}
++
++/// kyomei's five-hour reading for the project's account, when it is newer than what the thread
++/// last received from the adapter.
++pub(crate) fn kyomei_five_hour(
++    project: &WeakEntity<Project>,
++    thread_received_at: Option<DateTime<Utc>>,
++    cx: &App,
++) -> Option<KyomeiFiveHour> {
++    let project = project.upgrade()?;
++    let root = project
++        .read(cx)
++        .visible_worktrees(cx)
++        .next()
++        .map(|tree| tree.read(cx).abs_path())?;
++    let account = account_number(&root, cx)?;
++    newer_reading(
++        &KyomeiUsageCache::five_hour(account, cx)?,
++        thread_received_at,
++    )
++}
++
++/// The account the project's adapter runs on, when it was started on a kyomei account and the
++/// reference is a number (an alias is not resolved here: kyomei's swap records numbers).
++fn account_number(root: &Path, cx: &App) -> Option<u32> {
++    DeliveredAccounts::in_use(Some(root), cx)?
++        .trim()
++        .parse()
++        .ok()
++}
++
++pub(crate) fn newer_reading(
++    reading: &FiveHourReading,
++    thread_received_at: Option<DateTime<Utc>>,
++) -> Option<KyomeiFiveHour> {
++    let read_at = DateTime::parse_from_rfc3339(&reading.read_at)
++        .ok()?
++        .with_timezone(&Utc);
++    if thread_received_at.is_some_and(|received| received >= read_at) {
++        return None;
++    }
++    Some(KyomeiFiveHour {
++        ratio: (reading.percent / 100.0).clamp(0.0, 1.0) as f32,
++        elevated: reading.percent >= ELEVATED_PERCENT,
++    })
++}
++
++#[cfg(test)]
++#[path = "kyomei_ring_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/kyomei_ring_tests.rs b/crates/agent_ui/src/kyomei_ring_tests.rs
+new file mode 100644
+index 00000000..42f7ffee
+--- /dev/null
++++ b/crates/agent_ui/src/kyomei_ring_tests.rs
+@@ -0,0 +1,59 @@
++//! Hostile halves first: an older kyomei reading never replaces the adapter's, and an
++//! unreadable time is no reading at all.
++
++use chrono::{DateTime, Utc};
++use zeo_kyomei::FiveHourReading;
++
++use super::{KyomeiFiveHour, newer_reading};
++
++fn at(s: &str) -> DateTime<Utc> {
++    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
++}
++
++fn reading(percent: f64, read_at: &str) -> FiveHourReading {
++    FiveHourReading {
++        percent,
++        read_at: read_at.to_string(),
++    }
++}
++
++#[test]
++fn an_older_kyomei_reading_leaves_the_adapters() {
++    let received = Some(at("2026-12-07T10:05:00Z"));
++    assert_eq!(
++        newer_reading(&reading(70.0, "2026-12-07T10:04:00Z"), received),
++        None
++    );
++    assert_eq!(
++        newer_reading(&reading(70.0, "2026-12-07T10:05:00Z"), received),
++        None
++    );
++}
++
++#[test]
++fn an_unreadable_time_is_no_reading() {
++    assert_eq!(newer_reading(&reading(70.0, "yesterday"), None), None);
++}
++
++#[test]
++fn a_newer_reading_replaces_the_one_from_before_the_turn() {
++    let received = Some(at("2026-12-07T10:00:00Z"));
++    assert_eq!(
++        newer_reading(&reading(42.0, "2026-12-07T10:30:00+00:00"), received),
++        Some(KyomeiFiveHour {
++            ratio: 0.42,
++            elevated: false
++        })
++    );
++}
++
++#[test]
++fn with_nothing_from_the_adapter_kyomei_draws_it_and_flags_a_full_window() {
++    assert_eq!(
++        newer_reading(&reading(130.0, "2026-12-07T10:30:00Z"), None),
++        Some(KyomeiFiveHour {
++            ratio: 1.0,
++            elevated: true
++        })
++    );
++}
+diff --git a/crates/zeo_kyomei/src/in_place.rs b/crates/zeo_kyomei/src/in_place.rs
+index 5a907a10..b97cd143 100644
+--- a/crates/zeo_kyomei/src/in_place.rs
++++ b/crates/zeo_kyomei/src/in_place.rs
+@@ -246,7 +246,8 @@ pub(crate) fn holds_by_folder(accounts: &[crate::KyomeiAccount]) -> HashMap<Path
+         .collect()
+ }
+ 
+-/// Reads the folders' accounts back from kyomei, every minute, while a project has one.
++/// Reads the folders' accounts back from kyomei, every minute, while a project has one -- and,
++/// since 0.50.0, kyomei's cached usage readings, for the context ring.
+ pub(crate) fn start_holds_watch(cx: &mut App) {
+     cx.spawn(async move |cx| {
+         loop {
+@@ -266,6 +267,10 @@ pub(crate) fn start_holds_watch(cx: &mut App) {
+             };
+             let holds = holds_by_folder(&accounts);
+             cx.update(|cx| DeliveredAccounts::update_holds(&holds, cx));
++            // 0.50.0: the usage readings for the context ring, from kyomei's cache only.
++            if let Ok(stats) = kyomei.usage(false, &executor).await {
++                cx.update(|cx| crate::KyomeiUsageCache::update(&stats, cx));
++            }
+         }
+     })
+     .detach();
+diff --git a/crates/zeo_kyomei/src/usage_cache.rs b/crates/zeo_kyomei/src/usage_cache.rs
+new file mode 100644
+index 00000000..3f721068
+--- /dev/null
++++ b/crates/zeo_kyomei/src/usage_cache.rs
+@@ -0,0 +1,63 @@
++//! kyomei's last usage reading of each account, kept for the context ring (Zeo 0.50.0).
++//!
++//! The ring's five-hour arc comes from what the Claude adapter pushes, and 0089 asks the adapter
++//! nothing while a turn runs (its Stop must not queue behind a usage request). So during a long
++//! turn the arc stayed on the value from before the turn -- the operator's report of 2026-12-06.
++//! kyomei reads every account's usage on its own timer anyway (`kyomei tick`), so for a project
++//! running on a kyomei account the ring can take kyomei's reading when it is the newer one.
++//!
++//! Read from kyomei's cache only (`kyomei quota --json`, no `--refresh`): asking the usage
++//! endpoint here would add one more reader of a token that already got 429s from too many
++//! (kyomei-usage-429, 2026-12-03).
++
++use collections::HashMap;
++use gpui::{App, Global};
++
++use crate::backend::AccountUsageStats;
++
++/// The five-hour window of one account as kyomei last read it.
++#[derive(Clone, Debug, PartialEq)]
++pub struct FiveHourReading {
++    /// 0 to 100, as kyomei reports it.
++    pub percent: f64,
++    /// RFC 3339, when kyomei read it.
++    pub read_at: String,
++}
++
++#[derive(Default)]
++pub struct KyomeiUsageCache {
++    by_account: HashMap<u32, FiveHourReading>,
++}
++
++impl Global for KyomeiUsageCache {}
++
++impl KyomeiUsageCache {
++    /// Replaces the readings with `stats`; an account without a successful read is dropped, so
++    /// a stale value never outlives kyomei's own.
++    pub fn update(stats: &[AccountUsageStats], cx: &mut App) {
++        let by_account = stats
++            .iter()
++            .filter_map(|account| {
++                let usage = account.usage.as_ref()?;
++                let read_at = usage.read_at.clone()?;
++                let window = usage.windows.iter().find(|w| w.name == "five_hour")?;
++                Some((
++                    account.number,
++                    FiveHourReading {
++                        percent: window.percent,
++                        read_at,
++                    },
++                ))
++            })
++            .collect();
++        cx.set_global(Self { by_account });
++    }
++
++    pub fn five_hour(account: u32, cx: &App) -> Option<FiveHourReading> {
++        cx.try_global::<Self>()?.by_account.get(&account).cloned()
++    }
++}
++
++#[cfg(test)]
++#[path = "usage_cache_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_kyomei/src/usage_cache_tests.rs b/crates/zeo_kyomei/src/usage_cache_tests.rs
+new file mode 100644
+index 00000000..14d6de1c
+--- /dev/null
++++ b/crates/zeo_kyomei/src/usage_cache_tests.rs
+@@ -0,0 +1,60 @@
++//! Hostile half first: an account whose last read failed loses its old value, so the ring never
++//! draws a number kyomei itself no longer stands by.
++
++use gpui::TestAppContext;
++
++use super::{FiveHourReading, KyomeiUsageCache};
++use crate::backend::{AccountUsage, AccountUsageStats, UsageWindow};
++
++fn stats(number: u32, five_hour: Option<f64>, read_at: Option<&str>) -> AccountUsageStats {
++    AccountUsageStats {
++        number,
++        plan: None,
++        usage: Some(AccountUsage {
++            windows: five_hour
++                .map(|percent| UsageWindow {
++                    name: "five_hour".into(),
++                    percent,
++                    ..Default::default()
++                })
++                .into_iter()
++                .collect(),
++            read_at: read_at.map(str::to_string),
++            ..Default::default()
++        }),
++    }
++}
++
++#[gpui::test]
++fn keeps_only_accounts_with_a_five_hour_reading(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        KyomeiUsageCache::update(
++            &[
++                stats(1, Some(40.0), Some("2026-12-07T10:00:00Z")),
++                stats(2, Some(90.0), None),
++                stats(3, None, Some("2026-12-07T10:00:00Z")),
++            ],
++            cx,
++        );
++        assert_eq!(
++            KyomeiUsageCache::five_hour(1, cx),
++            Some(FiveHourReading {
++                percent: 40.0,
++                read_at: "2026-12-07T10:00:00Z".into()
++            })
++        );
++        assert_eq!(KyomeiUsageCache::five_hour(2, cx), None, "never read");
++        assert_eq!(
++            KyomeiUsageCache::five_hour(3, cx),
++            None,
++            "no five-hour window"
++        );
++
++        KyomeiUsageCache::update(&[stats(1, Some(40.0), None)], cx);
++        assert_eq!(
++            KyomeiUsageCache::five_hour(1, cx),
++            None,
++            "the old value goes"
++        );
++    });
++}
+diff --git a/crates/zeo_kyomei/src/zeo_kyomei.rs b/crates/zeo_kyomei/src/zeo_kyomei.rs
+index a9fd77f1..739c7b18 100644
+--- a/crates/zeo_kyomei/src/zeo_kyomei.rs
++++ b/crates/zeo_kyomei/src/zeo_kyomei.rs
+@@ -25,6 +25,7 @@ mod seed;
+ mod settings;
+ mod setup_token;
+ mod swap_watch;
++mod usage_cache;
+ 
+ pub use backend::{
+     AccountBackend, AccountPlan, AccountProblem, AccountUsage, AccountUsageStats, Delivered,
+@@ -46,6 +47,7 @@ pub use settings::{
+     set_default_account, set_project_account, set_swap, step_threshold,
+ };
+ pub use setup_token::{add_setup_token_in_terminal, set_setup_tokens, setup_token_command};
++pub use usage_cache::{FiveHourReading, KyomeiUsageCache};
+ 
+ /// Registers the settings and sets [`launch_env`] as the agents' launch step. Called once at
+ /// startup, before any agent starts.

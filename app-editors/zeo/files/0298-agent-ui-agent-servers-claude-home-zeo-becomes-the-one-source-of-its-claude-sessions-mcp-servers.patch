@@ -1,0 +1,767 @@
+From efc9ea10c7e95e57a61ec75df25356ec9b42e330 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 7 Dec 2026 14:07:28 -0300
+Subject: [PATCH] agent_ui, agent_servers, claude_home: Zeo becomes the one
+ source of its Claude sessions' MCP servers
+
+The operator's decisions of 2026-12-06 and 2026-12-07: import the host's MCP servers and the
+enabled plugins', then `strictMcpConfig` for every session, then move each project folder's
+copy of the host's list to the backups.
+
+Why. An unjailed Claude session of Zeo's adapters started three lists of servers: the ones Zeo
+handed it over ACP, its config dir's `.claude.json` (a copy of `~/.claude.json`'s, kept in sync
+by 0242), and every enabled plugin's. Zeo's settings showed only the first, so a server ran with
+keys Zeo never saw and the jail's choice (0251) had no unjailed counterpart. Measured here on
+2026-12-07: 9 servers in `~/.claude.json` (6 of them with a key in `env`), 7 in the enabled
+plugins (figma, resend, cloudflare x5; postman is installed but disabled), and 27 of 28
+project folders holding a copy.
+
+- `agent_ui::zeo_mcp_import` runs once, at the first start of this version: it reads
+  `~/.claude.json`'s `mcpServers` and, for each plugin `enabledPlugins` turns on, the
+  `mcpServers` of its `.mcp.json` (or of `.claude-plugin/plugin.json` when that holds an
+  object), and copies them into Zeo's `context_servers`. A command server keeps its `command`,
+  `args` and `env`; an `http` or `sse` one its `url` and `headers`; `${CLAUDE_PLUGIN_ROOT}`
+  becomes the plugin's folder. A name Zeo already has keeps Zeo's entry (`figma` here); a
+  later server of a name taken is skipped; a value still naming a `${VAR}` is skipped, since
+  Claude Code expands it and Zeo does not. Keys in `env` come over as written -- they were in
+  plain text already -- and the Secrets page offers to move them to the vault.
+- The record, `<data dir>/mcp-imported.json` (what came from where, what was kept or skipped),
+  is written only after the settings file is (`update_settings_file_with_completion`): a start
+  that stops in between imports again rather than run strict without the servers.
+- `agent_servers::zeo_mcp_source`: once the record exists, every session of Zeo's two Claude
+  adapters gets `strictMcpConfig`, not only a jailed one, so the list Zeo shows is the list
+  that runs. Off until then.
+- `claude_home`: once the record exists, a project's start no longer syncs the host's servers
+  into its folder; `retire_mcp_servers` moves the folder's `mcpServers` into its backups
+  (`backups/claude-home/<folder>/mcpServers-<unix seconds>.json`) and removes the key, every
+  other key left alone. The backup is written first; a `.claude.json` that is not JSON is left
+  as it is. Each of the 27 folders is retired at its project's next start.
+
+Not covered here: an extension's settings (Zeo-side resolution of a secret there is 0.51.0's),
+and a server the operator adds later with `claude mcp add`, which strict mode now ignores --
+servers are added in Zeo.
+
+Logged: `agent_ui event=mcp_imported imported= kept= skipped=`, `mcp_import_failed` and
+`mcp_import_marker_failed` at error, and `mcp_retired` / `mcp_retire_error` in
+`claude_home_shared`.
+
+Tests: `zeo_mcp_import_tests` (commands and remote servers converted, the plugin root expanded;
+`${VAR}`, an unknown type, no command and a non-string env refused; only enabled, installed
+plugins read; Zeo's entry kept and a taken name skipped) and
+`retired_mcp_servers_go_to_the_backups_and_nothing_else_moves` (a non-JSON file untouched, no
+write without servers, the backup holds them, the other keys stay).
+---
+
+diff --git a/crates/agent_servers/src/acp/session_meta.rs b/crates/agent_servers/src/acp/session_meta.rs
+index be680e7d..37432543 100644
+--- a/crates/agent_servers/src/acp/session_meta.rs
++++ b/crates/agent_servers/src/acp/session_meta.rs
+@@ -55,14 +55,17 @@ pub(crate) fn new_session_meta(
+             crate::zeo_skills_plugin::plugins_meta(&dirs)
+         })
+         .flatten();
+-    if let Some(claude_code) = claude_code_meta(plugins, jailed) {
++    // 0.50.0: every session once Zeo is the one source of MCP servers (`zeo_mcp_source`).
++    let strict = jailed || crate::zeo_mcp_source::zeo_is_mcp_source(cx);
++    if let Some(claude_code) = claude_code_meta(plugins, strict) {
+         meta.get_or_insert_default()
+             .insert("claudeCode".to_string(), claude_code);
+     }
+     meta
+ }
+ 
+-/// The `claudeCode` entry: the skills' plugins, and for a jailed session `strictMcpConfig`.
++/// The `claudeCode` entry: the skills' plugins, and `strictMcpConfig` for a jailed session -- and
++/// since 0.50.0 for every session once Zeo imported the host's servers (`zeo_mcp_source`).
+ ///
+ /// Since 0.42.0 a project's Claude folder shares the host's settings.json (its enabledPlugins)
+ /// and a copy of the host's mcpServers (0242), mapped into the jail read-only (0244). The jail's
+diff --git a/crates/agent_servers/src/agent_servers.rs b/crates/agent_servers/src/agent_servers.rs
+index 7fe175e5..6be08571 100644
+--- a/crates/agent_servers/src/agent_servers.rs
++++ b/crates/agent_servers/src/agent_servers.rs
+@@ -9,6 +9,7 @@ mod sandbox_hook_v2_tests;
+ #[cfg(test)]
+ mod test_log_capture;
+ pub mod thread_config_store;
++pub mod zeo_mcp_source;
+ pub mod zeo_skills_plugin;
+ 
+ #[cfg(any(test, feature = "test-support"))]
+diff --git a/crates/agent_servers/src/zeo_mcp_source.rs b/crates/agent_servers/src/zeo_mcp_source.rs
+new file mode 100644
+index 00000000..1877cb2e
+--- /dev/null
++++ b/crates/agent_servers/src/zeo_mcp_source.rs
+@@ -0,0 +1,28 @@
++//! Whether Zeo is the one source of a Claude session's MCP servers (0.50.0; operator,
++//! 2026-12-06: "stop copying mcpServers into project folders + strictMcpConfig everywhere,
++//! importer first").
++//!
++//! Until 0.50.0 only a jailed session loaded nothing but the servers Zeo handed it (0251's
++//! `strictMcpConfig`); an unjailed one also started every server of its config dir's
++//! `.claude.json` and of the enabled plugins, so a server could run with keys Zeo never saw. Once
++//! `agent_ui`'s importer has brought those servers into Zeo's settings, it turns this on, and every
++//! session of Zeo's two Claude adapters gets `strictMcpConfig`: the list Zeo shows is the list
++//! that runs. Off until then -- a session must not lose a server the import has not carried yet.
++
++use gpui::{App, Global};
++
++#[derive(Default)]
++struct ZeoMcpSource(bool);
++
++impl Global for ZeoMcpSource {}
++
++/// Records that the import ran: from now on every Claude session loads only Zeo's servers.
++pub fn set_zeo_is_mcp_source(on: bool, cx: &mut App) {
++    cx.set_global(ZeoMcpSource(on));
++}
++
++/// Whether every Claude session, jailed or not, gets `strictMcpConfig`.
++pub fn zeo_is_mcp_source(cx: &App) -> bool {
++    cx.try_global::<ZeoMcpSource>()
++        .is_some_and(|source| source.0)
++}
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 6dd88ff6..56a8c063 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -733,6 +733,8 @@ pub fn init(
+ ) {
+     agent::ThreadStore::init_global(cx);
+     prompt_store::init(cx);
++    // 0.50.0: Zeo becomes the one source of its Claude sessions' MCP servers.
++    claude_home_ui::zeo_mcp_import::start(fs.clone(), cx);
+     if !cx.has_global::<TaskLabels>() {
+         cx.set_global(TaskLabels::default());
+     }
+diff --git a/crates/agent_ui/src/claude_home_ui.rs b/crates/agent_ui/src/claude_home_ui.rs
+index 449a839d..bf5bcd9e 100644
+--- a/crates/agent_ui/src/claude_home_ui.rs
++++ b/crates/agent_ui/src/claude_home_ui.rs
+@@ -25,6 +25,11 @@ actions!(
+     ]
+ );
+ 
++/// 0.50.0: the one-time import of the host's MCP servers (declared here rather than in
++/// `agent_ui.rs`, whose module list and `init` most of the series edits).
++#[path = "zeo_mcp_import.rs"]
++pub(crate) mod zeo_mcp_import;
++
+ pub fn init(cx: &mut App) {
+     project::zeo_launch_hook::AgentLaunchHook::add(claude_home::launch_step, cx);
+     ClaudeHome::set_ui(ask, show_conflicts, cx);
+diff --git a/crates/agent_ui/src/zeo_mcp_import.rs b/crates/agent_ui/src/zeo_mcp_import.rs
+new file mode 100644
+index 00000000..7aacd476
+--- /dev/null
++++ b/crates/agent_ui/src/zeo_mcp_import.rs
+@@ -0,0 +1,301 @@
++//! Zeo becomes the one source of its Claude sessions' MCP servers (0.50.0; operator, 2026-12-06
++//! and 2026-12-07: import the host's servers and the enabled plugins', then `strictMcpConfig`
++//! everywhere, then move the project folders' copies to the backups).
++//!
++//! Until now an unjailed Claude session started three lists of servers: the ones Zeo handed it,
++//! the ones of its config dir's `.claude.json` (a copy of `~/.claude.json`'s, 0242), and the
++//! enabled plugins'. Zeo's settings showed only the first. Once, at the first start of this
++//! version, the other two are copied into Zeo's `context_servers` -- a name Zeo already has keeps
++//! Zeo's entry -- and after the settings file is written, [`claude_home::MCP_IMPORT_MARKER`]
++//! records what was done and `agent_servers::zeo_mcp_source` turns `strictMcpConfig` on for every
++//! session. The marker is written only after the settings are: a start that stops in between
++//! imports again rather than run strict without the servers.
++//!
++//! A key written in a server's `env` comes over as it is -- it was already in plain text in
++//! `~/.claude.json` -- and the Secrets page then offers to move it into the vault (0271); with
++//! azukari, saving one is intercepted (0299).
++
++use std::collections::BTreeSet;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use fs::Fs;
++use gpui::{App, AppContext as _};
++use serde_json::{Map, Value};
++use settings::{ContextServerSettingsContent, SettingsStore};
++
++/// Where a server came from.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum McpOrigin {
++    /// `~/.claude.json`'s `mcpServers`.
++    Host,
++    /// An enabled plugin, by its `name@marketplace` key.
++    Plugin(String),
++}
++
++/// What the import does with the servers it found.
++#[derive(Debug, Default, PartialEq)]
++pub(crate) struct McpImportPlan {
++    /// Copied into Zeo's settings, in Zeo's form.
++    pub imported: Vec<(String, McpOrigin, Value)>,
++    /// A name Zeo's settings already have: Zeo's entry stays.
++    pub kept: Vec<String>,
++    /// Not imported, with why.
++    pub skipped: Vec<(String, &'static str)>,
++}
++
++/// The plugin root variable Claude Code expands in a plugin's server entries.
++const PLUGIN_ROOT_VAR: &str = "${CLAUDE_PLUGIN_ROOT}";
++
++/// `server` in Claude Code's form as a Zeo `context_servers` entry: a command (`command`,
++/// `args`, `env`), or a remote server (`type: http` or `sse`, `url`, `headers`). `None` when it is
++/// neither, or when a value still names a variable after the plugin root is expanded -- Claude
++/// Code expands `${VAR}` from its environment, Zeo does not, and a header holding the literal text
++/// would fail at every call.
++pub(crate) fn to_zeo_server(server: &Value, plugin_root: Option<&Path>) -> Option<Value> {
++    let expand = |text: &str| match plugin_root {
++        Some(root) => text.replace(PLUGIN_ROOT_VAR, &root.to_string_lossy()),
++        None => text.to_string(),
++    };
++    let strings = |value: Option<&Value>| -> Option<Map<String, Value>> {
++        let Some(Value::Object(map)) = value else {
++            return Some(Map::new());
++        };
++        map.iter()
++            .map(|(key, value)| Some((key.clone(), Value::String(expand(value.as_str()?)))))
++            .collect()
++    };
++    let kind = server
++        .get("type")
++        .and_then(Value::as_str)
++        .unwrap_or("stdio");
++    let out = match kind {
++        "stdio" => {
++            let command = expand(server.get("command")?.as_str()?);
++            let args: Vec<Value> = match server.get("args") {
++                None => Vec::new(),
++                Some(Value::Array(args)) => args
++                    .iter()
++                    .map(|arg| Some(Value::String(expand(arg.as_str()?))))
++                    .collect::<Option<_>>()?,
++                Some(_) => return None,
++            };
++            let mut out = Map::new();
++            out.insert("command".into(), Value::String(command));
++            out.insert("args".into(), Value::Array(args));
++            let env = strings(server.get("env"))?;
++            if !env.is_empty() {
++                out.insert("env".into(), Value::Object(env));
++            }
++            out
++        }
++        "http" | "sse" => {
++            let mut out = Map::new();
++            out.insert(
++                "url".into(),
++                Value::String(expand(server.get("url")?.as_str()?)),
++            );
++            let headers = strings(server.get("headers"))?;
++            if !headers.is_empty() {
++                out.insert("headers".into(), Value::Object(headers));
++            }
++            out
++        }
++        _ => return None,
++    };
++    let out = Value::Object(out);
++    (!out.to_string().contains("${")).then_some(out)
++}
++
++/// The enabled plugins and their install folders: `settings.json`'s `enabledPlugins` that are
++/// `true`, looked up in `installed_plugins.json` (version 2: `plugins.<key>[].installPath`).
++pub(crate) fn enabled_plugin_roots(settings: &Value, installed: &Value) -> Vec<(String, PathBuf)> {
++    let Some(Value::Object(enabled)) = settings.get("enabledPlugins") else {
++        return Vec::new();
++    };
++    let plugins = installed.get("plugins").unwrap_or(installed);
++    let mut out: Vec<(String, PathBuf)> = enabled
++        .iter()
++        .filter(|(_, on)| on.as_bool() == Some(true))
++        .filter_map(|(key, _)| {
++            let path = plugins
++                .get(key)?
++                .as_array()?
++                .first()?
++                .get("installPath")?
++                .as_str()?;
++            Some((key.clone(), PathBuf::from(path)))
++        })
++        .collect();
++    out.sort();
++    out
++}
++
++/// What to import, from `~/.claude.json` (`host`) and each enabled plugin's servers (`plugins`:
++/// key, root, its `mcpServers` object), given the names Zeo's settings already hold.
++pub(crate) fn plan_import(
++    host: &Value,
++    plugins: &[(String, PathBuf, Value)],
++    existing: &BTreeSet<String>,
++) -> McpImportPlan {
++    let mut plan = McpImportPlan::default();
++    let mut taken = existing.clone();
++    let mut consider = |name: &str, server: &Value, origin: McpOrigin, root: Option<&Path>| {
++        if existing.contains(name) {
++            plan.kept.push(name.to_string());
++            return;
++        }
++        if taken.contains(name) {
++            plan.skipped.push((name.to_string(), "name_taken"));
++            return;
++        }
++        match to_zeo_server(server, root) {
++            Some(zeo) => {
++                taken.insert(name.to_string());
++                plan.imported.push((name.to_string(), origin, zeo));
++            }
++            None => plan
++                .skipped
++                .push((name.to_string(), "unsupported_or_variable")),
++        }
++    };
++    if let Some(Value::Object(servers)) = host.get("mcpServers") {
++        for (name, server) in servers {
++            consider(name, server, McpOrigin::Host, None);
++        }
++    }
++    for (key, root, servers) in plugins {
++        if let Value::Object(servers) = servers {
++            for (name, server) in servers {
++                consider(name, server, McpOrigin::Plugin(key.clone()), Some(root));
++            }
++        }
++    }
++    plan
++}
++
++fn read_json(path: &Path) -> Option<Value> {
++    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
++}
++
++/// A plugin's servers: `.mcp.json`'s `mcpServers`, else `.claude-plugin/plugin.json`'s when it is
++/// an object (it may also name a file, which `.mcp.json` is in every plugin seen so far).
++fn plugin_servers(root: &Path) -> Value {
++    read_json(&root.join(".mcp.json"))
++        .and_then(|json| json.get("mcpServers").cloned())
++        .or_else(|| {
++            read_json(&root.join(".claude-plugin/plugin.json"))
++                .and_then(|json| json.get("mcpServers").filter(|v| v.is_object()).cloned())
++        })
++        .unwrap_or(Value::Null)
++}
++
++/// Runs the import once (see the module's doc), or, when it already ran, turns strict on.
++pub(crate) fn start(fs: Arc<dyn Fs>, cx: &mut App) {
++    // A test's app must never read the real ~/.claude.json nor write the real data folder.
++    if cfg!(any(test, feature = "test-support")) {
++        return;
++    }
++    let data_dir = paths::data_dir().clone();
++    if claude_home::mcp_imported(&data_dir) {
++        agent_servers::zeo_mcp_source::set_zeo_is_mcp_source(true, cx);
++        return;
++    }
++    let host_dir = claude_home::host_config_dir();
++    let host_json = claude_home::claude_json_for(&host_dir, paths::home_dir());
++    let read = cx.background_spawn(async move {
++        let host = read_json(&host_json).unwrap_or(Value::Null);
++        let settings = read_json(&host_dir.join("settings.json")).unwrap_or(Value::Null);
++        let installed =
++            read_json(&host_dir.join("plugins/installed_plugins.json")).unwrap_or(Value::Null);
++        let plugins: Vec<(String, PathBuf, Value)> = enabled_plugin_roots(&settings, &installed)
++            .into_iter()
++            .map(|(key, root)| {
++                let servers = plugin_servers(&root);
++                (key, root, servers)
++            })
++            .collect();
++        (host, plugins)
++    });
++    cx.spawn(async move |cx| {
++        let (host, plugins) = read.await;
++        let written = cx.update(|cx| {
++            let existing: BTreeSet<String> = cx
++                .global::<SettingsStore>()
++                .raw_user_settings()
++                .map(|user| {
++                    user.content
++                        .project
++                        .context_servers
++                        .keys()
++                        .map(|name| name.to_string())
++                        .collect()
++                })
++                .unwrap_or_default();
++            let plan = plan_import(&host, &plugins, &existing);
++            let entries: Vec<(String, ContextServerSettingsContent)> = plan
++                .imported
++                .iter()
++                .filter_map(|(name, _, zeo)| {
++                    Some((name.clone(), serde_json::from_value(zeo.clone()).ok()?))
++                })
++                .collect();
++            let done = settings::update_settings_file_with_completion(fs, cx, move |content, _| {
++                for (name, entry) in entries {
++                    content
++                        .project
++                        .context_servers
++                        .entry(name.into())
++                        .or_insert(entry);
++                }
++            });
++            (plan, done)
++        });
++        let (plan, done) = written;
++        match done.await {
++            Ok(Ok(())) => {}
++            other => {
++                log::error!(
++                    "agent_ui event=mcp_import_failed reason={:?}",
++                    other.map(|inner| inner.err().map(|e| e.to_string()))
++                );
++                return;
++            }
++        }
++        let record = serde_json::json!({
++            "importedAt": chrono::Utc::now().to_rfc3339(),
++            "imported": plan.imported.iter().map(|(name, origin, _)| serde_json::json!({
++                "name": name,
++                "from": match origin {
++                    McpOrigin::Host => "~/.claude.json".to_string(),
++                    McpOrigin::Plugin(key) => format!("plugin {key}"),
++                },
++            })).collect::<Vec<_>>(),
++            "kept": plan.kept,
++            "skipped": plan.skipped.iter().map(|(name, why)| serde_json::json!({
++                "name": name, "reason": why,
++            })).collect::<Vec<_>>(),
++        });
++        let marker = data_dir.join(claude_home::MCP_IMPORT_MARKER);
++        let text = format!(
++            "{}\n",
++            serde_json::to_string_pretty(&record).unwrap_or_default()
++        );
++        if let Err(error) = claude_home::write_private_atomic(&marker, text.as_bytes()) {
++            log::error!("agent_ui event=mcp_import_marker_failed error={error}");
++            return;
++        }
++        log::info!(
++            "agent_ui event=mcp_imported imported={} kept={} skipped={}",
++            plan.imported.len(),
++            plan.kept.len(),
++            plan.skipped.len()
++        );
++        cx.update(|cx| agent_servers::zeo_mcp_source::set_zeo_is_mcp_source(true, cx));
++    })
++    .detach();
++}
++
++#[cfg(test)]
++#[path = "zeo_mcp_import_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/zeo_mcp_import_tests.rs b/crates/agent_ui/src/zeo_mcp_import_tests.rs
+new file mode 100644
+index 00000000..7b66276a
+--- /dev/null
++++ b/crates/agent_ui/src/zeo_mcp_import_tests.rs
+@@ -0,0 +1,115 @@
++//! 0.50.0: the host's and the enabled plugins' MCP servers come into Zeo's settings. Hostile
++//! halves first: Zeo's own entry of a name is never replaced; a value still naming a variable is
++//! not imported (Zeo would pass the literal text); a disabled plugin brings nothing; a second
++//! server of a name taken earlier is skipped, not merged.
++
++use std::collections::BTreeSet;
++use std::path::{Path, PathBuf};
++
++use serde_json::json;
++
++use super::{McpOrigin, enabled_plugin_roots, plan_import, to_zeo_server};
++
++#[test]
++fn mcp_import_converts_commands_and_remote_servers() {
++    assert_eq!(
++        to_zeo_server(
++            &json!({ "command": "npx", "args": ["-y", "brave"], "env": { "BRAVE_API_KEY": "k" } }),
++            None
++        ),
++        Some(json!({ "command": "npx", "args": ["-y", "brave"], "env": { "BRAVE_API_KEY": "k" } }))
++    );
++    assert_eq!(
++        to_zeo_server(
++            &json!({ "type": "sse", "url": "http://localhost:64342/sse" }),
++            None
++        ),
++        Some(json!({ "url": "http://localhost:64342/sse" }))
++    );
++    assert_eq!(
++        to_zeo_server(
++            &json!({ "command": "${CLAUDE_PLUGIN_ROOT}/bin/srv", "args": ["${CLAUDE_PLUGIN_ROOT}/c"] }),
++            Some(Path::new("/p/figma"))
++        ),
++        Some(json!({ "command": "/p/figma/bin/srv", "args": ["/p/figma/c"] }))
++    );
++}
++
++#[test]
++fn mcp_import_refuses_what_zeo_could_not_run_as_written() {
++    assert_eq!(
++        to_zeo_server(
++            &json!({ "type": "http", "url": "https://x", "headers": { "Authorization": "Bearer ${KEY}" } }),
++            None
++        ),
++        None,
++        "Zeo does not expand ${{VAR}}"
++    );
++    assert_eq!(
++        to_zeo_server(&json!({ "type": "ws", "url": "x" }), None),
++        None
++    );
++    assert_eq!(
++        to_zeo_server(&json!({ "args": ["no command"] }), None),
++        None
++    );
++    assert_eq!(
++        to_zeo_server(&json!({ "command": "x", "env": { "N": 1 } }), None),
++        None,
++        "a non-string env value"
++    );
++}
++
++#[test]
++fn mcp_import_reads_only_enabled_plugins() {
++    let settings = json!({ "enabledPlugins": {
++        "figma@official": true, "postman@official": false, "gone@x": true
++    } });
++    let installed = json!({ "version": 2, "plugins": {
++        "figma@official": [{ "installPath": "/c/figma/2.0.7" }],
++        "postman@official": [{ "installPath": "/c/postman/1.0.0" }]
++    } });
++    assert_eq!(
++        enabled_plugin_roots(&settings, &installed),
++        vec![(
++            "figma@official".to_string(),
++            PathBuf::from("/c/figma/2.0.7")
++        )],
++        "a disabled plugin and one not installed bring nothing"
++    );
++}
++
++#[test]
++fn mcp_import_keeps_zeos_entry_and_skips_a_taken_name() {
++    let host = json!({ "mcpServers": {
++        "figma": { "command": "host-figma" },
++        "brave-search": { "command": "npx" }
++    } });
++    let plugins = vec![
++        (
++            "figma@official".to_string(),
++            PathBuf::from("/c/figma"),
++            json!({ "figma": { "type": "http", "url": "https://mcp.figma.com/mcp" } }),
++        ),
++        (
++            "brave@x".to_string(),
++            PathBuf::from("/c/brave"),
++            json!({ "brave-search": { "type": "http", "url": "https://b" } }),
++        ),
++    ];
++    let existing: BTreeSet<String> = ["figma".to_string()].into();
++    let plan = plan_import(&host, &plugins, &existing);
++    assert_eq!(plan.kept, vec!["figma".to_string(), "figma".to_string()]);
++    assert_eq!(
++        plan.imported,
++        vec![(
++            "brave-search".to_string(),
++            McpOrigin::Host,
++            json!({ "command": "npx", "args": [] })
++        )]
++    );
++    assert_eq!(
++        plan.skipped,
++        vec![("brave-search".to_string(), "name_taken")]
++    );
++}
+diff --git a/crates/claude_home/src/claude_home.rs b/crates/claude_home/src/claude_home.rs
+index 2e460034..233afb11 100644
+--- a/crates/claude_home/src/claude_home.rs
++++ b/crates/claude_home/src/claude_home.rs
+@@ -43,10 +43,11 @@ pub use conflicts::{
+ pub use copy::CopyReport;
+ pub use history::{ProjectHistory, project_history, transcript_cwd};
+ pub use layout::{
+-    CLAUDE_DIR, PROJECTS_DIR, folder_name, host_config_dir, key_prefix, project_claude_dir,
+-    project_claude_dir_in, project_key, root_spellings,
++    CLAUDE_DIR, PROJECTS_DIR, claude_json_for, folder_name, host_config_dir, key_prefix,
++    project_claude_dir, project_claude_dir_in, project_key, root_spellings, write_private_atomic,
+ };
+ pub use marker::{MARKER_FILE, Marker, Mode, Origin, read_marker};
++pub use mcp::{MCP_IMPORT_MARKER, mcp_imported, retire_mcp_servers};
+ pub use migrate::{Choice, LegacySource, Outcome, ProjectPaths, apply_choice};
+ pub use shared::{PLUGIN_CACHE_ENV, SHARED_ENTRIES, shared_env, shared_paths};
+ pub use state::{
+diff --git a/crates/claude_home/src/mcp.rs b/crates/claude_home/src/mcp.rs
+index 05b04824..3971a436 100644
+--- a/crates/claude_home/src/mcp.rs
++++ b/crates/claude_home/src/mcp.rs
+@@ -20,11 +20,61 @@ use std::path::Path;
+ 
+ use serde_json::{Map, Value};
+ 
+-use crate::layout::write_private_atomic;
++use crate::layout::{create_private_dirs, write_private_atomic};
+ 
+ /// The names of the servers Zeo wrote into a folder's `.claude.json`, in the project's folder.
+ pub const MCP_RECORD_FILE: &str = "mcp-servers-synced.json";
+ 
++/// Written in Zeo's data folder once the host's MCP servers -- `~/.claude.json`'s and the enabled
++/// plugins' -- were imported into Zeo's settings (0.50.0; operator, 2026-12-06: Zeo is the one
++/// source of MCP servers). From then on every Claude session of Zeo's adapters loads only the
++/// servers Zeo hands it (`strictMcpConfig`), so a project folder's copy of the host's list has
++/// no reader left: it is moved to the backups ([`retire_mcp_servers`]) instead of synced.
++pub const MCP_IMPORT_MARKER: &str = "mcp-imported.json";
++
++/// Whether the import of 0.50.0 has run, in Zeo's data folder `data_dir`.
++pub fn mcp_imported(data_dir: &Path) -> bool {
++    data_dir.join(MCP_IMPORT_MARKER).is_file()
++}
++
++/// Moves `target`'s `mcpServers` -- the copy 0242 kept of the host's, and any the project added
++/// -- into `backups_dir` (`mcpServers-<unix seconds>.json`), and removes the key, every other key
++/// left as it was. Returns how many servers moved; `0` when there were none, without a write.
++/// The backup is written before the key is removed, so a failure in between loses nothing; a
++/// target that is not a JSON object is an error, never rewritten (operator, 2026-12-07: "move to
++/// backup", nothing deleted).
++pub fn retire_mcp_servers(target: &Path, backups_dir: &Path, now_secs: u64) -> io::Result<usize> {
++    let mut root = match std::fs::read(target) {
++        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
++            Ok(Value::Object(root)) => root,
++            _ => {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    format!("{} is not a JSON object", target.display()),
++                ));
++            }
++        },
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
++        Err(error) => return Err(error),
++    };
++    let count = match root.get("mcpServers") {
++        Some(Value::Object(servers)) => servers.len(),
++        Some(_) => 1,
++        None => return Ok(0),
++    };
++    if count == 0 {
++        return Ok(0);
++    }
++    let servers = root.remove("mcpServers").unwrap_or(Value::Null);
++    create_private_dirs(backups_dir)?;
++    let backup = backups_dir.join(format!("mcpServers-{now_secs}.json"));
++    let text = serde_json::to_string_pretty(&servers).map_err(io::Error::other)?;
++    write_private_atomic(&backup, format!("{text}\n").as_bytes())?;
++    let text = serde_json::to_string_pretty(&Value::Object(root)).map_err(io::Error::other)?;
++    write_private_atomic(target, text.as_bytes())?;
++    Ok(count)
++}
++
+ /// What one sync did.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct McpSync {
+diff --git a/crates/claude_home/src/shared_tests.rs b/crates/claude_home/src/shared_tests.rs
+index 9e9ad593..18deab41 100644
+--- a/crates/claude_home/src/shared_tests.rs
++++ b/crates/claude_home/src/shared_tests.rs
+@@ -1,6 +1,6 @@
+ use std::path::Path;
+ 
+-use crate::mcp::sync_mcp_servers;
++use crate::mcp::{retire_mcp_servers, sync_mcp_servers};
+ use crate::shared::{PLUGIN_CACHE_ENV, SharedLink, link_shared, shared_env, shared_paths};
+ 
+ fn write(path: &Path, text: &str) {
+@@ -165,3 +165,38 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+     }
+     found
+ }
++
++// 0.50.0: once Zeo imported the host's servers, a folder's copy moves to the backups. Hostile
++// halves first: a target that is not JSON is never rewritten; nothing is removed before the
++// backup exists; the other keys stay.
++#[test]
++fn retired_mcp_servers_go_to_the_backups_and_nothing_else_moves() {
++    let temp = tempfile::tempdir().unwrap();
++    let (target, backups) = (
++        temp.path().join("folder/.claude.json"),
++        temp.path().join("backups"),
++    );
++    write(&target, "not json");
++    assert!(retire_mcp_servers(&target, &backups, 7).is_err());
++    assert_eq!(std::fs::read_to_string(&target).unwrap(), "not json");
++    assert!(!backups.exists(), "no backup for a file left alone");
++
++    write(&target, r#"{"numStartups":3}"#);
++    assert_eq!(retire_mcp_servers(&target, &backups, 7).unwrap(), 0);
++    assert!(!backups.exists(), "nothing to move, nothing written");
++
++    write(
++        &target,
++        r#"{"mcpServers":{"figma":{"command":"f"},"local":{"command":"l"}},"numStartups":3}"#,
++    );
++    assert_eq!(retire_mcp_servers(&target, &backups, 7).unwrap(), 2);
++    let json: serde_json::Value =
++        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
++    assert!(json.get("mcpServers").is_none());
++    assert_eq!(json["numStartups"], 3);
++    let backup: serde_json::Value =
++        serde_json::from_str(&std::fs::read_to_string(backups.join("mcpServers-7.json")).unwrap())
++            .unwrap();
++    assert_eq!(backup["local"]["command"], "l");
++    assert_eq!(retire_mcp_servers(&target, &backups, 8).unwrap(), 0);
++}
+diff --git a/crates/claude_home/src/state.rs b/crates/claude_home/src/state.rs
+index 7153ec02..e77ef3e3 100644
+--- a/crates/claude_home/src/state.rs
++++ b/crates/claude_home/src/state.rs
+@@ -402,15 +402,29 @@ async fn decide(root: PathBuf, cx: AsyncApp) -> Result<Option<PathBuf>> {
+ /// At every start of a project using its folder: the links to the host's shared entries and the
+ /// host's MCP servers ([`crate::shared`], [`crate::mcp`]). A failure of either is logged and the
+ /// start goes on: the folder works without them, as it did in 0.41.0.
++///
++/// 0.50.0: once Zeo imported the host's servers ([`crate::mcp::mcp_imported`]) the sessions load
++/// only Zeo's, so the folder's copy is moved to the backups rather than synced.
+ async fn prepare_folder(paths: ProjectPaths, cx: &AsyncApp) -> Result<()> {
+     create_private_dirs(&paths.claude_dir)?;
+     run_blocking(cx, "zeo-claude-home-share", move || {
+         let links = link_shared(&paths.host_dir, &paths.claude_dir, &paths.backups_dir);
+-        let mcp = sync_mcp_servers(
+-            &paths.host_json,
+-            &paths.claude_dir.join(".claude.json"),
+-            &paths.project_dir.join(MCP_RECORD_FILE),
+-        );
++        let target = paths.claude_dir.join(".claude.json");
++        let retired = crate::mcp::mcp_imported(&paths.data_dir).then(|| {
++            let now = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map(|elapsed| elapsed.as_secs())
++                .unwrap_or_default();
++            crate::mcp::retire_mcp_servers(&target, &paths.backups_dir, now)
++        });
++        let mcp = match &retired {
++            Some(_) => Ok(Default::default()),
++            None => sync_mcp_servers(
++                &paths.host_json,
++                &target,
++                &paths.project_dir.join(MCP_RECORD_FILE),
++            ),
++        };
+         let links_json: serde_json::Map<String, serde_json::Value> = links
+             .as_ref()
+             .map(|links| {
+@@ -431,6 +445,10 @@ async fn prepare_folder(paths: ProjectPaths, cx: &AsyncApp) -> Result<()> {
+                 "mcp_updated": mcp.as_ref().map(|sync| sync.updated).unwrap_or_default(),
+                 "mcp_removed": mcp.as_ref().map(|sync| sync.removed).unwrap_or_default(),
+                 "mcp_error": mcp.as_ref().err().map(|error| error.to_string()),
++                "mcp_retired": retired.as_ref().and_then(|r| r.as_ref().ok().copied()),
++                "mcp_retire_error": retired
++                    .as_ref()
++                    .and_then(|r| r.as_ref().err().map(|error| error.to_string())),
+             })
+         );
+     })
