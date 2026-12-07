@@ -4,8 +4,8 @@
 EAPI=8
 
 LUA_COMPAT=( lua5-{3..4} )
-# Mirrored from ::gentoo only to add python3_15: no code change is needed
-# for it. Drop this copy once ::gentoo lists python3_15.
+# Based on ::gentoo's 4.6.10 ebuild, bumped to 5.0.0; python3_15 added.
+# Fold back into ::gentoo once it ships >=5.0.0 with python3_15.
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
 PYTHON_COMPAT=( python3_{12..15} )
