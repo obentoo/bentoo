@@ -1,0 +1,1000 @@
+From 65649d30c37b69099a595392959e18c73ad07cde Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 6 Dec 2026 23:18:05 -0300
+Subject: [PATCH] zeo_kyomei, agent_ui: a change of the project's account
+ reaches the running adapter in place
+
+The operator's ask of 2026-12-06: switching a project's kyomei account -- from Zeo's menus, the
+accounts page or settings.json -- must not restart the agent; and Zeo must name the account the
+project really runs on.
+
+Why the restart existed, and why it can go. 0248 and 0249 restarted the adapter because "a
+running Claude session re-reads its credential file only at a token boundary" (kyomei's switch
+probe). kyomei's mid-turn probe of 2026-12-06 (docs/briefing/scripts/midturn-swap-probe, Claude
+Code 2.1.332, the binary claude-agent-acp-plus 0.42.0 ships) measured otherwise: a badge
+rewritten in place is used by the very next request, inside a turn too; a request already open
+finishes on the old account; thinking blocks made under one account are accepted under another.
+A restart reloads the thread and drops what the adapter held; it bought nothing.
+
+What changes:
+
+- `DeliveredAccounts` keeps, per project, the account the settings asked for, the Claude folder it
+  was delivered into, and the account kyomei says the folder holds (`Handed`). The launch records
+  all three; `kyomei deliver`'s answer names the account written, which since kyomei 0.6.0 can be
+  another than the one asked (a folder over its threshold keeps the account the swap gave it).
+- `in_place`: when the settings name another kyomei account for a project whose adapter has a
+  folder on record, `switch_in_place` delivers that account into the folder (the same
+  `deliver_once` the launch uses, so a launch and a switch of one folder and account share one
+  kyomei). The settings observer starts it for every such project; one switch per project runs at
+  a time, and a settings change landing during a delivery is followed (at most three times).
+- What still restarts, through 0248's `stale`: a project that went to its own login (not a
+  badge), a start that recorded no folder, and a delivery kyomei refused -- nothing is recorded
+  then, so the next thread starts a fresh adapter and its start names the refusal.
+- The other direction: every minute, while a project has a folder on record, `kyomei list`'s
+  deliveries say which account each folder holds; an account kyomei moved a folder to by itself
+  (its automatic swap, or `kyomei deliver` typed by hand) becomes the one Zeo names.
+  `DeliveredAccounts::in_use` is that account, else the one asked; `get` stays the one asked,
+  which is what `stale` compares -- kyomei's own move is not a reason to restart.
+- The agent menu's account line and the usage-limit switch's "account in use" read `in_use`. On
+  2026-12-06 the menu said account 1 while the folder had been on account 3 since 09:21.
+- "Account for This Project" (0253) writes the choice and waits for the switch; it restarts only
+  on NeedsRestart or Failed. The usage-limit switch (0249) does the same, and on success clears the
+  error and retries the stopped turn when the agent can retry one; otherwise the operator's next
+  message goes out on the new account.
+
+Tests never reach the kyomei on the host's PATH: `init_with` takes the switch's backend, the
+crate's tests hand it a fake or none, and other crates' tests call `init_without_switching`. The
+backend is held in a global set once at init, as `DeliveredAccounts::set_jail_account` holds the
+sandbox's answer.
+
+Logged: `zeo_kyomei event=account_switched_in_place root= dir= from= to= holds= current=`,
+`account_switch_failed ... reason=`, and `in_place=` / `restart=` on `quota_switched` and
+`project_account_chosen`. No new string.
+
+Not covered here: the jail's folder is recorded by 0291; a live check with Plus mid-turn is the
+operator's.
+---
+
+diff --git a/crates/agent_ui/src/account_quota_switch.rs b/crates/agent_ui/src/account_quota_switch.rs
+index 7c7b2ea0..5d79d56b 100644
+--- a/crates/agent_ui/src/account_quota_switch.rs
++++ b/crates/agent_ui/src/account_quota_switch.rs
+@@ -73,7 +73,8 @@ impl AccountQuotaSwitch {
+             .visible_worktrees(cx)
+             .next()
+             .map(|tree| tree.read(cx).abs_path().to_path_buf())?;
+-        let in_use = DeliveredAccounts::get(Some(&root), cx).or_else(|| {
++        // 0.49.0: what the folder holds -- kyomei may have moved it -- else what was asked.
++        let in_use = DeliveredAccounts::in_use(Some(&root), cx).or_else(|| {
+             ClaudeAccountsSettings::get_global(cx)
+                 .account_for_root(Some(&root))
+                 .map(str::to_string)
+@@ -136,7 +137,10 @@ impl AccountQuotaSwitch {
+     }
+ 
+     /// Makes `reference` the project's account, unless it already is -- the agent may simply
+-    /// have been started before the project moved to it -- and restarts the agent on it.
++    /// have been started before the project moved to it -- and delivers it under the running
++    /// adapter (0.49.0, `zeo_kyomei::switch_in_place`); the thread goes on without a restart.
++    /// Only when that cannot be done -- no folder on record, or kyomei refused -- does the agent
++    /// restart, as 0249 always did.
+     fn switch_to(&mut self, reference: String, window: &mut Window, cx: &mut Context<Self>) {
+         let chosen = ClaudeAccountsSettings::get_global(cx)
+             .account_for_root(Some(&self.root))
+@@ -158,11 +162,26 @@ impl AccountQuotaSwitch {
+                 );
+                 return;
+             }
++            let switch = cx.update(|_, cx| zeo_kyomei::switch_in_place(&root, cx));
++            let Ok(switch) = switch else {
++                return;
++            };
++            let outcome = switch.await;
++            let in_place = matches!(
++                outcome,
++                zeo_kyomei::InPlace::Delivered(_) | zeo_kyomei::InPlace::Unchanged
++            );
+             log::info!(
+-                "zeo_kyomei event=quota_switched root={root:?} from={from:?} to={reference:?}"
++                "zeo_kyomei event=quota_switched root={root:?} from={from:?} to={reference:?} in_place={in_place}"
+             );
+             server_view
+-                .update_in(cx, |view, window, cx| view.retry_connection(window, cx))
++                .update_in(cx, |view, window, cx| {
++                    if in_place {
++                        view.continue_after_account_switch(cx);
++                    } else {
++                        view.retry_connection(window, cx);
++                    }
++                })
+                 .log_err();
+         })
+         .detach();
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index b06e1e03..21fce000 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -6794,7 +6794,9 @@ impl AgentPanel {
+ 
+         let workspace = self.workspace.clone();
+         let fs = self.fs.clone();
+-        // Zeo §6.70 7.3: the kyomei account this project's agent logs in with, if any.
++        // Zeo §6.70 7.3: the kyomei account this project's agent logs in with, if any. Since
++        // 0.49.0 the one its folder holds -- kyomei's swap may have moved it (2026-12-06: the
++        // menu said 1, the folder had been on 3 for hours) -- else the settings' account.
+         let kyomei_account = {
+             let root = self
+                 .project
+@@ -6802,9 +6804,11 @@ impl AgentPanel {
+                 .visible_worktrees(cx)
+                 .next()
+                 .map(|tree| tree.read(cx).abs_path());
+-            <zeo_kyomei::ClaudeAccountsSettings as settings::Settings>::get_global(cx)
+-                .account_for_root(root.as_deref())
+-                .map(str::to_string)
++            zeo_kyomei::DeliveredAccounts::in_use(root.as_deref(), cx).or_else(|| {
++                <zeo_kyomei::ClaudeAccountsSettings as settings::Settings>::get_global(cx)
++                    .account_for_root(root.as_deref())
++                    .map(str::to_string)
++            })
+         };
+         // Zeo 0.44.0 (0253): what the menu's account entries need.
+         let kyomei_root = self
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 546c6a0d..5eb5711c 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -1366,6 +1366,23 @@ impl ConversationView {
+ 
+     /// Drops the cached connection for this agent (so the next request spawns a
+     /// fresh server process) and rebuilds the thread state from scratch.
++    /// The project's kyomei account was switched in place under this thread's adapter (Zeo
++    /// 0.49.0): nothing restarts. The error that offered the switch goes, and the turn it stopped
++    /// is retried when the agent can retry one; otherwise the operator's next message goes out on
++    /// the new account.
++    pub(crate) fn continue_after_account_switch(&mut self, cx: &mut Context<Self>) {
++        let Some(thread_view) = self.root_thread_view() else {
++            return;
++        };
++        thread_view.update(cx, |thread_view, cx| {
++            if thread_view.thread.read(cx).can_retry(cx) {
++                thread_view.retry_generation(cx);
++            } else {
++                thread_view.clear_thread_error(cx);
++            }
++        });
++    }
++
+     pub(crate) fn retry_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+         self.connection_store.update(cx, |store, cx| {
+             store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
+diff --git a/crates/agent_ui/src/project_account_menu.rs b/crates/agent_ui/src/project_account_menu.rs
+index 7a6abcbd..cbc1a487 100644
+--- a/crates/agent_ui/src/project_account_menu.rs
++++ b/crates/agent_ui/src/project_account_menu.rs
+@@ -4,8 +4,9 @@
+ //! the jail page (0218) and the usage-limit switch (0249) could, and an unjailed project needed
+ //! settings.json by hand.
+ //!
+-//! A choice writes `claude_accounts.projects` and reloads the agent, so the thread goes on under
+-//! the new account at once; 0248 keeps the next thread from reusing the old adapter.
++//! A choice writes `claude_accounts.projects` and reaches the running adapter at once -- in place
++//! since 0.49.0, by a restart before; 0248 keeps the next thread from reusing an adapter left
++//! behind.
+ 
+ use std::path::PathBuf;
+ 
+@@ -259,7 +260,9 @@ pub(crate) fn project_swap_choices(
+     ]
+ }
+ 
+-/// Writes the project's choice and reloads the agent on it.
++/// Writes the project's choice and hands it to the running adapter: in place when it is another
++/// kyomei account (0.49.0, `zeo_kyomei::switch_in_place`), by a restart only when it cannot be --
++/// the project's own login, or a delivery kyomei refused, whose reason the new start then shows.
+ fn choose(
+     root: PathBuf,
+     value: Option<String>,
+@@ -276,8 +279,20 @@ fn choose(
+                 );
+                 return;
+             }
+-            log::info!("zeo_kyomei event=project_account_chosen root={root:?} account={value:?}");
+-            if let Some(view) = view {
++            let switch = cx.update(|_, cx| zeo_kyomei::switch_in_place(&root, cx));
++            let outcome = match switch {
++                Ok(switch) => switch.await,
++                Err(_) => return,
++            };
++            // NotRunning: no adapter was handed an account; the next start takes the choice.
++            let restart = matches!(
++                outcome,
++                zeo_kyomei::InPlace::NeedsRestart | zeo_kyomei::InPlace::Failed(_)
++            );
++            log::info!(
++                "zeo_kyomei event=project_account_chosen root={root:?} account={value:?} restart={restart}"
++            );
++            if restart && let Some(view) = view {
+                 view.update_in(cx, |view, window, cx| view.retry_connection(window, cx))
+                     .log_err();
+             }
+diff --git a/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs b/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
+index 525e85b0..912c522c 100644
+--- a/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
++++ b/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
+@@ -146,7 +146,7 @@ fn kyomei_page_is_listed_with_its_badge_once_kyomei_is_found(cx: &mut gpui::Test
+     let kyomei_path = kyomei.path().to_path_buf();
+     let (before, after) = cx.update(|cx| {
+         crate::test::register_settings(cx);
+-        zeo_kyomei::init(cx);
++        zeo_kyomei::init_without_switching(cx);
+         let app_state = workspace::AppState::test(cx);
+         workspace::AppState::set_global(app_state, cx);
+         SettingsStore::update_global(cx, |store, cx| {
+diff --git a/crates/zeo_kyomei/src/delivered.rs b/crates/zeo_kyomei/src/delivered.rs
+index 49a34b2b..8526bb3f 100644
+--- a/crates/zeo_kyomei/src/delivered.rs
++++ b/crates/zeo_kyomei/src/delivered.rs
+@@ -1,18 +1,26 @@
+-//! Which account each project's running Claude adapter was started on (Zeo 0.42.2).
++//! Which account each project's running Claude adapter was started on (Zeo 0.42.2), the folder
++//! it was delivered into, and the account kyomei says that folder holds now (Zeo 0.49.0).
+ //!
+-//! The account is handed over once, when the adapter process starts (the launch hook), and one
+-//! adapter serves every thread of the project for as long as the project stays open. On
+-//! 2026-12-02 the operator moved the default from account 2 to account 3 at 16:08; a new thread
+-//! of `claude-code/epico` at 16:48 still ran on account 2, inside the adapter started at 13:24,
+-//! and stopped on account 2's weekly limit. kyomei had nothing to fix: it rebinds a folder on
+-//! every delivery, but no delivery ever ran.
++//! The account is handed over when the adapter process starts (the launch hook), and one adapter
++//! serves every thread of the project for as long as the project stays open. On 2026-12-02 the
++//! operator moved the default from account 2 to account 3 at 16:08; a new thread of
++//! `claude-code/epico` at 16:48 still ran on account 2, inside the adapter started at 13:24, and
++//! stopped on account 2's weekly limit. So the connection store asks [`DeliveredAccounts::stale`]
++//! before reusing a cached adapter, and starts a fresh one when the answer is yes.
+ //!
+-//! Handing a new badge to the running adapter would not help either: a Claude session re-reads
+-//! its credential file only at a token boundary (kyomei's switch probe,
+-//! `docs/briefing/scripts/switch-probe/README.md`), and a quota refusal is not one. So the
+-//! connection store asks [`DeliveredAccounts::stale`] before reusing a cached adapter, and starts
+-//! a fresh one -- which goes through the hook and gets the right account -- when the answer is
+-//! yes.
++//! 0.42.2 restarted because "a Claude session re-reads its credential file only at a token
++//! boundary". kyomei's mid-turn probe of 2026-12-06 (`docs/briefing/scripts/midturn-swap-probe`,
++//! Claude Code 2.1.332) measured otherwise: a badge rewritten in place is used by the very next
++//! request, inside a turn too, and a request already open finishes on the old account. So a
++//! change of the project's account is now delivered into the running adapter's folder
++//! (`in_place`), and `stale` is what is left for when that cannot happen -- the project went to
++//! its own login, the delivery failed, or the start recorded no folder.
++//!
++//! Two accounts are kept apart, because since kyomei 0.6.0 they can differ: `asked`, what the
++//! settings named at the delivery (what `stale` compares), and `holds`, what kyomei wrote or later
++//! moved the folder to -- its automatic swap, or a `kyomei deliver` typed by hand. Zeo names
++//! `holds` wherever it says which account a project runs on: on 2026-12-06 the agent menu said 1
++//! while the folder had been on 3 since 09:21.
+ //!
+ //! The key is the project's root as the launch hook sees it: its first visible worktree.
+ 
+@@ -29,22 +37,78 @@ use crate::settings::ClaudeAccountsSettings;
+ /// their own (0.33.0-0.37.0) under `claude_accounts`, which only the sandbox reads.
+ type JailAccount = Box<dyn Fn(&Path, &App) -> Option<String>>;
+ 
+-/// The account reference -- as the settings name it -- each project's adapter was last started
+-/// on, and the sandbox's way to answer for a jailed project.
++/// What one project's adapter was handed.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Handed {
++    /// The account reference as the settings named it at the delivery.
++    pub asked: String,
++    /// The Claude folder it went into; `None` for a start that did not say (it cannot be
++    /// switched in place, only restarted).
++    pub dir: Option<PathBuf>,
++    /// The account number kyomei says the folder holds, when known.
++    pub holds: Option<u32>,
++}
++
++/// What each project's adapter was handed, and the sandbox's way to answer for a jailed project.
+ #[derive(Default)]
+ pub struct DeliveredAccounts {
+-    by_root: HashMap<PathBuf, String>,
++    by_root: HashMap<PathBuf, Handed>,
+     jail_account: Option<JailAccount>,
+ }
+ 
+ impl Global for DeliveredAccounts {}
+ 
+ impl DeliveredAccounts {
+-    /// Records that the project at `root` (`None`: a start with no project) was handed `account`.
++    /// Records that the project at `root` (`None`: a start with no project) was handed `account`,
++    /// in a folder the caller does not name.
+     pub fn record(root: Option<&Path>, account: &str, cx: &mut App) {
+-        cx.default_global::<Self>()
+-            .by_root
+-            .insert(key(root), account.trim().to_string());
++        Self::record_delivery(root, account, None, None, cx);
++    }
++
++    /// Records that the project at `root` was handed `account` in `dir`, and that kyomei wrote
++    /// `holds` there (`None` when the caller does not know which).
++    pub fn record_delivery(
++        root: Option<&Path>,
++        account: &str,
++        dir: Option<&Path>,
++        holds: Option<u32>,
++        cx: &mut App,
++    ) {
++        cx.default_global::<Self>().by_root.insert(
++            key(root),
++            Handed {
++                asked: account.trim().to_string(),
++                dir: dir.map(Path::to_path_buf),
++                holds,
++            },
++        );
++    }
++
++    /// Records what kyomei says each folder holds now (`kyomei list`'s deliveries): the folders
++    /// of `holds` that a project was delivered into take its account; the others are left.
++    pub fn update_holds(holds: &HashMap<PathBuf, u32>, cx: &mut App) {
++        if !cx.has_global::<Self>() {
++            return;
++        }
++        for handed in cx.global_mut::<Self>().by_root.values_mut() {
++            if let Some(account) = handed.dir.as_ref().and_then(|dir| holds.get(dir)) {
++                handed.holds = Some(*account);
++            }
++        }
++    }
++
++    /// Every project with a folder on record, with what it was handed.
++    pub fn with_folders(cx: &App) -> Vec<(PathBuf, Handed)> {
++        cx.try_global::<Self>()
++            .map(|delivered| {
++                delivered
++                    .by_root
++                    .iter()
++                    .filter(|(_, handed)| handed.dir.is_some())
++                    .map(|(root, handed)| (root.clone(), handed.clone()))
++                    .collect()
++            })
++            .unwrap_or_default()
+     }
+ 
+     /// Records that the project at `root` was started on no account: its own login.
+@@ -54,10 +118,25 @@ impl DeliveredAccounts {
+         }
+     }
+ 
++    /// The account the settings named at the project's last delivery.
+     pub fn get(root: Option<&Path>, cx: &App) -> Option<String> {
++        Some(Self::handed(root, cx)?.asked)
++    }
++
++    pub fn handed(root: Option<&Path>, cx: &App) -> Option<Handed> {
+         cx.try_global::<Self>()?.by_root.get(&key(root)).cloned()
+     }
+ 
++    /// The account the project's adapter runs on, as Zeo should name it: what kyomei says the
++    /// folder holds, else what was asked.
++    pub fn in_use(root: Option<&Path>, cx: &App) -> Option<String> {
++        let handed = Self::handed(root, cx)?;
++        Some(match handed.holds {
++            Some(account) => account.to_string(),
++            None => handed.asked,
++        })
++    }
++
+     /// Installs the sandbox's answer for a jailed project. Called once, by the sandbox's init.
+     pub fn set_jail_account(
+         account: impl Fn(&Path, &App) -> Option<String> + 'static,
+@@ -82,6 +161,26 @@ impl DeliveredAccounts {
+             Current::Unknown => false,
+         }
+     }
++
++    /// The account the project at `root` uses now when it is another kyomei account than the one
++    /// its adapter was handed -- the case `in_place` delivers without a restart. `None` when it
++    /// is the same, when the project went to its own login, or when it cannot be told.
++    pub fn moved_to(root: Option<&Path>, cx: &App) -> Option<String> {
++        let delivered = Self::get(root, cx)?;
++        match current_account(root, cx) {
++            Current::Known(Some(current)) if current != delivered => Some(current),
++            _ => None,
++        }
++    }
++}
++
++/// The account the project at `root` uses now: `Some(None)` its own login, `None` when it cannot
++/// be told (a jailed project whose sandbox did not say).
++pub(crate) fn account_now(root: Option<&Path>, cx: &App) -> Option<Option<String>> {
++    match current_account(root, cx) {
++        Current::Known(current) => Some(current),
++        Current::Unknown => None,
++    }
+ }
+ 
+ enum Current {
+diff --git a/crates/zeo_kyomei/src/in_place.rs b/crates/zeo_kyomei/src/in_place.rs
+new file mode 100644
+index 00000000..5a907a10
+--- /dev/null
++++ b/crates/zeo_kyomei/src/in_place.rs
+@@ -0,0 +1,276 @@
++//! A change of a project's account reaches its running adapter without a restart (Zeo 0.49.0;
++//! operator, 2026-12-06: "switching account from Zeo's panel or the CLI must not restart the
++//! adapter").
++//!
++//! Until now a new account reached a project only through a new adapter: 0248 made the next thread
++//! start one, and the menus (0249, 0253) restarted the current one, which reloads the thread and
++//! drops whatever the adapter held. kyomei's mid-turn probe (2026-12-06) showed it is not needed: a
++//! running Claude Code reads its badge on every request. So when the settings name another kyomei
++//! account for a project whose adapter has a Claude folder on record, that account is delivered
++//! into the folder, and the adapter goes on -- its next request already carries the new token.
++//!
++//! What still restarts: a project that went to its own login (another kind of credential, not a
++//! badge), a start that recorded no folder, and a delivery that failed -- `DeliveredAccounts::stale`
++//! then sends the next thread to a fresh adapter, whose start reports the refusal as before.
++//!
++//! And the other direction: an account kyomei put in a folder by itself -- its automatic swap, or
++//! a `kyomei deliver` typed by hand -- is read back every minute from `kyomei list` (each account's
++//! deliveries), so Zeo names the account the folder really holds.
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Duration;
++
++use collections::HashMap;
++use futures::FutureExt as _;
++use futures::future::Shared;
++use gpui::{App, AsyncApp, Global, Task};
++use settings::{Settings as _, SettingsStore};
++
++use crate::backend::{AccountBackend, AccountProblem};
++use crate::delivered::{DeliveredAccounts, account_now};
++use crate::launch::deliver_once;
++use crate::settings::ClaudeAccountsSettings;
++
++/// How often the folders' accounts are read back from kyomei: its own loop runs every minute.
++const HOLDS_EVERY: Duration = Duration::from_secs(60);
++
++/// A settings change that lands while a delivery runs is followed, but not forever.
++const MAX_FOLLOWS: usize = 3;
++
++/// What became of a switch.
++#[derive(Clone, Debug, PartialEq)]
++pub enum InPlace {
++    /// The folder holds the new account; the number is the one kyomei wrote.
++    Delivered(u32),
++    /// The adapter already runs on the account the project uses.
++    Unchanged,
++    /// No adapter of the project was handed an account: the next start takes the settings.
++    NotRunning,
++    /// It cannot be done in place: the project went to its own login, or the start recorded no
++    /// folder. The caller restarts.
++    NeedsRestart,
++    /// kyomei could not write the badge. The caller restarts, and the start reports why.
++    Failed(AccountProblem),
++}
++
++/// Which kyomei a switch drives, handed over by `init_with`: the settings' CLI in Zeo, a fake --
++/// or none -- in tests, so a test never writes a badge with the kyomei installed on its host.
++pub type BackendFor = Arc<dyn Fn(&App) -> Option<Arc<dyn AccountBackend>> + Send + Sync>;
++
++struct InPlaceBackend(BackendFor);
++
++impl Global for InPlaceBackend {}
++
++/// The kyomei the settings name.
++pub(crate) fn settings_backend() -> BackendFor {
++    Arc::new(|cx: &App| {
++        ClaudeAccountsSettings::get_global(cx)
++            .kyomei()
++            .map(|cli| Arc::new(cli) as Arc<dyn AccountBackend>)
++    })
++}
++
++fn backend(cx: &App) -> Option<Arc<dyn AccountBackend>> {
++    let backend_for = cx.try_global::<InPlaceBackend>()?.0.clone();
++    backend_for(cx)
++}
++
++/// The switches running now, by project root: a settings change seen twice joins the first.
++#[derive(Default)]
++struct SwitchesInFlight(HashMap<PathBuf, Shared<Task<InPlace>>>);
++
++impl Global for SwitchesInFlight {}
++
++/// Delivers the account the project at `root` uses now into its running adapter's folder.
++pub fn switch_in_place(root: &Path, cx: &mut App) -> Shared<Task<InPlace>> {
++    if let Some(running) = cx
++        .try_global::<SwitchesInFlight>()
++        .and_then(|in_flight| in_flight.0.get(root))
++        .filter(|running| running.peek().is_none())
++    {
++        return running.clone();
++    }
++    let (root_owned, backend) = (root.to_path_buf(), backend(cx));
++    let task = cx
++        .spawn(async move |cx| switch(&root_owned, backend, cx).await)
++        .shared();
++    cx.default_global::<SwitchesInFlight>()
++        .0
++        .insert(root.to_path_buf(), task.clone());
++    // Forgotten by a task of its own once done, so the switch is never dropped from inside itself
++    // -- and it runs to the end whether or not a caller waits for it.
++    let (done, root_owned) = (task.clone(), root.to_path_buf());
++    cx.spawn(async move |cx| {
++        done.clone().await;
++        cx.update(|cx| {
++            let in_flight = cx.default_global::<SwitchesInFlight>();
++            if in_flight
++                .0
++                .get(&root_owned)
++                .is_some_and(|running| running.ptr_eq(&done))
++            {
++                in_flight.0.remove(&root_owned);
++            }
++        });
++    })
++    .detach();
++    task
++}
++
++async fn switch(
++    root: &Path,
++    backend: Option<Arc<dyn AccountBackend>>,
++    cx: &mut AsyncApp,
++) -> InPlace {
++    let mut outcome = InPlace::Unchanged;
++    for _ in 0..MAX_FOLLOWS {
++        let step = cx.update(|cx| plan(root, backend.clone(), cx));
++        let (account, dir, backend, from) = match step {
++            Plan::Done(done) => {
++                return if done == InPlace::Unchanged {
++                    outcome
++                } else {
++                    done
++                };
++            }
++            Plan::Deliver {
++                account,
++                dir,
++                backend,
++                from,
++            } => (account, dir, backend, from),
++        };
++        match deliver_once(&account, &dir, backend, cx).await {
++            Ok(delivered) => {
++                // The settings may have moved again while kyomei wrote: then this badge is not
++                // recorded, and the loop delivers the newer one over it.
++                let still = cx.update(|cx| {
++                    let still = account_now(Some(root), cx) == Some(Some(account.clone()));
++                    if still {
++                        DeliveredAccounts::record_delivery(
++                            Some(root),
++                            &account,
++                            Some(&dir),
++                            Some(delivered.account),
++                            cx,
++                        );
++                    }
++                    still
++                });
++                log::info!(
++                    "zeo_kyomei event=account_switched_in_place root={root:?} dir={dir:?} from={from:?} to={account:?} holds={} current={still}",
++                    delivered.account
++                );
++                outcome = InPlace::Delivered(delivered.account);
++                if still {
++                    return outcome;
++                }
++            }
++            Err(problem) => {
++                // Nothing recorded: the adapter stays stale, so the next thread starts a fresh one
++                // and its start names the refusal.
++                log::warn!(
++                    "zeo_kyomei event=account_switch_failed root={root:?} dir={dir:?} from={from:?} to={account:?} reason={}",
++                    problem.as_str()
++                );
++                return InPlace::Failed(problem);
++            }
++        }
++    }
++    outcome
++}
++
++enum Plan {
++    Done(InPlace),
++    Deliver {
++        account: String,
++        dir: PathBuf,
++        backend: Arc<dyn AccountBackend>,
++        from: String,
++    },
++}
++
++fn plan(root: &Path, backend: Option<Arc<dyn AccountBackend>>, cx: &App) -> Plan {
++    let Some(handed) = DeliveredAccounts::handed(Some(root), cx) else {
++        return Plan::Done(InPlace::NotRunning);
++    };
++    let account = match account_now(Some(root), cx) {
++        Some(Some(account)) if account == handed.asked => return Plan::Done(InPlace::Unchanged),
++        Some(Some(account)) => account,
++        // Its own login, or a jail whose sandbox cannot say: not a badge to write.
++        Some(None) | None => return Plan::Done(InPlace::NeedsRestart),
++    };
++    let Some(dir) = handed.dir else {
++        return Plan::Done(InPlace::NeedsRestart);
++    };
++    let Some(backend) = backend else {
++        return Plan::Done(InPlace::Failed(AccountProblem::NotInstalled));
++    };
++    Plan::Deliver {
++        account,
++        dir,
++        backend,
++        from: handed.asked,
++    }
++}
++
++/// A settings change -- the accounts page, a menu, settings.json by hand -- reaches every project
++/// whose running adapter is on an account the project left.
++pub(crate) fn start_in_place_sync(backend_for: BackendFor, cx: &mut App) {
++    cx.set_global(InPlaceBackend(backend_for));
++    cx.observe_global::<SettingsStore>(|cx| {
++        let moved: Vec<PathBuf> = DeliveredAccounts::with_folders(cx)
++            .into_iter()
++            .filter(|(root, _)| DeliveredAccounts::moved_to(Some(root), cx).is_some())
++            .map(|(root, _)| root)
++            .collect();
++        for root in moved {
++            // Kept running by its own cleanup task; nobody here waits for the outcome.
++            drop(switch_in_place(&root, cx));
++        }
++    })
++    .detach();
++}
++
++/// Which account each folder holds, from `kyomei list`: every account's deliveries.
++pub(crate) fn holds_by_folder(accounts: &[crate::KyomeiAccount]) -> HashMap<PathBuf, u32> {
++    accounts
++        .iter()
++        .flat_map(|account| {
++            account
++                .deliveries
++                .iter()
++                .map(move |dir| (PathBuf::from(dir), account.number))
++        })
++        .collect()
++}
++
++/// Reads the folders' accounts back from kyomei, every minute, while a project has one.
++pub(crate) fn start_holds_watch(cx: &mut App) {
++    cx.spawn(async move |cx| {
++        loop {
++            cx.background_executor().timer(HOLDS_EVERY).await;
++            let kyomei = cx.update(|cx| {
++                if DeliveredAccounts::with_folders(cx).is_empty() {
++                    return None;
++                }
++                backend(cx)
++            });
++            let Some(kyomei) = kyomei else {
++                continue;
++            };
++            let executor = cx.background_executor().clone();
++            let Ok(accounts) = kyomei.list(&executor).await else {
++                continue;
++            };
++            let holds = holds_by_folder(&accounts);
++            cx.update(|cx| DeliveredAccounts::update_holds(&holds, cx));
++        }
++    })
++    .detach();
++}
++
++#[cfg(test)]
++#[path = "in_place_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_kyomei/src/in_place_tests.rs b/crates/zeo_kyomei/src/in_place_tests.rs
+new file mode 100644
+index 00000000..65007755
+--- /dev/null
++++ b/crates/zeo_kyomei/src/in_place_tests.rs
+@@ -0,0 +1,189 @@
++//! 0.49.0: a change of the project's account is delivered into the running adapter's folder, not
++//! by a restart (kyomei's mid-turn probe, 2026-12-06: the next request reads the new badge).
++//!
++//! Hostile halves first: the switch must not deliver for a project that went to its own login, or
++//! whose start recorded no folder; a failed delivery must leave the adapter stale, so the next
++//! thread still starts a fresh one; an account kyomei moved the folder to must be what Zeo names,
++//! while the settings' account stays what `stale` compares.
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use collections::HashMap;
++use gpui::TestAppContext;
++use serde_json::json;
++
++use super::{InPlace, holds_by_folder, switch_in_place};
++use crate::backend::{AccountBackend, AccountProblem};
++use crate::delivered::DeliveredAccounts;
++use crate::launch::prepare_with;
++use crate::test_support::{
++    FakeAccountBackend, held_account, init_with_switch_backend, set_user_settings,
++};
++
++const PLUS: &str = "claude-agent-acp-plus";
++const ROOT: &str = "/w/epico";
++
++/// Starts the project's adapter on what the settings name, kyomei writing `writes`; returns the
++/// folder it was delivered into.
++async fn start(writes: u32, tmp: &Path, cx: &mut TestAppContext) -> PathBuf {
++    let dir = tmp.join("claude");
++    let mut env = HashMap::default();
++    let mut async_cx = cx.to_async();
++    prepare_with(
++        PLUS,
++        Some(PathBuf::from(ROOT)),
++        Some(Arc::new(FakeAccountBackend::delivering(writes))),
++        None,
++        &dir,
++        &mut env,
++        &mut async_cx,
++    )
++    .await
++    .expect("delivered")
++    .expect("a Claude agent on an account");
++    dir
++}
++
++/// The switch's kyomei: writes `writes`, records each delivery.
++fn switch_backend(writes: u32) -> (Arc<FakeAccountBackend>, Arc<dyn AccountBackend>) {
++    let fake = Arc::new(FakeAccountBackend::delivering(writes));
++    (fake.clone(), fake as Arc<dyn AccountBackend>)
++}
++
++async fn switch(cx: &mut TestAppContext) -> InPlace {
++    let task = cx.update(|cx| switch_in_place(Path::new(ROOT), cx));
++    task.await
++}
++
++fn stale(cx: &mut TestAppContext) -> bool {
++    cx.update(|cx| DeliveredAccounts::stale(PLUS, Some(Path::new(ROOT)), cx))
++}
++
++fn in_use(cx: &mut TestAppContext) -> Option<String> {
++    cx.update(|cx| DeliveredAccounts::in_use(Some(Path::new(ROOT)), cx))
++}
++
++#[gpui::test]
++async fn a_new_account_is_delivered_into_the_running_adapters_folder(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let (fake, backend) = switch_backend(3);
++    init_with_switch_backend(Some(backend), cx);
++    let tmp = tempfile::tempdir().unwrap();
++    set_user_settings(json!({ "claude_accounts": { "default": "2" } }), cx);
++    let dir = start(2, tmp.path(), cx).await;
++
++    // The settings observer starts the switch by itself.
++    set_user_settings(json!({ "claude_accounts": { "default": "3" } }), cx);
++    cx.run_until_parked();
++
++    assert_eq!(
++        fake.deliveries.lock().unwrap().as_slice(),
++        [("3".to_string(), dir.clone())],
++        "account 3, into the folder the adapter reads"
++    );
++    assert!(!stale(cx), "no restart: the adapter now runs on 3");
++    assert_eq!(in_use(cx).as_deref(), Some("3"));
++    assert_eq!(switch(cx).await, InPlace::Unchanged, "nothing left to do");
++    assert_eq!(fake.deliveries.lock().unwrap().len(), 1);
++}
++
++#[gpui::test]
++async fn zeo_names_the_account_kyomei_wrote_and_compares_the_one_asked(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let (_fake, backend) = switch_backend(1);
++    init_with_switch_backend(Some(backend), cx);
++    let tmp = tempfile::tempdir().unwrap();
++    set_user_settings(json!({ "claude_accounts": { "default": "1" } }), cx);
++    // kyomei 0.6.0 kept the folder on 3: account 1 is over the folder's threshold.
++    start(3, tmp.path(), cx).await;
++
++    assert_eq!(
++        in_use(cx).as_deref(),
++        Some("3"),
++        "the account the folder holds"
++    );
++    assert_eq!(
++        cx.update(|cx| DeliveredAccounts::get(Some(Path::new(ROOT)), cx))
++            .as_deref(),
++        Some("1"),
++        "the account asked"
++    );
++    assert!(!stale(cx), "the settings did not move: no restart");
++}
++
++#[gpui::test]
++async fn an_account_kyomei_moved_the_folder_to_is_read_back(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init_with_switch_backend(None, cx);
++    let tmp = tempfile::tempdir().unwrap();
++    set_user_settings(json!({ "claude_accounts": { "default": "1" } }), cx);
++    let dir = start(1, tmp.path(), cx).await;
++
++    // `kyomei list`: the automatic swap moved the folder to 3; another folder is on 1.
++    let mut one = held_account(1, None);
++    one.deliveries = vec!["/elsewhere/claude".to_string()];
++    let mut three = held_account(3, None);
++    three.deliveries = vec![dir.to_string_lossy().into_owned()];
++    let holds = holds_by_folder(&[one, three]);
++    cx.update(|cx| DeliveredAccounts::update_holds(&holds, cx));
++
++    assert_eq!(in_use(cx).as_deref(), Some("3"));
++    assert!(!stale(cx), "kyomei's own move is not a reason to restart");
++}
++
++#[gpui::test]
++async fn its_own_login_is_not_a_badge_and_still_restarts(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let (fake, backend) = switch_backend(3);
++    init_with_switch_backend(Some(backend), cx);
++    let tmp = tempfile::tempdir().unwrap();
++    set_user_settings(json!({ "claude_accounts": { "default": "2" } }), cx);
++    start(2, tmp.path(), cx).await;
++
++    set_user_settings(
++        json!({ "claude_accounts": { "default": "2", "projects": { "/w/epico": "" } } }),
++        cx,
++    );
++    assert_eq!(switch(cx).await, InPlace::NeedsRestart);
++    assert!(
++        fake.deliveries.lock().unwrap().is_empty(),
++        "nothing written"
++    );
++    assert!(stale(cx), "the next thread starts a fresh adapter");
++}
++
++#[gpui::test]
++async fn a_failed_switch_leaves_the_adapter_stale(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let failing: Arc<dyn AccountBackend> = Arc::new(FakeAccountBackend::failing(
++        AccountProblem::Failed(Some(1)),
++        Vec::new(),
++    ));
++    init_with_switch_backend(Some(failing), cx);
++    let tmp = tempfile::tempdir().unwrap();
++    set_user_settings(json!({ "claude_accounts": { "default": "2" } }), cx);
++    start(2, tmp.path(), cx).await;
++
++    set_user_settings(json!({ "claude_accounts": { "default": "3" } }), cx);
++    assert!(matches!(switch(cx).await, InPlace::Failed(_)));
++    assert!(
++        stale(cx),
++        "restarted at the next thread, which names the refusal"
++    );
++    assert_eq!(in_use(cx).as_deref(), Some("2"), "the folder still holds 2");
++}
++
++#[gpui::test]
++async fn a_start_without_a_folder_or_no_start_at_all(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let (fake, backend) = switch_backend(3);
++    init_with_switch_backend(Some(backend), cx);
++    set_user_settings(json!({ "claude_accounts": { "default": "3" } }), cx);
++    assert_eq!(switch(cx).await, InPlace::NotRunning);
++
++    // A start that named no folder -- the jail's before 0291.
++    cx.update(|cx| DeliveredAccounts::record(Some(Path::new(ROOT)), "2", cx));
++    assert_eq!(switch(cx).await, InPlace::NeedsRestart);
++    assert!(fake.deliveries.lock().unwrap().is_empty());
++}
+diff --git a/crates/zeo_kyomei/src/launch.rs b/crates/zeo_kyomei/src/launch.rs
+index ac16ff37..02c49214 100644
+--- a/crates/zeo_kyomei/src/launch.rs
++++ b/crates/zeo_kyomei/src/launch.rs
+@@ -238,7 +238,15 @@ pub(crate) async fn prepare_with(
+         Ok(done) => {
+             cx.update(|cx| {
+                 AccountRefusals::clear(root.as_deref(), cx);
+-                DeliveredAccounts::record(root.as_deref(), &account, cx);
++                // The folder, so a later change is delivered into it (in_place), and the account
++                // kyomei wrote, which since 0.6.0 may not be the one asked (its swap holds).
++                DeliveredAccounts::record_delivery(
++                    root.as_deref(),
++                    &account,
++                    Some(dir),
++                    Some(done.0.account),
++                    cx,
++                );
+             });
+             done
+         }
+@@ -334,7 +342,7 @@ impl Global for DeliveriesInFlight {}
+ /// start, and a reopened Zeo restores several threads of one project at once; each ran a kyomei
+ /// into the same folder. The delivery is a task of its own, so a launch that is dropped no longer
+ /// takes it down -- and a `blocked` answer is tried once more after [`BLOCKED_RETRY_AFTER`].
+-async fn deliver_once(
++pub(crate) async fn deliver_once(
+     account: &str,
+     dir: &Path,
+     backend: Arc<dyn AccountBackend>,
+diff --git a/crates/zeo_kyomei/src/test_support.rs b/crates/zeo_kyomei/src/test_support.rs
+index 8139c5ea..f79f915d 100644
+--- a/crates/zeo_kyomei/src/test_support.rs
++++ b/crates/zeo_kyomei/src/test_support.rs
+@@ -15,11 +15,20 @@ use settings::SettingsStore;
+ use crate::backend::{AccountBackend, AccountProblem, Delivered, KyomeiAccount};
+ 
+ pub(crate) fn init(cx: &mut TestAppContext) {
++    init_with_switch_backend(None, cx);
++}
++
++/// `init`, with the kyomei a running adapter's switch drives (0.49.0) -- none unless a test gives
++/// one: never the kyomei on the host's `PATH`, which would write real badges.
++pub(crate) fn init_with_switch_backend(
++    backend: Option<Arc<dyn AccountBackend>>,
++    cx: &mut TestAppContext,
++) {
+     cx.update(|cx| {
+         let store = SettingsStore::test(cx);
+         cx.set_global(store);
+         release_channel::init(semver::Version::new(0, 0, 0), cx);
+-        crate::init(cx);
++        crate::init_with(Arc::new(move |_: &gpui::App| backend.clone()), cx);
+     });
+ }
+ 
+diff --git a/crates/zeo_kyomei/src/zeo_kyomei.rs b/crates/zeo_kyomei/src/zeo_kyomei.rs
+index 1d96ea1b..74d3f6e8 100644
+--- a/crates/zeo_kyomei/src/zeo_kyomei.rs
++++ b/crates/zeo_kyomei/src/zeo_kyomei.rs
+@@ -17,6 +17,7 @@
+ mod backend;
+ mod connect;
+ mod delivered;
++mod in_place;
+ mod kyomei;
+ mod launch;
+ mod listed;
+@@ -29,7 +30,8 @@ pub use backend::{
+     ExtraUsage, FolderPolicyState, KyomeiAccount, UsageWindow,
+ };
+ pub use connect::connect_in_terminal;
+-pub use delivered::DeliveredAccounts;
++pub use delivered::{DeliveredAccounts, Handed};
++pub use in_place::{InPlace, switch_in_place};
+ pub use kyomei::{KyomeiCli, locate_kyomei};
+ pub use launch::{
+     AccountLaunchError, AccountRefusal, AccountRefusals, JailClaims, account_config_dir,
+@@ -46,12 +48,28 @@ pub use settings::{
+ /// Registers the settings and sets [`launch_env`] as the agents' launch step. Called once at
+ /// startup, before any agent starts.
+ pub fn init(cx: &mut gpui::App) {
++    init_with(in_place::settings_backend(), cx);
++}
++
++/// [`init`] for another crate's tests: a running adapter's account is never switched in place,
++/// so no test writes a badge with the kyomei installed on its host (0.49.0).
++pub fn init_without_switching(cx: &mut gpui::App) {
++    init_with(std::sync::Arc::new(|_: &gpui::App| None), cx);
++}
++
++/// [`init`] with the kyomei a running adapter's switch drives given (0.49.0), so the crate's tests
++/// hand it a fake instead of the kyomei on their host's `PATH`.
++pub(crate) fn init_with(in_place_backend: in_place::BackendFor, cx: &mut gpui::App) {
+     <ClaudeAccountsSettings as ::settings::Settings>::register(cx);
+     project::zeo_launch_hook::AgentLaunchHook::add(launch_env, cx);
+     // 0255: the automatic swap's "no account has the room" warning.
+     swap_watch::start_swap_watch(cx);
+     // 0257: a change of the swap settings reaches the folders that already have a policy.
+     launch::start_policy_sync(cx);
++    // 0.49.0: a change of a project's account is delivered into its running adapter's folder,
++    // and what kyomei moved by itself is read back.
++    in_place::start_in_place_sync(in_place_backend, cx);
++    in_place::start_holds_watch(cx);
+     // 0.41.0 blocked `~/.claude` for every project on an account, since kyomei refuses to write
+     // a badge over the operator's own login. Since 0.42.1 kyomei is a tool, not a mode (operator,
+     // 2026-12-02): only the jail requires it, so an unjailed project may still choose `~/.claude`,

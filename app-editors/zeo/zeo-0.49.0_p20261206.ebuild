@@ -2661,6 +2661,9 @@ src_prepare() {
 			"${FILESDIR}/0257-settings-ui-the-ai-accounts-page-sets-the-automatic-swap-and-a-change-reaches-kyomei-at-once.patch"
 			# 0258 (0.45.0): the agent menu sets the project's automatic swap.
 			"${FILESDIR}/0258-agent-ui-the-agent-menu-sets-the-project-s-automatic-swap-the-default-off-or-its-own.patch"
+			# 0290 (0.49.0): a change of the project's account is delivered into the running
+			# adapter's folder instead of restarting it; Zeo names the account the folder holds.
+			"${FILESDIR}/0290-zeo-kyomei-agent-ui-a-change-of-the-project-s-account-reaches-the-running-adapter-in-place.patch"
 		)
 	fi
 
@@ -2676,6 +2679,8 @@ src_prepare() {
 			"${FILESDIR}/0250-agent-sandbox-a-jail-s-account-is-recorded-so-a-change-of-it-starts-a-fresh-jail.patch"
 			# 0259 (0.45.0): a jailed start hands kyomei the project's swap policy.
 			"${FILESDIR}/0259-agent-sandbox-a-jailed-project-s-folder-gets-the-automatic-swap-too.patch"
+			# 0291 (0.49.0): the jail records its Claude folder, so 0290 switches it in place too.
+			"${FILESDIR}/0291-agent-sandbox-a-jail-s-account-change-is-delivered-into-its-claude-folder-the-jail-goes-on.patch"
 		)
 	fi
 
