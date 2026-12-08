@@ -91,8 +91,15 @@ EAPI=8
 # the requirement `pin-project-lite = "^0.2.9"` (locked to 0.2.19)". Topped
 # up inline over the 3.6.7 tarball; checked against the lock's registry
 # entries: 528 in the lock, 527 in the tarball + 1 inline, nothing missing.
+#
+# 3.7.4 moved serde_json 1.0.150 -> 1.0.157 (ai-memory-core), and the build
+# died with "failed to select a version for the requirement `serde_json =
+# "^1"` (locked to 1.0.157)". Topped up inline over the 3.6.7 tarball;
+# checked against the lock's registry entries: 528 in the lock, 526 in the
+# tarball + 2 inline, nothing missing.
 CRATES="
 	pin-project-lite@0.2.19
+	serde_json@1.0.157
 "
 
 # 3.1.0 through 3.6.5 pinned zip to a zip2 git commit through upstream's
