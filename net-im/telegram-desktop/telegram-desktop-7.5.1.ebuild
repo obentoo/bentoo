@@ -91,7 +91,7 @@ CDEPEND="
 	>=media-libs/tg_owt-0_pre20261201:=[screencast=,X=]
 	>=media-video/ffmpeg-8.1.2:=[opus,vpx,x264]
 	net-libs/tdlib:=[tde2e]
-	net-libs/wallet-engine-telegram:=
+	>=net-libs/wallet-engine-telegram-0.0.7_p20261122:=
 	sys-apps/hwloc:=
 	virtual/minizip:=
 	x11-libs/pango
