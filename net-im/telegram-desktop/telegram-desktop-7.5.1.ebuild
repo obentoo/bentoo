@@ -5,22 +5,60 @@ EAPI=8
 
 PYTHON_COMPAT=( python3_{12..15} )
 
-inherit xdg cmake python-any-r1 optfeature flag-o-matic
+# twidget/rust/Cargo.toml: rust-version = "1.96"
+RUST_MIN_VER="1.96.0"
+
+# Crates of the widget helper (Telegram/ThirdParty/twidget/rust/Cargo.lock),
+# built by cargo from cmake (Telegram/cmake/lib_widget_helper_rust.cmake).
+CRATES="
+	autocfg@1.5.1
+	num-integer@0.1.47
+	phf@0.13.1
+	phf_shared@0.13.1
+	proc-macro2@1.0.107
+	quote@1.0.47
+	rustc-hash@2.1.3
+	seq-macro@0.3.6
+	serde@1.0.229
+	serde_core@1.0.229
+	serde_derive@1.0.229
+	siphasher@1.0.4
+	syn@2.0.119
+	syn@3.0.10
+	tinyvec@1.13.3
+	unicode-ident@1.0.27
+	xsum@0.1.6
+"
+
+# cmake last: its src_* phases win over cargo's.
+inherit cargo xdg cmake python-any-r1 optfeature flag-o-matic
 
 DESCRIPTION="Official desktop client for Telegram"
 HOMEPAGE="https://desktop.telegram.org https://github.com/telegramdesktop/tdesktop"
 
 MY_P="tdesktop-${PV}-full"
-SRC_URI="https://github.com/telegramdesktop/tdesktop/releases/download/v${PV}/${MY_P}.tar.gz"
+SRC_URI="
+	https://github.com/telegramdesktop/tdesktop/releases/download/v${PV}/${MY_P}.tar.gz
+	${CARGO_CRATE_URIS}
+"
 S="${WORKDIR}/${MY_P}"
 
-# Based on ::gentoo's 7.3.5 ebuild, bumped ahead of ::gentoo to 7.4.1.
+# Based on ::gentoo's 7.3.5 ebuild, bumped ahead of ::gentoo to 7.5.1.
 # 7.4 bundles the widget sandbox
 # (ThirdParty/twidget, ThirdParty/widget-sandbox: QuickJS-ng plus the sandbox
 # host, "no packaged branch" upstream). Telegram/cmake/lib_quickjs.cmake and
 # lib_widget_sandbox.cmake FATAL_ERROR when those trees are missing, so both
 # join the src_prepare keep list below.
-LICENSE="BSD GPL-3-with-openssl-exception LGPL-2+"
+# 7.5 adds:
+# - a Rust widget helper (twidget/rust + ThirdParty/nova-safe) that cmake
+#   builds with cargo, hence CRATES and nova-safe in the keep list;
+# - tmarkdown (replaces the bundled cmark-gfm), tmath (replaces the bundled
+#   MicroTeX), tinyasr and tinylid as REQUIRED system libraries. Upstream
+#   links them into one tdesktop_rust archive; here each is its own package,
+#   which cmake/external/<name> supports when tdesktop_rust is absent.
+LICENSE="BSD GPL-3-with-openssl-exception LGPL-2+ MPL-2.0"
+# Dependent crate licenses
+LICENSE+=" MIT Unicode-3.0"
 SLOT="0"
 KEYWORDS="~amd64"
 IUSE="dbus enchant +fonts screencast wayland webkit +X"
@@ -36,6 +74,8 @@ CDEPEND="
 	dev-libs/libfido2:=
 	dev-libs/openssl:=
 	dev-libs/qr-code-generator:=
+	dev-libs/tmarkdown:=
+	dev-libs/tmath:=
 	dev-libs/xxhash
 	>=dev-qt/qtbase-6.11:6=[dbus?,gui,network,opengl,ssl,wayland?,widgets]
 	>=dev-qt/qtimageformats-6.11:6
@@ -44,9 +84,12 @@ CDEPEND="
 	kde-frameworks/kcoreaddons:6
 	media-libs/libjpeg-turbo:=
 	media-libs/openal
+	media-libs/opus
 	media-libs/rnnoise:=
-	>=media-libs/tg_owt-0_pre20241202:=[screencast=,X=]
-	>=media-video/ffmpeg-6:=[opus,vpx,x264]
+	media-libs/tinyasr:=
+	media-libs/tinylid:=
+	>=media-libs/tg_owt-0_pre20261201:=[screencast=,X=]
+	>=media-video/ffmpeg-8.1.2:=[opus,vpx,x264]
 	net-libs/tdlib:=[tde2e]
 	net-libs/wallet-engine-telegram:=
 	sys-apps/hwloc:=
@@ -79,6 +122,9 @@ BDEPEND="
 	virtual/pkgconfig
 	webkit? ( wayland? ( dev-util/wayland-scanner ) )
 "
+# NOTE: ffmpeg >=8.1.2: one-tap voice-message (M4A) RCE disclosed 2026-12-07,
+#       root cause in FFmpeg, fixed upstream in 8.1.2. Exact bug unpublished,
+#       so older system FFmpeg is excluded rather than trusted.
 # NOTE: dev-cpp/expected-lite used indirectly by a dev-cpp/cppgir header file
 # NOTE: sys-apps/hwloc is depended upon by dev-cpp/toomanycooks, but needs to
 #       cause SLOT rebuilds here, as dev-cpp/toomanycooks is header-only
@@ -100,6 +146,19 @@ pkg_pretend() {
 	fi
 }
 
+pkg_setup() {
+	# Both eclasses export pkg_setup: rust puts cargo/rustc on PATH for
+	# cmake's find_program(TDESKTOP_CARGO cargo), python-any-r1 picks python.
+	rust_pkg_setup
+	python-any-r1_pkg_setup
+}
+
+src_unpack() {
+	# Unpacks the tarball and the crates, and points CARGO_HOME at an offline
+	# config, which the cargo run from cmake inherits.
+	cargo_src_unpack
+}
+
 src_prepare() {
 	# Happily fail if libraries aren't found...
 	find -type f \( -name 'CMakeLists.txt' -o -name '*.cmake' \) \
@@ -116,18 +175,19 @@ src_prepare() {
 	sed -e '/find_package(lz4 /d' -i cmake/external/lz4/CMakeLists.txt || die
 	sed -e '/find_package(xxHash /d' -i cmake/external/xxhash/CMakeLists.txt || die
 	sed -e '/find_package(minizip /d' -i cmake/external/minizip/CMakeLists.txt || die
+	# media-libs/opus ships opus.pc but no CMake config
+	sed -e '/find_package(Opus /d' -i cmake/external/opus/CMakeLists.txt || die
 
 	# Greedily remove ThirdParty directories, keep only ones that interest us
 	local keep=(
-		cmark-gfm  # Patched, not maintained by upstream anymore
 		libprisma  # Telegram-specific library, no stable releases
 		tgcalls  # Telegram-specific library, no stable releases
 		xdg-desktop-portal  # Only a few xml files are used with gdbus-codegen
-		MicroTeX  # Telegram-specific fork, no stable releases
 		zxcvbn  # TODO: Unbundleable, but hardcoded in cmakelists
 				#       see Telegram/cmake/lib_zxcvbn.cmake (I'm tired, chief)
 		twidget  # 7.4: widget sandbox, no packaged branch upstream
 		widget-sandbox  # 7.4: carries QuickJS-ng (lib_quickjs) and the sandbox host
+		nova-safe  # 7.5: JS engine of the Rust widget helper, built by cargo
 	)
 	for x in Telegram/ThirdParty/*; do
 		has "${x##*/}" "${keep[@]}" || rm -r "${x}" || die
@@ -135,8 +195,8 @@ src_prepare() {
 
 	# These libraries are used only for bundled ffmpeg, and don't need to be
 	# available during build.
+	# (opus is not among them since 7.5: lib_tgcalls links it for Opus DRED.)
 	: > cmake/external/openh264/CMakeLists.txt || die
-	: > cmake/external/opus/CMakeLists.txt || die
 	: > cmake/external/vpx/CMakeLists.txt || die
 
 	# Control libdispatch dependency from here, as there's no
@@ -176,14 +236,6 @@ src_prepare() {
 	rm cmake/external/glib/cppgir/expected-lite/example/CMakeLists.txt || die
 	rm cmake/external/glib/cppgir/expected-lite/test/CMakeLists.txt || die
 	rm cmake/external/glib/cppgir/expected-lite/CMakeLists.txt || die
-
-	# Patch around CMake 4 requirement in cmark-gfm
-	# (this patch is only valid with -DCMARK_TESTS=OFF, which telegram sets)
-	grep -q '^cmake_minimum_required(VERSION 3.0)$' \
-		Telegram/ThirdParty/cmark-gfm/CMakeLists.txt \
-		|| die 'Stale cmake patch, remove me'
-	sed -e '/^cmake_minimum_required(/s/3.0/4.0/' \
-		-i Telegram/ThirdParty/cmark-gfm/CMakeLists.txt || die
 
 	cmake_src_prepare
 }
@@ -277,8 +329,10 @@ src_compile() {
 	# process (especially with LTO), so we try to avoid it by running all
 	# cppgir targets upfront.
 	cmake_build $("${CMAKE_BINARY}" --build "${BUILD_DIR}" -t help | sed -n '/^[^/]*_cppgir:/s/:.*//p')
-	cmake_build
-	cmake_build  # Just in case, should say "no work to do"
+	# cargo_env: Gentoo's linker, flags and target config for the cargo run
+	# that cmake starts for the widget helper.
+	cargo_env cmake_build
+	cargo_env cmake_build  # Just in case, should say "no work to do"
 }
 
 pkg_postinst() {
