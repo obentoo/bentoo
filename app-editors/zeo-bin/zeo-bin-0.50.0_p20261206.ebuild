@@ -50,6 +50,8 @@ KEYWORDS="-* ~amd64"
 # azukari: since 0.46.0 the binary starts an MCP server whose env holds secret:// references
 # through azukari (0270) and, on Linux, finds keys left in plain text on the Secrets page (0271);
 # the flag only installs the program (operator, 2026-12-04).
+# kyomei >= 0.7.0 since 0.50.0: the AI Accounts page adds a setup token through
+# `kyomei add --setup-token` (0292), as app-editors/zeo requires.
 IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
@@ -80,7 +82,7 @@ RDEPEND="
 		media-fonts/ubuntu-font-family
 	)
 	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
-	kyomei? ( app-crypt/kyomei )
+	kyomei? ( >=app-crypt/kyomei-0.7.0 )
 	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
 	voice? ( app-accessibility/whisper-models[base] )
