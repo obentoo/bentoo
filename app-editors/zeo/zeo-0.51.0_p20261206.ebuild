@@ -2039,6 +2039,8 @@ src_prepare() {
 		"${FILESDIR}/0289-zeo-i18n-the-catalog-follows-0281-and-0282-6-new-strings-in-sixteen-languages.patch"
 		# 0300 (0.50.0): a colour per project tints its window's title bar and status bar.
 		"${FILESDIR}/0300-workspace-platform-title-bar-sidebar-a-colour-per-project-tints-its-window-s-bars.patch"
+		# 0301 (0.51.0): the project's colour from the command palette and a right click on the title bar.
+		"${FILESDIR}/0301-recent-projects-title-bar-workspace-the-project-s-colour-from-the-command-palette-and-the-title-bar.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2635,6 +2637,8 @@ src_prepare() {
 			"${FILESDIR}/0251-agent-servers-a-jailed-session-loads-only-the-mcp-servers-zeo-hands-it.patch"
 			# 0298 (0.50.0): Zeo is the one source of MCP servers -- import, strictMcpConfig, copies retired.
 			"${FILESDIR}/0298-agent-ui-agent-servers-claude-home-zeo-becomes-the-one-source-of-its-claude-sessions-mcp-servers.patch"
+			# 0303 (0.51.0): secret:// in an extension's MCP server settings, resolved for its own servers only.
+			"${FILESDIR}/0303-extension-host-an-extension-s-mcp-server-settings-may-hold-secret-references-resolved-by-zeo.patch"
 		)
 	fi
 
@@ -2784,6 +2788,10 @@ src_prepare() {
 			# -r1: it sat outside the array in -r0 and was never applied (a bare string, run as a
 			# command that fails), so USE azukari built 0.50.0 without it.
 			"${FILESDIR}/0299-settings-ui-a-key-saved-in-plain-text-in-an-mcp-server-s-env-goes-to-the-vault-at-once.patch"
+			# 0302 (0.51.0): 0299's interception also runs once at start.
+			"${FILESDIR}/0302-settings-ui-a-key-already-in-plain-text-when-zeo-starts-goes-to-the-vault-too.patch"
+			# 0304 (0.51.0): the interception also covers the key fields of an extension server's settings.
+			"${FILESDIR}/0304-settings-ui-a-key-left-in-plain-text-in-an-extension-server-s-settings-goes-to-the-vault-too.patch"
 		)
 	fi
 

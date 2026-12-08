@@ -1,0 +1,408 @@
+From d2a9baf1263fc671b534ede98ab27c9b3d9ac026 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 8 Dec 2026 05:10:57 -0300
+Subject: [PATCH] settings_ui: a key left in plain text in an extension
+ server's settings goes to the vault too
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Hub docs/ZEO-NEXT-PROPOSAL.md §6.74, the operator's decision of 2026-12-08: the interception of
+0299 (a plain-text key in a stdio server's env moves to the vault) also covers the settings of an
+extension's MCP server, now that 0303 resolves references there.
+
+`context_servers.<id>.settings` is a free-form JSON object an extension defines (Figma's
+`figma_api_key`). Each top-level string field that looks like a key -- the same
+`looks_like_secret` rule as an env variable: a name made of KEY, TOKEN, SECRET… or a known
+credential prefix -- is stored in the Secret Service under `secret://zeo-mcp/<server>.<field>`,
+and the field then holds the reference. Nested values are left alone: an extension's settings
+have no common shape to rewrite safely.
+
+Unlike an env variable, such a field does not need azukari on PATH: 0303 resolves it inside Zeo,
+before the extension reads its settings. So the env findings keep 0299's azukari gate and the
+extension findings skip it. Both go through one `move_to_vault` (store, then rewrite only if the
+place still holds the value stored -- an edit made meanwhile wins), with a `Target` saying which
+place to rewrite (`rewrite_to_reference`). 0302's pass at start covers both.
+
+Not here: the Secrets page (0271) still lists env findings only; a field the move could not
+store (no Secret Service) stays in plain text unlisted until the next pass.
+
+Logged: the existing `plaintext_secret_intercepted` / `plaintext_secret_kept` lines gain
+`target=Env|ExtensionSetting`; the value is never logged.
+
+Tests (`plaintext_autovault_tests`): only top-level key fields of extension servers are findings
+(nested, numeric, already-referenced and env values are not); the rewrite touches only its own
+target and only the value it stored, for an extension field and for an env variable.
+---
+
+diff --git a/crates/settings_ui/src/pages/plaintext_autovault.rs b/crates/settings_ui/src/pages/plaintext_autovault.rs
+index b14ddd52..7612f8aa 100644
+--- a/crates/settings_ui/src/pages/plaintext_autovault.rs
++++ b/crates/settings_ui/src/pages/plaintext_autovault.rs
+@@ -66,87 +66,185 @@ pub(crate) fn start(cx: &mut App) {
+     });
+ }
+ 
++/// Where a finding's value sits in Zeo's settings, so the move rewrites the right place.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Target {
++    /// A stdio server's `env` (0299): resolved by azukari when the server starts (0270).
++    Env,
++    /// A top-level field of an extension server's `settings` (0.51.0, §6.74): resolved by Zeo
++    /// itself before the extension reads it (0303), so no azukari is needed.
++    ExtensionSetting,
++}
++
++/// The top-level string fields of each extension server's `settings` that look like a key, as
++/// [`looks_like_secret`](super::super::plaintext_secrets::looks_like_secret) judges an env
++/// variable. Nested values are left: an extension's settings have no common shape to rewrite.
++pub(crate) fn extension_setting_findings(
++    servers: &collections::HashMap<std::sync::Arc<str>, ContextServerSettingsContent>,
++) -> Vec<Finding> {
++    let mut findings = Vec::new();
++    for (server, entry) in servers {
++        let ContextServerSettingsContent::Extension { settings, .. } = entry else {
++            continue;
++        };
++        let Some(fields) = settings.as_object() else {
++            continue;
++        };
++        for (field, value) in fields {
++            if let Some(value) = value.as_str()
++                && super::super::plaintext_secrets::looks_like_secret(field, value)
++            {
++                findings.push(Finding {
++                    origin: super::super::plaintext_secrets::Origin::ZeoSettings,
++                    server: server.to_string(),
++                    variable: field.clone(),
++                    value: value.to_string(),
++                });
++            }
++        }
++    }
++    findings
++}
++
+ fn intercept(cx: &mut App) {
+-    let findings: Vec<Finding> = {
+-        let state = cx.default_global::<AutovaultState>();
+-        let in_flight = state.in_flight.clone();
+-        zeo_settings_findings(cx)
+-            .into_iter()
+-            .filter(|f| !in_flight.contains(&(f.server.clone(), f.variable.clone())))
+-            .collect()
+-    };
+-    if findings.is_empty() {
+-        return;
++    let extension_findings = cx
++        .global::<SettingsStore>()
++        .raw_user_settings()
++        .map(|user| extension_setting_findings(&user.content.project.context_servers))
++        .unwrap_or_default();
++    let pending =
++        |cx: &mut App, findings: Vec<Finding>, target: Target| -> Vec<(Finding, Target)> {
++            let in_flight = cx.default_global::<AutovaultState>().in_flight.clone();
++            findings
++                .into_iter()
++                .filter(|f| !in_flight.contains(&flight_key(f, target)))
++                .map(|f| (f, target))
++                .collect()
++        };
++    let mut moves = pending(cx, extension_findings, Target::ExtensionSetting);
++    let env_findings = pending(cx, zeo_settings_findings(cx), Target::Env);
++    if !env_findings.is_empty() {
++        if azukari_in(std::env::var_os("PATH").as_deref()) {
++            moves.extend(env_findings);
++        } else {
++            let state = cx.default_global::<AutovaultState>();
++            if !state.warned_no_azukari {
++                state.warned_no_azukari = true;
++                log::warn!(
++                    "settings_ui event=plaintext_secret_kept reason=no_azukari count={}",
++                    env_findings.len()
++                );
++            }
++        }
+     }
+-    if !azukari_in(std::env::var_os("PATH").as_deref()) {
+-        let state = cx.default_global::<AutovaultState>();
+-        if !state.warned_no_azukari {
+-            state.warned_no_azukari = true;
++    let fs = <dyn Fs>::global(cx);
++    for (finding, target) in moves {
++        move_to_vault(finding, target, fs.clone(), cx);
++    }
++}
++
++/// The in-flight key of a finding: an extension field and an env variable of the same name are
++/// different places.
++fn flight_key(finding: &Finding, target: Target) -> (String, String) {
++    let place = match target {
++        Target::Env => finding.variable.clone(),
++        Target::ExtensionSetting => format!("settings.{}", finding.variable),
++    };
++    (finding.server.clone(), place)
++}
++
++/// Stores `finding`'s value in the vault, then rewrites its place in the settings to the
++/// reference -- only if it still holds the value stored, so an edit made meanwhile wins.
++fn move_to_vault(finding: Finding, target: Target, fs: std::sync::Arc<dyn Fs>, cx: &mut App) {
++    let reference = match reference_for(&finding.server, &finding.variable) {
++        Ok(reference) => reference,
++        Err(error) => {
+             log::warn!(
+-                "settings_ui event=plaintext_secret_kept reason=no_azukari count={}",
+-                findings.len()
++                "settings_ui event=plaintext_secret_kept server={} variable={} target={target:?} reason={error:#}",
++                finding.server,
++                finding.variable
+             );
++            return;
+         }
+-        return;
+-    }
+-    let fs = <dyn Fs>::global(cx);
+-    for finding in findings {
+-        let reference = match reference_for(&finding.server, &finding.variable) {
+-            Ok(reference) => reference,
+-            Err(error) => {
+-                log::warn!(
+-                    "settings_ui event=plaintext_secret_kept server={} variable={} reason={error:#}",
++    };
++    let key = flight_key(&finding, target);
++    cx.default_global::<AutovaultState>()
++        .in_flight
++        .insert(key.clone());
++    let uri = reference.uri();
++    let value = finding.value.clone();
++    let store =
++        cx.background_spawn(async move { secret_vault::store(&reference, None, &value).await });
++    cx.spawn(async move |cx| {
++        let stored = store.await;
++        cx.update(|cx| {
++            match stored {
++                Ok(()) => {
++                    let (server, variable, plaintext, written) = (
++                        finding.server.clone(),
++                        finding.variable.clone(),
++                        finding.value,
++                        uri.clone(),
++                    );
++                    settings::update_settings_file(fs, cx, move |content, _| {
++                        rewrite_to_reference(
++                            content.project.context_servers.get_mut(server.as_str()),
++                            target,
++                            &variable,
++                            &plaintext,
++                            written,
++                        );
++                    });
++                    log::info!(
++                        "settings_ui event=plaintext_secret_intercepted server={} variable={} target={target:?} reference={uri}",
++                        finding.server,
++                        finding.variable
++                    );
++                }
++                Err(error) => log::warn!(
++                    "settings_ui event=plaintext_secret_kept server={} variable={} target={target:?} reason={error:#}",
+                     finding.server,
+                     finding.variable
+-                );
+-                continue;
++                ),
+             }
+-        };
+-        let key = (finding.server.clone(), finding.variable.clone());
+-        cx.default_global::<AutovaultState>()
+-            .in_flight
+-            .insert(key.clone());
+-        let uri = reference.uri();
+-        let value = finding.value.clone();
+-        let store =
+-            cx.background_spawn(async move { secret_vault::store(&reference, None, &value).await });
+-        let fs = fs.clone();
+-        cx.spawn(async move |cx| {
+-            let stored = store.await;
+-            cx.update(|cx| {
+-                match stored {
+-                    Ok(()) => {
+-                        let (server, variable, plaintext, written) = (
+-                            finding.server.clone(),
+-                            finding.variable.clone(),
+-                            finding.value,
+-                            uri.clone(),
+-                        );
+-                        settings::update_settings_file(fs, cx, move |content, _| {
+-                            if let Some(ContextServerSettingsContent::Stdio { command, .. }) =
+-                                content.project.context_servers.get_mut(server.as_str())
+-                                && let Some(env) = command.env.as_mut()
+-                                && env.get(&variable) == Some(&plaintext)
+-                            {
+-                                env.insert(variable, written);
+-                            }
+-                        });
+-                        log::info!(
+-                            "settings_ui event=plaintext_secret_intercepted server={} variable={} reference={uri}",
+-                            key.0,
+-                            key.1
+-                        );
+-                    }
+-                    Err(error) => log::warn!(
+-                        "settings_ui event=plaintext_secret_kept server={} variable={} reason={error:#}",
+-                        key.0,
+-                        key.1
+-                    ),
+-                }
+-                cx.default_global::<AutovaultState>().in_flight.remove(&key);
+-            });
+-        })
+-        .detach();
++            cx.default_global::<AutovaultState>().in_flight.remove(&key);
++        });
++    })
++    .detach();
++}
++
++/// Puts `reference` where `plaintext` was in `entry` -- the env variable or the extension
++/// field `name` -- if it still holds exactly `plaintext`. Whether it did.
++pub(crate) fn rewrite_to_reference(
++    entry: Option<&mut ContextServerSettingsContent>,
++    target: Target,
++    name: &str,
++    plaintext: &str,
++    reference: String,
++) -> bool {
++    match (entry, target) {
++        (Some(ContextServerSettingsContent::Stdio { command, .. }), Target::Env) => {
++            if let Some(env) = command.env.as_mut()
++                && env.get(name).map(String::as_str) == Some(plaintext)
++            {
++                env.insert(name.to_string(), reference);
++                return true;
++            }
++            false
++        }
++        (
++            Some(ContextServerSettingsContent::Extension { settings, .. }),
++            Target::ExtensionSetting,
++        ) => {
++            if let Some(fields) = settings.as_object_mut()
++                && fields.get(name).and_then(|value| value.as_str()) == Some(plaintext)
++            {
++                fields.insert(name.to_string(), serde_json::Value::String(reference));
++                return true;
++            }
++            false
++        }
++        _ => false,
+     }
+ }
+ 
+diff --git a/crates/settings_ui/src/pages/plaintext_autovault_tests.rs b/crates/settings_ui/src/pages/plaintext_autovault_tests.rs
+index 38da424e..58b8b496 100644
+--- a/crates/settings_ui/src/pages/plaintext_autovault_tests.rs
++++ b/crates/settings_ui/src/pages/plaintext_autovault_tests.rs
+@@ -30,3 +30,103 @@ fn plaintext_autovault_finds_only_an_executable_azukari() {
+     let with = std::env::join_paths([&empty, &bin]).unwrap();
+     assert!(azukari_in(Some(&with)));
+ }
++
++// 0.51.0 (§6.74): the top-level fields of an extension server's settings. Hostile halves first:
++// a nested key, a number, a reference already and a stdio server's settings-less entry are not
++// findings; a field edited meanwhile is not overwritten; a target that does not match the entry
++// writes nothing.
++
++fn extension_entry(settings: serde_json::Value) -> settings::ContextServerSettingsContent {
++    serde_json::from_value(serde_json::json!({ "settings": settings }))
++        .expect("an extension server entry")
++}
++
++fn stdio_entry(env: serde_json::Value) -> settings::ContextServerSettingsContent {
++    serde_json::from_value(serde_json::json!({ "command": "/bin/true", "args": [], "env": env }))
++        .expect("a stdio server entry")
++}
++
++#[test]
++fn plaintext_autovault_finds_only_top_level_key_fields_of_extension_servers() {
++    use super::extension_setting_findings;
++    let mut servers = collections::HashMap::default();
++    servers.insert(
++        std::sync::Arc::from("figma-mcp"),
++        extension_entry(serde_json::json!({
++            "figma_api_key": "figma-key-placeholder",
++            "nested": { "api_key": "nested-key-placeholder" },
++            "port": 3333,
++            "token": "secret://figma/token",
++            "theme": "dark"
++        })),
++    );
++    servers.insert(
++        std::sync::Arc::from("stdio"),
++        stdio_entry(serde_json::json!({ "API_KEY": "env-key-placeholder" })),
++    );
++    let findings = extension_setting_findings(&servers);
++    let found: Vec<_> = findings
++        .iter()
++        .map(|f| (f.server.as_str(), f.variable.as_str()))
++        .collect();
++    assert_eq!(
++        found,
++        vec![("figma-mcp", "figma_api_key")],
++        "nested, numeric, already-referenced and env values are not extension findings"
++    );
++}
++
++#[test]
++fn plaintext_autovault_rewrites_only_the_value_it_stored_at_its_own_place() {
++    use super::{Target, rewrite_to_reference};
++    let reference = "secret://zeo-mcp/figma-mcp.figma_api_key".to_string();
++
++    let mut entry = extension_entry(serde_json::json!({ "figma_api_key": "fig-old" }));
++    assert!(
++        !rewrite_to_reference(
++            Some(&mut entry),
++            Target::ExtensionSetting,
++            "figma_api_key",
++            "fig-older",
++            reference.clone(),
++        ),
++        "an edit made meanwhile wins"
++    );
++    assert!(
++        !rewrite_to_reference(
++            Some(&mut entry),
++            Target::Env,
++            "figma_api_key",
++            "fig-old",
++            reference.clone()
++        ),
++        "an extension entry has no env to rewrite"
++    );
++    assert!(rewrite_to_reference(
++        Some(&mut entry),
++        Target::ExtensionSetting,
++        "figma_api_key",
++        "fig-old",
++        reference.clone(),
++    ));
++    let settings::ContextServerSettingsContent::Extension { settings, .. } = &entry else {
++        panic!("still an extension entry");
++    };
++    assert_eq!(settings["figma_api_key"], reference.as_str());
++
++    let mut entry = stdio_entry(serde_json::json!({ "API_KEY": "sk-env" }));
++    assert!(rewrite_to_reference(
++        Some(&mut entry),
++        Target::Env,
++        "API_KEY",
++        "sk-env",
++        "secret://zeo-mcp/s.API_KEY".to_string(),
++    ));
++    assert!(!rewrite_to_reference(
++        None,
++        Target::Env,
++        "API_KEY",
++        "sk-env",
++        String::new()
++    ));
++}
