@@ -3,6 +3,9 @@
 
 EAPI=8
 
+# Copy of ::gentoo's qtwebengine-6.140.0 whose only change is the ICU 79 patch
+# tagged below. python3_15 is no longer a reason for it: ::gentoo lists it too.
+# Drop this copy once ::gentoo carries the patch or reaches dev-libs/icu-79.
 PYTHON_COMPAT=( python3_{12..15} )
 inherit check-reqs flag-o-matic multiprocessing optfeature
 inherit prefix python-any-r1 qt6-build toolchain-funcs
