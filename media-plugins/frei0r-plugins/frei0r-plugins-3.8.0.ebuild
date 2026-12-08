@@ -28,20 +28,13 @@ BDEPEND="
 
 DOCS=( AUTHORS.md README.md )
 
-# BENTOO-DIVERGENCE: src_prepare - opencv5-xobjdetect. OpenCV 5 moved
-# CascadeClassifier and HOGDescriptor out of objdetect into the contrib
-# xobjdetect module, so facedetect and facebl0r stop building. ::gentoo needs
-# no counterpart because it has not moved to OpenCV 5. Done with a sed keyed on
-# the opencv.hpp include (guarded by CV_VERSION_MAJOR) instead of a patch,
-# because surrounding context drifts between releases (broke 3.8.0 prepare).
+# OpenCV 5 moved CascadeClassifier and HOGDescriptor into the contrib
+# xobjdetect module. Up to 3.7.1 bentoo patched facedetect/facebl0r for it;
+# 3.8.0 ships the same CV_VERSION_MAJOR-guarded include upstream, so this
+# version carries no change of its own here.
 
 src_prepare() {
 	cmake_src_prepare
-
-	sed -i \
-		-e 's|#include <opencv2/opencv.hpp>|&\n#if CV_VERSION_MAJOR >= 5\n#include <opencv2/xobjdetect.hpp>\n#endif|' \
-		src/filter/facedetect/facedetect.cpp \
-		src/filter/facebl0r/facebl0r.cpp || die
 
 	# https://bugs.gentoo.org/418243
 	sed -i \
