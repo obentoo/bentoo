@@ -2778,9 +2778,13 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0270-project-an-mcp-server-whose-env-holds-secret-references-is-started-through-azukari.patch" )
 	fi
 	if use azukari && use kekkai; then
-		PATCHES+=( "${FILESDIR}/0271-settings-ui-the-secrets-page-finds-keys-left-in-plain-text-and-moves-them-to-the-vault.patch" )
-		# 0299 (0.50.0): a key saved in plain text in an MCP server's env goes to the vault at once.
-		"${FILESDIR}/0299-settings-ui-a-key-saved-in-plain-text-in-an-mcp-server-s-env-goes-to-the-vault-at-once.patch"
+		PATCHES+=(
+			"${FILESDIR}/0271-settings-ui-the-secrets-page-finds-keys-left-in-plain-text-and-moves-them-to-the-vault.patch"
+			# 0299 (0.50.0): a key saved in plain text in an MCP server's env goes to the vault at once.
+			# -r1: it sat outside the array in -r0 and was never applied (a bare string, run as a
+			# command that fails), so USE azukari built 0.50.0 without it.
+			"${FILESDIR}/0299-settings-ui-a-key-saved-in-plain-text-in-an-mcp-server-s-env-goes-to-the-vault-at-once.patch"
+		)
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary
