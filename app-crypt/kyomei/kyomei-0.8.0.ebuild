@@ -7,25 +7,33 @@ inherit go-module systemd
 
 DESCRIPTION="A credential keyring for Claude Code: refresh tokens stay, access tokens go out"
 HOMEPAGE="https://github.com/zeo-workspace/kyomei"
-# Since 0.4.0 go.mod requires golang.org/x/{crypto,sys,term}; upstream ships
-# their module sources as a release asset built per go-module.eclass.
+# Since 0.4.0 go.mod requires golang.org/x/{crypto,sys,term}, and since 0.8.0
+# github.com/godbus/dbus/v5; upstream ships their module sources as a release
+# asset built per go-module.eclass.
 SRC_URI="
 	https://github.com/zeo-workspace/kyomei/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz
 	https://github.com/zeo-workspace/kyomei/releases/download/v${PV}/${P}-deps.tar.xz
 "
 
-# kyomei itself; BSD for the statically linked golang.org/x modules.
-LICENSE="Apache-2.0 BSD"
+# kyomei itself; BSD for the statically linked golang.org/x modules, BSD-2
+# for godbus.
+LICENSE="Apache-2.0 BSD BSD-2"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="test"
+IUSE="backup test"
 RESTRICT="!test? ( test )"
 
 BDEPEND=">=dev-lang/go-1.26.0:="
 # `kyomei add` runs `claude auth login` in a scratch configuration directory.
-RDEPEND="dev-util/claude-code"
+RDEPEND="
+	dev-util/claude-code
+	backup? ( net-misc/rclone )
+"
 
-DOCS=( README.md SECURITY.md CHANGELOG.md docs/TEAM-COORDINATOR-PROPOSAL.md )
+DOCS=(
+	README.md SECURITY.md CHANGELOG.md
+	docs/TEAM-COORDINATOR-PROPOSAL.md docs/TEAM-MEMBER-PROPOSAL.md
+)
 
 src_compile() {
 	# CGO_ENABLED=0 is what upstream ships (README "Build").
@@ -37,8 +45,22 @@ src_compile() {
 src_test() {
 	# KYOMEI_CHECK_RUNNING makes gates_test.go skip itself: it runs the whole
 	# pre-push gate (staticcheck, gitleaks, opengrep), which is the
-	# maintainer's, not a package test.
-	KYOMEI_CHECK_RUNNING=1 ego test ./...
+	# maintainer's, not a package test. The tests that need a dbus-daemon or
+	# rclone skip themselves when the binary is absent; none reaches a real
+	# keyring or the network.
+	#
+	# Six tests of the 0.8.0 tag are skipped by name: three assert a record
+	# the instant a file appears and lose that race in a slow sandbox, three
+	# start a dbus-daemon whose socket path is too long under PORTAGE_TMPDIR.
+	# Fixed upstream right after the tag (commit "test: watch tests wait for
+	# the record..."); drop the -skip with the next version.
+	local skip="TestAManualCommandMovesAFolderBetweenTheTeamAndTheMember"
+	skip+="|TestAMixedFolderMovesBetweenTheTeamAndTheMembersOwnAccount"
+	skip+="|TestATeamFolderSwapsToAnotherAssignedAccount"
+	skip+="|TestASecretIsStoredReadReplacedAndDeleted"
+	skip+="|TestALockedKeyringIsNotAMissingSecret"
+	skip+="|TestNoBusOrNoServiceIsNoSecretService"
+	KYOMEI_CHECK_RUNNING=1 ego test -skip "^(${skip})\$" ./...
 }
 
 src_install() {
@@ -60,8 +82,23 @@ pkg_postinst() {
 	elog "the vault, kyomei-pull.service on each member; see"
 	elog "  ${EROOT}/usr/share/doc/${PF}/TEAM-COORDINATOR-PROPOSAL.md*"
 
+	elog
+	elog "A member machine keeps its keys in the desktop keyring (Secret Service);"
+	elog "join with --store-file on a machine without one."
+	elog "Vault backup to an rclone remote (USE=backup): kyomei backup setup --to REMOTE ..."
+
 	local v
 	for v in ${REPLACING_VERSIONS}; do
+		if ver_test "${v}" -lt 0.8.0; then
+			ewarn "kyomei 0.8.0 raises the team protocol: the coordinator and every"
+			ewarn "member must run 0.8.0 or newer, and a 0.7.0 peer on either side is"
+			ewarn "refused with a message telling it to upgrade. After upgrading:"
+			ewarn "  systemctl --user daemon-reload"
+			ewarn "  systemctl --user restart kyomeid.service      (coordinator)"
+			ewarn "  systemctl --user restart kyomei-pull.service  (members)"
+			ewarn "\`kyomei team revoke\` now ends the member's badges by default"
+			ewarn "(--keep-badges for the old behaviour)."
+		fi
 		if ver_test "${v}" -lt 0.5.0; then
 			ewarn "Since 0.5.0 kyomei-redeliver.timer runs \`kyomei tick\` every minute"
 			ewarn "(redeliver, read usage, swap). Run: systemctl --user daemon-reload"
