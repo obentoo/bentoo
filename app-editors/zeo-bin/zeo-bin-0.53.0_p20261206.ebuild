@@ -63,6 +63,7 @@ RESTRICT="mirror strip"
 # sys-apps/xdg-desktop-portal is neither: gpui reaches it over D-Bus (ashpd) for
 # file dialogs and screen capture, from both its X11 and Wayland backends, so
 # app-editors/zeo carries it unconditionally and so does this binary since -r2.
+# The floors below are the ones zeo-patches' `companions` table names; check-sync.sh fails when one is lower.
 RDEPEND="
 	!app-editors/zed
 	!app-editors/zed-bin
@@ -81,12 +82,12 @@ RDEPEND="
 		media-fonts/noto
 		media-fonts/ubuntu-font-family
 	)
-	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
+	kekkai? ( || ( >=sys-apps/kekkai-3.7.1-r1 >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( >=app-crypt/kyomei-0.7.0 )
 	azukari? ( app-crypt/azukari )
-	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
+	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
 	voice? ( app-accessibility/whisper-models[base] )
-	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
+	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
 "
 
