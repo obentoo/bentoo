@@ -3,17 +3,22 @@
 
 EAPI="8"
 
-# BENTOO-DIVERGENCE: IUSE - LLVM_COMPAT widened to ( 21 22 23 ) so USE=jit builds with any of them.
+# Based on ::gentoo's python-3.15.3, which dropped USE=jit (its 3.15.2_p1 still
+# had it, LLVM_COMPAT=( 21 )). This copy keeps the JIT ::gentoo removed.
+# BENTOO-DIVERGENCE: IUSE - "jit" kept from ::gentoo's 3.15.2_p1; 3.15.3 has no jit flag.
+# BENTOO-DIVERGENCE: INHERIT - llvm-r2 (LLVM_COMPAT/LLVM_OPTIONAL), only for USE=jit.
 # BENTOO-DIVERGENCE: IUSE_DEFAULTS - llvm-r2 defaults to the newest stable slot in LLVM_COMPAT, now 22.
-# BENTOO-DIVERGENCE: REQUIRED_USE - the jit? ( ^^ ( llvm_slot_* ) ) group follows LLVM_COMPAT.
-# BENTOO-DIVERGENCE: BDEPEND - clang/llvm :22 and :23 join :21 under jit?, from LLVM_COMPAT.
+# BENTOO-DIVERGENCE: REQUIRED_USE - jit? ( ^^ ( llvm_slot_* ) ) over LLVM_COMPAT=( 21 22 23 ).
+# BENTOO-DIVERGENCE: BDEPEND - clang/llvm :21, :22, :23 under jit?, from LLVM_COMPAT.
 # BENTOO-DIVERGENCE: PATCHES - python/cpython#160853 (JIT stop_tracing re-read), closed unmerged upstream.
-# Upstream pins LLVM 21 in Tools/jit/_llvm.py and only warns ("Building with
-# an LLVM version other than 21 is not supported") when LLVM_VERSION names
-# another one; src_configure passes the chosen slot. CPython 3.15.2's JIT
-# built and passed a 5,337-test subset with LLVM 22 and with 23 on
-# 2026-11-07. Upstream's move is python/cpython#148709. Drop this mirror when
-# ::gentoo widens LLVM_COMPAT.
+# Upstream 3.15.3 still ships --enable-experimental-jit, pins LLVM 21 in
+# Tools/jit/_llvm.py and only warns ("Building with an LLVM version other than
+# 21 is not supported") when LLVM_VERSION names another one; src_configure
+# passes the chosen slot. CPython 3.15.2's JIT built and passed a 5,337-test
+# subset with LLVM 22 and with 23 on 2026-11-07. Upstream's move is
+# python/cpython#148709. profiles/package.mask's mirror guard keeps
+# ::gentoo's jit-less 3.15.x from winning over this ebuild; drop the copy and
+# the guard together if the JIT is no longer wanted.
 LLVM_COMPAT=( 21 22 23 )
 LLVM_OPTIONAL=1
 VERIFY_SIG_METHOD=sigstore
@@ -206,7 +211,7 @@ src_prepare() {
 		# upstream). Without it USE=jit segfaults in _PyJIT_Entry(NULL),
 		# e.g. Mozilla's packager.py at "mach install". A no-op in builds
 		# without the JIT: the label is compiled out.
-		"${FILESDIR}"/${PN}-3.15.2-jit-stop-tracing-reread.patch
+		"${FILESDIR}"/${PN}-3.15.3-jit-stop-tracing-reread.patch
 	)
 
 	default
@@ -269,6 +274,9 @@ build_cbuild_python() {
 		_tkinter
 		pyexpat
 		zlib
+		_zstd
+		_remote_debugging
+		_elementtree
 		# We disabled these for CBUILD because Python's setup.py can't handle locating
 		# libdir correctly for cross. This should be rechecked for the pure Makefile approach,
 		# and uncommented if needed.
