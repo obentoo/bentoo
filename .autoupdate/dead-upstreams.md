@@ -57,10 +57,13 @@ candidates and must never be raised as such.
 
 ## C. No upstream by construction — nothing to probe, by design
 
-These are `bentoo` packages whose version nobody publishes. They are listed so
-that a package with no `packages.toml` record is never mistaken for one that was
-overlooked: every ebuild in this overlay is now either in `packages.toml` or in
-this file.
+These are `bentoo` packages whose version nobody publishes. Since 2026-12-09
+every one of them ALSO has a declaration-only record in `packages.toml`
+(`enabled = false`, `disabled_by = "no upstream by construction: ..."`, `url` =
+this overlay's own commit history for the package, never polled while
+disabled): every package in the overlay has a record, so `--check` and
+`--revivable` never meet a package they know nothing about. This table keeps
+the *why* — the record only says that there is nothing to probe.
 
 | Package | Version | Why there is nothing to probe |
 |---|---|---|
@@ -71,18 +74,27 @@ this file.
 | `acct-user/ntpd-rs-observe` | `0` | As above. |
 | `acct-group/ntpd-rs-observe` | `0` | As above. |
 | `app-eselect/eselect-nodejs` | `2-r1` | Written for this overlay (story 005) to arbitrate the `net-libs/nodejs` slots. `HOMEPAGE` is Gentoo's "no homepage" placeholder because there is genuinely none: bentoo is the upstream. It moves when the slot contract does, which `check-slot-naming-contract.sh` asserts. |
-| `sec-keys/openpgp-keys-kamilaszewczyk` | `20260910` | OpenPGP key package for the current GNU Automake release manager, needed because 1.19 is the first tarball NOT signed by Karl Berry. `SRC_URI` is a keyserver lookup by fingerprint, which returns the key's *current* state and publishes no version at all: the `PV` is the date the packager snapshotted it. Bumps when the key gains a signing subkey or the old one expires, which only a failing `verify-sig` will tell you. |
-| `sys-libs/binutils-libs` | `2.47` | **Deliberately unrecorded, not overlooked.** Upstream is probeable — it is the same GNU release directory `sys-devel/binutils` tracks. It has no record of its own precisely so automation cannot move it independently: the two must be bumped together against bentoo's own patchset, and a record here would invite exactly the drift it is meant to prevent. See the `sys-devel/binutils` comment in `packages.toml`. |
 | `virtual/linux-sources` | `3-r9` | Virtual: no upstream exists, the PVR is ::gentoo's. Kept at the SAME PVR on purpose (it wins by repository priority) and diverges only by adding `sys-kernel/bentoo-kernel{,-bin}` to the `RDEPEND` any-of group, so `linux-mod-r1` packages stop pulling `gentoo-sources` onto bentoo-kernel hosts. Re-sync by hand whenever ::gentoo revbumps it; there is no version to probe, only ::gentoo's ebuild to diff against. |
-| `dev-util/esbuild` | `0.28.2` | **Deliberately unrecorded, not overlooked.** Upstream (GitHub releases) is probeable, but the version that matters is the one `www-client/chromium`'s devtools-frontend pins -- `node_modules/esbuild/lib/main.js` refuses any other binary -- not the newest. A record would bump it away from the pin. Move it together with chromium's devtools pin; drop it once ::gentoo ships the pinned version. |
+| `dev-util/esbuild` | `0.28.2` | **Recorded with `hold = true`, never auto-bumped.** Upstream (GitHub releases) is probeable, but the version that matters is the one `www-client/chromium`'s devtools-frontend pins -- `node_modules/esbuild/lib/main.js` refuses any other binary -- not the newest. A record would bump it away from the pin. Move it together with chromium's devtools pin; drop it once ::gentoo ships the pinned version. |
 | `virtual/dist-kernel` | `7.3.0`, `7.3.1` | Virtual: no upstream exists, the PV is ::gentoo's. Kept for `sys-kernel/bentoo-kernel{,-bin}`, which pin `~virtual/dist-kernel-${PV}`, so one copy per bentoo-kernel PV in the tree (prune a copy only with the bentoo-kernel PV it serves). Diverges only by adding `~sys-kernel/bentoo-kernel{,-bin}-${PV}` to the `RDEPEND` any-of group (BENTOO-DIVERGENCE block in the ebuild), at the SAME PVR on purpose: a `-r1` would change the subslot and rebuild every user's out-of-tree modules. Re-sync by hand whenever ::gentoo revises its copy; there is no version to probe. |
 | `dev-build/meson-format-array` | `0` | Mirrored from ::gentoo on 2026-11-04 only to add python3_15. The script lives in ::gentoo's own `files/` (`HOMEPAGE` is "No_homepage"): ::gentoo is the upstream, so there is nothing to probe. Drop the copy once ::gentoo lists python3_15. A declaration-only record (`enabled = false` + `patched`) exists since 2026-11-05 so `bentoo overlay compare` reads the divergence as declared. |
 | `www-client/chromium-common` | `2` | A launcher script and `/etc/chromium/default` living in the ebuild's own `files/`; no upstream exists. Imported on 2026-11-12 from ::gentoo's last revision before its 2026-11-05 treeclean (commit `00ba5be08a^`), because bentoo still ships `www-client/chromium`, whose `RDEPEND` needs `>=www-client/chromium-common-2` (issue #73). Unchanged except `KEYWORDS="~amd64"`. Leaves together with chromium. |
+| `acct-group/ai-memory` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `acct-user/ai-memory` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `acct-group/flutter` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `acct-group/localai` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `acct-user/localai` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `acct-group/nordvpn` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `acct-group/obscura` | `0` | Account package, as `acct-user/lemonade` above. Added to this table 2026-12-09. |
+| `kde-plasma/plasma-light` | `1.0` | A bentoo meta-package: a dependency list with no `SRC_URI`, versioned by the packager. |
+| `x11-themes/bentoo-logos` | `1.0` | bentoo branding with no `SRC_URI`: the files live in this overlay, so bentoo is the upstream. |
+| `x11-themes/bentoo-plymouth-themes` | `0.1.0` | bentoo branding: a tarball the packager publishes on `distfiles.obentoo.org`, which has no index listing versions. bentoo is the upstream. |
+| `sec-keys/openpgp-keys-cachyos` | `20261011` | OpenPGP keys of the CachyOS kernel signers (`sys-kernel/bentoo-kernel`). `SRC_URI` is a `keys.openpgp.org` lookup by fingerprint, which returns the keys' *current* state and publishes no version: the `PV` is the date the packager snapshotted them. Bumps when a key gains a subkey or expires, which only a failing `verify-sig` will tell you. |
 
 The account packages are the reason this section is a table rather than a
-sentence. Six of them look like an omission at a glance, and the temptation on
-each sweep is to "fix" it by writing six records against endpoints that do not
-exist.
+sentence: thirteen of them look like an omission at a glance. Their records are
+declaration-only on purpose — do not "fix" one by pointing it at an endpoint
+that does not exist.
 
 ## How to re-verify
 
