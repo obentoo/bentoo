@@ -47,7 +47,7 @@ DEPEND="
 RDEPEND="
 	${DEPEND}
 	app-emulation/virtiofsd
-	~sys-kernel/kata-guest-kernel-6.18.35_p202
+	~sys-kernel/kata-guest-kernel-6.18.62_p211
 	|| (
 		app-containers/containerd
 		app-containers/cri-o

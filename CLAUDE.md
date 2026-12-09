@@ -40,10 +40,19 @@ Practical consequences, binding on every packaging decision:
 - A package removed from the overlay becomes `enabled = false` in
   `packages.toml`; the entry is never deleted, which preserves the probe that
   was already verified.
-- An upstream that cannot be probed at all gets **no** record. Those are listed
-  in `.autoupdate/dead-upstreams.md`, so an unverifiable package is never
-  mistaken for a verified one.
-  - Exception: a **declaration-only** record — `enabled = false`, a
+- **Every package in the overlay has a record** (since 2026-12-09), even one
+  with nothing to probe: `--check` and `--revivable` only see what the registry
+  lists, and a missing record is how `net-im/telegram-desktop`'s return ahead
+  of `::gentoo` went unnoticed. A package whose version nobody publishes
+  (`acct-*`, branding, meta-packages, bentoo-only tools) gets a
+  **declaration-only** record: `enabled = false`, `disabled_by = "no upstream
+  by construction: ..."`, `url` = this overlay's GitHub commit atom for the
+  package (never polled while disabled), and a row in
+  `.autoupdate/dead-upstreams.md` section C saying why. An upstream that
+  exists but cannot be reached is listed in sections A/B of that file, so an
+  unverifiable package is never mistaken for a verified one.
+  - A package that diverges from `::gentoo` gets the same kind of
+    **declaration-only** record — `enabled = false`, a
     `disabled_by` that says so, and a `patched` field — for a package that
     diverges from `::gentoo` and has no upstream that can be probed: no
     upstream of its own (`virtual/*`, a script living in `::gentoo`'s

@@ -85,7 +85,7 @@ pkg_setup() {
 src_configure() {
 	local rundir=$(usex kernel_linux /run /var/run)
 
-	sed -e "s;@rundir@;${EPREFIX}${rundir};g" "${FILESDIR}"/dbus.initd-r2.in \
+	sed -e "s;@rundir@;${EPREFIX}${rundir};g" "${FILESDIR}"/dbus.initd-r3.in \
 		> "${T}"/dbus.initd || die
 
 	meson-multilib_src_configure
