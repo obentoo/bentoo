@@ -1813,17 +1813,20 @@ DEPEND="
 # -r2: 0158 turns the host view on by default, and its --mask-host is 3.5.0-r2's.
 # 0235 (0.40.0): the sandbox is kekkai now (Zeo runs `kekkai`, then `ai-jail` for one
 # release); either satisfies USE kekkai, named ai-jail until 0.40.0.
+# 0.53.0: the floors of kekkai, kyomei, zeo-browser and the two adapters are the ones
+# zeo-patches' `companions` table names, each with the patch that needs it; check-sync.sh
+# fails when one here is lower. A floor rises only when a patch needs it.
 RDEPEND="
 	${DEPEND}
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
-	kekkai? ( || ( sys-apps/kekkai >=sys-apps/ai-jail-3.5.0-r5 ) )
+	kekkai? ( || ( >=sys-apps/kekkai-3.7.1-r1 >=sys-apps/ai-jail-3.5.0-r5 ) )
 	kyomei? ( >=app-crypt/kyomei-0.7.0 )
 	azukari? ( app-crypt/azukari )
-	browser-extension? ( www-plugins/zeo-browser )
-	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.26.0 )
-	claude-agent-acp-tui? ( dev-util/claude-agent-acp-tui )
+	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
+	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
+	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
 	neovim? ( app-editors/neovim )
 	system-node? ( >=net-libs/nodejs-24[npm] )
@@ -2052,6 +2055,8 @@ src_prepare() {
 		"${FILESDIR}/0309-settings-ui-the-language-page-imports-exports-and-removes-translation-files.patch"
 		# 0310 (0.52.0): Zeo's MCP reasons worded in the interface's language on the MCP Servers page.
 		"${FILESDIR}/0310-project-settings-ui-zeo-s-reasons-an-mcp-server-is-not-running-are-translated.patch"
+		# 0312 (0.53.0): Appearance > Project Colours -- 0300/0301's colour in the settings window.
+		"${FILESDIR}/0312-settings-ui-workspace-the-project-s-colour-has-a-page-in-the-settings-window.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2634,6 +2639,8 @@ src_prepare() {
 			"${FILESDIR}/0235-agent-sandbox-settings-ui-zeo-runs-kekkai-and-ai-jail-for-one-release.patch"
 			# 0296 (0.50.0): the Secrets page names each secret's uses and lists the keyring's other items.
 			"${FILESDIR}/0296-settings-ui-secret-vault-the-secrets-page-says-where-each-secret-is-used-and-lists-the-keyring-s-other-items.patch"
+			# 0313 (0.53.0): the secret form is a name, a value and added key/value pairs.
+			"${FILESDIR}/0313-settings-ui-the-secret-form-is-a-name-a-value-and-added-pairs.patch"
 			# 0297 (0.50.0): a jail sees the project's .env files as empty files (mask_env_files).
 			"${FILESDIR}/0297-agent-sandbox-settings-ui-a-jail-sees-the-project-s-env-files-as-empty-files.patch"
 			# 0236 (0.40.0): the operator's read-only folders (agent_sandbox.ro_maps) stay mapped with Skills
