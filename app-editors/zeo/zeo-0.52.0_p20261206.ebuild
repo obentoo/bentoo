@@ -2041,6 +2041,17 @@ src_prepare() {
 		"${FILESDIR}/0300-workspace-platform-title-bar-sidebar-a-colour-per-project-tints-its-window-s-bars.patch"
 		# 0301 (0.51.0): the project's colour from the command palette and a right click on the title bar.
 		"${FILESDIR}/0301-recent-projects-title-bar-workspace-the-project-s-colour-from-the-command-palette-and-the-title-bar.patch"
+		# 0305 (0.52.0): an empty launchpad left behind by a project opened into its window is dropped
+		# with its project's MCP servers.
+		"${FILESDIR}/0305-workspace-an-empty-launchpad-is-dropped-when-a-project-takes-its-window.patch"
+		# 0306 (0.52.0): a local MCP server whose process exits is restarted, once a minute at most.
+		"${FILESDIR}/0306-context-server-project-a-local-mcp-server-whose-process-exits-is-restarted.patch"
+		# 0308 (0.52.0): translations read from $XDG_DATA_HOME/zeo/translations, a user file over a
+		# shipped language; 0309: the Language page's Translation Files sub-page.
+		"${FILESDIR}/0308-zeo-i18n-translations-can-be-read-from-disk-a-user-s-over-a-shipped-one.patch"
+		"${FILESDIR}/0309-settings-ui-the-language-page-imports-exports-and-removes-translation-files.patch"
+		# 0310 (0.52.0): Zeo's MCP reasons worded in the interface's language on the MCP Servers page.
+		"${FILESDIR}/0310-project-settings-ui-zeo-s-reasons-an-mcp-server-is-not-running-are-translated.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2779,7 +2790,13 @@ src_prepare() {
 	# by azukari at start (0270); with kekkai's vault, the Secrets page also finds keys left in
 	# plain text and moves them (0271).
 	if use azukari; then
-		PATCHES+=( "${FILESDIR}/0270-project-an-mcp-server-whose-env-holds-secret-references-is-started-through-azukari.patch" )
+		PATCHES+=(
+			"${FILESDIR}/0270-project-an-mcp-server-whose-env-holds-secret-references-is-started-through-azukari.patch"
+			# 0307 (0.52.0): an entry already wrapped in azukari by hand is not wrapped twice.
+			"${FILESDIR}/0307-project-an-mcp-server-entry-already-wrapped-in-azukari-is-not-wrapped-again.patch"
+			# 0311 (0.52.0): 0270's two reasons come from 0310's ZeoServerError, so they are translated.
+			"${FILESDIR}/0311-project-0270-s-azukari-reasons-come-from-zeoservererror.patch"
+		)
 	fi
 	if use azukari && use kekkai; then
 		PATCHES+=(

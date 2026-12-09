@@ -1,0 +1,607 @@
+From 7065146f5561a962e22ebb1a1f03f7e3451f6fea Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 8 Dec 2026 20:52:29 -0300
+Subject: [PATCH] context_server, project: a local MCP server whose process
+ exits is restarted
+
+The operator's report of 2026-12-08: in one project every nanobanana call
+failed, 14 of 14 -- the first after 30 or 60 seconds, the rest at once -- and
+its `uv` was a zombie since 10:41, eight hours earlier. Zeo kept the server
+`Running` until it was restarted.
+
+Two upstream gaps make that permanent. The MCP client ignored the close of a
+stdio server's output: requests in flight waited out their timeout, and the
+shutdown signal fired only once a later write failed. And the store's
+watch_transport_shutdown leaves a server whose transport died without an
+auth challenge untouched ("as they did before this watch existed"), so a
+dead local server stays Running for good.
+
+Client (client_server_exit.rs): a transport now says whether the end of its
+output means the server is gone (Transport::output_ends_at_exit, false by
+default, true for stdio only -- an HTTP stream may end and resume). When it
+does, the client fails its requests in flight with "its process exited",
+refuses new ones and closes its outbound queue, which resolves
+wait_for_shutdown at once.
+
+Store (context_server_store/server_exit.rs): on that signal, a running local
+stdio server is restarted, logged as `zeo_mcp_exit event=restart server=<id>`
+at WARN. A second exit within a minute of an automatic restart is a server
+that cannot stay up: it is stopped and left in Error with the reason,
+`zeo_mcp_exit event=gave_up` at ERROR, instead of restarted in a loop. HTTP
+servers and remote projects keep upstream's behaviour. Restarting also drops
+the dead client, whose transport kills and reaps the old child -- the zombie.
+
+Tests: client_server_exit_tests (a request in flight fails at once and the
+signal fires; an output that may resume does not end the client),
+server_exit_tests (the policy), and the integration test context_server_exit
+(exit -> restarted and Running; a second exit -> Error). Red: with the exit
+signal and the store's handler disabled, the client test and the integration
+test fail (lab job 20261209-023242-7c7ba3).
+
+Xvfb proof (hub docs/assets/zeo-mcp-dead-server-2026-12-09/): a fake stdio
+server killed with kill -9 is restarted (`event=restart`, new pid, no zombie);
+killed again 16 s later it is left in Error with the reason on the MCP
+Servers page (`event=gave_up`); switching it off and on restarts it.
+---
+
+diff --git a/crates/context_server/src/client.rs b/crates/context_server/src/client.rs
+index 3a8898b2..559c1438 100644
+--- a/crates/context_server/src/client.rs
++++ b/crates/context_server/src/client.rs
+@@ -43,6 +43,10 @@ type ResponseHandler = Box<dyn Send + FnOnce(String)>;
+ type NotificationHandler = Box<dyn Send + FnMut(Value, AsyncApp)>;
+ type RequestHandler = Box<dyn Send + FnMut(RequestId, &RawValue, AsyncApp)>;
+ 
++#[path = "client_server_exit.rs"]
++mod server_exit;
++use server_exit::ServerExitSignal;
++
+ #[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+ #[serde(untagged)]
+ pub enum RequestId {
+@@ -217,18 +221,24 @@ impl Client {
+         let response_handlers =
+             Arc::new(Mutex::new(Some(HashMap::<_, ResponseHandler>::default())));
+         let request_handlers = Arc::new(Mutex::new(HashMap::<_, RequestHandler>::default()));
++        let last_transport_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+ 
+         let receive_input_task = cx.spawn({
+             let subscription_set = subscription_set.clone();
+             let response_handlers = response_handlers.clone();
+             let request_handlers = request_handlers.clone();
+             let transport = transport.clone();
++            let server_exit = ServerExitSignal {
++                outbound_tx: outbound_tx.clone(),
++                last_transport_error: last_transport_error.clone(),
++            };
+             async move |cx| {
+                 Self::handle_input(
+                     transport,
+                     subscription_set,
+                     request_handlers,
+                     response_handlers,
++                    server_exit,
+                     cx,
+                 )
+                 .log_err()
+@@ -244,7 +254,6 @@ impl Client {
+             input.or(err)
+         });
+ 
+-        let last_transport_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+         let output_task = cx.background_spawn({
+             let transport = transport.clone();
+             let last_transport_error = last_transport_error.clone();
+@@ -285,6 +294,7 @@ impl Client {
+         subscription_set: Arc<Mutex<NotificationSubscriptionSet>>,
+         request_handlers: Arc<Mutex<HashMap<&'static str, RequestHandler>>>,
+         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
++        server_exit: ServerExitSignal,
+         cx: &mut AsyncApp,
+     ) -> anyhow::Result<()> {
+         let mut receiver = transport.receive();
+@@ -317,6 +327,10 @@ impl Client {
+             }
+         }
+ 
++        if transport.output_ends_at_exit() {
++            server_exit.fire(&response_handlers);
++        }
++
+         yield_now().await;
+ 
+         Ok(())
+diff --git a/crates/context_server/src/client_server_exit.rs b/crates/context_server/src/client_server_exit.rs
+new file mode 100644
+index 00000000..b17b1bdf
+--- /dev/null
++++ b/crates/context_server/src/client_server_exit.rs
+@@ -0,0 +1,39 @@
++//! A local MCP server that exits is noticed when its output closes (Zeo, 2026-12-08).
++//!
++//! Before, the end of a stdio server's output was silent: requests already sent waited out
++//! their timeout (60 s each, measured on a live `nanobanana` whose process had died), and the
++//! shutdown signal the store watches fired only once a later write failed, if ever. Ending
++//! the client at the close of its output makes both immediate and deterministic.
++
++use std::sync::Arc;
++
++use anyhow::anyhow;
++use collections::HashMap;
++use parking_lot::Mutex;
++
++use super::{RequestId, ResponseHandler};
++
++pub(super) struct ServerExitSignal {
++    pub(super) outbound_tx: async_channel::Sender<String>,
++    pub(super) last_transport_error: Arc<Mutex<Option<anyhow::Error>>>,
++}
++
++impl ServerExitSignal {
++    /// Fails every request in flight with the reason, refuses new ones ("server shut down")
++    /// and closes the outbound queue, which ends the output loop and so resolves
++    /// `wait_for_shutdown` for whoever watches this client.
++    pub(super) fn fire(
++        self,
++        response_handlers: &Mutex<Option<HashMap<RequestId, ResponseHandler>>>,
++    ) {
++        *self.last_transport_error.lock() = Some(anyhow!(
++            "the context server closed its output: its process exited"
++        ));
++        response_handlers.lock().take();
++        self.outbound_tx.close();
++    }
++}
++
++#[cfg(test)]
++#[path = "client_server_exit_tests.rs"]
++mod tests;
+diff --git a/crates/context_server/src/client_server_exit_tests.rs b/crates/context_server/src/client_server_exit_tests.rs
+new file mode 100644
+index 00000000..74867d5f
+--- /dev/null
++++ b/crates/context_server/src/client_server_exit_tests.rs
+@@ -0,0 +1,94 @@
++//! The close of a local server's output ends its client at once: the request in flight fails
++//! with the reason instead of waiting out its timeout, and the shutdown signal fires.
++
++use std::{pin::Pin, sync::Arc, time::Duration};
++
++use futures::{Stream, StreamExt as _, channel::mpsc};
++use gpui::{AppContext as _, TestAppContext};
++use parking_lot::Mutex;
++
++use crate::client::{Client, ContextServerId};
++use crate::transport::Transport;
++
++/// Stands in for a local process: what it sends is dropped, and its output ends when the
++/// test drops `exit`, as a pipe does when the process dies.
++struct ExitingProcessTransport {
++    output: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
++    ends_at_exit: bool,
++}
++
++#[async_trait::async_trait]
++impl Transport for ExitingProcessTransport {
++    async fn send(&self, _message: String) -> anyhow::Result<()> {
++        Ok(())
++    }
++
++    fn receive(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
++        match self.output.lock().take() {
++            Some(rx) => rx.boxed(),
++            None => futures::stream::pending().boxed(),
++        }
++    }
++
++    fn receive_err(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
++        futures::stream::pending().boxed()
++    }
++
++    fn output_ends_at_exit(&self) -> bool {
++        self.ends_at_exit
++    }
++}
++
++fn client(
++    ends_at_exit: bool,
++    cx: &mut TestAppContext,
++) -> (Arc<Client>, mpsc::UnboundedSender<String>) {
++    let (exit, output) = mpsc::unbounded();
++    let transport = ExitingProcessTransport {
++        output: Mutex::new(Some(output)),
++        ends_at_exit,
++    };
++    let client = Client::new(
++        ContextServerId("exiting".into()),
++        "exiting".into(),
++        Arc::new(transport),
++        Some(Duration::from_secs(60)),
++        cx.to_async(),
++    )
++    .unwrap();
++    (Arc::new(client), exit)
++}
++
++#[gpui::test]
++async fn a_request_in_flight_fails_at_once_when_the_server_exits(cx: &mut TestAppContext) {
++    let (client, exit) = client(true, cx);
++    let shutdown = client.wait_for_shutdown().expect("the signal is unclaimed");
++    let request = cx.background_spawn({
++        let client = client.clone();
++        async move { client.request::<serde_json::Value>("tools/list", ()).await }
++    });
++    cx.run_until_parked();
++
++    drop(exit);
++    cx.run_until_parked();
++
++    let error = request.await.expect_err("the server is gone");
++    assert!(error.to_string().contains("exited"), "{error:#}");
++    assert!(
++        shutdown.await.is_none(),
++        "no auth challenge, but the signal fired"
++    );
++    let later = client.request::<serde_json::Value>("tools/list", ()).await;
++    assert!(later.is_err(), "a new request is refused without waiting");
++}
++
++#[gpui::test]
++async fn an_output_that_may_resume_does_not_end_the_client(cx: &mut TestAppContext) {
++    let (client, exit) = client(false, cx);
++    drop(exit);
++    cx.run_until_parked();
++    assert!(
++        client.response_handlers.lock().is_some(),
++        "HTTP keeps today's behaviour: the end of a stream is not an exit"
++    );
++}
+diff --git a/crates/context_server/src/transport.rs b/crates/context_server/src/transport.rs
+index edb8a5e8..3db45782 100644
+--- a/crates/context_server/src/transport.rs
++++ b/crates/context_server/src/transport.rs
+@@ -33,4 +33,11 @@ pub trait Transport: Send + Sync {
+     fn auth_challenge(&self) -> Option<WwwAuthenticate> {
+         None
+     }
++
++    /// Zeo: whether the end of [`Transport::receive`] means the server is gone. True for a
++    /// local process, whose output closes when it exits; an HTTP stream may end and resume,
++    /// so the default is false and nothing but stdio changes behaviour.
++    fn output_ends_at_exit(&self) -> bool {
++        false
++    }
+ }
+diff --git a/crates/context_server/src/transport/stdio_transport.rs b/crates/context_server/src/transport/stdio_transport.rs
+index 98ad813d..7ffc9aa5 100644
+--- a/crates/context_server/src/transport/stdio_transport.rs
++++ b/crates/context_server/src/transport/stdio_transport.rs
+@@ -151,6 +151,10 @@ impl Transport for StdioTransport {
+     fn receive_err(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
+         Box::pin(self.stderr_receiver.clone())
+     }
++
++    fn output_ends_at_exit(&self) -> bool {
++        true
++    }
+ }
+ 
+ impl Drop for StdioTransport {
+diff --git a/crates/project/src/context_server_store.rs b/crates/project/src/context_server_store.rs
+index c21a0bc8..89828277 100644
+--- a/crates/project/src/context_server_store.rs
++++ b/crates/project/src/context_server_store.rs
+@@ -316,6 +316,9 @@ pub struct ContextServerStore {
+     /// `maintain_servers` restart a server when its working directory changes,
+     /// since the working directory is not part of `ContextServerConfiguration`.
+     server_working_directories: HashMap<ContextServerId, Option<Arc<Path>>>,
++    /// Zeo: when each local server was last restarted because its process exited
++    /// (`server_exit`), so a second exit inside the window is not restarted again.
++    automatic_restarts: HashMap<ContextServerId, std::time::Instant>,
+     needs_server_update: bool,
+     ai_disabled: bool,
+     _subscriptions: Vec<Subscription>,
+@@ -513,6 +516,7 @@ impl ContextServerStore {
+             update_servers_task: None,
+             context_server_factory,
+             server_working_directories: HashMap::default(),
++            automatic_restarts: HashMap::default(),
+         };
+         if maintain_server_loop && !DisableAiSettings::get_global(cx).disable_ai {
+             this.available_context_servers_changed(cx);
+@@ -784,8 +788,10 @@ impl ContextServerStore {
+         };
+         cx.spawn(async move |cx| {
+             let Some(www_authenticate) = shutdown.await else {
+-                // Non-auth transport deaths leave the server state untouched,
+-                // as they did before this watch existed.
++                // Zeo: a local server whose process exited is restarted (server_exit);
++                // other non-auth transport deaths leave the state untouched, as upstream.
++                this.update(cx, |this, cx| this.handle_server_exit(server, cx))
++                    .log_err();
+                 return;
+             };
+             this.update(cx, |this, cx| {
+@@ -795,6 +801,52 @@ impl ContextServerStore {
+         })
+     }
+ 
++    /// Zeo: the process of a running local server exited (its output closed). Acts only
++    /// while this exact server is still the running one, as `handle_auth_challenge` does.
++    fn handle_server_exit(&mut self, server: Arc<ContextServer>, cx: &mut Context<Self>) {
++        let id = server.id();
++        let Some(ContextServerState::Running {
++            server: running_server,
++            configuration,
++            ..
++        }) = self.servers.get(&id)
++        else {
++            return;
++        };
++        if !Arc::ptr_eq(running_server, &server)
++            || self.is_remote_project()
++            || matches!(
++                configuration.as_ref(),
++                ContextServerConfiguration::Http { .. }
++            )
++        {
++            return;
++        }
++        let configuration = configuration.clone();
++        let now = std::time::Instant::now();
++        match server_exit::respond_to_exit(self.automatic_restarts.get(&id).copied(), now) {
++            server_exit::ExitResponse::Restart => {
++                log::warn!("zeo_mcp_exit event=restart server={id}");
++                self.automatic_restarts.insert(id, now);
++                self.run_server(server, configuration, cx);
++            }
++            server_exit::ExitResponse::GiveUp => {
++                log::error!("zeo_mcp_exit event=gave_up server={id}");
++                server.stop().log_err();
++                self.update_server_state(
++                    id,
++                    ContextServerState::Error {
++                        server,
++                        configuration,
++                        error: "the server exited again within a minute of an automatic restart"
++                            .into(),
++                    },
++                    cx,
++                );
++            }
++        }
++    }
++
+     fn handle_auth_challenge(
+         &mut self,
+         server: Arc<ContextServer>,
+@@ -2118,3 +2170,6 @@ async fn resolve_auth_required(
+         }
+     }
+ }
++
++// Zeo 0.52.0: declared last, away from the declarations other patches add above.
++mod server_exit;
+diff --git a/crates/project/src/context_server_store/server_exit.rs b/crates/project/src/context_server_store/server_exit.rs
+new file mode 100644
+index 00000000..e139f909
+--- /dev/null
++++ b/crates/project/src/context_server_store/server_exit.rs
+@@ -0,0 +1,33 @@
++//! A local MCP server whose process exits is restarted, once a minute at most (Zeo, 2026-12-08).
++//!
++//! Upstream leaves a server whose transport died without an auth challenge in `Running`. For
++//! a local process that state is a lie nobody corrects: measured live, a `nanobanana` whose
++//! `uv` had died (a zombie for hours) answered 14 of 14 calls with a 30 or 60 second timeout,
++//! and only a restart of Zeo brought it back. One automatic restart covers a server that
++//! crashed once; a second exit within a minute of it is a server that cannot stay up, and it
++//! goes to `Error` with the reason instead of being started in a loop.
++
++use std::time::{Duration, Instant};
++
++/// How long after an automatic restart another exit counts as a crash loop.
++pub(super) const RESTART_WINDOW: Duration = Duration::from_secs(60);
++
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum ExitResponse {
++    Restart,
++    GiveUp,
++}
++
++pub(super) fn respond_to_exit(
++    last_automatic_restart: Option<Instant>,
++    now: Instant,
++) -> ExitResponse {
++    match last_automatic_restart {
++        Some(last) if now.saturating_duration_since(last) < RESTART_WINDOW => ExitResponse::GiveUp,
++        _ => ExitResponse::Restart,
++    }
++}
++
++#[cfg(test)]
++#[path = "server_exit_tests.rs"]
++mod tests;
+diff --git a/crates/project/src/context_server_store/server_exit_tests.rs b/crates/project/src/context_server_store/server_exit_tests.rs
+new file mode 100644
+index 00000000..293ec432
+--- /dev/null
++++ b/crates/project/src/context_server_store/server_exit_tests.rs
+@@ -0,0 +1,27 @@
++//! The restart policy alone: the first exit restarts, a second one inside the window gives up.
++
++use std::time::{Duration, Instant};
++
++use super::{ExitResponse, RESTART_WINDOW, respond_to_exit};
++
++#[test]
++fn a_first_exit_restarts() {
++    assert_eq!(respond_to_exit(None, Instant::now()), ExitResponse::Restart);
++}
++
++#[test]
++fn an_exit_soon_after_an_automatic_restart_gives_up() {
++    let restarted = Instant::now();
++    let soon = restarted + Duration::from_secs(5);
++    assert_eq!(respond_to_exit(Some(restarted), soon), ExitResponse::GiveUp);
++}
++
++#[test]
++fn an_exit_long_after_an_automatic_restart_restarts_again() {
++    let restarted = Instant::now();
++    let later = restarted + RESTART_WINDOW + Duration::from_secs(1);
++    assert_eq!(
++        respond_to_exit(Some(restarted), later),
++        ExitResponse::Restart
++    );
++}
+diff --git a/crates/project/tests/integration/context_server_exit.rs b/crates/project/tests/integration/context_server_exit.rs
+new file mode 100644
+index 00000000..eaedeec2
+--- /dev/null
++++ b/crates/project/tests/integration/context_server_exit.rs
+@@ -0,0 +1,133 @@
++//! A running local MCP server whose process exits is restarted once; a second exit inside a
++//! minute of that restart leaves it in `Error` instead of starting it in a loop (Zeo,
++//! 2026-12-08: a dead `nanobanana` stayed `Running` for hours, every call timing out).
++
++use std::pin::Pin;
++use std::sync::Arc;
++
++use context_server::test::{FakeTransport, create_fake_transport};
++use context_server::transport::Transport;
++use context_server::{ContextServer, ContextServerId};
++use futures::channel::oneshot;
++use futures::{FutureExt as _, Stream, StreamExt as _};
++use gpui::{TestAppContext, UpdateGlobal as _};
++use parking_lot::Mutex;
++use project::context_server_store::ContextServerStatus;
++use project::{FakeFs, Project};
++use serde_json::json;
++use settings::{ContextServerCommand, SettingsStore};
++use util::path;
++
++/// Stands in for a local process that can be made to exit: the handshake is the fake
++/// server's, and each start's output ends when the test calls `exit`.
++struct ExitableProcessTransport {
++    inner: FakeTransport,
++    exits: Mutex<Vec<oneshot::Sender<()>>>,
++}
++
++impl ExitableProcessTransport {
++    fn exit(&self) {
++        let exit = self.exits.lock().pop().expect("a started process to stop");
++        exit.send(()).ok();
++    }
++
++    fn starts(&self) -> usize {
++        self.exits.lock().len()
++    }
++}
++
++#[async_trait::async_trait]
++impl Transport for ExitableProcessTransport {
++    async fn send(&self, message: String) -> anyhow::Result<()> {
++        self.inner.send(message).await
++    }
++
++    fn receive(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
++        let (exit, exited) = oneshot::channel();
++        self.exits.lock().push(exit);
++        self.inner.receive().take_until(exited.map(|_| ())).boxed()
++    }
++
++    fn receive_err(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
++        self.inner.receive_err()
++    }
++
++    fn output_ends_at_exit(&self) -> bool {
++        true
++    }
++}
++
++fn status(
++    store: &gpui::Entity<project::context_server_store::ContextServerStore>,
++    id: &ContextServerId,
++    cx: &mut TestAppContext,
++) -> Option<ContextServerStatus> {
++    store.read_with(cx, |store, _| store.status_for_server(id))
++}
++
++#[gpui::test]
++async fn an_exited_local_server_is_restarted_once_then_left_in_error(cx: &mut TestAppContext) {
++    let server_id = ContextServerId("exits".into());
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/project"), json!({ "code.rs": "" }))
++        .await;
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++    });
++    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
++
++    let transport = Arc::new(ExitableProcessTransport {
++        inner: create_fake_transport("exits", cx.executor()),
++        exits: Mutex::new(Vec::new()),
++    });
++    let store = project.read_with(cx, |project, _| project.context_server_store());
++    store.update(cx, |store, _| {
++        let transport = transport.clone();
++        store.set_context_server_factory(Box::new(move |id, _| {
++            Arc::new(ContextServer::new(id, transport.clone()))
++        }));
++    });
++    cx.update(|cx| {
++        settings::SettingsStore::update_global(cx, |settings, cx| {
++            settings.update_user_settings(cx, |content| {
++                content.project.context_servers.insert(
++                    server_id.0.clone(),
++                    settings::ContextServerSettingsContent::Stdio {
++                        enabled: true,
++                        remote: false,
++                        command: ContextServerCommand {
++                            path: "somebinary".into(),
++                            args: Vec::new(),
++                            env: None,
++                            timeout: None,
++                        },
++                    },
++                );
++            });
++        })
++    });
++    cx.run_until_parked();
++    assert_eq!(
++        status(&store, &server_id, cx),
++        Some(ContextServerStatus::Running)
++    );
++    assert_eq!(transport.starts(), 1);
++
++    transport.exit();
++    cx.run_until_parked();
++    assert_eq!(
++        status(&store, &server_id, cx),
++        Some(ContextServerStatus::Running),
++        "the first exit restarts the server"
++    );
++    assert_eq!(transport.starts(), 1, "one live start after the restart");
++
++    transport.exit();
++    cx.run_until_parked();
++    let final_status = status(&store, &server_id, cx);
++    assert!(
++        matches!(final_status, Some(ContextServerStatus::Error(_))),
++        "a second exit within a minute is not restarted: {final_status:?}"
++    );
++}
+diff --git a/crates/project/tests/integration/project_tests.rs b/crates/project/tests/integration/project_tests.rs
+index b83cf704..57b88e74 100644
+--- a/crates/project/tests/integration/project_tests.rs
++++ b/crates/project/tests/integration/project_tests.rs
+@@ -3,6 +3,7 @@
+ mod agent_registry_store;
+ mod bookmark_store;
+ mod color_extractor;
++mod context_server_exit;
+ mod context_server_store;
+ mod debugger;
+ mod dynamic_registration;

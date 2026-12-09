@@ -1,0 +1,1071 @@
+From b79287bf48590fe270366695a5afe5c79d5d3e98 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 9 Dec 2026 04:16:07 -0300
+Subject: [PATCH] zeo_i18n: translations can be read from disk, a user's over a
+ shipped one
+
+The operator's ask of 2026-12-05, "load the interface translation by
+uploading a file" (zeo-workspace docs/I18N-USER-CATALOG-PROPOSAL.md, its
+decisions taken the same day). Until now every translation was embedded with
+include_str! (0177) and nothing was read at run time. This is the engine; the
+Language page's import, export and removal are 0309.
+
+Where: `$XDG_DATA_HOME/zeo/translations/<tag>/*.ftl` (paths::data_dir()), and
+below it each `$XDG_DATA_DIRS/zeo/translations/<tag>/` so a package can ship a
+language; the user's copy of a tag replaces the system's whole. The proposal
+named `zeo/languages/`, which is Zed's paths::languages_dir() -- the language
+servers' download directory -- so the operator moved it to `translations/`
+(2026-12-09). Data, not config, as decided.
+
+Which language a file is comes from its own `zeo-language-tag` message, never
+from a file name; a file in a directory of another tag is left out. A user
+file over a shipped tag is added after the shipped files with
+add_resource_overriding, so one phrase can be fixed without retranslating
+the rest; a language only on disk is negotiated like a shipped one, falling
+back to en-US for what it leaves out.
+
+check_translation (user_catalog_check.rs) refuses a file that is not UTF-8,
+is over 4 MiB, does not parse (with the line) or does not name its tag and
+language; it warns about ids en-US does not have and about `$variables` that
+differ from en-US's. The proposal said 1 MiB: en-US alone is 567 KiB and a
+whole Ukrainian catalog 748 KiB, so a complete translation in one file could
+pass it. The warnings come from a line scan rather than Fluent's AST, which
+would need fluent-syntax as a new direct dependency for an informative list.
+
+Reload (proposal item 6): set_language reads the directories each time;
+reload_user_catalog rebuilds for the same preference, and keeps the last good
+catalog when a file no longer parses, so a translator mid-edit never sees the
+UI fall back to English. init polls the user directory every 2 s (paths,
+lengths, modification times) and reloads on a change. A poll, not Fs::watch:
+zeo_i18n has no Fs, and the directory may not exist yet.
+
+API for 0309: languages() (shipped and on-disk, `user_file` marked),
+import_translation (checked, copied into <tag>/ beside the destination and
+renamed over it), remove_translation (a well-formed tag only, so the path
+cannot leave the directory), export_template (en-US as one importable file),
+user_catalog_problems. Logs: `zeo_i18n: user catalog event=rebuild
+language=.. user_languages=.. problems=..`, `event=kept_last_good`,
+`event=skipped`; file contents are never logged.
+
+New dependencies anyhow and paths, both already in the tree; their
+Cargo.lock edges are in this patch.
+
+Tests: user_catalog_check_tests (accepted file, parse error with its line,
+missing or malformed tag, not UTF-8 or too large, unknown ids and changed
+variables as warnings) and user_catalog_tests (negotiated like a shipped
+language, one phrase overriding a shipped one, the user's copy beating the
+system's, broken and misplaced files left out and reported, import into the
+tag's directory and removal confined to it, the exported template importable).
+Lab job 20261209-071610-f2feb6: zeo_i18n + settings_ui 212/212, clippy clean.
+Red: with add_resource_overriding disabled the three catalog tests fail (lab
+job 20261209-073845-49ea96).
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a95abd6e..2cd3030d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -23292,10 +23292,12 @@ checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
+ name = "zeo_i18n"
+ version = "0.1.0"
+ dependencies = [
++ "anyhow",
+  "fluent-bundle",
+  "fluent-langneg",
+  "gpui",
+  "log",
++ "paths",
+  "settings",
+  "sys-locale",
+  "ui",
+diff --git a/crates/zeo_i18n/Cargo.toml b/crates/zeo_i18n/Cargo.toml
+index ac560ebe..3aebaaaf 100644
+--- a/crates/zeo_i18n/Cargo.toml
++++ b/crates/zeo_i18n/Cargo.toml
+@@ -13,10 +13,12 @@ path = "src/zeo_i18n.rs"
+ doctest = false
+ 
+ [dependencies]
++anyhow.workspace = true
+ fluent-bundle.workspace = true
+ fluent-langneg.workspace = true
+ gpui.workspace = true
+ log.workspace = true
++paths.workspace = true
+ settings.workspace = true
+ sys-locale.workspace = true
+ ui.workspace = true
+diff --git a/crates/zeo_i18n/src/catalog.rs b/crates/zeo_i18n/src/catalog.rs
+index 57147da4..17ecb12c 100644
+--- a/crates/zeo_i18n/src/catalog.rs
++++ b/crates/zeo_i18n/src/catalog.rs
+@@ -9,6 +9,7 @@ use fluent_langneg::{NegotiationStrategy, negotiate_languages};
+ use unic_langid::LanguageIdentifier;
+ 
+ use crate::pseudo;
++use crate::user_catalog::UserLocale;
+ 
+ /// The language every chain ends in, and the one the ids are written against.
+ pub const FALLBACK_LANGUAGE: &str = "en-US";
+@@ -88,6 +89,57 @@ pub fn shipped_languages(sources: &[LocaleSource]) -> Vec<ShippedLanguage> {
+     languages
+ }
+ 
++/// A language a picker can offer, shipped or read from disk (0308).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct LanguageEntry {
++    pub tag: String,
++    pub name: String,
++    pub machine_translated: bool,
++    /// Its text comes, in whole or in part, from a file the operator put on disk.
++    pub user_file: bool,
++}
++
++/// Every shipped language and every one read from disk, English first, the rest by tag. A
++/// user file over a shipped tag keeps the shipped entry and marks it; its name wins when it
++/// gives one, so a corrected name shows at once.
++pub fn languages(sources: &[LocaleSource], user: &[UserLocale]) -> Vec<LanguageEntry> {
++    let mut tags: Vec<String> = sources.iter().map(|s| s.language.to_string()).collect();
++    for locale in user {
++        if !tags.contains(&locale.language) {
++            tags.push(locale.language.clone());
++        }
++    }
++    let mut entries: Vec<LanguageEntry> = tags
++        .into_iter()
++        .map(|tag| {
++            let shipped = sources.iter().find(|s| s.language == tag);
++            let own = user.iter().find(|locale| locale.language == tag);
++            let bundle = build_bundle_with(shipped, own, &tag, None);
++            let name = bundle
++                .get_message(LANGUAGE_NAME_ID)
++                .and_then(|message| message.value())
++                .map(|pattern| {
++                    let mut errors = Vec::new();
++                    bundle
++                        .format_pattern(pattern, None, &mut errors)
++                        .into_owned()
++                })
++                .filter(|name| !name.trim().is_empty())
++                .unwrap_or_else(|| tag.clone());
++            LanguageEntry {
++                machine_translated: bundle.has_message(MACHINE_TRANSLATED_ID),
++                user_file: own.is_some(),
++                name,
++                tag,
++            }
++        })
++        .collect();
++    entries.sort_by(|a, b| {
++        (a.tag != FALLBACK_LANGUAGE, &a.tag).cmp(&(b.tag != FALLBACK_LANGUAGE, &b.tag))
++    });
++    entries
++}
++
+ pub struct Catalog {
+     /// The languages actually in use, best first; the last is always `en-US`.
+     chain: Vec<String>,
+@@ -99,6 +151,12 @@ impl Catalog {
+     /// A tag that does not parse is skipped, so a POSIX `C` locale simply
+     /// yields English.
+     pub fn new(requested: &[String], sources: &[LocaleSource]) -> Self {
++        Self::with_user(requested, sources, &[])
++    }
++
++    /// As [`Catalog::new`], with the languages read from disk (0308) available too; a user
++    /// file over a shipped tag overrides its phrases one by one and keeps the rest.
++    pub fn with_user(requested: &[String], sources: &[LocaleSource], user: &[UserLocale]) -> Self {
+         if requested
+             .first()
+             .is_some_and(|tag| tag.eq_ignore_ascii_case(PSEUDO_LANGUAGE))
+@@ -112,7 +170,9 @@ impl Catalog {
+             .collect();
+         let available: Vec<LanguageIdentifier> = sources
+             .iter()
+-            .filter_map(|source| source.language.parse().ok())
++            .map(|source| source.language)
++            .chain(user.iter().map(|locale| locale.language.as_str()))
++            .filter_map(|language| language.parse().ok())
+             .collect();
+         let fallback: LanguageIdentifier = FALLBACK_LANGUAGE
+             .parse()
+@@ -136,8 +196,10 @@ impl Catalog {
+         let bundles = chain
+             .iter()
+             .filter_map(|language| {
+-                let source = sources.iter().find(|s| s.language == language)?;
+-                Some(build_bundle(source, language, None))
++                let source = sources.iter().find(|s| s.language == language);
++                let own = user.iter().find(|locale| &locale.language == language);
++                (source.is_some() || own.is_some())
++                    .then(|| build_bundle_with(source, own, language, None))
+             })
+             .collect();
+         Self { chain, bundles }
+@@ -198,6 +260,17 @@ pub(crate) fn build_bundle(
+     source: &LocaleSource,
+     language: &str,
+     transform: Option<fn(&str) -> Cow<'_, str>>,
++) -> FluentBundle<FluentResource> {
++    build_bundle_with(Some(source), None, language, transform)
++}
++
++/// The shipped files first, then the user's with `add_resource_overriding`: a user file can
++/// fix one phrase of a shipped language without retranslating the rest (proposal item 4).
++pub(crate) fn build_bundle_with(
++    source: Option<&LocaleSource>,
++    user: Option<&UserLocale>,
++    language: &str,
++    transform: Option<fn(&str) -> Cow<'_, str>>,
+ ) -> FluentBundle<FluentResource> {
+     let id: LanguageIdentifier = language
+         .parse()
+@@ -209,7 +282,7 @@ pub(crate) fn build_bundle(
+     // the first one that is.
+     bundle.set_use_isolating(false);
+     bundle.set_transform(transform);
+-    for (path, text) in source.files {
++    for (path, text) in source.into_iter().flat_map(|source| source.files) {
+         let resource = match FluentResource::try_new((*text).to_string()) {
+             Ok(resource) => resource,
+             Err((resource, errors)) => {
+@@ -221,5 +294,16 @@ pub(crate) fn build_bundle(
+             log::error!("zeo_i18n: duplicate ids file={path} errors={errors:?}");
+         }
+     }
++    for (path, text) in user.into_iter().flat_map(|user| &user.files) {
++        match FluentResource::try_new(text.clone()) {
++            Ok(resource) => bundle.add_resource_overriding(resource),
++            // Checked when it was read; a file that no longer parses was left out there.
++            Err((_, errors)) => log::warn!(
++                "zeo_i18n: user catalog event=skipped file={} errors={}",
++                path.display(),
++                errors.len()
++            ),
++        }
++    }
+     bundle
+ }
+diff --git a/crates/zeo_i18n/src/user_catalog.rs b/crates/zeo_i18n/src/user_catalog.rs
+new file mode 100644
+index 00000000..96bbb471
+--- /dev/null
++++ b/crates/zeo_i18n/src/user_catalog.rs
+@@ -0,0 +1,211 @@
++//! Translations read from disk at run time (operator's ask, 2026-12-05;
++//! docs/I18N-USER-CATALOG-PROPOSAL.md in zeo-workspace). 0177 embeds every shipped language;
++//! these add languages -- or override phrases of a shipped one -- from
++//! `$XDG_DATA_HOME/zeo/translations/<tag>/*.ftl`, and below it from each
++//! `$XDG_DATA_DIRS/zeo/translations/<tag>/` (a package's), the user's copy of a tag winning.
++//!
++//! The proposal named `zeo/languages/`; that is Zed's `paths::languages_dir()`, where language
++//! servers are downloaded, so the operator moved it to `translations/` (2026-12-09).
++//!
++//! Only the operator puts files here: the directory is per user, never per project, so opening
++//! a project cannot bring a translation along. A user file translates every screen, the jail's
++//! and the secrets' included (operator's decision); the picker marks it `(user file)`.
++
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::time::SystemTime;
++
++use unic_langid::LanguageIdentifier;
++
++use crate::catalog::{FALLBACK_LANGUAGE, SHIPPED};
++use crate::user_catalog_check::{CheckedTranslation, check_translation};
++
++/// One language read from disk: its tag and the text of each file, in file-name order.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct UserLocale {
++    pub language: String,
++    pub files: Vec<(PathBuf, String)>,
++}
++
++/// The user's translations directory.
++pub fn user_translations_dir() -> PathBuf {
++    paths::data_dir().join("translations")
++}
++
++/// The system's, lowest priority first (XDG lists the most important first).
++pub fn system_translations_dirs() -> Vec<PathBuf> {
++    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
++        return Vec::new();
++    }
++    let dirs = std::env::var("XDG_DATA_DIRS")
++        .ok()
++        .filter(|dirs| !dirs.trim().is_empty())
++        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
++    let mut dirs: Vec<PathBuf> = dirs
++        .split(':')
++        .filter(|dir| !dir.is_empty())
++        .map(|dir| Path::new(dir).join("zeo").join("translations"))
++        .collect();
++    dirs.reverse();
++    dirs
++}
++
++/// Every language under `dirs` (lowest priority first). A later directory's copy of a tag
++/// replaces an earlier one's whole. A file that cannot be a translation, or whose
++/// `zeo-language-tag` is not its directory's, is left out and reported.
++pub fn load_user_locales(dirs: &[PathBuf]) -> (Vec<UserLocale>, Vec<String>) {
++    let mut locales: Vec<UserLocale> = Vec::new();
++    let mut problems = Vec::new();
++    for dir in dirs {
++        let Ok(entries) = fs::read_dir(dir) else {
++            continue;
++        };
++        let mut tags: Vec<(String, PathBuf)> = entries
++            .flatten()
++            .filter(|entry| entry.path().is_dir())
++            .filter_map(|entry| {
++                let name = entry.file_name().to_string_lossy().into_owned();
++                let tag = name.parse::<LanguageIdentifier>().ok()?.to_string();
++                Some((tag, entry.path()))
++            })
++            .collect();
++        tags.sort();
++        for (tag, path) in tags {
++            let files = read_language_dir(&tag, &path, &mut problems);
++            if files.is_empty() {
++                continue;
++            }
++            locales.retain(|locale| locale.language != tag);
++            locales.push(UserLocale {
++                language: tag,
++                files,
++            });
++        }
++    }
++    (locales, problems)
++}
++
++fn read_language_dir(tag: &str, dir: &Path, problems: &mut Vec<String>) -> Vec<(PathBuf, String)> {
++    let Ok(entries) = fs::read_dir(dir) else {
++        return Vec::new();
++    };
++    let mut paths: Vec<PathBuf> = entries
++        .flatten()
++        .map(|entry| entry.path())
++        .filter(|path| path.extension().is_some_and(|ext| ext == "ftl") && path.is_file())
++        .collect();
++    paths.sort();
++    let mut files = Vec::new();
++    for path in paths {
++        let checked = fs::read(&path)
++            .map_err(|error| error.to_string())
++            .and_then(|bytes| {
++                let checked = check_translation(&bytes).map_err(|error| error.to_string())?;
++                let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
++                Ok((checked, text))
++            });
++        match checked {
++            Ok((checked, _)) if checked.tag != tag => problems.push(format!(
++                "{}: declares {} but sits in {tag}/",
++                path.display(),
++                checked.tag
++            )),
++            Ok((_, text)) => files.push((path, text)),
++            Err(error) => problems.push(format!("{}: {error}", path.display())),
++        }
++    }
++    files
++}
++
++/// What an import did.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ImportReport {
++    pub checked: CheckedTranslation,
++    pub destination: PathBuf,
++}
++
++/// Check `source` and copy it into `user_dir/<its tag>/`, under its own file name. The copy is
++/// written beside the destination and renamed over it, so a reader never sees half a file.
++pub fn import_translation(source: &Path, user_dir: &Path) -> anyhow::Result<ImportReport> {
++    let file_name = source
++        .file_name()
++        .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "ftl"))
++        .ok_or_else(|| anyhow::anyhow!("a translation is a .ftl file"))?;
++    let bytes = fs::read(source)
++        .map_err(|error| anyhow::anyhow!("reading {}: {error}", source.display()))?;
++    let checked = check_translation(&bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
++    let dir = user_dir.join(&checked.tag);
++    fs::create_dir_all(&dir)?;
++    let destination = dir.join(file_name);
++    let partial = dir.join(format!(".{}.partial", file_name.to_string_lossy()));
++    fs::write(&partial, &bytes)?;
++    fs::rename(&partial, &destination)?;
++    Ok(ImportReport {
++        checked,
++        destination,
++    })
++}
++
++/// Delete `user_dir/<tag>/`. Only a well-formed tag is accepted, so the path cannot leave the
++/// directory. Returns whether there was anything to delete.
++pub fn remove_translation(tag: &str, user_dir: &Path) -> anyhow::Result<bool> {
++    let tag = tag
++        .parse::<LanguageIdentifier>()
++        .map_err(|_| anyhow::anyhow!("`{tag}` is not a language tag"))?
++        .to_string();
++    let dir = user_dir.join(tag);
++    if !dir.is_dir() {
++        return Ok(false);
++    }
++    fs::remove_dir_all(&dir)?;
++    Ok(true)
++}
++
++/// The en-US catalog as one file a translator starts from: every message id with its English
++/// text and comments, the tag and name lines on top.
++pub fn export_template() -> String {
++    let mut template = String::from(
++        "# Zeo interface translation, exported from en-US.\n\
++         # Set the tag and the name, translate the text after each `=`, keep every { $variable },\n\
++         # then import the file on the Language page. A message left out stays in English.\n\
++         zeo-language-tag = en-US\n\n",
++    );
++    for source in SHIPPED.iter().filter(|s| s.language == FALLBACK_LANGUAGE) {
++        for (path, text) in source.files {
++            template.push_str(&format!("\n## ---- {path} ----\n\n"));
++            template.push_str(text);
++            if !text.ends_with('\n') {
++                template.push('\n');
++            }
++        }
++    }
++    template
++}
++
++/// A cheap fingerprint of the user directory -- every `.ftl` path with its length and
++/// modification time -- that the watch in `init` compares to notice a save.
++pub fn translations_signature(dir: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
++    let mut signature = Vec::new();
++    let Ok(languages) = fs::read_dir(dir) else {
++        return signature;
++    };
++    for language in languages.flatten() {
++        let Ok(files) = fs::read_dir(language.path()) else {
++            continue;
++        };
++        for file in files.flatten() {
++            let path = file.path();
++            if path.extension().is_some_and(|ext| ext == "ftl")
++                && let Ok(metadata) = file.metadata()
++            {
++                signature.push((path, metadata.len(), metadata.modified().ok()));
++            }
++        }
++    }
++    signature.sort();
++    signature
++}
++
++#[cfg(test)]
++#[path = "user_catalog_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_i18n/src/user_catalog_check.rs b/crates/zeo_i18n/src/user_catalog_check.rs
+new file mode 100644
+index 00000000..28f06ac9
+--- /dev/null
++++ b/crates/zeo_i18n/src/user_catalog_check.rs
+@@ -0,0 +1,187 @@
++//! Whether a `.ftl` file can be a user translation (docs/I18N-USER-CATALOG-PROPOSAL.md, item 5):
++//! refused when it is not UTF-8, is over 1 MiB, has a Fluent parse error or does not say which
++//! language it is; accepted with warnings for ids en-US does not have and for variables that
++//! differ from en-US's. The warnings come from a line scan, not from Fluent's AST: they only
++//! inform the operator, and a scan needs no new dependency.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::sync::LazyLock;
++
++use fluent_bundle::FluentResource;
++use unic_langid::LanguageIdentifier;
++
++use crate::catalog::{FALLBACK_LANGUAGE, LANGUAGE_NAME_ID, MACHINE_TRANSLATED_ID, SHIPPED};
++
++/// The message a user translation names its BCP 47 tag with. The tag is never taken from a
++/// file or directory name: renaming a file must not change its language silently.
++pub const LANGUAGE_TAG_ID: &str = "zeo-language-tag";
++
++/// The proposal said 1 MiB; en-US alone is 567 KiB and a whole Ukrainian catalog 748 KiB, so a
++/// complete translation in one file, in a script of two or three UTF-8 bytes per letter, could
++/// pass 1 MiB. 4 MiB still refuses a file that is not a translation.
++pub const MAX_USER_FILE_BYTES: usize = 4 << 20;
++
++/// What a file that passed the check declares and how it compares with en-US.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct CheckedTranslation {
++    pub tag: String,
++    pub name: String,
++    pub messages: usize,
++    /// Ids en-US does not have: typos, or a catalog older or newer than this Zeo.
++    pub unknown_ids: Vec<String>,
++    /// Ids whose `$variables` differ from en-US's, e.g. a plural that lost `{ $count }`.
++    pub changed_variables: Vec<String>,
++}
++
++/// Why a file was refused, with the 1-based line when there is one.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct CheckError {
++    pub line: Option<usize>,
++    pub reason: String,
++}
++
++impl std::fmt::Display for CheckError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self.line {
++            Some(line) => write!(f, "line {line}: {}", self.reason),
++            None => f.write_str(&self.reason),
++        }
++    }
++}
++
++fn refuse(line: Option<usize>, reason: impl Into<String>) -> CheckError {
++    CheckError {
++        line,
++        reason: reason.into(),
++    }
++}
++
++fn line_of(text: &str, byte: usize) -> usize {
++    text.as_bytes()[..byte.min(text.len())]
++        .iter()
++        .filter(|&&b| b == b'\n')
++        .count()
++        + 1
++}
++
++/// Check `bytes` as a user translation.
++pub fn check_translation(bytes: &[u8]) -> Result<CheckedTranslation, CheckError> {
++    if bytes.len() > MAX_USER_FILE_BYTES {
++        return Err(refuse(
++            None,
++            format!("the file is over {} KiB", MAX_USER_FILE_BYTES / 1024),
++        ));
++    }
++    let text = std::str::from_utf8(bytes).map_err(|error| {
++        let valid = std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default();
++        refuse(Some(line_of(valid, valid.len())), "the file is not UTF-8")
++    })?;
++    if let Err((_, errors)) = FluentResource::try_new(text.to_string())
++        && let Some(error) = errors.first()
++    {
++        return Err(refuse(
++            Some(line_of(text, error.pos.start)),
++            error.to_string(),
++        ));
++    }
++
++    let messages = scan_messages(text);
++    let declared = |id: &str| {
++        messages
++            .get(id)
++            .map(|message| message.value.trim().to_string())
++            .filter(|value| !value.is_empty())
++    };
++    let tag = declared(LANGUAGE_TAG_ID).ok_or_else(|| {
++        refuse(
++            None,
++            format!("the file does not say its language: add `{LANGUAGE_TAG_ID} = <tag>`"),
++        )
++    })?;
++    let parsed: LanguageIdentifier = tag
++        .parse()
++        .map_err(|_| refuse(None, format!("`{tag}` is not a BCP 47 language tag")))?;
++    let tag = parsed.to_string();
++    let name = declared(LANGUAGE_NAME_ID).ok_or_else(|| {
++        refuse(
++            None,
++            format!("the file does not name its language: add `{LANGUAGE_NAME_ID} = <name>`"),
++        )
++    })?;
++
++    let reference = &*FALLBACK_MESSAGES;
++    let own_ids = [LANGUAGE_TAG_ID, LANGUAGE_NAME_ID, MACHINE_TRANSLATED_ID];
++    let mut unknown_ids = Vec::new();
++    let mut changed_variables = Vec::new();
++    for (id, message) in &messages {
++        match reference.get(id) {
++            None if !own_ids.contains(&id.as_str()) => unknown_ids.push(id.clone()),
++            Some(english) if english.variables != message.variables => {
++                changed_variables.push(id.clone())
++            }
++            _ => {}
++        }
++    }
++    Ok(CheckedTranslation {
++        tag,
++        name,
++        messages: messages.len(),
++        unknown_ids,
++        changed_variables,
++    })
++}
++
++/// A message as the line scan sees it: its first value line and every `$variable` in its block.
++#[derive(Debug, Default)]
++struct ScannedMessage {
++    value: String,
++    variables: BTreeSet<String>,
++}
++
++/// en-US's messages, the reference every user file is compared with.
++static FALLBACK_MESSAGES: LazyLock<BTreeMap<String, ScannedMessage>> = LazyLock::new(|| {
++    let mut messages = BTreeMap::new();
++    for source in SHIPPED.iter().filter(|s| s.language == FALLBACK_LANGUAGE) {
++        for (_, text) in source.files {
++            messages.extend(scan_messages(text));
++        }
++    }
++    messages
++});
++
++/// Messages start at column 0 with an identifier and `=`; their block runs until the next line
++/// at column 0 that is not blank. Terms (`-name`) and comments are skipped.
++fn scan_messages(text: &str) -> BTreeMap<String, ScannedMessage> {
++    let mut messages: BTreeMap<String, ScannedMessage> = BTreeMap::new();
++    let mut current: Option<String> = None;
++    for line in text.lines() {
++        let starts_entry = line.starts_with(|c: char| c.is_ascii_alphabetic());
++        if starts_entry {
++            current = line.split_once('=').map(|(id, value)| {
++                let id = id.trim().to_string();
++                messages.entry(id.clone()).or_default().value = value.to_string();
++                id
++            });
++        } else if !line.is_empty() && !line.starts_with(char::is_whitespace) {
++            current = None;
++        }
++        if let Some(message) = current.as_ref().and_then(|id| messages.get_mut(id)) {
++            message.variables.extend(variables_in(line));
++        }
++    }
++    messages
++}
++
++fn variables_in(line: &str) -> impl Iterator<Item = String> + '_ {
++    line.split('$').skip(1).filter_map(|rest| {
++        let name: String = rest
++            .chars()
++            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
++            .collect();
++        (!name.is_empty()).then_some(name)
++    })
++}
++
++#[cfg(test)]
++#[path = "user_catalog_check_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_i18n/src/user_catalog_check_tests.rs b/crates/zeo_i18n/src/user_catalog_check_tests.rs
+new file mode 100644
+index 00000000..60e54c0d
+--- /dev/null
++++ b/crates/zeo_i18n/src/user_catalog_check_tests.rs
+@@ -0,0 +1,56 @@
++//! A user translation is refused for what would break it and warned about for what would only
++//! surprise (proposal item 5).
++
++use super::{LANGUAGE_TAG_ID, MAX_USER_FILE_BYTES, check_translation};
++
++fn file(body: &str) -> String {
++    format!("{LANGUAGE_TAG_ID} = pt-PT\nzeo-language-name = Português (Portugal)\n{body}")
++}
++
++#[test]
++fn a_well_formed_file_declares_its_tag_and_name() {
++    let checked = check_translation(file("settings-ui-language-system = Sistema\n").as_bytes())
++        .expect("a well-formed file is accepted");
++    assert_eq!(checked.tag, "pt-PT");
++    assert_eq!(checked.name, "Português (Portugal)");
++    assert!(checked.unknown_ids.is_empty(), "{:?}", checked.unknown_ids);
++}
++
++#[test]
++fn a_parse_error_is_refused_with_its_line() {
++    let error = check_translation(file("good = ok\n= no id here\n").as_bytes())
++        .expect_err("a parse error refuses the file");
++    assert_eq!(error.line, Some(4), "{error}");
++}
++
++#[test]
++fn a_file_that_does_not_say_its_language_is_refused() {
++    let error = check_translation(b"zeo-language-name = Sem tag\n").expect_err("no tag");
++    assert!(error.reason.contains(LANGUAGE_TAG_ID), "{error}");
++    let error = check_translation(format!("{LANGUAGE_TAG_ID} = not a tag!\n").as_bytes())
++        .expect_err("a malformed tag");
++    assert!(error.reason.contains("BCP 47"), "{error}");
++}
++
++#[test]
++fn bytes_that_are_not_utf8_or_too_many_are_refused() {
++    let mut bytes = file("ok = sim\n").into_bytes();
++    bytes.extend_from_slice(&[0xff, 0xfe]);
++    let error = check_translation(&bytes).expect_err("not UTF-8");
++    assert_eq!(error.line, Some(4), "{error}");
++    let big = vec![b'#'; MAX_USER_FILE_BYTES + 1];
++    assert!(check_translation(&big).is_err());
++}
++
++#[test]
++fn unknown_ids_and_changed_variables_are_warnings() {
++    let body = "settings-ui-language-system = Sistema\n\
++                no-such-id-in-en-us = Olá\n\
++                settings-ui-language-machine-translated = { $nome } (tradução automática)\n";
++    let checked = check_translation(file(body).as_bytes()).expect("warnings do not refuse");
++    assert_eq!(checked.unknown_ids, ["no-such-id-in-en-us"]);
++    assert_eq!(
++        checked.changed_variables,
++        ["settings-ui-language-machine-translated"]
++    );
++}
+diff --git a/crates/zeo_i18n/src/user_catalog_tests.rs b/crates/zeo_i18n/src/user_catalog_tests.rs
+new file mode 100644
+index 00000000..f2560234
+--- /dev/null
++++ b/crates/zeo_i18n/src/user_catalog_tests.rs
+@@ -0,0 +1,165 @@
++//! Languages read from disk: negotiated like shipped ones, overriding a shipped one phrase by
++//! phrase, the user's copy beating the system's, broken files left out, import and removal
++//! confined to the user directory.
++
++use std::fs;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use super::{export_template, import_translation, load_user_locales, remove_translation};
++use crate::{Catalog, SHIPPED, catalog, check_translation};
++
++/// A directory of its own per test, under the system's temporary directory.
++fn scratch(name: &str) -> PathBuf {
++    static NEXT: AtomicUsize = AtomicUsize::new(0);
++    let dir = std::env::temp_dir().join(format!(
++        "zeo-i18n-{name}-{}-{}",
++        std::process::id(),
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    ));
++    let _ = fs::remove_dir_all(&dir);
++    fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++fn write(dir: &PathBuf, tag: &str, file: &str, body: &str) {
++    let path = dir.join(tag);
++    fs::create_dir_all(&path).unwrap();
++    fs::write(
++        path.join(file),
++        format!("zeo-language-tag = {tag}\nzeo-language-name = {tag} name\n{body}"),
++    )
++    .unwrap();
++}
++
++#[test]
++fn a_user_language_is_negotiated_like_a_shipped_one() {
++    let dir = scratch("negotiate");
++    write(
++        &dir,
++        "eo",
++        "zeo.ftl",
++        "settings-ui-language-system = Sistemo\n",
++    );
++    let (user, problems) = load_user_locales(&[dir]);
++    assert!(problems.is_empty(), "{problems:?}");
++    let catalog = Catalog::with_user(&["eo".to_string()], SHIPPED, &user);
++    assert_eq!(catalog.language(), "eo");
++    assert_eq!(
++        catalog
++            .format("settings-ui-language-system", None)
++            .as_deref(),
++        Some("Sistemo")
++    );
++    // Anything the file leaves out falls back to English.
++    assert_eq!(
++        catalog.format("settings-ui-language-pseudo", None),
++        Catalog::new(&[], SHIPPED).format("settings-ui-language-pseudo", None)
++    );
++}
++
++#[test]
++fn a_user_file_overrides_one_shipped_phrase_and_keeps_the_rest() {
++    let dir = scratch("override");
++    write(
++        &dir,
++        "pt-BR",
++        "fix.ftl",
++        "settings-ui-language-system = Do sistema\n",
++    );
++    let (user, _) = load_user_locales(&[dir]);
++    let shipped = Catalog::new(&["pt-BR".to_string()], SHIPPED);
++    let patched = Catalog::with_user(&["pt-BR".to_string()], SHIPPED, &user);
++    assert_eq!(
++        patched
++            .format("settings-ui-language-system", None)
++            .as_deref(),
++        Some("Do sistema")
++    );
++    assert_eq!(
++        patched.format("settings-ui-language-pseudo", None),
++        shipped.format("settings-ui-language-pseudo", None),
++        "a phrase the file does not touch stays the shipped one"
++    );
++    let entries = catalog::languages(SHIPPED, &user);
++    let pt = entries.iter().find(|entry| entry.tag == "pt-BR").unwrap();
++    assert!(
++        pt.user_file,
++        "a shipped language with a user file is marked"
++    );
++}
++
++#[test]
++fn the_users_copy_of_a_tag_beats_the_systems() {
++    let system = scratch("system");
++    let user = scratch("user");
++    write(
++        &system,
++        "eo",
++        "zeo.ftl",
++        "settings-ui-language-system = Sistemo (sistemo)\n",
++    );
++    write(
++        &user,
++        "eo",
++        "zeo.ftl",
++        "settings-ui-language-system = Sistemo (uzanto)\n",
++    );
++    let (locales, _) = load_user_locales(&[system, user]);
++    assert_eq!(locales.len(), 1);
++    let catalog = Catalog::with_user(&["eo".to_string()], SHIPPED, &locales);
++    assert_eq!(
++        catalog
++            .format("settings-ui-language-system", None)
++            .as_deref(),
++        Some("Sistemo (uzanto)")
++    );
++}
++
++#[test]
++fn a_broken_or_misplaced_file_is_left_out_and_reported() {
++    let dir = scratch("broken");
++    write(&dir, "eo", "good.ftl", "ok = bone\n");
++    write(&dir, "eo", "bad.ftl", "= no id\n");
++    write(&dir, "pt-PT", "wrong-dir.ftl", "");
++    fs::rename(
++        dir.join("pt-PT/wrong-dir.ftl"),
++        dir.join("eo/wrong-dir.ftl"),
++    )
++    .unwrap();
++    let (locales, problems) = load_user_locales(&[dir]);
++    assert_eq!(locales.len(), 1);
++    assert_eq!(locales[0].files.len(), 1, "only good.ftl loads");
++    assert_eq!(problems.len(), 2, "{problems:?}");
++}
++
++#[test]
++fn import_checks_copies_into_its_tag_and_removal_deletes_it() {
++    let source_dir = scratch("import-source");
++    let user = scratch("import-user");
++    write(&source_dir, "eo", "esperanto.ftl", "ok = bone\n");
++    let report = import_translation(&source_dir.join("eo/esperanto.ftl"), &user).unwrap();
++    assert_eq!(report.checked.tag, "eo");
++    assert_eq!(report.destination, user.join("eo/esperanto.ftl"));
++    assert!(report.destination.is_file());
++
++    assert!(remove_translation("eo", &user).unwrap());
++    assert!(!user.join("eo").exists());
++    assert!(
++        !remove_translation("eo", &user).unwrap(),
++        "nothing left to remove"
++    );
++    assert!(
++        remove_translation("../escape", &user).is_err(),
++        "a path is not a tag"
++    );
++}
++
++#[test]
++fn the_exported_template_is_itself_an_importable_translation() {
++    let template = export_template();
++    let checked = check_translation(template.as_bytes()).expect("the template parses");
++    assert_eq!(checked.tag, "en-US");
++    assert!(checked.unknown_ids.is_empty(), "{:?}", checked.unknown_ids);
++    assert!(checked.messages > 100, "every en-US message is in it");
++}
+diff --git a/crates/zeo_i18n/src/zeo_i18n.rs b/crates/zeo_i18n/src/zeo_i18n.rs
+index 9a2a4f00..c8853b79 100644
+--- a/crates/zeo_i18n/src/zeo_i18n.rs
++++ b/crates/zeo_i18n/src/zeo_i18n.rs
+@@ -15,6 +15,8 @@
+ mod catalog;
+ mod core_text;
+ mod pseudo;
++mod user_catalog;
++mod user_catalog_check;
+ 
+ use std::collections::HashSet;
+ use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+@@ -23,11 +25,18 @@ use gpui::App;
+ use settings::{RegisterSetting, Settings, SettingsContent, SettingsStore};
+ 
+ pub use catalog::{
+-    Catalog, FALLBACK_LANGUAGE, LANGUAGE_NAME_ID, LocaleSource, MACHINE_TRANSLATED_ID,
+-    PSEUDO_LANGUAGE, SHIPPED, ShippedLanguage,
++    Catalog, FALLBACK_LANGUAGE, LANGUAGE_NAME_ID, LanguageEntry, LocaleSource,
++    MACHINE_TRANSLATED_ID, PSEUDO_LANGUAGE, SHIPPED, ShippedLanguage,
+ };
+ pub use core_text::{core_id, fnv1a64};
+ pub use fluent_bundle::{FluentArgs, FluentValue};
++pub use user_catalog::{
++    ImportReport, UserLocale, export_template, import_translation, load_user_locales,
++    remove_translation, system_translations_dirs, translations_signature, user_translations_dir,
++};
++pub use user_catalog_check::{
++    CheckError, CheckedTranslation, LANGUAGE_TAG_ID, MAX_USER_FILE_BYTES, check_translation,
++};
+ 
+ /// English until [`init`] runs: only `main` applies the setting or the system's
+ /// languages, so a test -- which never calls `init` -- reads the same English on
+@@ -35,6 +44,14 @@ pub use fluent_bundle::{FluentArgs, FluentValue};
+ static CATALOG: LazyLock<RwLock<Catalog>> =
+     LazyLock::new(|| RwLock::new(Catalog::new(&[], SHIPPED)));
+ 
++/// The languages read from disk (0308) the catalog was last built with, and what was wrong
++/// with the files left out -- the Language page shows those.
++static USER_LOCALES: LazyLock<RwLock<Vec<UserLocale>>> = LazyLock::new(|| RwLock::new(Vec::new()));
++static USER_PROBLEMS: LazyLock<RwLock<Vec<String>>> = LazyLock::new(|| RwLock::new(Vec::new()));
++
++/// The preference the catalog was last built for, so a reload rebuilds the same chain.
++static PREFERENCE: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
++
+ /// Ids already reported missing: `t!` runs on every frame, so an unknown id
+ /// is logged once, not sixty times a second.
+ static REPORTED_MISSING: LazyLock<Mutex<HashSet<String>>> =
+@@ -87,18 +104,81 @@ pub fn translate(id: &str, args: Option<&FluentArgs>) -> String {
+ /// system's languages; anything else is a BCP 47 tag (`pt-BR`, or `en-XA` for
+ /// the pseudo-locale). Returns the language now answering first.
+ pub fn set_language(preference: Option<&str>) -> String {
++    *PREFERENCE.lock().unwrap_or_else(PoisonError::into_inner) = preference.map(str::to_string);
++    let (user, problems) = load_user_locales(&translation_dirs());
++    apply_language(preference, user, problems)
++}
++
++fn translation_dirs() -> Vec<std::path::PathBuf> {
++    let mut dirs = system_translations_dirs();
++    dirs.push(user_translations_dir());
++    dirs
++}
++
++fn apply_language(
++    preference: Option<&str>,
++    user: Vec<UserLocale>,
++    problems: Vec<String>,
++) -> String {
+     let requested = match preference.map(str::trim) {
+         None | Some("") => system_languages(),
+         Some(tag) if tag.eq_ignore_ascii_case("system") => system_languages(),
+         Some(tag) => vec![tag.to_string()],
+     };
+-    let catalog = Catalog::new(&requested, SHIPPED);
++    let catalog = Catalog::with_user(&requested, SHIPPED, &user);
+     let language = catalog.language().to_string();
++    log::info!(
++        "zeo_i18n: user catalog event=rebuild language={language} user_languages={} problems={}",
++        user.len(),
++        problems.len()
++    );
+     *CATALOG.write().unwrap_or_else(PoisonError::into_inner) = catalog;
++    *USER_LOCALES.write().unwrap_or_else(PoisonError::into_inner) = user;
++    *USER_PROBLEMS
++        .write()
++        .unwrap_or_else(PoisonError::into_inner) = problems;
+     core_text::language_changed(&language);
+     language
+ }
+ 
++/// Read the translation directories again and rebuild for the same preference -- after an
++/// import, a removal, or a save the watch noticed. A save that leaves a file unparsable keeps
++/// the last good catalog (proposal item 6): a translator mid-edit never sees the UI fall back
++/// to English. Returns whether the catalog was rebuilt.
++pub fn reload_user_catalog() -> bool {
++    let (user, problems) = load_user_locales(&translation_dirs());
++    if !problems.is_empty() {
++        log::warn!(
++            "zeo_i18n: user catalog event=kept_last_good problems={}",
++            problems.len()
++        );
++        *USER_PROBLEMS
++            .write()
++            .unwrap_or_else(PoisonError::into_inner) = problems;
++        return false;
++    }
++    let preference = PREFERENCE
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .clone();
++    apply_language(preference.as_deref(), user, problems);
++    true
++}
++
++/// What was wrong with the user files the last load left out, one line each.
++pub fn user_catalog_problems() -> Vec<String> {
++    USER_PROBLEMS
++        .read()
++        .unwrap_or_else(PoisonError::into_inner)
++        .clone()
++}
++
++/// The languages a picker can offer, shipped and read from disk, each named in itself.
++pub fn languages() -> Vec<LanguageEntry> {
++    let user = USER_LOCALES.read().unwrap_or_else(PoisonError::into_inner);
++    catalog::languages(SHIPPED, &user)
++}
++
+ /// `id` from the current catalog, no variables: what core_text formats Zed's
+ /// strings with.
+ pub(crate) fn format_current(id: &str) -> Option<String> {
+@@ -154,6 +234,8 @@ pub fn init(cx: &mut App) {
+     let language = set_language(applied.as_deref());
+     log::info!("zeo_i18n: language={language} setting={applied:?}");
+ 
++    watch_user_translations(cx);
++
+     cx.observe_global::<SettingsStore>(move |cx| {
+         let wanted = UiLanguageSettings::get_global(cx).ui_language.clone();
+         if wanted == applied {
+@@ -167,5 +249,38 @@ pub fn init(cx: &mut App) {
+     .detach();
+ }
+ 
++/// How often the user directory is looked at. A save shows within this; reading a few
++/// directory entries this often costs nothing measurable.
++const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
++
++/// Reload when a `.ftl` under the user directory appears, changes or goes (proposal item 6).
++/// A poll of lengths and modification times instead of a notify watch: zeo_i18n has no `Fs`,
++/// and a directory that may not exist yet is just an empty signature here.
++fn watch_user_translations(cx: &mut App) {
++    let dir = user_translations_dir();
++    cx.spawn(async move |cx| {
++        let mut last = translations_signature(&dir);
++        loop {
++            cx.background_executor().timer(WATCH_INTERVAL).await;
++            let current = {
++                let dir = dir.clone();
++                cx.background_executor()
++                    .spawn(async move { translations_signature(&dir) })
++                    .await
++            };
++            if current == last {
++                continue;
++            }
++            last = current;
++            cx.update(|cx| {
++                if reload_user_catalog() {
++                    cx.refresh_windows();
++                }
++            });
++        }
++    })
++    .detach();
++}
++
+ #[cfg(test)]
+ mod catalog_tests;
