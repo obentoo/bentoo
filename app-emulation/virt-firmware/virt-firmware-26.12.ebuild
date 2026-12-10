@@ -3,10 +3,11 @@
 
 EAPI=8
 
-# Mirrored from ::gentoo at the same version only to widen PYTHON_COMPAT:
-# python3_15 added, no code change is needed for it. Drop this copy once
-# ::gentoo lists python3_15.
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
+# Based on ::gentoo's virt-firmware-26.10-r1, bumped ahead of ::gentoo to
+# 26.12 with python3_15 added to PYTHON_COMPAT; no code change is needed for
+# either. Drop this copy once ::gentoo carries >=26.12 with python3_15.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no
+# longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
 # BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
 # BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
