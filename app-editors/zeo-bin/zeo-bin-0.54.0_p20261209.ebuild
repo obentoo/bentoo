@@ -11,9 +11,11 @@ inherit xdg
 # official Rust toolchain, the build that also makes the .deb, .rpm, AppImage and
 # Flatpak. Up to -r1 it was built on a Gentoo host, whose Rust standard library
 # targets znver5 and put AVX-512 into the binary; this build refuses any
-# compiler-generated AVX-512. PROVENANCE.txt inside the tarball names the commit,
-# every patch with its sha256, the toolchains and the flags.
-EGIT_COMMIT="344bcda06a42124147911e689684d48a8853ef6b"
+# compiler-generated AVX-512 that is not behind a run-time CPU check (one
+# module is: the aes crate's VAES backend, since 0.54.0). PROVENANCE.txt inside
+# the tarball names the commit, every patch with its sha256, the toolchains and
+# the flags.
+EGIT_COMMIT="1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
 
 DESCRIPTION="Zeo - the Zed editor, rebranded, with the bentoo patch series (binary)"
 HOMEPAGE="https://github.com/zeo-workspace/zeo https://zed.dev"
@@ -26,7 +28,8 @@ SRC_URI="https://github.com/zeo-workspace/zeo/releases/download/v${PVR}/${PF}-am
 S="${WORKDIR}/${PF}"
 
 # The Corresponding Source of this binary (GPL-3 section 6) is the Zed tarball
-# named by EGIT_COMMIT plus the patches in app-editors/zeo/files/ at this ${PV};
+# named by EGIT_COMMIT, the GPUI tarball app-editors/zeo names as GPUI_COMMIT
+# (since 0.54.0), plus the patches in app-editors/zeo/files/ at this ${PV};
 # PROVENANCE.txt carries the exact list.
 LICENSE="GPL-3+
 	Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD-2 BSD Boost-1.0
