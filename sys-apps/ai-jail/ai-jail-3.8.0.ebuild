@@ -217,10 +217,12 @@ PATCHES=( "${FILESDIR}"/${PN}-chromium-launcher-caps.patch )
 # cgroup limits build on them. Both are opt-in flags: a launch that names
 # neither behaves as upstream 3.7.1. Rebased from the fork's zeo/ebuild-371;
 # drop these when a release carries them. Named without a version for the
-# same reason as the launcher patch.
+# same reason as the launcher patch -- except the four 3.8.0-* ones below:
+# 3.8.0 needed them re-anchored, the unversioned copies still serve 3.7.1-r2,
+# and they go back to unversioned names when 3.7.1-r2 leaves the tree.
 PATCHES+=(
 	"${FILESDIR}"/${PN}-resource-limits.patch
-	"${FILESDIR}"/${PN}-state-root.patch
+	"${FILESDIR}"/${PN}-3.8.0-state-root.patch
 )
 
 # --mask-host (Zeo next proposal §6.63): synthetic /proc/cpuinfo, meminfo,
@@ -229,7 +231,7 @@ PATCHES+=(
 # kept under --state-root. Opt-in: a launch without the flag behaves as upstream.
 # From the fork's feat/mask-host plus its wiring to --cpus and --state-root, so
 # it must follow the two patches above. Upstream PR only after local testing.
-PATCHES+=( "${FILESDIR}"/${PN}-mask-host.patch )
+PATCHES+=( "${FILESDIR}"/${PN}-3.8.0-mask-host.patch )
 
 # --mask-host's second layer (Zeo next proposal §6.63, docs/HOST-VIEW-EXTRA-
 # LAYER.md §4.2): kernel build strings, os-release, swap, disks, crypttab,
@@ -247,7 +249,7 @@ PATCHES+=( "${FILESDIR}"/${PN}-syscall-view.patch )
 # allowlist of the host's entries programs read at run time; the rest of /etc
 # (hostname, fstab, ssh/, every service's configuration) is absent. From the
 # fork's feat/minimal-etc on top of the patch above; opt-in.
-PATCHES+=( "${FILESDIR}"/${PN}-minimal-etc.patch )
+PATCHES+=( "${FILESDIR}"/${PN}-3.8.0-minimal-etc.patch )
 
 # --hostname: the sandbox's host name instead of ai-sandbox, one per project
 # for a caller that passes it (Zeo's hidden-host jails); the sandbox also gets
@@ -255,17 +257,16 @@ PATCHES+=( "${FILESDIR}"/${PN}-minimal-etc.patch )
 # the fork's feat/hostname on top of the patch above; opt-in.
 PATCHES+=( "${FILESDIR}"/${PN}-hostname.patch )
 
-# Explicit ports in --allow-host (Zeo next §6.9): HOST:PORT opens one port, a
-# bare host keeps 443 and 80 -- upstream opened every port of a listed host.
-# From the fork's feat/allow-host-ports; candidate for an upstream PR.
-PATCHES+=( "${FILESDIR}"/${PN}-host-ports.patch )
+# Explicit ports in --allow-host (Zeo next §6.9) are upstream since 3.8.0:
+# HOST:PORT opens one port, a bare host keeps 443 and 80, port-not-allowed in
+# the proxy log. The fork's host-ports patch is no longer applied.
 
 # --secret into HTTPS (Zeo next §6.53): a per-launch CA, in memory only and
 # name-constrained to the bound hosts, so the egress proxy can put the real
 # value into HTTPS requests to them; several hosts per key, Basic auth, chunked
 # bodies. Adds rcgen (and the crates above it in CRATES). From the fork's
 # feat/secret-tls-inject on top of the patch above.
-PATCHES+=( "${FILESDIR}"/${PN}-secret-https.patch )
+PATCHES+=( "${FILESDIR}"/${PN}-3.8.0-secret-https.patch )
 
 # SSH through filtered egress (Zeo next §6.9): an allowlisted HOST:22 gets a
 # ProxyCommand through the egress proxy, GIT_SSH_COMMAND and the user's
