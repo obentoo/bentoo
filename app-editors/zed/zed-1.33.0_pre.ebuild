@@ -1600,8 +1600,12 @@ declare -A GIT_CRATES=(
 # ships as app-editors/zeo. Upstream tags a preview "vX.Y.Z-pre", which Gentoo
 # spells X.Y.Z_pre.
 MY_PV="${PV/_pre/-pre}"
-LLVM_COMPAT=( 22 )
-RUST_MIN_VER="1.98.1"
+# Upstream pins Rust 1.100.0 in rust-toolchain.toml since 1.32 (gpui uses
+# DropGuard, stable only from 1.100), and this tree's Rust 1.100 is built on
+# LLVM 23: with LLVM_COMPAT=( 22 ) RUST_NEEDS_LLVM picked rust-bin-1.98.1 and
+# gpui failed with E0658. Same choice as app-editors/zeo.
+LLVM_COMPAT=( 23 )
+RUST_MIN_VER="1.100.0"
 RUST_NEEDS_LLVM=1
 WEBRTC_COMMIT="0001d84-4"
 

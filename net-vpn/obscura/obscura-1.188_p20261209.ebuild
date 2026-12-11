@@ -784,11 +784,13 @@ obscura_compile_gui() {
 		node node_modules/vite/bin/vite.js build || die "vite build failed"
 	popd >/dev/null || die
 
-	# Upstream's gui-gresources derivation.
+	# Upstream's gui-gresources derivation. Since 1.188 the icons are the
+	# sidebar set under src/bin/obscura-gui/sidebar-icons, compiled to
+	# sidebar-icons.gresource (gtk_gui.rs include_bytes! that exact name).
 	pushd rustlib >/dev/null || die
-	glib-compile-resources --sourcedir=src/gui \
-		--target="${OBSCURA_GRESOURCES_DIR}"/icons.gresource \
-		src/gui/icons.gresource.xml || die
+	glib-compile-resources --sourcedir=src/bin/obscura-gui/sidebar-icons \
+		--target="${OBSCURA_GRESOURCES_DIR}"/sidebar-icons.gresource \
+		src/bin/obscura-gui/sidebar-icons/gresource.xml || die
 	"${EPYTHON}" gen-gresource-xml.py ../obscura-ui/build \
 		"${T}"/webui.generated.xml || die
 	glib-compile-resources --target="${OBSCURA_GRESOURCES_DIR}"/webui.gresource \
