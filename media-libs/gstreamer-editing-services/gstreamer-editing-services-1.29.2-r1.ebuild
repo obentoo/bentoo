@@ -2,7 +2,9 @@
 # Distributed under the terms of the GNU General Public License v2
 
 EAPI=8
-PYTHON_COMPAT=( python3_{12..14} )
+PYTHON_COMPAT=( python3_{12..15} )
+# BENTOO-DIVERGENCE: PYTHON_COMPAT - python3_15 added; dev-python/pygobject (::gentoo) and
+# dev-python/gst-python (::bentoo) already support it. Added 2026-12-11.
 
 # BENTOO-DIVERGENCE: PATCHES - none, where ::gentoo carries a pygobject-3.52 patch. Those are
 # backports onto THEIR 1.26.11; upstream shipped the same fixes in the series
