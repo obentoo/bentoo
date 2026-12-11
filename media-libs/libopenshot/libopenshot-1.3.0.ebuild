@@ -13,14 +13,16 @@ SRC_URI="https://github.com/OpenShot/libopenshot/archive/refs/tags/v${PV}.tar.gz
 
 # SPDX-License-Identifier: LGPL-3.0-or-later throughout the tree; COPYING is the
 # LGPL v3.  Note this differs from libopenshot-audio and openshot-qt, which are
-# GPL-3+ -- do not copy the license over from those packages.
-LICENSE="LGPL-3+"
+# GPL-3+ -- do not copy the license over from those packages.  MIT covers
+# thirdparty/signalsmith (signalsmith-linear and stretch), bundled since 1.3.0
+# for the PitchShift effect.
+LICENSE="LGPL-3+ MIT"
 # Subslot tracks PROJECT_SO_VERSION (libopenshot.so.34), so revdeps rebuild on
 # an ABI bump.
 SLOT="0/34"
 KEYWORDS="~amd64"
 
-IUSE="babl doc +imagemagick opencv +python ruby test wayland"
+IUSE="babl doc +imagemagick opencv +python ruby test vulkan wayland"
 REQUIRED_USE="python? ( ${PYTHON_REQUIRED_USE} )"
 RESTRICT="!test? ( test )"
 
@@ -42,15 +44,25 @@ COMMON_DEPEND="
 	)
 	python? ( ${PYTHON_DEPS} )
 	ruby? ( dev-lang/ruby:= )
+	vulkan? (
+		dev-qt/qtbase:6[opengl]
+		media-video/ffmpeg:=[vulkan]
+	)
 	wayland? (
 		dev-libs/glib:2
 		media-video/pipewire:=
 	)
 "
-RDEPEND="${COMMON_DEPEND}"
+# libvulkan.so.1 is dlopen()ed at runtime (VulkanLoader.cpp, VK_NO_PROTOTYPES),
+# so the loader is a runtime dependency only.
+RDEPEND="
+	${COMMON_DEPEND}
+	vulkan? ( media-libs/vulkan-loader )
+"
 DEPEND="
 	${COMMON_DEPEND}
 	net-libs/cppzmq
+	vulkan? ( dev-util/vulkan-headers )
 "
 BDEPEND="
 	virtual/pkgconfig
@@ -58,6 +70,7 @@ BDEPEND="
 	python? ( >=dev-lang/swig-3.0 )
 	ruby? ( >=dev-lang/swig-3.0 )
 	test? ( >=dev-cpp/catch-3 )
+	vulkan? ( dev-util/glslang )
 "
 
 PATCHES=(
@@ -65,11 +78,14 @@ PATCHES=(
 	# SLOT="0/${PV}", so 4 and 5 cannot coexist).  Also raises CMAKE_CXX_STANDARD to
 	# 20, required by abseil/protobuf 7.x -- passing -DCMAKE_CXX_STANDARD=20 on the
 	# command line does not work, the set() in CMakeLists.txt overrides it.
-	# Named ${PN}, not ${P}: the autoupdate applier renames the ebuild on a bump but
-	# never files/, and this patch applied unchanged from 1.0.0 to 1.0.1.  (The
-	# 1.0.0 guard-tracked-object-mask patch was dropped: 1.0.1 guards
-	# TrackedObjectMask() with #ifdef USE_OPENCV upstream.)
-	"${FILESDIR}/${PN}-opencv5-cxx20.patch"
+	# Versioned since 1.3.0: the shared ${PN}-opencv5-cxx20.patch applied to it only
+	# with fuzz (AnalogTape.cpp moved), and the refresh no longer applies to 1.1.1.
+	# A bump that renames this ebuild dies on the missing file, which is the point:
+	# re-check the patch against the new release.
+	"${FILESDIR}/${PN}-1.3.0-opencv5-cxx20.patch"
+	# ENABLE_GPU_FRAME needs Qt's OpenGL and OpenGLWidgets modules, which
+	# upstream never asks for: Qt/VulkanOpenGLPresenter.cpp fails to include.
+	"${FILESDIR}/${PN}-1.3.0-gpu-frame-qt-opengl.patch"
 )
 
 pkg_pretend() {
@@ -109,9 +125,9 @@ src_configure() {
 		# Never built here: needs glslangValidator plus an FFmpeg avfilter probe,
 		# and upstream still links it against Qt5.
 		-DENABLE_VULKAN_BENCHMARK=OFF
-		# New in 1.3.0 and experimental (deferred GPU frame storage): same
-		# Vulkan + glslangValidator requirements, off upstream by default.
-		-DENABLE_GPU_FRAME=OFF
+		# Vulkan effects, blends, decode and encode (new in 1.3.0, off upstream
+		# by default). glslangValidator compiles the shaders into the library.
+		-DENABLE_GPU_FRAME=$(usex vulkan)
 		-DENABLE_IWYU=OFF
 		-DENABLE_COVERAGE=OFF
 
@@ -151,6 +167,14 @@ src_compile() {
 
 src_install() {
 	cmake_src_install
+
+	# The signalsmith notices are installed under a hardcoded
+	# share/doc/libopenshot, not CMAKE_INSTALL_DOCDIR.
+	if [[ -d ${ED}/usr/share/doc/${PN}/thirdparty ]]; then
+		mkdir -p "${ED}/usr/share/doc/${PF}" || die
+		mv "${ED}/usr/share/doc/${PN}/thirdparty" "${ED}/usr/share/doc/${PF}/" || die
+		rmdir "${ED}/usr/share/doc/${PN}" || die
+	fi
 
 	# Byte-compile here rather than in pkg_postinst: EPYTHON is only guaranteed
 	# to be set by python-single-r1_pkg_setup for source merges.
