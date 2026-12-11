@@ -25,7 +25,7 @@ BDEPEND="virtual/pkgconfig"
 
 PATCHES=(
 	# Use the system libglibutil, honour CFLAGS, RANLIB and STRIP
-	"${FILESDIR}"/${PN}-1.1.52-respect-env.patch
+	"${FILESDIR}"/${PN}-1.1.56-respect-env.patch
 )
 
 src_configure() {
