@@ -44,8 +44,8 @@ KEYWORDS="-* ~amd64"
 # (patch 0002) the claude CLI that connects to the IDE server in Zeo-spawned
 # terminals, and for kekkai (patches 0057, 0141, 0144, 0146, 0150, 0152, 0158, 0159, 0160, 0161, 0163,
 # 0165, 0168, 0235; in the binary since 0.19.2) the sandbox the agents are started in -- sys-apps/kekkai,
-# or the ai-jail >= 3.5.0-r5 it replaces, which Zeo still runs for one release (0235). The flag was
-# named ai-jail until 0.40.0 (operator, 2026-12-01).
+# which replaced ai-jail (Zeo still runs an installed ai-jail for one release, 0235; the ai-jail
+# packages left the overlay on 2026-12-11). The flag was named ai-jail until 0.40.0 (operator, 2026-12-01).
 # agent_sandbox.mask_host is on by default since 0.22.0 (0158), and refused without --mask-host.
 # kyomei: the prebuilt binary always carries the Claude Accounts (kyomei) page (0219) and,
 # since 0.38.0, delivers an account to every project, jailed or not (0223), so the flag only
@@ -85,7 +85,7 @@ RDEPEND="
 		media-fonts/noto
 		media-fonts/ubuntu-font-family
 	)
-	kekkai? ( || ( >=sys-apps/kekkai-3.7.1-r1 >=sys-apps/ai-jail-3.5.0-r5 ) )
+	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
 	kyomei? ( >=app-crypt/kyomei-0.7.0 )
 	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )

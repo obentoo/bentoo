@@ -174,7 +174,7 @@ pkg_postinst() {
 	ewarn "(terminal.backend: local). Upstream's SECURITY.md is explicit that"
 	ewarn "the approval prompt is not a security boundary: only OS isolation"
 	ewarn "is. Never run it as root; prefer a container/ssh terminal backend"
-	ewarn "or a sandbox such as sys-apps/ai-jail or sys-apps/firejail."
+	ewarn "or a sandbox such as sys-apps/kekkai or sys-apps/firejail."
 	elog
 	elog "Runtime package installation is disabled by the wrapper"
 	elog "(HERMES_DISABLE_LAZY_INSTALLS=1). Features whose Python extras are"

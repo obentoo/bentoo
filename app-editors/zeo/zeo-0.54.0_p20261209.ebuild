@@ -1842,7 +1842,8 @@ DEPEND="
 # neither, so with it every jailed start would be refused (the limits default on).
 # -r2: 0158 turns the host view on by default, and its --mask-host is 3.5.0-r2's.
 # 0235 (0.40.0): the sandbox is kekkai now (Zeo runs `kekkai`, then `ai-jail` for one
-# release); either satisfies USE kekkai, named ai-jail until 0.40.0.
+# release); USE kekkai was named ai-jail until 0.40.0. sys-apps/ai-jail and ai-jail-bin
+# left the overlay on 2026-12-11 (parity item 259), so only kekkai satisfies it now.
 # 0.53.0: the floors of kekkai, kyomei, zeo-browser and the two adapters are the ones
 # zeo-patches' `companions` table names, each with the patch that needs it; check-sync.sh
 # fails when one here is lower. A floor rises only when a patch needs it.
@@ -1851,7 +1852,7 @@ RDEPEND="
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
-	kekkai? ( || ( >=sys-apps/kekkai-3.7.1-r1 >=sys-apps/ai-jail-3.5.0-r5 ) )
+	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
 	kyomei? ( >=app-crypt/kyomei-0.7.0 )
 	azukari? ( app-crypt/azukari )
 	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
