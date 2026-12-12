@@ -58,7 +58,7 @@ CRATES="
 	console-subscriber@0.5.0
 	constant_time_eq@0.6.2
 	core-foundation-sys@0.8.7
-	cpufeatures@0.3.1
+	cpufeatures@0.3.2
 	crc32fast@1.5.6
 	crossbeam-channel@0.5.17
 	crossbeam-deque@0.8.8
@@ -141,7 +141,7 @@ CRATES="
 	httpdate@1.0.3
 	humantime@2.4.0
 	hyper-timeout@0.5.2
-	hyper-util@0.1.21
+	hyper-util@0.1.22
 	hyper@1.13.1
 	iana-time-zone-haiku@0.1.2
 	iana-time-zone@0.1.65
@@ -262,7 +262,7 @@ CRATES="
 	r-efi@5.3.0
 	r-efi@7.2.0
 	radix_trie@0.3.1
-	rand@0.10.4
+	rand@0.10.5
 	rand@0.8.8
 	rand@0.9.5
 	rand_chacha@0.9.0
