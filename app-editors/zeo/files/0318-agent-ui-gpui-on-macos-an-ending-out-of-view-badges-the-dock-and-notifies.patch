@@ -1,0 +1,648 @@
+From b77b9f5ad8b2c0ad741a53231bd6b2f7593ea496 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 11 Dec 2026 03:30:00 -0300
+Subject: [PATCH] agent_ui, gpui: on macOS an ending out of view badges the Dock and notifies
+
+zeo-systray is a StatusNotifierItem over D-Bus, so a Mac has no tray for
+0038's task-outcome datagram to reach. Hub docs/ZEO-PLATFORMS-PROPOSAL.md
+M6, phase 1 (operator, 2026-12-10: tray = Dock + menu): Zeo itself shows
+the ending, with no daemon beside it.
+
+- gpui: Platform::set_dock_badge(Option<&str>), a no-op by default; macOS
+  sets NSApp.dockTile.badgeLabel (nil clears it); the test platform keeps
+  the last value for TestAppContext::dock_badge.
+- agent_ui: tasks_card::tray::dock. tell_tray, after 0038's own decision
+  (watched or failed, and not in view), also calls dock::tell on macOS:
+  the badge counts the endings since the user was last in a Zeo window,
+  and a Notification Center notification names the project and the
+  outcome, with the thread title (or the task type) as its body -- what
+  the datagram carries, nothing a model wrote. A notification is tagged by
+  session and task, so a task that ends again replaces its own. Activating
+  it brings Zeo to the front; a Zeo window becoming active clears the
+  badge (AgentPanel observes its window's activation).
+- The notification goes through upstream's agent_ui::system_notifications
+  and GPUI's UNUserNotificationCenter path, which ask for permission on
+  first use and need the app bundle 0315 builds.
+- One message, agent-tasks-dock-ended, with the four outcomes, in all
+  sixteen shipped languages.
+
+Linux and Windows are unchanged: dock::IN_APP is cfg!(target_os =
+"macos"), and the datagram still goes to zeo-systray everywhere (on macOS
+to $TMPDIR, for the menu-bar daemon of phase 2).
+
+Tests: three in tray/dock_tests.rs on the test platform -- each ending
+counts on the badge and is named in a notification; activating it clears
+the badge; clearing resets the count and sends nothing when there is no
+badge. Not covered here: the AppKit call and the window-activation hook
+run only on a Mac (darwin-check.sh type-checks them; the proof is P5's).
+
+Rebased onto Zed 3eac46f5 (2026-12-11): GPUI 66c3bc71 renamed gpui_macos to
+gpui_platform_macos; the diff follows the move, its content unchanged.
+
+Fixed 2026-12-12 (the Windows build of 0.55.0 failed on it): agent_panel
+named `tasks_card::tray::dock`, but `tray` is private unless 0225 (USE
+kekkai, applied after this patch) widens it, so every build without that
+group -- Windows, and Linux with -kekkai -- stopped at E0603. tasks_card now
+re-exports the module as `tray_dock` and the panel goes through it.
+---
+
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index 86d38ce..8ce572e 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -1671,6 +1671,16 @@ impl AgentPanel {
+             let in_view = Self::tasks_card_in_view_query(cx.weak_entity(), window.window_handle());
+             cx.new(|cx| TasksCard::new(cx).with_in_view_query(in_view))
+         };
++        // macOS (0318): a Zeo window coming to the front means the user is back, so the
++        // Dock badge of the endings they missed goes.
++        if crate::tasks_card::tray_dock::IN_APP {
++            cx.observe_window_activation(window, |_, window, cx| {
++                if window.is_window_active() {
++                    crate::tasks_card::tray_dock::clear(cx);
++                }
++            })
++            .detach();
++        }
+         // The dock caches this panel's view, and a hidden card is not rendered at
+         // all, so the card's own notify would never reach the screen: whether it
+         // shows is decided here, in `render`. Once shown, the card repaints itself;
+diff --git a/crates/agent_ui/src/tasks_card.rs b/crates/agent_ui/src/tasks_card.rs
+index dac6614..0bf73c3 100644
+--- a/crates/agent_ui/src/tasks_card.rs
++++ b/crates/agent_ui/src/tasks_card.rs
+@@ -46,6 +46,9 @@ use crate::task_label::{TaskLabels, collapse_label, display_label};
+ mod merge;
+ mod preview;
+ pub use merge::SUBAGENT_TASK_ID_PREFIX;
++// 0318: the panel reaches the Dock through this re-export, because `tray` is
++// private unless 0225 (USE kekkai) widens it; Windows and -kekkai builds lack it.
++pub(crate) use tray::dock as tray_dock;
+ mod sub_thread_row;
+ pub mod task_log;
+ pub use sub_thread_row::SubThreadRow;
+@@ -2031,6 +2034,9 @@ impl TasksCard {
+         log::debug!(
+             "tasks card: telling zeo-systray that task {task_id} of session {session_id} ended"
+         );
++        if tray::dock::IN_APP {
++            tray::dock::tell(&datagram, cx);
++        }
+         tray::send_in_background(datagram, cx);
+     }
+ 
+diff --git a/crates/agent_ui/src/tasks_card/tray.rs b/crates/agent_ui/src/tasks_card/tray.rs
+index 92baf1e..4a32f7f 100644
+--- a/crates/agent_ui/src/tasks_card/tray.rs
++++ b/crates/agent_ui/src/tasks_card/tray.rs
+@@ -25,6 +25,9 @@ use serde::Serialize;
+ 
+ use super::{TaskRow, TaskRowStatus, ended_duration};
+ 
++#[path = "tray/dock.rs"]
++pub(crate) mod dock;
++
+ #[cfg(test)]
+ #[path = "tray/decision_tests.rs"]
+ mod decision;
+diff --git a/crates/agent_ui/src/tasks_card/tray/dock.rs b/crates/agent_ui/src/tasks_card/tray/dock.rs
+new file mode 100644
+index 0000000..93e6c47
+--- /dev/null
++++ b/crates/agent_ui/src/tasks_card/tray/dock.rs
+@@ -0,0 +1,71 @@
++//! The tray's first phase on macOS (hub `docs/ZEO-PLATFORMS-PROPOSAL.md`, M6, patch `0318`):
++//! with no `zeo-systray` there -- it is a StatusNotifierItem over D-Bus -- Zeo itself shows a
++//! task that ends out of view, as a count on its Dock icon and a Notification Center
++//! notification. It hears the same ending `tell_tray` sends to the daemon, after the same
++//! decision (watched or failed, and not in view), so nothing new decides what is news.
++//!
++//! The notification carries what the datagram carries and nothing more: the project, the
++//! outcome, and the thread title or the task type. A task's description, summary and command
++//! line stay out of it for the reason they stay out of the datagram.
++
++use gpui::{App, Global};
++use zeo_i18n::t;
++
++use super::TaskOutcomeDatagram;
++use crate::system_notifications::{self, NotificationTag};
++
++#[cfg(test)]
++#[path = "dock_tests.rs"]
++mod tests;
++
++/// Whether Zeo shows endings itself. Only macOS: on Linux `zeo-systray` does it, and two
++/// notifications for one ending would be one too many.
++pub(crate) const IN_APP: bool = cfg!(target_os = "macos");
++
++/// Endings shown since the user last brought a Zeo window to the front: the Dock badge.
++#[derive(Default)]
++struct UnseenEndings(usize);
++
++impl Global for UnseenEndings {}
++
++/// Shows one ending: the Dock badge counts it, and a notification names it. Activating the
++/// notification brings Zeo to the front, which clears the badge.
++pub(crate) fn tell(datagram: &TaskOutcomeDatagram, cx: &mut App) {
++    let unseen = {
++        let unseen = cx.default_global::<UnseenEndings>();
++        unseen.0 += 1;
++        unseen.0
++    };
++    cx.set_dock_badge(Some(&unseen.to_string()));
++
++    // One notification per task: a task that ends twice (a restart) replaces its own.
++    let tag = NotificationTag::new(format!(
++        "zeo-task:{}:{}",
++        datagram.session_id, datagram.task_id
++    ));
++    let title = t!(
++        "agent-tasks-dock-ended",
++        outcome = datagram.task_outcome,
++        project = datagram.project.clone()
++    );
++    let body = datagram
++        .thread_title
++        .clone()
++        .unwrap_or_else(|| datagram.task_type.clone());
++    system_notifications::show(cx, tag, title.into(), body.into(), |cx| {
++        cx.activate(true);
++        clear(cx);
++    });
++}
++
++/// The user is back: the badge goes. Nothing is sent to the platform when there is no badge.
++pub(crate) fn clear(cx: &mut App) {
++    let Some(unseen) = cx.try_global::<UnseenEndings>() else {
++        return;
++    };
++    if unseen.0 == 0 {
++        return;
++    }
++    cx.set_global(UnseenEndings(0));
++    cx.set_dock_badge(None);
++}
+diff --git a/crates/agent_ui/src/tasks_card/tray/dock_tests.rs b/crates/agent_ui/src/tasks_card/tray/dock_tests.rs
+new file mode 100644
+index 0000000..7e2f23e
+--- /dev/null
++++ b/crates/agent_ui/src/tasks_card/tray/dock_tests.rs
+@@ -0,0 +1,74 @@
++//! The Dock badge and notification of `0318`, driven on the test platform: the decision is
++//! platform-free, only `IN_APP` is macOS's.
++
++use gpui::{SystemNotificationResponse, TestAppContext};
++
++use super::super::TaskOutcomeDatagram;
++use super::{clear, tell};
++
++fn ending(task_id: &str, outcome: &'static str, title: Option<&str>) -> TaskOutcomeDatagram {
++    TaskOutcomeDatagram {
++        task_outcome: outcome,
++        session_id: "session-1".to_string(),
++        task_id: task_id.to_string(),
++        cwd: "/w/app".to_string(),
++        project: "app".to_string(),
++        thread_title: title.map(str::to_string),
++        task_type: "Bash".to_string(),
++        duration_ms: 1_000,
++    }
++}
++
++fn init(cx: &mut TestAppContext) {
++    cx.update(|cx| cx.set_app_identity("dev.zeo.Zeo", "Zeo"));
++}
++
++#[gpui::test]
++fn dock_each_ending_counts_on_the_badge_and_is_named_in_a_notification(cx: &mut TestAppContext) {
++    init(cx);
++    cx.update(|cx| tell(&ending("t1", "completed", Some("Fix the build")), cx));
++    assert_eq!(cx.dock_badge().as_deref(), Some("1"));
++    cx.update(|cx| tell(&ending("t2", "failed", None), cx));
++    assert_eq!(cx.dock_badge().as_deref(), Some("2"));
++
++    let shown = cx.shown_system_notifications();
++    assert_eq!(shown.len(), 2, "{shown:?}");
++    assert_eq!(shown[0].tag.as_ref(), "zeo-task:session-1:t1");
++    assert_eq!(shown[0].title.as_ref(), "app: a task finished");
++    assert_eq!(shown[0].body.as_ref(), "Fix the build");
++    assert_eq!(shown[1].title.as_ref(), "app: a task failed");
++    assert_eq!(
++        shown[1].body.as_ref(),
++        "Bash",
++        "no thread title: the task type"
++    );
++}
++
++#[gpui::test]
++fn dock_activating_the_notification_clears_the_badge(cx: &mut TestAppContext) {
++    init(cx);
++    cx.update(|cx| tell(&ending("t1", "stopped", None), cx));
++    assert_eq!(cx.dock_badge().as_deref(), Some("1"));
++    cx.simulate_system_notification_response(SystemNotificationResponse {
++        tag: "zeo-task:session-1:t1".into(),
++        action_id: None,
++    });
++    cx.run_until_parked();
++    assert_eq!(cx.dock_badge(), None);
++}
++
++#[gpui::test]
++fn dock_clear_resets_the_count_and_is_quiet_without_a_badge(cx: &mut TestAppContext) {
++    init(cx);
++    cx.update(clear);
++    assert_eq!(cx.dock_badge(), None, "nothing was shown, nothing to clear");
++    cx.update(|cx| tell(&ending("t1", "interrupted", None), cx));
++    cx.update(clear);
++    assert_eq!(cx.dock_badge(), None);
++    cx.update(|cx| tell(&ending("t2", "completed", None), cx));
++    assert_eq!(
++        cx.dock_badge().as_deref(),
++        Some("1"),
++        "the count starts again"
++    );
++}
+diff --git a/crates/zeo_i18n/locales/cs/agent-tasks.ftl b/crates/zeo_i18n/locales/cs/agent-tasks.ftl
+index 6717872..2926ae5 100644
+--- a/crates/zeo_i18n/locales/cs/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/cs/agent-tasks.ftl
+@@ -112,3 +112,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Dílčí thread
+     .tooltip = Dílčí thread tohoto threadu
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: úloha selhala
++    [stopped] { $project }: úloha byla zastavena
++    [interrupted] { $project }: úloha byla přerušena
++   *[completed] { $project }: úloha skončila
++}
+diff --git a/crates/zeo_i18n/locales/de/agent-tasks.ftl b/crates/zeo_i18n/locales/de/agent-tasks.ftl
+index b617a4d..b1ee904 100644
+--- a/crates/zeo_i18n/locales/de/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/de/agent-tasks.ftl
+@@ -115,3 +115,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-Thread
+     .tooltip = Ein Sub-Thread dieses Threads
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: eine Aufgabe ist fehlgeschlagen
++    [stopped] { $project }: eine Aufgabe wurde angehalten
++    [interrupted] { $project }: eine Aufgabe wurde unterbrochen
++   *[completed] { $project }: eine Aufgabe ist fertig
++}
+diff --git a/crates/zeo_i18n/locales/en-US/agent-tasks.ftl b/crates/zeo_i18n/locales/en-US/agent-tasks.ftl
+index 3b8d6e8..d7a12a1 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-tasks.ftl
+@@ -129,3 +129,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = A sub-thread of this thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: a task failed
++    [stopped] { $project }: a task was stopped
++    [interrupted] { $project }: a task was interrupted
++   *[completed] { $project }: a task finished
++}
+diff --git a/crates/zeo_i18n/locales/es/agent-tasks.ftl b/crates/zeo_i18n/locales/es/agent-tasks.ftl
+index 146de84..7632af3 100644
+--- a/crates/zeo_i18n/locales/es/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/es/agent-tasks.ftl
+@@ -114,3 +114,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Un sub-thread de este thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: una tarea falló
++    [stopped] { $project }: se detuvo una tarea
++    [interrupted] { $project }: se interrumpió una tarea
++   *[completed] { $project }: una tarea terminó
++}
+diff --git a/crates/zeo_i18n/locales/fr/agent-tasks.ftl b/crates/zeo_i18n/locales/fr/agent-tasks.ftl
+index cf69986..52d36eb 100644
+--- a/crates/zeo_i18n/locales/fr/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-tasks.ftl
+@@ -108,3 +108,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sous-thread
+     .tooltip = Un sous-thread de ce thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: une tâche a échoué
++    [stopped] { $project }: une tâche a été arrêtée
++    [interrupted] { $project }: une tâche a été interrompue
++   *[completed] { $project }: une tâche s'est terminée
++}
+diff --git a/crates/zeo_i18n/locales/it/agent-tasks.ftl b/crates/zeo_i18n/locales/it/agent-tasks.ftl
+index 9114d94..8e3f279 100644
+--- a/crates/zeo_i18n/locales/it/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/it/agent-tasks.ftl
+@@ -108,3 +108,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Un sub-thread di questo thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: un'attività non è riuscita
++    [stopped] { $project }: un'attività è stata fermata
++    [interrupted] { $project }: un'attività è stata interrotta
++   *[completed] { $project }: un'attività è terminata
++}
+diff --git a/crates/zeo_i18n/locales/ja/agent-tasks.ftl b/crates/zeo_i18n/locales/ja/agent-tasks.ftl
+index a5f9905..f98550e 100644
+--- a/crates/zeo_i18n/locales/ja/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-tasks.ftl
+@@ -112,3 +112,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = サブ thread
+     .tooltip = この thread のサブ thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: タスクが失敗しました
++    [stopped] { $project }: タスクが停止されました
++    [interrupted] { $project }: タスクが中断されました
++   *[completed] { $project }: タスクが完了しました
++}
+diff --git a/crates/zeo_i18n/locales/ko/agent-tasks.ftl b/crates/zeo_i18n/locales/ko/agent-tasks.ftl
+index 4ec527e..eeebdd5 100644
+--- a/crates/zeo_i18n/locales/ko/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/ko/agent-tasks.ftl
+@@ -112,3 +112,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = 하위 thread
+     .tooltip = 이 thread의 하위 thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: 작업이 실패했습니다
++    [stopped] { $project }: 작업이 중지되었습니다
++    [interrupted] { $project }: 작업이 중단되었습니다
++   *[completed] { $project }: 작업이 완료되었습니다
++}
+diff --git a/crates/zeo_i18n/locales/pl/agent-tasks.ftl b/crates/zeo_i18n/locales/pl/agent-tasks.ftl
+index 7c545a0..dedba71 100644
+--- a/crates/zeo_i18n/locales/pl/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/pl/agent-tasks.ftl
+@@ -113,3 +113,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Sub-thread tego threadu
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: zadanie nie powiodło się
++    [stopped] { $project }: zadanie zostało zatrzymane
++    [interrupted] { $project }: zadanie zostało przerwane
++   *[completed] { $project }: zadanie zakończyło się
++}
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-tasks.ftl b/crates/zeo_i18n/locales/pt-BR/agent-tasks.ftl
+index 3ab4506..e6850eb 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-tasks.ftl
+@@ -134,3 +134,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Uma sub-thread desta thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: uma tarefa falhou
++    [stopped] { $project }: uma tarefa foi parada
++    [interrupted] { $project }: uma tarefa foi interrompida
++   *[completed] { $project }: uma tarefa terminou
++}
+diff --git a/crates/zeo_i18n/locales/pt-PT/agent-tasks.ftl b/crates/zeo_i18n/locales/pt-PT/agent-tasks.ftl
+index b00b0e6..6183b35 100644
+--- a/crates/zeo_i18n/locales/pt-PT/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/agent-tasks.ftl
+@@ -135,3 +135,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Uma sub-thread desta thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: uma tarefa falhou
++    [stopped] { $project }: uma tarefa foi parada
++    [interrupted] { $project }: uma tarefa foi interrompida
++   *[completed] { $project }: uma tarefa terminou
++}
+diff --git a/crates/zeo_i18n/locales/ru/agent-tasks.ftl b/crates/zeo_i18n/locales/ru/agent-tasks.ftl
+index b7219d9..fd89091 100644
+--- a/crates/zeo_i18n/locales/ru/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-tasks.ftl
+@@ -112,3 +112,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Sub-thread этого thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: задача завершилась с ошибкой
++    [stopped] { $project }: задача остановлена
++    [interrupted] { $project }: задача прервана
++   *[completed] { $project }: задача завершена
++}
+diff --git a/crates/zeo_i18n/locales/tr/agent-tasks.ftl b/crates/zeo_i18n/locales/tr/agent-tasks.ftl
+index 4788b89..c6bcc68 100644
+--- a/crates/zeo_i18n/locales/tr/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/tr/agent-tasks.ftl
+@@ -114,3 +114,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Alt thread
+     .tooltip = Bu thread'in bir alt thread'i
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: bir görev başarısız oldu
++    [stopped] { $project }: bir görev durduruldu
++    [interrupted] { $project }: bir görev kesintiye uğradı
++   *[completed] { $project }: bir görev bitti
++}
+diff --git a/crates/zeo_i18n/locales/uk/agent-tasks.ftl b/crates/zeo_i18n/locales/uk/agent-tasks.ftl
+index 6ac04ff..35cd244 100644
+--- a/crates/zeo_i18n/locales/uk/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/uk/agent-tasks.ftl
+@@ -112,3 +112,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = Sub-thread
+     .tooltip = Sub-thread цього thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: завдання завершилося з помилкою
++    [stopped] { $project }: завдання зупинено
++    [interrupted] { $project }: завдання перервано
++   *[completed] { $project }: завдання завершено
++}
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-tasks.ftl b/crates/zeo_i18n/locales/zh-CN/agent-tasks.ftl
+index 2e79add..c9fb0f7 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-tasks.ftl
+@@ -126,3 +126,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = 子thread
+     .tooltip = 此thread的一个子thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: 一个任务失败了
++    [stopped] { $project }: 一个任务已停止
++    [interrupted] { $project }: 一个任务被中断
++   *[completed] { $project }: 一个任务已完成
++}
+diff --git a/crates/zeo_i18n/locales/zh-TW/agent-tasks.ftl b/crates/zeo_i18n/locales/zh-TW/agent-tasks.ftl
+index 98868ec..b0005b9 100644
+--- a/crates/zeo_i18n/locales/zh-TW/agent-tasks.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/agent-tasks.ftl
+@@ -126,3 +126,12 @@ agent-tasks-panel-sub-thread-state = { $state ->
+ }
+ agent-tasks-panel-sub-thread = 子thread
+     .tooltip = 此thread的一個子thread
++
++## The Dock notification on macOS, patch 0318 ($outcome: completed, failed, stopped, interrupted)
++
++agent-tasks-dock-ended = { $outcome ->
++    [failed] { $project }: 一個任務失敗了
++    [stopped] { $project }: 一個任務已停止
++    [interrupted] { $project }: 一個任務被中斷
++   *[completed] { $project }: 一個任務已完成
++}
+diff --git a/gpui/crates/gpui/src/app.rs b/gpui/crates/gpui/src/app.rs
+index 0519621..67b8353 100644
+--- a/gpui/crates/gpui/src/app.rs
++++ b/gpui/crates/gpui/src/app.rs
+@@ -3196,6 +3196,12 @@ impl App {
+         self.platform.set_dock_menu(menus, &self.keymap.borrow())
+     }
+ 
++    /// Sets the badge on the app icon in the dock (macOS), or clears it with `None`.
++    /// Other platforms have no dock badge and ignore it.
++    pub fn set_dock_badge(&self, label: Option<&str>) {
++        self.platform.set_dock_badge(label)
++    }
++
+     /// Performs the action associated with the given dock menu item, only used on Windows for now.
+     pub fn perform_dock_menu_action(&self, action: usize) {
+         self.platform.perform_dock_menu_action(action);
+diff --git a/gpui/crates/gpui/src/app/test_context.rs b/gpui/crates/gpui/src/app/test_context.rs
+index 8277f54..cb298c2 100644
+--- a/gpui/crates/gpui/src/app/test_context.rs
++++ b/gpui/crates/gpui/src/app/test_context.rs
+@@ -465,6 +465,11 @@ impl TestAppContext {
+         self.test_platform.shown_system_notifications()
+     }
+ 
++    /// Returns the dock badge the app set last, `None` when it is clear.
++    pub fn dock_badge(&self) -> Option<String> {
++        self.test_platform.dock_badge()
++    }
++
+     /// Returns the system notifications currently delivered by the test platform.
+     pub fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
+         self.test_platform.delivered_system_notifications()
+diff --git a/gpui/crates/gpui/src/platform.rs b/gpui/crates/gpui/src/platform.rs
+index 229717f..99f57e3 100644
+--- a/gpui/crates/gpui/src/platform.rs
++++ b/gpui/crates/gpui/src/platform.rs
+@@ -511,6 +511,9 @@ pub trait Platform: 'static {
+ 
+     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap);
+     fn perform_dock_menu_action(&self, _action: usize) {}
++    /// Sets the text of the app icon's badge in the dock, or clears it with `None`.
++    /// A no-op where the platform has no dock badge.
++    fn set_dock_badge(&self, _label: Option<&str>) {}
+     fn add_recent_document(&self, _path: &Path) {}
+     fn update_jump_list(
+         &self,
+diff --git a/gpui/crates/gpui/src/platform/test/platform.rs b/gpui/crates/gpui/src/platform/test/platform.rs
+index 1f14a70..e88894e 100644
+--- a/gpui/crates/gpui/src/platform/test/platform.rs
++++ b/gpui/crates/gpui/src/platform/test/platform.rs
+@@ -46,6 +46,7 @@ pub(crate) struct TestPlatform {
+     pub opened_url: RefCell<Option<String>>,
+     pub opened_path: RefCell<Option<PathBuf>>,
+     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
++    dock_badge: RefCell<Option<String>>,
+     pub text_system: Arc<dyn PlatformTextSystem>,
+     pub expect_restart:
+         RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
+@@ -263,6 +264,7 @@ impl TestPlatform {
+             opened_url: Default::default(),
+             opened_path: Default::default(),
+             system_notifications: Default::default(),
++            dock_badge: Default::default(),
+             text_system,
+             headless_renderer_factory,
+             menus: Default::default(),
+@@ -440,6 +442,11 @@ impl TestPlatform {
+         self.system_notifications.borrow().shown.clone()
+     }
+ 
++    #[cfg(any(test, feature = "test-support"))]
++    pub(crate) fn dock_badge(&self) -> Option<String> {
++        self.dock_badge.borrow().clone()
++    }
++
+     #[cfg(any(test, feature = "test-support"))]
+     pub(crate) fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
+         self.system_notifications.borrow().delivered.clone()
+@@ -769,6 +776,10 @@ impl Platform for TestPlatform {
+ 
+     fn set_dock_menu(&self, _menu: Vec<crate::MenuItem>, _keymap: &Keymap) {}
+ 
++    fn set_dock_badge(&self, label: Option<&str>) {
++        *self.dock_badge.borrow_mut() = label.map(str::to_string);
++    }
++
+     fn add_recent_document(&self, _paths: &Path) {}
+ 
+     fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn crate::Action)>) {}
+diff --git a/gpui/crates/gpui_platform_macos/src/platform.rs b/gpui/crates/gpui_platform_macos/src/platform.rs
+index 23bdd11..b788479 100644
+--- a/gpui/crates/gpui_platform_macos/src/platform.rs
++++ b/gpui/crates/gpui_platform_macos/src/platform.rs
+@@ -1212,6 +1212,17 @@ impl Platform for MacPlatform {
+         }
+     }
+ 
++    fn set_dock_badge(&self, label: Option<&str>) {
++        // NSDockTile's badgeLabel: nil clears it. AppKit asks for the main thread,
++        // where the platform's callers already are.
++        let label = label.map(NSString::from_str);
++        unsafe {
++            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
++            let tile: *mut AnyObject = msg_send![app, dockTile];
++            let _: () = msg_send![tile, setBadgeLabel: label.as_deref()];
++        }
++    }
++
+     fn add_recent_document(&self, path: &Path) {
+         if let Some(path_str) = path.to_str() {
+             let document_controller = NSDocumentController::sharedDocumentController(self.1);

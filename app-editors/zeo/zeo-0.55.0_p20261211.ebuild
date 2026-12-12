@@ -6,20 +6,20 @@
 EAPI=8
 
 CRATES="
-	accesskit@0.24.1
-	accesskit_atspi_common@0.19.1
-	accesskit_consumer@0.38.0
-	accesskit_macos@0.26.3
-	accesskit_unix@0.22.1
-	accesskit_windows@0.34.0
+	accesskit@0.25.2
+	accesskit_atspi_common@0.21.2
+	accesskit_consumer@0.39.3
+	accesskit_macos@0.27.3
+	accesskit_unix@0.24.2
+	accesskit_windows@0.35.3
 	addr2line@0.25.1
 	addr2line@0.26.1
 	adler2@2.0.1
 	adler32@1.2.0
 	aes@0.9.4
-	agent-client-protocol-derive@5.7.0
-	agent-client-protocol-schema@1.23.1
-	agent-client-protocol@5.7.0
+	agent-client-protocol-derive@5.8.0
+	agent-client-protocol-schema@1.24.0
+	agent-client-protocol@5.8.0
 	ahash@0.8.12
 	aho-corasick@1.1.3
 	aliasable@0.1.3
@@ -178,7 +178,7 @@ CRATES="
 	cargo_toml@0.21.0
 	cast@0.3.0
 	cbc@0.2.1
-	cbindgen@0.28.0
+	cbindgen@0.29.4
 	cc@1.4.3
 	cesu8@1.1.0
 	cexpr@0.6.0
@@ -358,7 +358,7 @@ CRATES="
 	errno@0.2.8
 	errno@0.3.14
 	error-graph@0.1.1
-	etagere@0.2.15
+	etagere@0.3.1
 	etcetera@0.8.0
 	euclid@0.22.14
 	event-listener-strategy@0.5.4
@@ -506,17 +506,17 @@ CRATES="
 	hyper@1.11.1
 	iana-time-zone-haiku@0.1.2
 	iana-time-zone@0.1.64
-	icu_collections@2.3.0
-	icu_locale_core@2.3.0
-	icu_locale_fallback@2.3.0
-	icu_locale_fallback_data@2.3.0
-	icu_normalizer@2.3.0
-	icu_normalizer_data@2.3.0
-	icu_properties@2.3.0
-	icu_properties_data@2.3.0
-	icu_provider@2.3.0
-	icu_segmenter@2.3.0
-	icu_segmenter_data@2.3.0
+	icu_collections@2.4.0
+	icu_locale_core@2.4.0
+	icu_locale_fallback@2.4.0
+	icu_locale_fallback_data@2.4.0
+	icu_normalizer@2.4.0
+	icu_normalizer_data@2.4.0
+	icu_properties@2.4.0
+	icu_properties_data@2.4.0
+	icu_provider@2.4.0
+	icu_segmenter@2.4.0
+	icu_segmenter_data@2.4.0
 	id-arena@2.3.0
 	ident_case@1.0.1
 	idna@1.1.0
@@ -560,10 +560,15 @@ CRATES="
 	itertools@0.14.0
 	itertools@0.15.0
 	itoa@1.0.18
+	jiff-core@1.1.1
 	jiff-static@0.2.15
+	jiff-static@1.1.1
 	jiff-tzdb-platform@0.1.3
+	jiff-tzdb-platform@1.0.0
 	jiff-tzdb@0.1.8
+	jiff-tzdb@1.0.0
 	jiff@0.2.15
+	jiff@1.1.1
 	jni-macros@0.22.4
 	jni-sys-macros@0.4.1
 	jni-sys@0.3.0
@@ -626,6 +631,7 @@ CRATES="
 	lyon_path@1.0.19
 	mac-notification-sys@0.6.15
 	mach2@0.6.0
+	mach2@0.8.1
 	macro_rules_attribute-proc_macro@0.2.3
 	macro_rules_attribute@0.2.3
 	manatee@0.12.2
@@ -848,6 +854,7 @@ CRATES="
 	polling@3.11.0
 	pollster@0.2.5
 	pollster@0.4.0
+	pollster@1.0.3
 	polycool@0.4.0
 	pori@0.0.0
 	portable-atomic-util@0.2.4
@@ -1112,7 +1119,6 @@ CRATES="
 	sval_nested@2.15.0
 	sval_ref@2.15.0
 	sval_serde@2.15.0
-	svg_fmt@0.4.5
 	svgtypes@0.16.2
 	swash@0.2.10
 	symphonia-codec-pcm@0.5.5
@@ -1127,6 +1133,7 @@ CRATES="
 	sync_wrapper@1.0.2
 	synchronoise@1.0.1
 	synstructure@0.13.2
+	synstructure@0.14.0
 	sys-locale@0.3.2
 	sysinfo@0.31.4
 	sysinfo@0.39.6
@@ -1157,7 +1164,7 @@ CRATES="
 	tiny-skia-path@0.12.0
 	tiny-skia@0.12.0
 	tiny_http@0.12.0
-	tinystr@0.8.4
+	tinystr@0.8.5
 	tinytemplate@1.2.1
 	tinyvec@1.10.0
 	tinyvec_macros@0.1.1
@@ -1350,18 +1357,15 @@ CRATES="
 	windows-collections@0.2.0
 	windows-collections@0.3.2
 	windows-core@0.56.0
-	windows-core@0.57.0
 	windows-core@0.58.0
 	windows-core@0.61.2
 	windows-core@0.62.2
 	windows-future@0.2.1
 	windows-future@0.3.2
 	windows-implement@0.56.0
-	windows-implement@0.57.0
 	windows-implement@0.58.0
 	windows-implement@0.60.2
 	windows-interface@0.56.0
-	windows-interface@0.57.0
 	windows-interface@0.58.0
 	windows-interface@0.59.3
 	windows-link@0.1.3
@@ -1392,7 +1396,6 @@ CRATES="
 	windows-threading@0.2.1
 	windows-version@0.1.7
 	windows@0.56.0
-	windows@0.57.0
 	windows@0.58.0
 	windows@0.61.3
 	windows@0.62.2
@@ -1464,7 +1467,7 @@ CRATES="
 	xattr@1.6.1
 	xcb@1.6.0
 	xcursor@0.3.10
-	xkbcommon@0.8.0
+	xkbcommon@0.9.0
 	xkeysym@0.2.1
 	xml-rs@0.8.28
 	xml5ever@0.39.0
@@ -1477,15 +1480,15 @@ CRATES="
 	yawc@0.4.2
 	yazi@0.2.1
 	yeslogic-fontconfig-sys@6.0.0
-	yoke-derive@0.8.2
-	yoke@0.8.3
+	yoke-derive@0.8.4
+	yoke@0.8.4
 	zbus-lockstep-macros@0.5.2
 	zbus-lockstep@0.5.2
-	zbus@5.13.2
+	zbus@5.19.0
 	zbus@6.6.0
-	zbus_macros@5.13.2
+	zbus_macros@5.19.0
 	zbus_macros@6.6.0
-	zbus_names@4.3.2
+	zbus_names@4.3.5
 	zbus_utils@6.2.0
 	zbus_xml@5.1.1
 	zcheapstr@1.4.0
@@ -1500,8 +1503,8 @@ CRATES="
 	zeroize_derive@1.5.0
 	zeromq@0.7.0
 	zerotrie@0.2.5
-	zerovec-derive@0.11.5
-	zerovec@0.11.8
+	zerovec-derive@0.11.7
+	zerovec@0.11.9
 	zgvariant@2.0.0
 	zgvariant_derive@2.0.0
 	zip@9.1.3
@@ -1514,9 +1517,9 @@ CRATES="
 	zune-core@0.5.1
 	zune-inflate@0.2.54
 	zune-jpeg@0.5.15
-	zvariant@5.11.0
-	zvariant_derive@5.11.0
-	zvariant_utils@3.3.1
+	zvariant@5.15.1
+	zvariant_derive@5.15.1
+	zvariant_utils@4.2.0
 "
 
 # Regenerate CRATES and GIT_CRATES with pycargoebuild on the PATCHED tree
@@ -1528,7 +1531,7 @@ CRATES="
 declare -A GIT_CRATES=(
 	[alacritty_terminal]='https://github.com/zed-industries/alacritty;4c129667ce56611becdc82de6e28218c80e2e88f;alacritty-%commit%/alacritty_terminal'
 	[async-pipe]='https://github.com/zed-industries/async-pipe-rs;82d00a04211cf4e1236029aa03e6b6ce2a74c553;async-pipe-rs-%commit%'
-	[async-process]='https://github.com/zed-industries/async-process;0b6d6713570af61806e1e5cb40e0f757cb93fd9d;async-process-%commit%'
+	[async-process]='https://github.com/zed-industries/async-process;38a7dba2fd347920788adf3d7b69e87b393af757;async-process-%commit%'
 	[calloop]='https://github.com/zed-industries/calloop;3759371fee14c40066d64777e2a36b6ffcc22590;calloop-%commit%'
 	[crash-context]='https://github.com/rust-minidump/minidump-writer;911b04e09b79b736cc15cbe712e83e2d3f348bb9;minidump-writer-%commit%/crates/crash-context'
 	[dap-types]='https://github.com/zed-industries/dap-types;1b461b310481d01e02b2603c16d7144b926339f8;dap-types-%commit%/dap-types'
@@ -1600,14 +1603,14 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
+EGIT_COMMIT="3eac46f51dbe8de1931d2d6a617278879551c5fd"
 # GPUI left the Zed repository at 2b464f8ca (2026-12-09): gpui, its platform
 # crates, http_client, refineable, scheduler and sum_tree are now a git
 # dependency on zed-industries/gpui. Zeo patches six of those crates, so the
 # pinned GPUI is unpacked INSIDE the Zed tree, at gpui/, before the series is
 # applied (src_prepare), and patch 0314 points the workspace at that directory.
 # This must equal the `rev` Zed's own Cargo.toml names; src_prepare checks it.
-GPUI_COMMIT="72729192efec27c9f1072f5fba3c272dc38ee2fa"
+GPUI_COMMIT="66c3bc717f3930b216031296cecaadd5b5f78767"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1963,6 +1966,10 @@ src_prepare() {
 		# bin\zeo.exe, Zeo's installer identity and zeo://. Touches only Windows
 		# build files, so this build compiles nothing new.
 		"${FILESDIR}/0127-windows-package-the-zeo-channel-as-Zeo.patch"
+		# 0315 (Zeo platforms M2): macOS packaging for the zeo channel -- Zeo.app and
+		# Zeo-<arch>.dmg, bundle-zeo metadata, the CLI's mac_os module and the Install
+		# CLI link (/usr/local/bin/zeo). Rebrand, so ungrouped.
+		"${FILESDIR}/0315-macos-package-the-zeo-channel-as-Zeo.patch"
 		# 0033 ships Claude Agent (Plus) and Claude Agent TUI as default agents:
 		# npx entries in the ACP registry list, enabled in default.json, always
 		# @latest from npm. Needs no adapter at build time, so it is not gated
@@ -2061,15 +2068,15 @@ src_prepare() {
 		"${FILESDIR}/0278-zeo-i18n-the-catalog-follows-zed-344bcda0-10-new-strings-4-gone-in-sixteen-languages.patch"
 		# 0280-0287 (2026-12-06), none needing an adapter: the default icon theme knows more
 		# files (0280); svg_preview.open_svg_files_in_preview, off by default (0281); a thread's
-		# sidebar row shows its primary tag and a "+" (0282); four upstream PRs carried until
-		# they land -- zed #67928 file drop after a key press (0283), #66837 shortcuts on dead
+		# sidebar row shows its primary tag and a "+" (0282); three upstream PRs carried until
+		# they land (a fourth, zed #67928 file drop after a key press, 0283, is in GPUI 66c3bc71
+		# since Zed 3eac46f5) -- #66837 shortcuts on dead
 		# keys (0284), #67745 an external agent's unsent prompt survives a restart (0285),
 		# #66544 Nautilus drops on X11 (0286); and a local MCP server inherits PATH and the
 		# toolchain homes, nothing else, from the project's shell (0287, before 0270 on purpose).
 		"${FILESDIR}/0280-theme-the-default-icon-theme-knows-more-of-the-files-zed-itself-opens.patch"
 		"${FILESDIR}/0281-svg-preview-an-svg-file-can-open-straight-in-its-preview.patch"
 		"${FILESDIR}/0282-agent-ui-sidebar-ui-a-thread-s-row-shows-its-primary-tag-and-a.patch"
-		"${FILESDIR}/0283-gpui-an-external-file-drop-is-not-ignored-after-a-key-press-zed-67928.patch"
 		"${FILESDIR}/0284-gpui-linux-a-shortcut-on-a-dead-key-works-on-international-layouts-zed-66837.patch"
 		"${FILESDIR}/0285-agent-ui-an-external-agent-thread-keeps-its-unsent-prompt-across-a-restart-zed-67745.patch"
 		"${FILESDIR}/0286-gpui-linux-a-file-dropped-from-nautilus-lands-on-x11-zed-66544.patch"
@@ -2547,6 +2554,9 @@ src_prepare() {
 			"${FILESDIR}/0288-settings-ui-the-svg-preview-s-setting-carries-the-zeo-badge.patch"
 			# 0295 (0.50.0): the Zeo badge covers ui_language and every setting under smooth_scroll.
 			"${FILESDIR}/0295-settings-ui-the-zeo-badge-covers-the-interface-language-and-smooth-scrolling.patch"
+			# 0318 (macOS P3): an ending out of view badges the Dock and notifies (gpui set_dock_badge);
+			# macOS-only code behind cfg(target_os = "macos"), so Linux compiles it out.
+			"${FILESDIR}/0318-agent-ui-gpui-on-macos-an-ending-out-of-view-badges-the-dock-and-notifies.patch"
 		)
 	fi
 
@@ -2693,6 +2703,10 @@ src_prepare() {
 			"${FILESDIR}/0298-agent-ui-agent-servers-claude-home-zeo-becomes-the-one-source-of-its-claude-sessions-mcp-servers.patch"
 			# 0303 (0.51.0): secret:// in an extension's MCP server settings, resolved for its own servers only.
 			"${FILESDIR}/0303-extension-host-an-extension-s-mcp-server-settings-may-hold-secret-references-resolved-by-zeo.patch"
+			# 0316 (macOS P2): off Linux a default limit or host view kekkai cannot apply is skipped and
+			# recorded; a project's own choice still refuses. Linux unchanged. 0317: the lock names it.
+			"${FILESDIR}/0316-agent-sandbox-off-linux-a-default-the-jail-cannot-apply-is-skipped.patch"
+			"${FILESDIR}/0317-agent-ui-the-lock-says-which-default-the-jail-skipped.patch"
 		)
 	fi
 
@@ -2907,7 +2921,7 @@ src_prepare() {
 	echo "zeo" > crates/zed/RELEASE_CHANNEL || die
 
 	# Cargo offline fetch workaround
-	local ASYNC_PROCESS_COMMIT="0b6d6713570af61806e1e5cb40e0f757cb93fd9d"
+	local ASYNC_PROCESS_COMMIT="38a7dba2fd347920788adf3d7b69e87b393af757"
 	local ASYNC_PROCESS_GIT="async-process = { git = \"https://github.com/zed-industries/async-process.git\""
 	ASYNC_PROCESS_GIT+=", rev = \"${ASYNC_PROCESS_COMMIT}\""
 	local ASYNC_PROCESS_PATH="async-process = \\{ path = \"${WORKDIR}/async-process-${ASYNC_PROCESS_COMMIT}\""

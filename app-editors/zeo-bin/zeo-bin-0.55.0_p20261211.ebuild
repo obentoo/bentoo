@@ -15,7 +15,7 @@ inherit xdg
 # module is: the aes crate's VAES backend, since 0.54.0). PROVENANCE.txt inside
 # the tarball names the commit, every patch with its sha256, the toolchains and
 # the flags.
-EGIT_COMMIT="1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
+EGIT_COMMIT="3eac46f51dbe8de1931d2d6a617278879551c5fd"
 
 DESCRIPTION="Zeo - the Zed editor, rebranded, with the bentoo patch series (binary)"
 HOMEPAGE="https://github.com/zeo-workspace/zeo https://zed.dev"

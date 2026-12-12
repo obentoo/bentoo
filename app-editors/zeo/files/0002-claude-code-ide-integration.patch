@@ -127,13 +127,28 @@ non-primary ones of the same group. From VS Code's newer tool: `minSeverity`, an
 without `uri` a file left with no diagnostic is omitted; with `uri` its entry is always
 there, empty when the file is clean or not open, because the CLI reads `[0]` and checks
 its uri. An unknown `minSeverity` is an INVALID_REQUEST naming the four choices.
+
+close_tab and closeAllDiffTabs close only the calling connection's own diff tabs
+(parity round 27, item 246, 2026-12-11). Both used to close every SplittableEditor in
+the window and ignore `tab_name`; this server serves several CLIs at once on purpose,
+so CLI A's close_tab closed CLI B's pending diff, whose request then answered
+DIFF_REJECTED -- a silent refusal of B's edit. VS Code serves one client, so its
+window-wide lookup is safe there. Now each connection's WorkspaceDispatcher (one per
+accepted connection) keeps the tabs its openDiff calls opened, by name, in
+src/diff_tabs.rs; a registration drops its entry when that request ends, answered or
+dropped. close_tab closes the oldest tab of that name and answers VS Code's literal
+`TAB_CLOSED`, for an unknown name too; closeAllDiffTabs answers `CLOSED_<n>_DIFF_TABS`
+(extension 2.1.337, tools `close_tab`/`closeAllDiffTabs`: literal text items, not JSON;
+a missing `tab_name` is INVALID_REQUEST, as its schema requires it). The Keep/Reject
+notification is keyed by the diff's editor, not its tab name, so two CLIs proposing
+diffs under the same name no longer share one notification.
 ---
 
 diff --git a/Cargo.lock b/Cargo.lock
-index e95efd9..0ef61fc 100644
+index 9dfac27..9c1b951 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -3094,6 +3094,35 @@ version = "0.7.6"
+@@ -3088,6 +3088,35 @@ version = "0.7.6"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "a1d728cc89cf3aee9ff92b05e62b19ee65a02b5702cff7d5a377e32c6ae29d8d"
  
@@ -169,7 +184,7 @@ index e95efd9..0ef61fc 100644
  [[package]]
  name = "claude_home"
  version = "0.1.0"
-@@ -23211,6 +23240,7 @@ dependencies = [
+@@ -23257,6 +23286,7 @@ dependencies = [
   "channel",
   "chrono",
   "clap",
@@ -178,7 +193,7 @@ index e95efd9..0ef61fc 100644
   "client",
   "clock",
 diff --git a/Cargo.toml b/Cargo.toml
-index 80d0b5e..1482fca 100644
+index aacdda2..a575ce4 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -29,6 +29,7 @@ members = [
@@ -366,10 +381,10 @@ index 0000000..5cbee1e
 +
 diff --git a/crates/claude_code_ide/src/claude_code_ide.rs b/crates/claude_code_ide/src/claude_code_ide.rs
 new file mode 100644
-index 0000000..2d06eec
+index 0000000..fa29d9a
 --- /dev/null
 +++ b/crates/claude_code_ide/src/claude_code_ide.rs
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,490 @@
 +//! IDE-side implementation of the Claude Code editor integration protocol.
 +//!
 +//! This lets the Claude Code CLI connect to Zed the same way it connects to the
@@ -383,6 +398,7 @@ index 0000000..2d06eec
 +//! closes, at which point the lock file is removed.
 +
 +mod diagnostics;
++mod diff_tabs;
 +mod lockfile;
 +mod open_diff;
 +mod selection;
@@ -1164,6 +1180,151 @@ index 0000000..ea7a4fb
 +        assert_eq!(entries, json!([]));
 +    }
 +}
+diff --git a/crates/claude_code_ide/src/diff_tabs.rs b/crates/claude_code_ide/src/diff_tabs.rs
+new file mode 100644
+index 0000000..049d667
+--- /dev/null
++++ b/crates/claude_code_ide/src/diff_tabs.rs
+@@ -0,0 +1,139 @@
++//! The diff tabs one connection's `openDiff` calls opened, by tab name, so
++//! `close_tab` and `closeAllDiffTabs` close only the caller's own (parity round
++//! 27, item 246). Per connection because the accept loop builds one
++//! `WorkspaceDispatcher` per connection: with two Claude Code CLIs connected, a
++//! window-wide close let CLI A's `close_tab` close CLI B's pending diff, which
++//! answers B with `DIFF_REJECTED` — a silent refusal of B's edit. VS Code
++//! serves one client, so its window-wide lookup is safe there and not here.
++
++use gpui::EntityId;
++use serde_json::{Value, json};
++use std::{cell::RefCell, rc::Rc};
++
++/// One connection's open diff tabs, in the order `openDiff` opened them.
++#[derive(Default)]
++pub(crate) struct DiffTabs {
++    // Insertion order: a repeated name closes the oldest first, as VS Code's
++    // `tabs.find(label === name)` does (extension 2.1.337, `uK`).
++    tabs: Vec<(String, EntityId)>,
++}
++
++pub(crate) type SharedDiffTabs = Rc<RefCell<DiffTabs>>;
++
++impl DiffTabs {
++    fn register(&mut self, name: String, editor: EntityId) {
++        self.tabs.push((name, editor));
++    }
++
++    fn forget(&mut self, editor: EntityId) {
++        self.tabs.retain(|(_, id)| *id != editor);
++    }
++
++    /// Removes and returns the oldest tab named `name`, if this connection has one.
++    pub(crate) fn take_named(&mut self, name: &str) -> Option<EntityId> {
++        let index = self.tabs.iter().position(|(tab, _)| tab == name)?;
++        Some(self.tabs.remove(index).1)
++    }
++
++    /// Removes and returns every tab of this connection.
++    pub(crate) fn take_all(&mut self) -> Vec<EntityId> {
++        self.tabs.drain(..).map(|(_, id)| id).collect()
++    }
++}
++
++/// Holds a tab in its connection's registry while the `openDiff` that opened
++/// it is pending, and drops it when that request ends, answered or dropped, so
++/// a name never outlives its request.
++pub(crate) struct DiffTabRegistration {
++    tabs: SharedDiffTabs,
++    editor: EntityId,
++}
++
++impl DiffTabRegistration {
++    pub(crate) fn new(tabs: SharedDiffTabs, name: String, editor: EntityId) -> Self {
++        tabs.borrow_mut().register(name, editor);
++        Self { tabs, editor }
++    }
++}
++
++impl Drop for DiffTabRegistration {
++    fn drop(&mut self) {
++        self.tabs.borrow_mut().forget(self.editor);
++    }
++}
++
++/// `close_tab`'s answer. VS Code answers this literal text, not JSON, and
++/// answers it for an unknown name too (extension 2.1.337).
++pub(crate) fn close_tab_answer() -> Value {
++    json!({ "content": [{ "type": "text", "text": "TAB_CLOSED" }] })
++}
++
++/// `closeAllDiffTabs`' answer, VS Code's literal `CLOSED_<n>_DIFF_TABS`.
++pub(crate) fn close_all_answer(closed: usize) -> Value {
++    json!({ "content": [{ "type": "text", "text": format!("CLOSED_{closed}_DIFF_TABS") }] })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn id(n: u64) -> EntityId {
++        EntityId::from(n)
++    }
++
++    fn text(value: &Value) -> &str {
++        value["content"][0]["text"].as_str().unwrap_or_default()
++    }
++
++    #[test]
++    fn close_tab_of_one_connection_leaves_another_connections_tab_of_the_same_name() {
++        let a = SharedDiffTabs::default();
++        let b = SharedDiffTabs::default();
++        let _ra = DiffTabRegistration::new(a.clone(), "T".into(), id(1));
++        let _rb = DiffTabRegistration::new(b.clone(), "T".into(), id(2));
++        assert_eq!(a.borrow_mut().take_named("T"), Some(id(1)));
++        assert_eq!(b.borrow_mut().take_all(), vec![id(2)]);
++    }
++
++    #[test]
++    fn close_all_diff_tabs_takes_only_the_callers_tabs() {
++        let a = SharedDiffTabs::default();
++        let b = SharedDiffTabs::default();
++        let _r1 = DiffTabRegistration::new(a.clone(), "x".into(), id(1));
++        let _r2 = DiffTabRegistration::new(a.clone(), "y".into(), id(2));
++        let _r3 = DiffTabRegistration::new(b.clone(), "z".into(), id(3));
++        assert_eq!(a.borrow_mut().take_all(), vec![id(1), id(2)]);
++        assert_eq!(b.borrow_mut().take_named("z"), Some(id(3)));
++    }
++
++    #[test]
++    fn an_unknown_tab_name_takes_nothing() {
++        let a = SharedDiffTabs::default();
++        let _r = DiffTabRegistration::new(a.clone(), "T".into(), id(1));
++        assert_eq!(a.borrow_mut().take_named("other"), None);
++        assert_eq!(a.borrow_mut().take_all(), vec![id(1)]);
++    }
++
++    #[test]
++    fn a_repeated_name_takes_the_oldest_first() {
++        let a = SharedDiffTabs::default();
++        let _r1 = DiffTabRegistration::new(a.clone(), "T".into(), id(1));
++        let _r2 = DiffTabRegistration::new(a.clone(), "T".into(), id(2));
++        assert_eq!(a.borrow_mut().take_named("T"), Some(id(1)));
++        assert_eq!(a.borrow_mut().take_named("T"), Some(id(2)));
++    }
++
++    #[test]
++    fn a_registration_forgets_its_tab_when_dropped() {
++        let a = SharedDiffTabs::default();
++        let registration = DiffTabRegistration::new(a.clone(), "T".into(), id(1));
++        drop(registration);
++        assert_eq!(a.borrow_mut().take_named("T"), None);
++    }
++
++    #[test]
++    fn the_answers_are_vs_codes_literals() {
++        assert_eq!(text(&close_tab_answer()), "TAB_CLOSED");
++        assert_eq!(text(&close_all_answer(2)), "CLOSED_2_DIFF_TABS");
++    }
++}
 diff --git a/crates/claude_code_ide/src/lockfile.rs b/crates/claude_code_ide/src/lockfile.rs
 new file mode 100644
 index 0000000..b1f01e1
@@ -1420,10 +1581,10 @@ index 0000000..b1f01e1
 +}
 diff --git a/crates/claude_code_ide/src/open_diff.rs b/crates/claude_code_ide/src/open_diff.rs
 new file mode 100644
-index 0000000..0c1cf3b
+index 0000000..1e5f999
 --- /dev/null
 +++ b/crates/claude_code_ide/src/open_diff.rs
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,424 @@
 +//! The blocking `openDiff` tool.
 +//!
 +//! Shows Claude's proposed change as a side-by-side diff tab in Zed plus a
@@ -1440,6 +1601,7 @@ index 0000000..0c1cf3b
 +//! deliberately does *not* write the file itself, which would race the CLI's
 +//! own save.
 +
++use crate::diff_tabs::{DiffTabRegistration, SharedDiffTabs};
 +use crate::server::{ProtocolError, error_codes};
 +use buffer_diff::BufferDiff;
 +use editor::{DiffViewStyle, MultiBuffer, SelectionEffects, SplittableEditor, scroll::Autoscroll};
@@ -1460,6 +1622,7 @@ index 0000000..0c1cf3b
 +pub async fn open_diff(
 +    workspace: WeakEntity<Workspace>,
 +    window: Option<AnyWindowHandle>,
++    diff_tabs: SharedDiffTabs,
 +    arguments: Value,
 +    cx: &mut AsyncApp,
 +) -> Result<Value, ProtocolError> {
@@ -1535,8 +1698,11 @@ index 0000000..0c1cf3b
 +                )
 +            });
 +            let editor_id = diff_editor.entity_id();
++            // Keyed by the diff's own editor, not its tab name: two CLIs that
++            // propose diffs under the same name must not share one Keep/Reject
++            // notification (parity item 246).
 +            let notification_id =
-+                NotificationId::composite::<ClaudeDiffNotification>(tab_name.clone());
++                NotificationId::composite::<ClaudeDiffNotification>(("claude-diff", editor_id));
 +
 +            // Closing the tab drops the last strong handle to the diff editor;
 +            // a Keep or Reject that came first has already taken the sender, so
@@ -1638,12 +1804,19 @@ index 0000000..0c1cf3b
 +    // dropped at the await below, and nothing after it runs. The guard closes
 +    // the tab then, as the VS Code extension does (2.1.329, 2.1.331), so no
 +    // tab is left whose Keep reaches nobody.
++    // This connection's registry knows the tab by name while the request is
++    // pending, so its own `close_tab` can find it and no other connection's can.
++    let _registration = editor_id
++        .map(|editor_id| DiffTabRegistration::new(diff_tabs.clone(), tab_name.clone(), editor_id));
 +    let mut pending_tab = editor_id.map(|editor_id| PendingDiffTab {
 +        cx: cx.clone(),
 +        window,
 +        workspace: workspace.clone(),
 +        editor_id,
-+        notification_id: NotificationId::composite::<ClaudeDiffNotification>(tab_name.clone()),
++        notification_id: NotificationId::composite::<ClaudeDiffNotification>((
++            "claude-diff",
++            editor_id,
++        )),
 +    });
 +
 +    // Block until the user decides or closes the tab. A dropped sender (the
@@ -3376,21 +3549,22 @@ index 0000000..45ad2db
 +}
 diff --git a/crates/claude_code_ide/src/tools.rs b/crates/claude_code_ide/src/tools.rs
 new file mode 100644
-index 0000000..99124f0
+index 0000000..f157f0a
 --- /dev/null
 +++ b/crates/claude_code_ide/src/tools.rs
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,617 @@
 +//! The GPUI-backed [`Dispatcher`] implementation: this is where the wire
 +//! protocol meets Zed's editor state. Each `tools/call` is satisfied by reading
 +//! the active workspace, editor, and buffers and shaping the result into the
 +//! JSON the Claude Code CLI expects (mirroring the official extensions).
 +
 +use crate::diagnostics::{DiagnosticsQuery, FileDiagnostics, RawDiagnostic, diagnostics_result};
++use crate::diff_tabs::{SharedDiffTabs, close_all_answer, close_tab_answer};
 +use crate::selection::selection_params;
 +use crate::selection_watch::SelectionHub;
 +use crate::server::{Dispatcher, ProtocolError, ToolDescriptor, error_codes};
-+use editor::{Editor, SplittableEditor};
-+use gpui::{AnyWindowHandle, AsyncApp, Entity, WeakEntity};
++use editor::Editor;
++use gpui::{AnyWindowHandle, AsyncApp, Entity, EntityId, WeakEntity};
 +use language::Buffer;
 +use serde_json::{Value, json};
 +use std::{cell::RefCell, path::PathBuf, rc::Rc};
@@ -3407,6 +3581,9 @@ index 0000000..99124f0
 +    window: Option<AnyWindowHandle>,
 +    /// Shared with the server, which keeps it current for `selection_changed`.
 +    selection: Rc<RefCell<SelectionHub>>,
++    /// This connection's own `openDiff` tabs: the accept loop builds one
++    /// dispatcher per connection, so `close_tab` never reaches another CLI's.
++    diff_tabs: SharedDiffTabs,
 +    cx: AsyncApp,
 +}
 +
@@ -3421,6 +3598,7 @@ index 0000000..99124f0
 +            workspace,
 +            window,
 +            selection,
++            diff_tabs: SharedDiffTabs::default(),
 +            cx,
 +        }
 +    }
@@ -3638,8 +3816,13 @@ index 0000000..99124f0
 +        }
 +    }
 +
-+    /// Closes all open diff tabs (our `openDiff` views), returning the count.
-+    fn close_diff_tabs(&self, cx: &mut AsyncApp) -> usize {
++    /// Closes the given diff tabs of this connection, returning how many were
++    /// still open. Only ids this connection's `openDiff` registered reach here,
++    /// never every `SplittableEditor` in the window (parity item 246).
++    fn close_diff_tabs(&self, ids: Vec<EntityId>, cx: &mut AsyncApp) -> usize {
++        if ids.is_empty() {
++            return 0;
++        }
 +        let Some(window) = self.window else {
 +            return 0;
 +        };
@@ -3649,20 +3832,23 @@ index 0000000..99124f0
 +                    return 0;
 +                };
 +                workspace.update(cx, |workspace, cx| {
-+                    let ids = workspace
-+                        .items_of_type::<SplittableEditor>(cx)
-+                        .map(|editor| editor.entity_id())
-+                        .collect::<Vec<_>>();
-+                    let count = ids.len();
++                    let mut closed = 0;
 +                    for pane in workspace.panes().to_vec() {
-+                        for id in &ids {
++                        let open: Vec<EntityId> = pane
++                            .read(cx)
++                            .items()
++                            .map(|item| item.item_id())
++                            .filter(|id| ids.contains(id))
++                            .collect();
++                        closed += open.len();
++                        for id in open {
 +                            pane.update(cx, |pane, cx| {
-+                                pane.close_item_by_id(*id, SaveIntent::Skip, window, cx)
++                                pane.close_item_by_id(id, SaveIntent::Skip, window, cx)
 +                            })
 +                            .detach();
 +                        }
 +                    }
-+                    count
++                    closed
 +                })
 +            })
 +            .unwrap_or(0)
@@ -3796,7 +3982,8 @@ index 0000000..99124f0
 +        },
 +        // The VS Code extension registers `close_tab` with no description and a
 +        // required `tab_name`; the CLI calls it after an `openDiff` resolves.
-+        // The handler below closes this window's diff tabs whatever the name.
++        // The handler below closes only the named tab of the calling connection
++        // and answers VS Code's literal `TAB_CLOSED`, also for an unknown name.
 +        ToolDescriptor {
 +            name: "close_tab",
 +            description: "Close the diff tab opened by openDiff",
@@ -3924,16 +4111,32 @@ index 0000000..99124f0
 +            "openFile" => self.open_file(arguments, &mut cx).await,
 +            "saveDocument" => self.save_document(arguments, &mut cx).await,
 +            "close_tab" => {
-+                let closed = self.close_diff_tabs(&mut cx);
-+                Ok(mcp_text(json!({ "success": true, "closed": closed })))
++                let name = required_path_field(&arguments, "tab_name")?;
++                // The borrow ends with this statement, before a closed tab's
++                // registration can drop and borrow the registry again.
++                let ids: Vec<EntityId> = self
++                    .diff_tabs
++                    .borrow_mut()
++                    .take_named(&name)
++                    .into_iter()
++                    .collect();
++                self.close_diff_tabs(ids, &mut cx);
++                Ok(close_tab_answer())
 +            }
 +            "closeAllDiffTabs" => {
-+                let closed = self.close_diff_tabs(&mut cx);
-+                Ok(mcp_text(json!({ "closedCount": closed })))
++                let ids = self.diff_tabs.borrow_mut().take_all();
++                let closed = self.close_diff_tabs(ids, &mut cx);
++                Ok(close_all_answer(closed))
 +            }
 +            "openDiff" => {
-+                crate::open_diff::open_diff(self.workspace.clone(), self.window, arguments, &mut cx)
-+                    .await
++                crate::open_diff::open_diff(
++                    self.workspace.clone(),
++                    self.window,
++                    self.diff_tabs.clone(),
++                    arguments,
++                    &mut cx,
++                )
++                .await
 +            }
 +            other => Err(ProtocolError::method_not_found(other)),
 +        }
@@ -4852,7 +5055,7 @@ index c3e6add..89ed9be 100644
 +    }
 +}
 diff --git a/crates/zed/Cargo.toml b/crates/zed/Cargo.toml
-index f7a473c..7b2a5d1 100644
+index 15e59c4..43743c4 100644
 --- a/crates/zed/Cargo.toml
 +++ b/crates/zed/Cargo.toml
 @@ -85,6 +85,7 @@ call.workspace = true
