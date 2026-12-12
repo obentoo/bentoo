@@ -1,0 +1,1014 @@
+From b121baeef0a46c67f89fadf93e2ab3f62dcd8670 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 12 Dec 2026 17:03:11 -0300
+Subject: [PATCH] agent_ui: a forked sub-thread shows the messages it
+ inherited, read-only, under its band
+
+A sub-thread opened by Zeo's fork -- from a turn (0112) or from a
+selection's "Fork to a sub-thread" (0070) -- opened with a header and
+nothing else: "Sub-thread of: <parent>" and "Inherited N messages from
+<parent>", then an empty conversation and the composer (hub
+docs/assets/zeo-fork-comparison-2026-12-12/, s7-pathB-subthread-opened).
+The agent had the messages -- asked, it recalled the turns up to the
+cut -- but the user could not see what the sub-thread was carrying on
+from without going back to the parent.
+
+Why it is empty: story 039 opens the fork's registered thread instead of
+loading it (its design *Decision*: a session/load would replay the
+transcript, then every reopen would too, and an adapter that registers
+the fork weakly would otherwise lose it). The registered thread starts
+with no entry; the inherited part of the conversation lives only in the
+agent's transcript.
+
+What changes:
+
+- When the fork is made, the parent's messages are copied as text,
+  next to the count the band already took at that moment (R4.4) and
+  with the same filter -- sub_thread::inherited_transcript beside
+  inherited_message_count: user messages, agent replies (thoughts left
+  out), messages between sessions; no tool call, elicitation or
+  compaction. For the turn fork the copy stops at the cut, as the count
+  does; for the selection's fork it is the whole thread. The copy rides
+  on SubThreadRequest (inherited_transcript) to open_forked_thread,
+  which keeps it in the sub-thread's view state.
+- The band becomes a switch: a chevron, the same text and the same
+  debug selector as before, a tooltip "Show Inherited Messages" / "Hide
+  Inherited Messages". Opened, it shows the messages under the header,
+  in order, each under a small label (You, Agent, or Message for one
+  between sessions).
+
+Decisions, and why:
+
+- Closed by default, Markdown parsed only on the first open. A fork of a
+  long thread then costs one copy of its text and no layout; most forks
+  are made to go on, not to reread. The parsed Markdown is kept for the
+  next open.
+- Inside the header, not in the thread's list, and at most 280 px tall,
+  scrolling inside. The list is the sub-thread's own conversation --
+  what was sent in this session, what a restart reloads, what a rewind
+  or a turn fork cuts at -- and putting copied entries into it would make
+  them all of that. The header is drawn above the list already, so the
+  sub-thread's own turns and its composer keep the rest of the panel.
+- Read-only and visibly not the sub-thread's: muted text, a left rule
+  like a quotation, plain Markdown (no code-span links into the project),
+  no message controls (no fork, rewind, copy or edit buttons). Nothing is
+  added to the AcpThread and nothing more is sent to the agent: the
+  agent already holds these messages in the fork's transcript.
+- Only where the view would otherwise be empty. A rewind's sub-thread
+  (0113) is loaded, and its load replays the kept turns as its own
+  entries, so it gets no copy; neither does a clean sub-thread, which
+  inherits nothing. After a restart a with-context fork is loaded the
+  same way, its band reads "Inherited the conversation of <parent>"
+  (R4.5) and has no switch: the copy lives only as long as the view that
+  made it, which is also why it never doubles the replayed messages.
+
+i18n: the two tooltips are new zed-core strings (en-US written by
+i18n-extract.py, 7798 -> 7800 ids); the fifteen translations gain both,
+appended at each file's end under one comment, drafted here with each
+catalog's own word for "inherited" (from its "Inherited %1 messages from
+%2" line) -- not machine-drafted with Lara and not reviewed by a native
+speaker. The three labels reuse ids the catalogs already have ("You",
+"Agent", "Message"); where a catalog has no entry for one of them
+(Agent in cs, de, ko, pl, pt-PT, tr, uk, zh-TW; Message in fr) it stays
+English, as it does elsewhere in Zeo today.
+
+Tests (filter sub_thread::inherited): the copy has one message per
+counted message, speakers in order, the reply's text and no thought; a
+fork from the menu shows the switch, no message until it is opened, the
+two messages once opened, none after closing again; opening adds no
+entry to the fork's thread; a with-context sub-thread opened without a
+copy keeps the plain band; a clean sub-thread has no switch. The
+existing header tests (sub_thread::header) keep the band's text and
+selector unchanged.
+
+claude-agent-acp-plus group, after 0319: it builds on 0070's sub-thread
+module and header, 0112's turn fork, 0113's rewind and 0189's summary
+(which opens a clean sub-thread and passes no copy).
+---
+
+diff --git a/crates/agent_ui/src/conversation_view/sub_thread_header.rs b/crates/agent_ui/src/conversation_view/sub_thread_header.rs
+index 36d03a76..674434e8 100644
+--- a/crates/agent_ui/src/conversation_view/sub_thread_header.rs
++++ b/crates/agent_ui/src/conversation_view/sub_thread_header.rs
+@@ -2,8 +2,11 @@
+ //! messages. Re-rendered by `ConversationView`'s observation of both stores
+ //! (`crate::sub_thread::observe_sub_thread_stores`): `ThreadView` observes neither.
+ 
+-use gpui::{AnyElement, App, Context, Div, Focusable, SharedString, WeakEntity};
+-use ui::prelude::*;
++use std::rc::Rc;
++
++use gpui::{AnyElement, App, Context, Div, Entity, Focusable, SharedString, WeakEntity, px};
++use markdown::{MarkdownElement, MarkdownFont, MarkdownStyle};
++use ui::{ScrollAxes, Scrollbars, Tooltip, WithScrollbar as _, prelude::*};
+ use workspace::Workspace;
+ 
+ use super::thread_view::ThreadView;
+@@ -12,11 +15,26 @@ use crate::thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore
+ use crate::thread_organization::{ForkKind, ThreadOrganizationStore};
+ use crate::{Agent, AgentPanel, AgentThreadSource};
+ 
++/// 0320: the band opens the inherited messages, when the fork copied them.
++pub struct InheritedDisclosure {
++    pub expanded: bool,
++    pub on_toggle: Rc<dyn Fn(&mut Window, &mut App)>,
++    /// The messages, while open.
++    pub list: Option<AnyElement>,
++}
++
++const SHOW_INHERITED: &str = "Show Inherited Messages";
++const HIDE_INHERITED: &str = "Hide Inherited Messages";
++// Tall enough for a few exchanges; a longer inheritance scrolls inside it, so the
++// sub-thread's own messages and composer keep the rest of the panel.
++const INHERITED_MAX_HEIGHT: f32 = 280.;
++
+ /// `None` when `thread_id` has no parent link (R4.7). A parent whose metadata is gone was
+ /// deleted: the organization store keeps a child's link to it (R4.3).
+ pub fn render_sub_thread_header(
+     thread_id: ThreadId,
+     inherited: Option<usize>,
++    disclosure: Option<InheritedDisclosure>,
+     workspace: WeakEntity<Workspace>,
+     cx: &App,
+ ) -> Option<AnyElement> {
+@@ -33,7 +51,8 @@ pub fn render_sub_thread_header(
+         );
+     };
+     let title = parent.display_title();
+-    let band = (kind == ForkKind::WithContext).then(|| inherited_band(inherited, &title));
++    let band =
++        (kind == ForkKind::WithContext).then(|| inherited_band(inherited, &title, disclosure));
+     Some(
+         header_frame(cx)
+             .child(parent_header(parent, title, workspace))
+@@ -86,19 +105,50 @@ fn deleted_parent_header() -> impl IntoElement {
+         .child(Label::new(TEXT).size(LabelSize::Small).color(Color::Muted))
+ }
+ 
+-/// R4.4 / R4.5: the count is known only for a fork made in this session.
+-fn inherited_band(inherited: Option<usize>, title: &SharedString) -> Div {
++/// R4.4 / R4.5: the count is known only for a fork made in this session. With a disclosure
++/// (0320) the band is also the switch that opens the messages under it.
++fn inherited_band(
++    inherited: Option<usize>,
++    title: &SharedString,
++    disclosure: Option<InheritedDisclosure>,
++) -> Div {
+     let text = match inherited {
+         Some(count) => format!("Inherited {count} messages from {title}"),
+         None => format!("Inherited the conversation of {title}"),
+     };
+     let selector = format!("SUB_THREAD_BAND-{text}");
+-    div().debug_selector(move || selector).child(
++    let label = div().debug_selector(move || selector).child(
+         Label::new(text)
+             .size(LabelSize::Small)
+             .color(Color::Muted)
+             .truncate(),
+-    )
++    );
++    let Some(InheritedDisclosure {
++        expanded,
++        on_toggle,
++        list,
++    }) = disclosure
++    else {
++        return label;
++    };
++    let (icon, tooltip) = if expanded {
++        (IconName::ChevronDown, HIDE_INHERITED)
++    } else {
++        (IconName::ChevronRight, SHOW_INHERITED)
++    };
++    v_flex()
++        .child(
++            h_flex()
++                .id("sub-thread-inherited-toggle")
++                .debug_selector(|| "SUB_THREAD_INHERITED_TOGGLE".to_string())
++                .gap_1()
++                .cursor_pointer()
++                .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
++                .child(label)
++                .tooltip(Tooltip::text(tooltip))
++                .on_click(move |_, window, cx| on_toggle(window, cx)),
++        )
++        .children(list)
+ }
+ 
+ fn open_parent(
+@@ -134,15 +184,105 @@ fn open_parent(
+ impl ThreadView {
+     /// The one hook `ThreadView`'s render calls, above the entries. Only the root thread of a
+     /// conversation is a sub-thread; a subagent's view inside it is not.
+-    pub(super) fn sub_thread_header(&self, cx: &App) -> Option<AnyElement> {
++    pub(super) fn sub_thread_header(
++        &self,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<AnyElement> {
+         if self.parent_session_id.is_some() {
+             return None;
+         }
+-        let inherited = self
+-            .server_view
+-            .upgrade()
++        let server_view = self.server_view.upgrade();
++        let inherited = server_view
++            .as_ref()
+             .and_then(|view| view.read(cx).sub_thread.inherited_messages());
+-        render_sub_thread_header(self.root_thread_id, inherited, self.workspace.clone(), cx)
++        let disclosure = server_view
++            .as_ref()
++            .and_then(|view| self.inherited_disclosure(view, window, cx));
++        render_sub_thread_header(
++            self.root_thread_id,
++            inherited,
++            disclosure,
++            self.workspace.clone(),
++            cx,
++        )
++    }
++
++    /// 0320: the band's switch and, while open, the inherited messages -- read-only, in the
++    /// muted colour and behind a rule, so they never pass for the sub-thread's own turns.
++    fn inherited_disclosure(
++        &self,
++        view: &Entity<ConversationView>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<InheritedDisclosure> {
++        let transcript = view.read(cx).sub_thread.inherited_transcript()?;
++        let expanded = transcript.expanded();
++        let shown = transcript.shown();
++        let scroll = transcript.scroll().clone();
++        let weak_view = view.downgrade();
++        let on_toggle: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
++            if weak_view
++                .update(cx, |view, cx| {
++                    // The project's private to conversation_view, of which this file is a child.
++                    let languages = Some(view.project.read(cx).languages().clone());
++                    view.toggle_inherited_transcript(languages, cx)
++                })
++                .is_err()
++            {
++                log::debug!("zeo_sub_thread event=inherited_toggle_skipped reason=view_released");
++            }
++        });
++        let list = (expanded && !shown.is_empty()).then(|| {
++            let mut style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
++            style.base_text_style.color = cx.theme().colors().text_muted;
++            let rows = shown
++                .into_iter()
++                .enumerate()
++                .map(|(ix, (speaker, markdown))| {
++                    v_flex()
++                        .debug_selector(move || format!("SUB_THREAD_INHERITED-{ix}"))
++                        .gap_0p5()
++                        .child(
++                            Label::new(speaker.label())
++                                .size(LabelSize::XSmall)
++                                .color(Color::Muted),
++                        )
++                        // Plain Markdown: read-only, so no code-span links into the project.
++                        .child(MarkdownElement::new(markdown, style.clone()))
++                })
++                .collect::<Vec<_>>();
++            div()
++                .w_full()
++                .mt_1()
++                .max_h(px(INHERITED_MAX_HEIGHT))
++                .child(
++                    v_flex()
++                        .id("sub-thread-inherited-messages")
++                        .debug_selector(|| "SUB_THREAD_INHERITED".to_string())
++                        .max_h(px(INHERITED_MAX_HEIGHT))
++                        .overflow_y_scroll()
++                        .track_scroll(&scroll)
++                        .gap_2()
++                        .pl_2()
++                        .pr_3()
++                        .border_l_2()
++                        .border_color(cx.theme().colors().border)
++                        .text_ui(cx)
++                        .children(rows),
++                )
++                .custom_scrollbars(
++                    Scrollbars::always_visible(ScrollAxes::Vertical).tracked_scroll_handle(&scroll),
++                    window,
++                    cx,
++                )
++                .into_any_element()
++        });
++        Some(InheritedDisclosure {
++            expanded,
++            on_toggle,
++            list,
++        })
+     }
+ }
+ 
+@@ -246,7 +386,7 @@ impl ConversationView {
+     pub(super) fn render_sub_thread_unavailable(&self, cx: &App) -> AnyElement {
+         let inherited = self.sub_thread.inherited_messages();
+         let header =
+-            render_sub_thread_header(self.thread_id, inherited, self.workspace.clone(), cx);
++            render_sub_thread_header(self.thread_id, inherited, None, self.workspace.clone(), cx);
+         v_flex()
+             .flex_1()
+             .size_full()
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 2037c91e..a92c9bd9 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -16263,7 +16263,7 @@ impl Render for ThreadView {
+         let list_state = self.list_state.clone();
+ 
+         let conversation = v_flex()
+-            .children(self.sub_thread_header(cx))
++            .children(self.sub_thread_header(window, cx))
+             .when(self.resumed_without_history, |this| {
+                 this.child(Self::render_resume_notice(cx))
+             })
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs b/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs
+index 0f2632c5..03e8617e 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs
+@@ -269,6 +269,7 @@ impl ThreadView {
+                     kind: ForkKind::Clean,
+                     excerpt: text.into(),
+                     inherited_messages: None,
++                    inherited_transcript: None,
+                 };
+                 let opening = panel.update(cx, |panel, cx| {
+                     panel.open_sub_thread(request, true, window, cx)
+diff --git a/crates/agent_ui/src/sub_thread.rs b/crates/agent_ui/src/sub_thread.rs
+index 85677337..f43260fa 100644
+--- a/crates/agent_ui/src/sub_thread.rs
++++ b/crates/agent_ui/src/sub_thread.rs
+@@ -3,10 +3,13 @@
+ 
+ mod fork_offer;
+ mod forked_sub_thread;
++mod inherited_transcript;
+ mod message_menu;
+ mod turn_fork;
+ 
+ pub(crate) use fork_offer::ForkOffer;
++pub(crate) use inherited_transcript::InheritedTranscriptView;
++pub use inherited_transcript::{InheritedMessage, InheritedSpeaker, inherited_transcript};
+ pub(crate) use message_menu::menu_entries;
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -32,6 +35,9 @@ pub struct SubThreadRequest {
+     pub excerpt: SharedString,
+     /// Known only when the fork is made (R4.4); `None` after a restart (R4.5).
+     pub inherited_messages: Option<usize>,
++    /// The messages counted above, as text, for the band to show (0320); `None` where the
++    /// sub-thread's own load replays them (a rewind) or there are none (a clean sub-thread).
++    pub inherited_transcript: Option<Vec<InheritedMessage>>,
+ }
+ 
+ /// The selection as a Markdown quote followed by an empty line, so the composer opens with the
+@@ -88,12 +94,18 @@ pub(crate) struct SubThreadViewState {
+     pending_parent_link: Option<PendingParentLink>,
+     // Known only when the fork is made (R4.4); read by the inherited band.
+     inherited_messages: Option<usize>,
++    // The same messages, copied at the fork, opened from the band (0320).
++    inherited_transcript: Option<InheritedTranscriptView>,
+ }
+ 
+ impl SubThreadViewState {
+     pub(crate) fn inherited_messages(&self) -> Option<usize> {
+         self.inherited_messages
+     }
++
++    pub(crate) fn inherited_transcript(&self) -> Option<&InheritedTranscriptView> {
++        self.inherited_transcript.as_ref()
++    }
+ }
+ 
+ impl AgentPanel {
+@@ -302,6 +314,23 @@ impl ConversationView {
+         self.sub_thread.pending_parent_link.take()
+     }
+ 
++    /// Opens or closes the inherited messages under the band (0320). The header is drawn by the
++    /// thread view, which observes nothing of this, so it is notified as a store change does.
++    pub(crate) fn toggle_inherited_transcript(
++        &mut self,
++        languages: Option<std::sync::Arc<language::LanguageRegistry>>,
++        cx: &mut Context<Self>,
++    ) {
++        let Some(transcript) = self.sub_thread.inherited_transcript.as_mut() else {
++            return;
++        };
++        transcript.toggle(languages, cx);
++        match self.root_thread_view() {
++            Some(thread_view) => thread_view.update(cx, |_, cx| cx.notify()),
++            None => cx.notify(),
++        }
++    }
++
+     fn sub_thread_stores_changed(&mut self, cx: &mut Context<Self>) {
+         if self
+             .sub_thread
+@@ -364,3 +393,7 @@ mod header;
+ #[cfg(test)]
+ #[path = "sub_thread_tests/reopen.rs"]
+ mod reopen;
++
++#[cfg(test)]
++#[path = "sub_thread_tests/inherited.rs"]
++mod inherited;
+diff --git a/crates/agent_ui/src/sub_thread/forked_sub_thread.rs b/crates/agent_ui/src/sub_thread/forked_sub_thread.rs
+index a1cdef95..7d3d8304 100644
+--- a/crates/agent_ui/src/sub_thread/forked_sub_thread.rs
++++ b/crates/agent_ui/src/sub_thread/forked_sub_thread.rs
+@@ -12,7 +12,10 @@ use util::path_list::PathList;
+ use workspace::Toast;
+ use workspace::notifications::NotificationId;
+ 
+-use super::{PendingParentLink, SubThreadRequest, log_sub_thread_created, quote_excerpt};
++use super::{
++    InheritedTranscriptView, PendingParentLink, SubThreadRequest, log_sub_thread_created,
++    quote_excerpt,
++};
+ use crate::conversation_view::{ConversationView, RootThreadUpdated};
+ use crate::thread_organization::ForkKind;
+ use crate::{AgentInitialContent, AgentPanel, AgentThreadSource};
+@@ -140,6 +143,11 @@ impl AgentPanel {
+                 kind: ForkKind::WithContext,
+             });
+             view.sub_thread.inherited_messages = request.inherited_messages;
++            // 0320: the registered fork opens with no entry, so its inherited messages are
++            // shown from the copy taken at the fork.
++            view.sub_thread.inherited_transcript = request
++                .inherited_transcript
++                .and_then(InheritedTranscriptView::new);
+         });
+         hold_fork_until_attached(&view, thread, cx);
+         log_sub_thread_created(
+@@ -189,6 +197,8 @@ impl AgentPanel {
+                 parent: request.parent_thread_id,
+                 kind: ForkKind::WithContext,
+             });
++            // No copy of the messages (0320): the rewound session is loaded, and its load
++            // replays the kept turns as the sub-thread's own entries.
+             view.sub_thread.inherited_messages = request.inherited_messages;
+         });
+         log::info!(
+diff --git a/crates/agent_ui/src/sub_thread/inherited_transcript.rs b/crates/agent_ui/src/sub_thread/inherited_transcript.rs
+new file mode 100644
+index 00000000..87aa8672
+--- /dev/null
++++ b/crates/agent_ui/src/sub_thread/inherited_transcript.rs
+@@ -0,0 +1,132 @@
++//! The messages a forked sub-thread inherited, shown read-only under its band (0320).
++//!
++//! A fork made in this session opens the agent's registered thread rather than loading it
++//! (story 039's design *Decision*), so its view starts with no entry: the inherited part of
++//! the conversation lives in the agent's transcript and nowhere on screen. The messages are
++//! copied from the parent's entries at the moment of the fork, the same moment and the same
++//! filter as the band's count (R4.4), so the band and the list always agree. Text only: a
++//! tool call is not a message there either, and the copy is Markdown, parsed only the first
++//! time the band is opened.
++
++use acp_thread::{AgentThreadEntry, AssistantMessageChunk};
++use gpui::{App, AppContext as _, Entity, ScrollHandle};
++use language::LanguageRegistry;
++use markdown::Markdown;
++use std::sync::Arc;
++
++/// Who wrote an inherited message; the label above it in the list.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InheritedSpeaker {
++    User,
++    Agent,
++    /// A message between sessions, such as a parent and its subagent.
++    Session,
++}
++
++impl InheritedSpeaker {
++    /// English, translated where it is drawn (Label, 0195).
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::User => "You",
++            Self::Agent => "Agent",
++            Self::Session => "Message",
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct InheritedMessage {
++    pub speaker: InheritedSpeaker,
++    /// The message as Markdown, as the thread's own export writes it.
++    pub text: String,
++}
++
++/// The messages of `entries` that `inherited_message_count` counts, in order, as text. An agent
++/// entry's reply chunks are joined; its thoughts are left out, as the count leaves them out.
++pub fn inherited_transcript(entries: &[AgentThreadEntry], cx: &App) -> Vec<InheritedMessage> {
++    entries
++        .iter()
++        .filter_map(|entry| match entry {
++            AgentThreadEntry::UserMessage(message) => Some(InheritedMessage {
++                speaker: InheritedSpeaker::User,
++                text: message.content.to_markdown(cx),
++            }),
++            AgentThreadEntry::SessionMessage(message) => Some(InheritedMessage {
++                speaker: InheritedSpeaker::Session,
++                text: message.content.to_markdown(cx),
++            }),
++            AgentThreadEntry::AssistantMessage(message) => {
++                let replies = message
++                    .chunks
++                    .iter()
++                    .filter_map(|chunk| match chunk {
++                        AssistantMessageChunk::Message { block, .. } => Some(block.to_markdown(cx)),
++                        AssistantMessageChunk::Thought { .. } => None,
++                    })
++                    .collect::<Vec<_>>();
++                (!replies.is_empty()).then(|| InheritedMessage {
++                    speaker: InheritedSpeaker::Agent,
++                    text: replies.join("\n\n"),
++                })
++            }
++            AgentThreadEntry::ToolCall(_)
++            | AgentThreadEntry::Elicitation(_)
++            | AgentThreadEntry::ContextCompaction(_) => None,
++        })
++        .collect()
++}
++
++/// What a sub-thread's view keeps of its inherited messages: closed until asked, so opening a
++/// fork of a long thread costs one copy of its text and no layout.
++pub(crate) struct InheritedTranscriptView {
++    messages: Vec<InheritedMessage>,
++    expanded: bool,
++    // One per message, built on the first open and kept for the next.
++    rendered: Vec<Entity<Markdown>>,
++    scroll: ScrollHandle,
++}
++
++impl InheritedTranscriptView {
++    pub(crate) fn new(messages: Vec<InheritedMessage>) -> Option<Self> {
++        (!messages.is_empty()).then(|| Self {
++            messages,
++            expanded: false,
++            rendered: Vec::new(),
++            scroll: ScrollHandle::new(),
++        })
++    }
++
++    pub(crate) fn expanded(&self) -> bool {
++        self.expanded
++    }
++
++    pub(crate) fn scroll(&self) -> &ScrollHandle {
++        &self.scroll
++    }
++
++    /// The messages with their parsed Markdown, while open; empty while closed.
++    pub(crate) fn shown(&self) -> Vec<(InheritedSpeaker, Entity<Markdown>)> {
++        if !self.expanded {
++            return Vec::new();
++        }
++        self.messages
++            .iter()
++            .map(|message| message.speaker)
++            .zip(self.rendered.iter().cloned())
++            .collect()
++    }
++
++    pub(crate) fn toggle(&mut self, languages: Option<Arc<LanguageRegistry>>, cx: &mut App) {
++        self.expanded = !self.expanded;
++        if self.expanded && self.rendered.is_empty() {
++            self.rendered = self
++                .messages
++                .iter()
++                .map(|message| {
++                    let text = message.text.clone().into();
++                    cx.new(|cx| Markdown::new(text, languages.clone(), None, cx))
++                })
++                .collect();
++        }
++    }
++}
+diff --git a/crates/agent_ui/src/sub_thread/message_menu.rs b/crates/agent_ui/src/sub_thread/message_menu.rs
+index 0e18ef6a..cac11214 100644
+--- a/crates/agent_ui/src/sub_thread/message_menu.rs
++++ b/crates/agent_ui/src/sub_thread/message_menu.rs
+@@ -4,7 +4,7 @@ use acp_thread::ThreadStatus;
+ use gpui::{App, Entity, SharedString, Window};
+ use ui::{ContextMenu, ContextMenuEntry, DocumentationSide, Label, prelude::*};
+ 
+-use super::{SubThreadRequest, inherited_message_count};
++use super::{SubThreadRequest, inherited_message_count, inherited_transcript};
+ use crate::AgentPanel;
+ use crate::conversation_view::ThreadView;
+ use crate::thread_organization::ForkKind;
+@@ -107,6 +107,10 @@ fn open_from_menu(
+             ForkKind::WithContext => Some(inherited_message_count(thread.entries())),
+             ForkKind::Clean => None,
+         },
++        inherited_transcript: match kind {
++            ForkKind::WithContext => Some(inherited_transcript(thread.entries(), cx)),
++            ForkKind::Clean => None,
++        },
+     };
+     let Some(panel) = view
+         .workspace
+diff --git a/crates/agent_ui/src/sub_thread/turn_fork.rs b/crates/agent_ui/src/sub_thread/turn_fork.rs
+index b0990732..3a0e0643 100644
+--- a/crates/agent_ui/src/sub_thread/turn_fork.rs
++++ b/crates/agent_ui/src/sub_thread/turn_fork.rs
+@@ -18,7 +18,7 @@ use gpui::{AnyElement, App, Context, Entity, PromptLevel, Window};
+ use serde_json::json;
+ use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
+ 
+-use super::{SubThreadRequest, inherited_message_count};
++use super::{SubThreadRequest, inherited_message_count, inherited_transcript};
+ use crate::AgentPanel;
+ use crate::conversation_view::ThreadView;
+ use crate::thread_organization::ForkKind;
+@@ -241,6 +241,7 @@ fn sub_thread_request_at(
+         kind: ForkKind::WithContext,
+         excerpt: "".into(),
+         inherited_messages: Some(inherited_message_count(kept)),
++        inherited_transcript: Some(inherited_transcript(kept, cx)),
+     };
+     let Some(panel) = view
+         .workspace
+diff --git a/crates/agent_ui/src/sub_thread_tests/inherited.rs b/crates/agent_ui/src/sub_thread_tests/inherited.rs
+new file mode 100644
+index 00000000..7b17d156
+--- /dev/null
++++ b/crates/agent_ui/src/sub_thread_tests/inherited.rs
+@@ -0,0 +1,129 @@
++// 0320 — a forked sub-thread shows the messages it inherited, read-only, under its band: closed
++// at first, opened and closed again from the band, copied at the fork with the band's own filter,
++// and never added to the sub-thread's entries (nothing reaches the agent). Fixtures: `support.rs`.
++// Filter: `sub_thread::inherited`.
++
++use gpui::TestAppContext;
++
++use super::test_support::*;
++use super::{InheritedSpeaker, inherited_message_count, inherited_transcript};
++use crate::thread_organization::ForkKind;
++use acp_thread::StubAgentConnection;
++
++const REPLY: &str = "**Quincunx**";
++const TOGGLE: &str = "SUB_THREAD_INHERITED_TOGGLE";
++const LIST: &str = "SUB_THREAD_INHERITED";
++
++fn forking() -> StubAgentConnection {
++    StubAgentConnection::new()
++        .with_supports_load_session(true)
++        .with_fork_support()
++}
++
++fn row(ix: usize) -> String {
++    format!("{LIST}-{ix}")
++}
++
++fn counted_band(n: usize, title: &str) -> String {
++    band_selector(&format!("Inherited {n} messages from {title}"))
++}
++
++/// Forks the parent from its reply's context menu, as a user does (0070's entry).
++fn fork_from_the_menu(cx: &mut gpui::VisualTestContext) {
++    select_word("message-content-1-0-0", cx);
++    right_click("message-content-1-0-0", cx);
++    click_menu("Fork to a sub-thread", cx);
++}
++
++// The copy is the band's count, message for message: thoughts and tool calls are not messages.
++#[gpui::test]
++async fn inherited_copy_matches_the_count_and_skips_thoughts(cx: &mut TestAppContext) {
++    let (h, mut cx) = setup(forking(), cx).await;
++    let parent = open_parent(
++        &h,
++        vec![agent_thinks("mulling it over"), agent_says(REPLY)],
++        &mut cx,
++    );
++
++    let (count, copy) = parent.thread.read_with(&cx, |thread, cx| {
++        (
++            inherited_message_count(thread.entries()),
++            inherited_transcript(thread.entries(), cx),
++        )
++    });
++
++    assert_eq!(copy.len(), count, "one copied message per counted one");
++    let speakers: Vec<_> = copy.iter().map(|message| message.speaker).collect();
++    assert_eq!(speakers, [InheritedSpeaker::User, InheritedSpeaker::Agent]);
++    assert!(copy[0].text.contains("Plan the release, please."));
++    assert!(copy[1].text.contains("Quincunx"), "{:?}", copy[1].text);
++    assert!(
++        !copy[1].text.contains("mulling"),
++        "a thought is not inherited text"
++    );
++}
++
++// Closed at first: the band is a switch, and no message is drawn until it is opened.
++#[gpui::test]
++async fn inherited_messages_are_closed_until_the_band_opens_them(cx: &mut TestAppContext) {
++    let (h, mut cx) = setup(forking(), cx).await;
++    open_parent(&h, vec![agent_says(REPLY)], &mut cx);
++    fork_from_the_menu(&mut cx);
++
++    assert!(painted(TOGGLE, &mut cx), "the band offers the messages");
++    assert!(!painted(LIST, &mut cx), "closed at first");
++
++    click(TOGGLE, &mut cx);
++    assert!(painted(LIST, &mut cx), "opened");
++    assert!(painted(&row(0), &mut cx), "the user's message");
++    assert!(painted(&row(1), &mut cx), "the agent's reply");
++    assert!(!painted(&row(2), &mut cx), "two messages, no more");
++
++    click(TOGGLE, &mut cx);
++    assert!(!painted(LIST, &mut cx), "closed again");
++}
++
++// Read-only: opening the messages adds nothing to the sub-thread's entries, so nothing more is
++// sent to the agent and the sub-thread's own turns start after them.
++#[gpui::test]
++async fn inherited_messages_are_not_the_sub_threads_entries(cx: &mut TestAppContext) {
++    let (h, mut cx) = setup(forking(), cx).await;
++    open_parent(&h, vec![agent_says(REPLY)], &mut cx);
++    fork_from_the_menu(&mut cx);
++    let fork = active_thread(&h, &cx);
++    assert_eq!(entry_count(&fork, &cx), 0, "fixture: the fork opens empty");
++
++    click(TOGGLE, &mut cx);
++
++    assert!(painted(&row(1), &mut cx));
++    assert_eq!(entry_count(&fork, &cx), 0, "the copy is not an entry");
++}
++
++// No copy, no switch: a with-context sub-thread opened without the messages (after a restart its
++// load replays them) keeps the plain band of R4.4.
++#[gpui::test]
++async fn inherited_without_a_copy_the_band_stays_plain(cx: &mut TestAppContext) {
++    let (h, mut cx) = setup(forking(), cx).await;
++    let parent = open_parent(&h, vec![agent_says(REPLY)], &mut cx);
++    open_sub_thread(
++        &h,
++        request(&parent, ForkKind::WithContext, REPLY, Some(2)),
++        &mut cx,
++    );
++
++    assert!(painted(&counted_band(2, PARENT_TITLE), &mut cx));
++    assert!(!painted(TOGGLE, &mut cx));
++}
++
++// A clean sub-thread inherits nothing: the menu's clean entry copies no message.
++#[gpui::test]
++async fn inherited_clean_sub_thread_has_no_switch(cx: &mut TestAppContext) {
++    let (h, mut cx) = setup(forking(), cx).await;
++    open_parent(&h, vec![agent_says(REPLY)], &mut cx);
++    select_word("message-content-1-0-0", &mut cx);
++    right_click("message-content-1-0-0", &mut cx);
++    click_menu("Open to a new sub-thread", &mut cx);
++    send_text(&h, "Why?", &mut cx);
++
++    assert!(!painted(TOGGLE, &mut cx));
++}
+diff --git a/crates/agent_ui/src/sub_thread_tests/support.rs b/crates/agent_ui/src/sub_thread_tests/support.rs
+index 5a539ccb..6c07e284 100644
+--- a/crates/agent_ui/src/sub_thread_tests/support.rs
++++ b/crates/agent_ui/src/sub_thread_tests/support.rs
+@@ -27,7 +27,6 @@
+ //     #[path = "sub_thread_tests/reopen.rs"]
+ //     mod reopen;                                         // 5.4
+ // (tasks.md names one file, `sub_thread_tests.rs`; it is split for the two reasons above.)
+-//
+ // Contract (design.md *Sub-thread orchestration*): `SubThreadRequest { parent_thread_id,
+ // parent_session_id, agent, work_dirs, kind, excerpt, inherited_messages }` and
+ // `AgentPanel::open_sub_thread(&mut self, request, focus: bool, window, cx) ->
+@@ -232,6 +231,7 @@ pub fn request(
+         kind,
+         excerpt: SharedString::from(excerpt.to_string()),
+         inherited_messages,
++        inherited_transcript: None,
+     }
+ }
+ 
+diff --git a/crates/zeo_i18n/locales/cs/zed-core.ftl b/crates/zeo_i18n/locales/cs/zed-core.ftl
+index 60d6278a..66a51a55 100644
+--- a/crates/zeo_i18n/locales/cs/zed-core.ftl
++++ b/crates/zeo_i18n/locales/cs/zed-core.ftl
+@@ -6997,3 +6997,8 @@ zed-c9f9c1820109a6ae = Otevřít zdroj
+ zed-e063b26da46e706e = otevřít zdroj
+ zed-ef7459efb3f7b3ac = Nastavit jako primární tag
+ zed-d8739361567a8f5f = Primární tag: ten, který se zobrazuje v řádku threadu
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Zobrazit zděděné zprávy
++zed-403af0b4549c1545 = Skrýt zděděné zprávy
+diff --git a/crates/zeo_i18n/locales/de/zed-core.ftl b/crates/zeo_i18n/locales/de/zed-core.ftl
+index d60b9daa..4e22ec32 100644
+--- a/crates/zeo_i18n/locales/de/zed-core.ftl
++++ b/crates/zeo_i18n/locales/de/zed-core.ftl
+@@ -7292,3 +7292,8 @@ zed-c9f9c1820109a6ae = Quelltext öffnen
+ zed-e063b26da46e706e = quelltext öffnen
+ zed-ef7459efb3f7b3ac = Dieses Tag zum primären Tag machen
+ zed-d8739361567a8f5f = Primäres Tag: das Tag, das in der Zeile des Threads angezeigt wird
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Übernommene Nachrichten anzeigen
++zed-403af0b4549c1545 = Übernommene Nachrichten ausblenden
+diff --git a/crates/zeo_i18n/locales/en-US/zed-core.ftl b/crates/zeo_i18n/locales/en-US/zed-core.ftl
+index f4c43a67..ca781d2d 100644
+--- a/crates/zeo_i18n/locales/en-US/zed-core.ftl
++++ b/crates/zeo_i18n/locales/en-US/zed-core.ftl
+@@ -1513,6 +1513,8 @@ zed-dd522bcddf234d50 = Hide Completed
+ # agent_ui
+ zed-1e09925bae848585 = Hide Context Usage
+ # agent_ui
++zed-403af0b4549c1545 = Hide Inherited Messages
++# agent_ui
+ zed-8934d1c80b13eea2 = Hide Markdown Preview
+ # agent_ui
+ zed-3e8372709f586d7a = Hide Output
+@@ -2093,6 +2095,8 @@ zed-7fcfddbe1fa22fde = Show All Threads
+ # agent_ui
+ zed-22844f0b70e94b8d = Show Completed
+ # agent_ui
++zed-7e2b29e668724846 = Show Inherited Messages
++# agent_ui
+ zed-66784383d8b99c31 = Show Markdown Preview
+ # agent_ui
+ zed-76fd88e569d5608d = Show Only Archived Threads
+diff --git a/crates/zeo_i18n/locales/es/zed-core.ftl b/crates/zeo_i18n/locales/es/zed-core.ftl
+index 15442d65..001d83f6 100644
+--- a/crates/zeo_i18n/locales/es/zed-core.ftl
++++ b/crates/zeo_i18n/locales/es/zed-core.ftl
+@@ -7366,3 +7366,8 @@ zed-c9f9c1820109a6ae = Abrir código fuente
+ zed-e063b26da46e706e = abrir el código fuente
+ zed-ef7459efb3f7b3ac = Establecer esta como etiqueta principal
+ zed-d8739361567a8f5f = Etiqueta principal: la que se muestra en la fila del thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Mostrar mensajes heredados
++zed-403af0b4549c1545 = Ocultar mensajes heredados
+diff --git a/crates/zeo_i18n/locales/fr/zed-core.ftl b/crates/zeo_i18n/locales/fr/zed-core.ftl
+index 5a3aa464..acea5894 100644
+--- a/crates/zeo_i18n/locales/fr/zed-core.ftl
++++ b/crates/zeo_i18n/locales/fr/zed-core.ftl
+@@ -7320,3 +7320,8 @@ zed-c9f9c1820109a6ae = Ouvrir la source
+ zed-e063b26da46e706e = ouvrir la source
+ zed-ef7459efb3f7b3ac = Définir cette étiquette comme principale
+ zed-d8739361567a8f5f = Étiquette principale : celle qui s'affiche dans la ligne du thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Afficher les messages hérités
++zed-403af0b4549c1545 = Masquer les messages hérités
+diff --git a/crates/zeo_i18n/locales/it/zed-core.ftl b/crates/zeo_i18n/locales/it/zed-core.ftl
+index 0246810f..417ce0f6 100644
+--- a/crates/zeo_i18n/locales/it/zed-core.ftl
++++ b/crates/zeo_i18n/locales/it/zed-core.ftl
+@@ -7335,3 +7335,8 @@ zed-c9f9c1820109a6ae = Aprire sorgente
+ zed-e063b26da46e706e = aprire sorgente
+ zed-ef7459efb3f7b3ac = Impostare questo come tag principale
+ zed-d8739361567a8f5f = Tag principale: quello visualizzato nella riga del thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Mostra messaggi ereditati
++zed-403af0b4549c1545 = Nascondi messaggi ereditati
+diff --git a/crates/zeo_i18n/locales/ja/zed-core.ftl b/crates/zeo_i18n/locales/ja/zed-core.ftl
+index a6642235..bfae8c1e 100644
+--- a/crates/zeo_i18n/locales/ja/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ja/zed-core.ftl
+@@ -7378,3 +7378,8 @@ zed-c9f9c1820109a6ae = ソースを開く
+ zed-e063b26da46e706e = ソースを開く
+ zed-ef7459efb3f7b3ac = これをプライマリタグにする
+ zed-d8739361567a8f5f = プライマリタグ: thread の行に表示されるタグ
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = 引き継いだメッセージを表示
++zed-403af0b4549c1545 = 引き継いだメッセージを非表示
+diff --git a/crates/zeo_i18n/locales/ko/zed-core.ftl b/crates/zeo_i18n/locales/ko/zed-core.ftl
+index 3e287fa4..3d2fc533 100644
+--- a/crates/zeo_i18n/locales/ko/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ko/zed-core.ftl
+@@ -7035,3 +7035,8 @@ zed-c9f9c1820109a6ae = 소스 열기
+ zed-e063b26da46e706e = 소스 열기
+ zed-ef7459efb3f7b3ac = 이 태그를 대표 태그로 설정
+ zed-d8739361567a8f5f = 대표 태그: thread 행에 표시되는 태그
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = 상속된 메시지 표시
++zed-403af0b4549c1545 = 상속된 메시지 숨기기
+diff --git a/crates/zeo_i18n/locales/pl/zed-core.ftl b/crates/zeo_i18n/locales/pl/zed-core.ftl
+index 17568e5b..3ce1ade5 100644
+--- a/crates/zeo_i18n/locales/pl/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pl/zed-core.ftl
+@@ -6996,3 +6996,8 @@ zed-c9f9c1820109a6ae = Otwórz źródło
+ zed-e063b26da46e706e = otwórz źródło
+ zed-ef7459efb3f7b3ac = Ustaw jako tag główny
+ zed-d8739361567a8f5f = Tag główny: ten, który jest widoczny w wierszu threadu
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Pokaż przejęte wiadomości
++zed-403af0b4549c1545 = Ukryj przejęte wiadomości
+diff --git a/crates/zeo_i18n/locales/pt-BR/zed-core.ftl b/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
+index 55ad565a..0ff2b8a6 100644
+--- a/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/zed-core.ftl
+@@ -7312,3 +7312,8 @@ zed-c9f9c1820109a6ae = Abrir código-fonte
+ zed-e063b26da46e706e = abrir o código-fonte
+ zed-ef7459efb3f7b3ac = Definir esta como a tag principal
+ zed-d8739361567a8f5f = Tag principal: a que aparece na linha do thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Mostrar mensagens herdadas
++zed-403af0b4549c1545 = Ocultar mensagens herdadas
+diff --git a/crates/zeo_i18n/locales/pt-PT/zed-core.ftl b/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
+index 0bf77b21..4cfdf98c 100644
+--- a/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/zed-core.ftl
+@@ -7019,3 +7019,8 @@ zed-c9f9c1820109a6ae = Abrir código-fonte
+ zed-e063b26da46e706e = abrir código-fonte
+ zed-ef7459efb3f7b3ac = Tornar esta a tag principal
+ zed-d8739361567a8f5f = Tag principal: a que é apresentada na linha do thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Mostrar mensagens herdadas
++zed-403af0b4549c1545 = Ocultar mensagens herdadas
+diff --git a/crates/zeo_i18n/locales/ru/zed-core.ftl b/crates/zeo_i18n/locales/ru/zed-core.ftl
+index 51ce9913..f4695cf9 100644
+--- a/crates/zeo_i18n/locales/ru/zed-core.ftl
++++ b/crates/zeo_i18n/locales/ru/zed-core.ftl
+@@ -7382,3 +7382,8 @@ zed-c9f9c1820109a6ae = Открыть исходный код
+ zed-e063b26da46e706e = открыть исходный код
+ zed-ef7459efb3f7b3ac = Сделать этот тег основным
+ zed-d8739361567a8f5f = Основной тег: тот, который отображается в строке thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Показать унаследованные сообщения
++zed-403af0b4549c1545 = Скрыть унаследованные сообщения
+diff --git a/crates/zeo_i18n/locales/tr/zed-core.ftl b/crates/zeo_i18n/locales/tr/zed-core.ftl
+index 0829f75b..08106620 100644
+--- a/crates/zeo_i18n/locales/tr/zed-core.ftl
++++ b/crates/zeo_i18n/locales/tr/zed-core.ftl
+@@ -7023,3 +7023,8 @@ zed-c9f9c1820109a6ae = Kaynağı Aç
+ zed-e063b26da46e706e = kaynağı aç
+ zed-ef7459efb3f7b3ac = Bunu birincil etiket yap
+ zed-d8739361567a8f5f = Birincil etiket: thread satırında gösterilen etiket
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Devralınan Mesajları Göster
++zed-403af0b4549c1545 = Devralınan Mesajları Gizle
+diff --git a/crates/zeo_i18n/locales/uk/zed-core.ftl b/crates/zeo_i18n/locales/uk/zed-core.ftl
+index fa586d50..52e2ae72 100644
+--- a/crates/zeo_i18n/locales/uk/zed-core.ftl
++++ b/crates/zeo_i18n/locales/uk/zed-core.ftl
+@@ -7087,3 +7087,8 @@ zed-c9f9c1820109a6ae = Відкрити вихідний код
+ zed-e063b26da46e706e = відкрити вихідний код
+ zed-ef7459efb3f7b3ac = Зробити цей тег основним
+ zed-d8739361567a8f5f = Основний тег: той, що відображається в рядку thread
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = Показати успадковані повідомлення
++zed-403af0b4549c1545 = Приховати успадковані повідомлення
+diff --git a/crates/zeo_i18n/locales/zh-CN/zed-core.ftl b/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
+index 3b23119c..9945a0cf 100644
+--- a/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/zed-core.ftl
+@@ -7402,3 +7402,8 @@ zed-c9f9c1820109a6ae = 打开源码
+ zed-e063b26da46e706e = 打开源码
+ zed-ef7459efb3f7b3ac = 将此设为主标签
+ zed-d8739361567a8f5f = 主标签：thread行中显示的标签
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = 显示继承的消息
++zed-403af0b4549c1545 = 隐藏继承的消息
+diff --git a/crates/zeo_i18n/locales/zh-TW/zed-core.ftl b/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
+index 7f783815..35c7d190 100644
+--- a/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/zed-core.ftl
+@@ -7124,3 +7124,8 @@ zed-c9f9c1820109a6ae = 開啟原始碼
+ zed-e063b26da46e706e = 開啟原始碼
+ zed-ef7459efb3f7b3ac = 將此設為主要標籤
+ zed-d8739361567a8f5f = 主要標籤：thread 列中顯示的標籤
++# Round 0320 (2026-12-12): the switch on a forked sub-thread's inherited band; drafted
++# with this catalog's own word for "inherited" (its "Inherited %1 messages" line), NOT
++# reviewed by a native speaker.
++zed-7e2b29e668724846 = 顯示繼承的訊息
++zed-403af0b4549c1545 = 隱藏繼承的訊息

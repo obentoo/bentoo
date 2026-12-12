@@ -2557,6 +2557,10 @@ src_prepare() {
 			# 0318 (macOS P3): an ending out of view badges the Dock and notifies (gpui set_dock_badge);
 			# macOS-only code behind cfg(target_os = "macos"), so Linux compiles it out.
 			"${FILESDIR}/0318-agent-ui-gpui-on-macos-an-ending-out-of-view-badges-the-dock-and-notifies.patch"
+			# 0319: upstream's Fork Thread is hidden where 0112's fork from a turn is offered. On 0112.
+			"${FILESDIR}/0319-agent-ui-upstream-s-fork-thread-is-hidden-where-zeo-s-fork-from-a-turn-is-offered.patch"
+			# 0320: a forked sub-thread's band opens the inherited messages, read-only. On 0070/0112/0113.
+			"${FILESDIR}/0320-agent-ui-a-forked-sub-thread-shows-the-messages-it-inherited-read-only-under-its-band.patch"
 		)
 	fi
 
