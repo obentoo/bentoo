@@ -4,7 +4,7 @@
 EAPI=8
 
 GST_ORG_MODULE=gst-plugins-good
-PYTHON_COMPAT=( python3_{11..13} )
+PYTHON_COMPAT=( python3_{12..15} )
 # BENTOO-DIVERGENCE: INHERIT - plain meson, not gstreamer-meson. This package
 # carves one plugin out of the gst-plugins-good tarball (GST_ORG_MODULE above);
 # the eclass would configure and build the whole module.

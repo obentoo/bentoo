@@ -7,6 +7,10 @@ PYTHON_COMPAT=( python3_{12..15} )
 inherit branding desktop python-any-r1 flag-o-matic scons-utils
 inherit shell-completion toolchain-funcs xdg
 
+# BENTOO-DIVERGENCE: SRC_URI - MY_PV/MY_P map _alpha/_beta/_rc to upstream's
+# -dev/-beta/-rc tags and fetch from godotengine/godot-builds, so prereleases
+# are packageable; ::gentoo fetches ${PV}-stable from godotengine/godot.
+# python3_15 is no longer a reason for this copy: ::gentoo's 4.8 lists it too.
 MY_PV=${PV/_alpha/-dev}
 MY_PV=${MY_PV/_beta/-beta}
 MY_PV=${MY_PV/_rc/-rc}
@@ -96,8 +100,11 @@ BDEPEND="
 	wayland? ( dev-util/wayland-scanner )
 "
 
-# BENTOO-DIVERGENCE: PATCHES - two 4.8 patches ::gentoo has no version to
-# carry them for (it stops at 4.7.2): system-pcre2 and xr-no-deprecated.
+# BENTOO-DIVERGENCE: PATCHES - godot-4.8-scons-toolchain.patch instead of
+# ::gentoo's godot-4.5-scons.patch (see below), and godot-4.8-system-pcre2.patch,
+# whose hunk matches ::gentoo's 4.8 copy but carries an explanatory header.
+# ::gentoo now carries 4.8 too; until it did, it stopped at 4.7.2 and had
+# no version to carry system-pcre2 or xr-no-deprecated for.
 #
 # xr-no-deprecated (added at 4.8_alpha6-r1): upstream FTBFS with
 # deprecated=no. XRInterface::get_projection_for_view() is declared only
@@ -143,6 +150,8 @@ src_prepare() {
 	sed -E "/pkg-config/s/(mbedtls|mbedcrypto|mbedx509)/&-3/g" \
 		-i platform/linuxbsd/detect.py || die
 
+	# BENTOO-DIVERGENCE: SRC_PREPARE - no <harfbuzz-13 sed (::gentoo bug #978085):
+	# bentoo ships harfbuzz 15, so the >=13 branch of detect.py is the one taken.
 	sed -i "s|pkg-config |$(tc-getPKG_CONFIG) |" platform/linuxbsd/detect.py || die
 
 	# use of builtin_ switches can be messy (see below), delete to be sure
