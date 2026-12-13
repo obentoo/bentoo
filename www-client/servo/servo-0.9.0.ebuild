@@ -55,8 +55,8 @@ IUSE="+gstreamer"
 # System dependencies derived from upstream python/servo/platform/linux_packages
 # (apt_common.txt + dnf_base.txt) cross-mapped to Gentoo packages. mozjs_sys builds
 # SpiderMonkey from source, so it needs clang/llvm at build time. gstreamer enables
-# the servo/media-gstreamer feature (HTML media playback); it is OFF by default
-# upstream (default features do not include media-gstreamer).
+# the servo/media-gstreamer feature (HTML media playback); upstream's default
+# includes it, default_base does not.
 DEPEND="
 	dev-libs/glib:2
 	media-libs/fontconfig
@@ -137,8 +137,10 @@ src_prepare() {
 src_compile() {
 	local features="--no-default-features"
 	# Mirror upstream default features for servoshell, toggling media-gstreamer
-	# via the gstreamer USE flag.
-	local feat="baked-in-resources,gamepad,servo/clipboard,js_jit,max_log_level,webgpu,webxr"
+	# via the gstreamer USE flag. Since 0.9.0 servo-fonts refuses to build
+	# without a shaping backend (harfrust or harfbuzz); harfrust is the one
+	# upstream's default_base selects.
+	local feat="baked-in-resources,gamepad,servo/clipboard,harfrust,js_jit,max_log_level,webgpu,webxr"
 	use gstreamer && feat+=",media-gstreamer"
 
 	# mozjs_sys compiles SpiderMonkey from source via clang/llvm. RUSTC_BOOTSTRAP
