@@ -27,10 +27,12 @@ PYTHON_REQ_USE="threads(+)"
 # Without this, USE=ruby is unsatisfiable on any host that has not kept an old
 # ruby slot installed -- the flag is silently unusable rather than unavailable.
 #
-# This is the ONLY axis on which this ebuild diverges from ::gentoo. Everything
-# else here is theirs verbatim, deliberately: the overlay copy had drifted into
-# carrying an OLDER patchset, a narrower test suite and no USE=pango, all of
-# which came back by dropping the fork. Drop this tag and the whole ebuild once
+# This is the only metadata axis on which this ebuild diverges from ::gentoo.
+# Everything else is theirs verbatim, deliberately: the overlay copy had drifted
+# into carrying an OLDER patchset, a narrower test suite and no USE=pango, all
+# of which came back by dropping the fork. The one leftover of that fork is the
+# two Test_spelldump* entries in src_test's skip list (see there); they change
+# no metadata, so no tag names them. Drop this tag and the whole ebuild once
 # ::gentoo widens USE_RUBY itself.
 USE_RUBY="ruby32 ruby33 ruby34 ruby40"
 GENTOO_DEPEND_ON_PERL=no
@@ -337,13 +339,15 @@ src_test() {
 		Test_exrc
 		# Fragile and depends on TERM(?)
 		Test_job_tty_in_out
-		# Hangs.
+		# Hangs. Bentoo-only skip carried from the old fork, not in ::gentoo's
+		# list; kept rather than risk a hung test phase.
 		Test_spelldump_bang
 		# Too sensitive to leaked environment variables.
 		Test_fuzzy_completion_env
 		# Hangs.
 		Test_term_mouse_multiple_clicks_to_select_mode
-		# Hangs.
+		# Hangs. Bentoo-only skip carried from the old fork, not in ::gentoo's
+		# list; kept rather than risk a hung test phase.
 		Test_spelldump
 		# Depends on local network.
 		Test_glvs_
