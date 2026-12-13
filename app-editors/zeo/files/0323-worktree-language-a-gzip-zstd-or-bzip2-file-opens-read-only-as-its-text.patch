@@ -1,0 +1,687 @@
+From ce8ece103d8a85d64eacb2d3df04533bdcb8e8da Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 12 Dec 2026 17:24:28 -0300
+Subject: [PATCH] worktree, language: a gzip, zstd or bzip2 file opens
+ read-only as its text
+
+Zed discussion #56393: opening app.log.gz, a .zst dump or a .bz2 file
+shows "binary file". The file now opens as the text it holds, read-only
+(saving it would mean recompressing), highlighted as the file it would
+be without the suffix (language: find_for_file drops .gz, .zst and
+.bz2).
+
+The compression is read off the header load_file already reads to tell
+text from binary -- gzip 1f 8b 08, zstd 28 b5 2f fd, bzip2 BZh1-9 --
+never off the name. A plain file pays a few byte comparisons and no
+extra read. plain_load_bench (ignored; --run-ignored only) loads the
+same plain files through decode_file_text_to_rope, which exists before
+and after this patch; medians on 2026-12-12, debug build, 8 cores, the
+host otherwise loaded:
+
+  case             before      after
+  1 KB x2000       31 us       31 us
+  1 MB x50         2901 us     2584 us
+  100 MB x5        322 ms      303 ms
+  200 x 4 KB x30   17.31 ms    17.43 ms
+
+The differences go both ways: noise, not a cost.
+
+Refused, each with its own message:
+
+- archives of several files -- .tar.gz, .tgz, .tar.zst (a ustar header
+  inside) and .zip -- which are not one text (operator, 2026-12-10 and
+  again 2026-12-12, after a commenter asked for helm .tgz);
+- a compressed file whose content is binary or not UTF-8: the slow
+  path's encoding detection rewinds the file, which a decompressor
+  cannot do without starting over;
+- more than 2 GB decompressed (DecompressedLimit), so a small bomb does
+  not exhaust memory.
+
+Multi-member gzip and bzip2 (concatenated logs) are read whole.
+Escape sequences are kept: a compressed log with ANSI colours is still
+text.
+
+Dependencies: flate2 and bzip2, already in Zed's lock through other
+crates, and the workspace's zstd; Cargo.lock gains the three edges for
+worktree, so the release build (--locked) agrees with test.sh.
+
+The decompression logs at debug (compressed_file event=decompressed
+compression= bytes=).
+
+English until the catalog's follow-up (0325).
+
+Drafted for 0.56.0 as 0321 and renumbered when 0.56.0 shipped with its
+own 0319 and 0320 (2026-12-12).
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 17775fd..1ae7077 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -22926,11 +22926,13 @@ dependencies = [
+  "anyhow",
+  "async-channel 2.5.0",
+  "async-lock",
++ "bzip2",
+  "clock",
+  "collections",
+  "ctor",
+  "encoding_rs",
+  "file_content",
++ "flate2",
+  "fs",
+  "futures 0.3.34",
+  "futures-lite 2.6.1",
+@@ -22955,6 +22957,7 @@ dependencies = [
+  "util",
+  "worktree",
+  "zlog",
++ "zstd",
+  "ztracing",
+ ]
+ 
+diff --git a/crates/language/src/available_languages.rs b/crates/language/src/available_languages.rs
+index 9b215c3..8537a31 100644
+--- a/crates/language/src/available_languages.rs
++++ b/crates/language/src/available_languages.rs
+@@ -245,6 +245,17 @@ impl AvailableLanguages {
+         content: Option<&Rope>,
+         user_file_types: Option<&FxHashMap<Arc<str>, (GlobSet, Vec<String>)>>,
+     ) -> Option<LanguageId> {
++        // Zeo, Zed #56393: a gzip/zstd/bzip2 file opens as the text it compresses, so
++        // `x.json.gz` is matched as `x.json`.
++        let filename = filename.map(without_compression_suffix);
++        let decompressed_paths = paths
++            .iter()
++            .map(|path| {
++                path.to_str()
++                    .map_or(*path, |path| Path::new(without_compression_suffix(path)))
++            })
++            .collect::<SmallVec<[&Path; 4]>>();
++        let paths = decompressed_paths.as_slice();
+         // `Path.extension()` returns None for files with a leading '.'
+         // and no other extension which is not the desired behavior here,
+         // as we want `.zshrc` to result in extension being `Some("zshrc")`
+@@ -398,3 +409,31 @@ impl AvailableLanguages {
+             .map(|(available_language, _)| available_language.id())
+     }
+ }
++
++/// `name` without a trailing `.gz`, `.zst` or `.bz2` -- the suffixes of the files
++/// the worktree opens decompressed (Zeo, Zed #56393). A bare `.gz` keeps its name.
++fn without_compression_suffix(name: &str) -> &str {
++    [".gz", ".zst", ".bz2"]
++        .into_iter()
++        .find_map(|suffix| name.strip_suffix(suffix))
++        .filter(|stem| !stem.is_empty() && !stem.ends_with('/'))
++        .unwrap_or(name)
++}
++
++#[cfg(test)]
++mod compression_suffix_tests {
++    use super::without_compression_suffix;
++
++    #[test]
++    fn compression_suffix_is_dropped_for_language_matching() {
++        assert_eq!(without_compression_suffix("app.log.gz"), "app.log");
++        assert_eq!(without_compression_suffix("data.json.zst"), "data.json");
++        assert_eq!(
++            without_compression_suffix("/var/log/x.yaml.bz2"),
++            "/var/log/x.yaml"
++        );
++        assert_eq!(without_compression_suffix("main.rs"), "main.rs");
++        assert_eq!(without_compression_suffix(".gz"), ".gz");
++        assert_eq!(without_compression_suffix("/tmp/.gz"), "/tmp/.gz");
++    }
++}
+diff --git a/crates/worktree/Cargo.toml b/crates/worktree/Cargo.toml
+index efc6826..5c56022 100644
+--- a/crates/worktree/Cargo.toml
++++ b/crates/worktree/Cargo.toml
+@@ -32,10 +32,13 @@ test-support = [
+ anyhow.workspace = true
+ async-channel.workspace = true
+ async-lock.workspace = true
++# Zeo, Zed #56393: gzip and bzip2 decoders for compressed files; both already in Cargo.lock.
++bzip2 = "0.6.1"
+ clock.workspace = true
+ collections.workspace = true
+ encoding_rs.workspace = true
+ file_content.workspace = true
++flate2 = "1.1.8"
+ fs.workspace = true
+ futures.workspace = true
+ futures-lite.workspace = true
+@@ -56,6 +59,7 @@ sum_tree.workspace = true
+ text.workspace = true
+ tracing.workspace = true
+ util.workspace = true
++zstd.workspace = true
+ ztracing.workspace = true
+ 
+ [dev-dependencies]
+diff --git a/crates/worktree/src/compressed_file.rs b/crates/worktree/src/compressed_file.rs
+new file mode 100644
+index 0000000..4bd9455
+--- /dev/null
++++ b/crates/worktree/src/compressed_file.rs
+@@ -0,0 +1,127 @@
++//! Opening a gzip, zstd or bzip2 file as the text it compresses, read-only
++//! (Zed discussion #56393, operator 2026-12-10).
++//!
++//! A compressed file used to stop at "Binary files are not supported". Its first
++//! bytes already say what it is, and `decode_file_text_to_rope` reads those bytes
++//! anyway to tell text from binary, so recognising one costs a few byte
++//! comparisons on the header in hand -- no extra read for any file that is not
++//! compressed (operator: prove it does not cost plain files anything).
++//!
++//! The buffer is read-only: writing it back would mean recompressing, with a level
++//! and format details nobody chose. An archive of several files (`.tar.gz`, `.tgz`,
++//! `.zip`) is refused with a notice of its own (operator, 2026-12-10 and 2026-12-12).
++
++use std::io::{self, BufReader, Read};
++
++/// The most a compressed file may expand to. The 6 GB limit `load_file` applies
++/// reads the size on disk, which says nothing about what a few kilobytes of gzip
++/// expand to; 2 GB keeps room for the ~1 GB JSON a commenter on #56393 reads as
++/// `.zst`, well below the size that froze Zed in #27283.
++pub(crate) const DECOMPRESSED_BYTES_MAX: u64 = 2 * GIB;
++
++/// The refusal for an archive holding several files.
++pub(crate) const ARCHIVE_NOT_SUPPORTED: &str =
++    "Archives of several files (.tar.gz, .tgz, .zip) cannot be opened as text";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Compression {
++    Gzip,
++    Zstd,
++    Bzip2,
++}
++
++impl Compression {
++    fn label(self) -> &'static str {
++        match self {
++            Compression::Gzip => "gzip",
++            Compression::Zstd => "zstd",
++            Compression::Bzip2 => "bzip2",
++        }
++    }
++}
++
++/// The compression a file's first bytes announce. Magic numbers: gzip RFC 1952
++/// §2.3.1 (1f 8b, then method 08 = deflate), zstd RFC 8878 §3.1.1 (28 b5 2f fd),
++/// bzip2 "BZh" followed by the block size digit 1-9.
++pub(crate) fn compression_for_header(header: &[u8]) -> Option<Compression> {
++    match header {
++        [0x1f, 0x8b, 0x08, ..] => Some(Compression::Gzip),
++        [0x28, 0xb5, 0x2f, 0xfd, ..] => Some(Compression::Zstd),
++        [b'B', b'Z', b'h', b'1'..=b'9', ..] => Some(Compression::Bzip2),
++        _ => None,
++    }
++}
++
++/// A zip archive's local file header (PKWARE APPNOTE §4.3.7, "PK\x03\x04"), or an
++/// empty archive's end record ("PK\x05\x06").
++pub(crate) fn is_zip_header(header: &[u8]) -> bool {
++    header.starts_with(b"PK\x03\x04") || header.starts_with(b"PK\x05\x06")
++}
++
++/// A tar archive's first header: "ustar" at offset 257 (POSIX ustar and GNU tar).
++/// Checked on the decompressed bytes, where a `.tar.gz` shows what it holds.
++pub(crate) fn is_tar_header(header: &[u8]) -> bool {
++    header.get(257..262) == Some(b"ustar")
++}
++
++/// A reader of the decompressed bytes, failing once more than
++/// `DECOMPRESSED_BYTES_MAX` come out. gzip and bzip2 decode every member, so a log
++/// rotated by concatenation (`cat a.gz b.gz`) opens whole, not cut at the first.
++pub(crate) fn decompressing_reader<'a>(
++    compression: Compression,
++    compressed: impl Read + Send + 'a,
++    limit: u64,
++) -> io::Result<Box<dyn Read + Send + 'a>> {
++    let decoder: Box<dyn Read + Send + 'a> = match compression {
++        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(compressed)),
++        Compression::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(BufReader::new(
++            compressed,
++        ))?),
++        Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(compressed)),
++    };
++    Ok(Box::new(DecompressedLimit {
++        inner: decoder,
++        remaining: limit,
++        limit,
++        compression,
++    }))
++}
++
++struct DecompressedLimit<R> {
++    inner: R,
++    remaining: u64,
++    limit: u64,
++    compression: Compression,
++}
++
++const GIB: u64 = 1024 * 1024 * 1024;
++
++fn describe_limit(limit: u64) -> String {
++    if limit >= GIB && limit.is_multiple_of(GIB) {
++        format!("{} GB", limit / GIB)
++    } else {
++        format!("{limit} bytes")
++    }
++}
++
++impl<R: Read> Read for DecompressedLimit<R> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let read = self.inner.read(buf)?;
++        if read as u64 > self.remaining {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!(
++                    "the {} file expands past {}, the most opened as text",
++                    self.compression.label(),
++                    describe_limit(self.limit)
++                ),
++            ));
++        }
++        self.remaining -= read as u64;
++        Ok(read)
++    }
++}
++
++#[cfg(test)]
++#[path = "compressed_file_tests.rs"]
++mod compressed_file_tests;
+diff --git a/crates/worktree/src/compressed_file_tests.rs b/crates/worktree/src/compressed_file_tests.rs
+new file mode 100644
+index 0000000..1a3998d
+--- /dev/null
++++ b/crates/worktree/src/compressed_file_tests.rs
+@@ -0,0 +1,172 @@
++// Zed discussion #56393: compressed files open as the text they hold, read-only.
++// Filter: `compressed_file_tests`.
++
++use std::io::{Read as _, Write as _};
++
++use fs::FakeFs;
++use gpui::TestAppContext;
++use util::path;
++
++use super::{
++    ARCHIVE_NOT_SUPPORTED, Compression, DECOMPRESSED_BYTES_MAX, compression_for_header,
++    decompressing_reader, is_tar_header, is_zip_header,
++};
++use crate::decode_file_text_or_decompress;
++
++const LOG: &str = "2026-12-12 10:00:00 INFO started\n2026-12-12 10:00:01 WARN slow disk\n";
++
++fn gzip(bytes: &[u8]) -> Vec<u8> {
++    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
++    encoder.write_all(bytes).unwrap();
++    encoder.finish().unwrap()
++}
++
++fn zstd_bytes(bytes: &[u8]) -> Vec<u8> {
++    zstd::stream::encode_all(bytes, 3).unwrap()
++}
++
++fn bzip2_bytes(bytes: &[u8]) -> Vec<u8> {
++    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
++    encoder.write_all(bytes).unwrap();
++    encoder.finish().unwrap()
++}
++
++/// A one-member ustar archive holding `name` with `contents`: header block, the data
++/// padded to 512 bytes, then two zero blocks.
++fn tar_with(name: &str, contents: &[u8]) -> Vec<u8> {
++    let mut header = [0u8; 512];
++    header[..name.len()].copy_from_slice(name.as_bytes());
++    header[100..107].copy_from_slice(b"0000644");
++    header[124..135].copy_from_slice(format!("{:011o}", contents.len()).as_bytes());
++    header[156] = b'0';
++    header[257..263].copy_from_slice(b"ustar\0");
++    header[263..265].copy_from_slice(b"00");
++    header[148..156].copy_from_slice(b"        ");
++    let checksum: u32 = header.iter().map(|byte| *byte as u32).sum();
++    header[148..155].copy_from_slice(format!("{checksum:06o}\0").as_bytes());
++    let mut archive = header.to_vec();
++    archive.extend_from_slice(contents);
++    archive.resize(archive.len().div_ceil(512) * 512 + 1024, 0);
++    archive
++}
++
++#[test]
++fn compressed_file_tests_recognise_each_magic_number() {
++    assert_eq!(compression_for_header(&gzip(b"x")), Some(Compression::Gzip));
++    assert_eq!(
++        compression_for_header(&zstd_bytes(b"x")),
++        Some(Compression::Zstd)
++    );
++    assert_eq!(
++        compression_for_header(&bzip2_bytes(b"x")),
++        Some(Compression::Bzip2)
++    );
++    for plain in [
++        &b"fn main() {}\n"[..],
++        b"",
++        b"\x1f",
++        b"BZ",
++        b"BZhX",
++        b"\x1f\x8b\x07",
++    ] {
++        assert_eq!(compression_for_header(plain), None, "{plain:?}");
++    }
++}
++
++#[test]
++fn compressed_file_tests_recognise_archives() {
++    assert!(is_zip_header(b"PK\x03\x04rest"));
++    assert!(is_zip_header(b"PK\x05\x06"));
++    assert!(!is_zip_header(b"PKG-INFO"));
++    assert!(is_tar_header(&tar_with("a.txt", b"hello")));
++    assert!(!is_tar_header(LOG.as_bytes()));
++}
++
++#[test]
++fn compressed_file_tests_read_every_gzip_member() {
++    // `cat a.gz b.gz`, as logrotate's copytruncate tails often end up.
++    let mut joined = gzip(b"first member\n");
++    joined.extend(gzip(b"second member\n"));
++    let mut text = String::new();
++    decompressing_reader(Compression::Gzip, &joined[..], DECOMPRESSED_BYTES_MAX)
++        .unwrap()
++        .read_to_string(&mut text)
++        .unwrap();
++    assert_eq!(text, "first member\nsecond member\n");
++}
++
++#[test]
++fn compressed_file_tests_stop_past_the_limit() {
++    let bomb = gzip(&vec![b'a'; 64 * 1024]);
++    let mut sink = Vec::new();
++    let error = decompressing_reader(Compression::Gzip, &bomb[..], 1024)
++        .unwrap()
++        .read_to_end(&mut sink)
++        .unwrap_err();
++    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
++    assert!(error.to_string().contains("1024 bytes"), "{error}");
++}
++
++async fn decode(
++    cx: &mut TestAppContext,
++    name: &str,
++    bytes: Vec<u8>,
++) -> anyhow::Result<(String, bool)> {
++    let fs = FakeFs::new(cx.background_executor.clone());
++    fs.insert_tree(path!("/root"), serde_json::json!({})).await;
++    let abs_path = std::path::PathBuf::from(path!("/root")).join(name);
++    fs.insert_file(&abs_path, bytes).await;
++    decode_file_text_or_decompress(fs.as_ref(), &abs_path, DECOMPRESSED_BYTES_MAX)
++        .await
++        .map(|((rope, ..), decompressed)| (rope.to_string(), decompressed))
++}
++
++#[gpui::test]
++async fn compressed_file_tests_open_each_format_as_text(cx: &mut TestAppContext) {
++    for (name, bytes) in [
++        ("app.log.gz", gzip(LOG.as_bytes())),
++        ("app.log.zst", zstd_bytes(LOG.as_bytes())),
++        ("app.log.bz2", bzip2_bytes(LOG.as_bytes())),
++    ] {
++        let (text, decompressed) = decode(cx, name, bytes).await.unwrap();
++        assert_eq!(text, LOG, "{name}");
++        assert!(
++            decompressed,
++            "{name} must be reported as decompressed (read-only)"
++        );
++    }
++}
++
++#[gpui::test]
++async fn compressed_file_tests_leave_a_plain_file_as_it_was(cx: &mut TestAppContext) {
++    let (text, decompressed) = decode(cx, "app.log", LOG.as_bytes().to_vec())
++        .await
++        .unwrap();
++    assert_eq!(text, LOG);
++    assert!(!decompressed, "a plain file stays writable");
++}
++
++#[gpui::test]
++async fn compressed_file_tests_refuse_archives_of_several_files(cx: &mut TestAppContext) {
++    let tar = tar_with("chart/values.yaml", b"replicas: 2\n");
++    for (name, bytes) in [
++        ("chart.tgz", gzip(&tar)),
++        ("chart.tar.zst", zstd_bytes(&tar)),
++        ("bundle.zip", b"PK\x03\x04\x14\x00\x00\x00".to_vec()),
++    ] {
++        let error = decode(cx, name, bytes).await.unwrap_err();
++        assert_eq!(error.to_string(), ARCHIVE_NOT_SUPPORTED, "{name}");
++    }
++}
++
++#[gpui::test]
++async fn compressed_file_tests_refuse_compressed_binary(cx: &mut TestAppContext) {
++    let error = decode(
++        cx,
++        "blob.gz",
++        gzip(&[&b"\x89PNG\r\n\x1a\n"[..], &[0u8; 512]].concat()),
++    )
++    .await
++    .unwrap_err();
++    assert!(error.to_string().contains("binary"), "{error}");
++}
+diff --git a/crates/worktree/src/plain_load_bench.rs b/crates/worktree/src/plain_load_bench.rs
+new file mode 100644
+index 0000000..99aaa6a
+--- /dev/null
++++ b/crates/worktree/src/plain_load_bench.rs
+@@ -0,0 +1,77 @@
++// Zeo, Zed #56393: the price a plain file pays for compressed-file support. It calls only
++// `decode_file_text_to_rope`, which exists with and without that support, so the same file
++// runs before and after the patch and the two medians compare. Ignored by default (it reads
++// ~100 MB from disk); run it with `--run-ignored only -E 'test(plain_load_bench)'`.
++
++use std::time::{Duration, Instant};
++
++use fs::RealFs;
++use gpui::TestAppContext;
++
++use crate::decode_file_text_to_rope;
++
++/// Text with the shape of source code: short lines, ASCII, a newline every ~60 bytes.
++fn text_of(len: usize) -> String {
++    let line = "    let value = compute(input, &mut state); // a comment here\n";
++    line.repeat(len / line.len() + 1)[..len].to_string()
++}
++
++fn median(mut samples: Vec<Duration>) -> Duration {
++    samples.sort();
++    samples[samples.len() / 2]
++}
++
++#[gpui::test]
++#[ignore = "benchmark: run explicitly, it reads ~100 MB"]
++async fn plain_load_bench(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let fs = RealFs::new(None, cx.executor());
++    let dir = util::test::TempTree::new(serde_json::json!({}));
++    let root = dir.path();
++
++    for (label, len, rounds) in [
++        ("1KB", 1024, 2000),
++        ("1MB", 1024 * 1024, 50),
++        ("100MB", 100 * 1024 * 1024, 5),
++    ] {
++        let path = root.join(format!("plain-{label}.rs"));
++        std::fs::write(&path, text_of(len)).unwrap();
++        // One load first so every round reads from the page cache.
++        decode_file_text_to_rope(fs.as_ref(), &path).await.unwrap();
++        let mut samples = Vec::with_capacity(rounds);
++        for _ in 0..rounds {
++            let started = Instant::now();
++            let (rope, ..) = decode_file_text_to_rope(fs.as_ref(), &path).await.unwrap();
++            samples.push(started.elapsed());
++            assert_eq!(rope.len(), len);
++        }
++        println!(
++            "plain_load_bench case={label} rounds={rounds} median_us={}",
++            median(samples).as_micros()
++        );
++    }
++
++    // Many small files: the shape of a project being indexed.
++    let paths = (0..200)
++        .map(|ix| {
++            let path = root.join(format!("small-{ix}.rs"));
++            std::fs::write(&path, text_of(4096)).unwrap();
++            path
++        })
++        .collect::<Vec<_>>();
++    for path in &paths {
++        decode_file_text_to_rope(fs.as_ref(), path).await.unwrap();
++    }
++    let mut samples = Vec::new();
++    for _ in 0..30 {
++        let started = Instant::now();
++        for path in &paths {
++            decode_file_text_to_rope(fs.as_ref(), path).await.unwrap();
++        }
++        samples.push(started.elapsed());
++    }
++    println!(
++        "plain_load_bench case=200x4KB rounds=30 median_us={}",
++        median(samples).as_micros()
++    );
++}
+diff --git a/crates/worktree/src/worktree.rs b/crates/worktree/src/worktree.rs
+index 25586bb..599f092 100644
+--- a/crates/worktree/src/worktree.rs
++++ b/crates/worktree/src/worktree.rs
+@@ -1,3 +1,7 @@
++// Zeo, Zed #56393: gzip/zstd/bzip2 files open read-only, decompressed.
++mod compressed_file;
++#[cfg(test)]
++mod plain_load_bench;
+ mod ignore;
+ mod worktree_settings;
+ 
+@@ -1757,9 +1761,16 @@ impl LocalWorktree {
+             {
+                 anyhow::bail!("File is too large to load");
+             }
+-            let (text, line_ending, encoding, has_bom) =
+-                decode_file_text_to_rope(fs.as_ref(), &abs_path).await?;
+-            let is_writable = metadata.is_some_and(|metadata| metadata.is_writable);
++            let ((text, line_ending, encoding, has_bom), decompressed) =
++                decode_file_text_or_decompress(
++                    fs.as_ref(),
++                    &abs_path,
++                    compressed_file::DECOMPRESSED_BYTES_MAX,
++                )
++                .await?;
++            // A decompressed buffer is read-only: saving it would mean recompressing.
++            let is_writable =
++                !decompressed && metadata.is_some_and(|metadata| metadata.is_writable);
+ 
+             let worktree = this.upgrade().context("worktree was dropped")?;
+             let file = match entry.await? {
+@@ -7768,6 +7779,20 @@ pub async fn decode_file_text_to_rope(
+     fs: &dyn Fs,
+     abs_path: &Path,
+ ) -> Result<(Rope, LineEnding, &'static Encoding, bool)> {
++    decode_file_text_or_decompress(fs, abs_path, compressed_file::DECOMPRESSED_BYTES_MAX)
++        .await
++        .map(|(decoded, _decompressed)| decoded)
++}
++
++/// `decode_file_text_to_rope`, and whether the text came out of a compressed file
++/// (Zeo, Zed #56393), which the caller opens read-only. The compression is read off
++/// the header this function reads anyway to tell text from binary, so a plain file
++/// pays a few byte comparisons and no extra read.
++pub(crate) async fn decode_file_text_or_decompress(
++    fs: &dyn Fs,
++    abs_path: &Path,
++    decompressed_limit: u64,
++) -> Result<((Rope, LineEnding, &'static Encoding, bool), bool)> {
+     let mut file = fs
+         .open_sync(abs_path)
+         .await
+@@ -7775,6 +7800,17 @@ pub async fn decode_file_text_to_rope(
+ 
+     let (prefix, reached_eof) = read_byte_header(&mut *file)
+         .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
++    if let Some(compression) = compressed_file::compression_for_header(&prefix) {
++        file.rewind()?;
++        let decoded =
++            decode_compressed_to_rope(&mut *file, compression, abs_path, decompressed_limit)
++                .await?;
++        return Ok((decoded, true));
++    }
++    anyhow::ensure!(
++        !compressed_file::is_zip_header(&prefix),
++        compressed_file::ARCHIVE_NOT_SUPPORTED
++    );
+     let (bom_encoding, byte_content) = decode_byte_header(&prefix);
+     anyhow::ensure!(
+         byte_content != ByteContent::Binary,
+@@ -7786,7 +7822,7 @@ pub async fn decode_file_text_to_rope(
+         && let Some((rope, line_ending)) =
+             stream_utf8_into_rope(&mut *file, prefix, reached_eof, abs_path, true).await?
+     {
+-        return Ok((rope, line_ending, encoding_rs::UTF_8, false));
++        return Ok(((rope, line_ending, encoding_rs::UTF_8, false), false));
+     }
+ 
+     file.rewind()?;
+@@ -7803,7 +7839,49 @@ pub async fn decode_file_text_to_rope(
+         stream_utf8_into_rope(&mut reader, Vec::new(), false, abs_path, false)
+             .await?
+             .with_context(|| format!("decoding the file {abs_path:?}"))?;
+-    Ok((rope, line_ending, reader.encoding(), bom_encoding.is_some()))
++    Ok((
++        (rope, line_ending, reader.encoding(), bom_encoding.is_some()),
++        false,
++    ))
++}
++
++/// The text a compressed file holds, streamed into a rope through the same UTF-8
++/// path as a plain file. Only UTF-8 text is opened: the slow path's encoding
++/// detection rewinds the file, which a decompressor cannot do without starting over.
++async fn decode_compressed_to_rope(
++    file: &mut (dyn fs::ReadSeek + Send + Sync),
++    compression: compressed_file::Compression,
++    abs_path: &Path,
++    decompressed_limit: u64,
++) -> Result<(Rope, LineEnding, &'static Encoding, bool)> {
++    const NOT_UTF8: &str = "Only UTF-8 text can be opened from a compressed file";
++    let mut reader = compressed_file::decompressing_reader(compression, file, decompressed_limit)
++        .with_context(|| format!("decompressing the file {abs_path:?}"))?;
++    let (prefix, reached_eof) = read_byte_header(&mut *reader)
++        .with_context(|| format!("decompressing the file {abs_path:?}"))?;
++    anyhow::ensure!(
++        !compressed_file::is_tar_header(&prefix) && !compressed_file::is_zip_header(&prefix),
++        compressed_file::ARCHIVE_NOT_SUPPORTED
++    );
++    let (bom_encoding, byte_content) = decode_byte_header(&prefix);
++    anyhow::ensure!(
++        byte_content != ByteContent::Binary,
++        "The compressed file holds binary data"
++    );
++    anyhow::ensure!(
++        bom_encoding.is_none() && byte_content == ByteContent::Unknown,
++        NOT_UTF8
++    );
++    // Escape sequences are kept: a compressed log with ANSI colours is still text.
++    let (rope, line_ending) =
++        stream_utf8_into_rope(&mut *reader, prefix, reached_eof, abs_path, false)
++            .await?
++            .context(NOT_UTF8)?;
++    log::debug!(
++        "compressed_file event=decompressed compression={compression:?} bytes={}",
++        rope.len()
++    );
++    Ok((rope, line_ending, encoding_rs::UTF_8, false))
+ }
+ 
+ /// Streams a presumed-UTF-8 file into a [`Rope`], normalizing line endings as it

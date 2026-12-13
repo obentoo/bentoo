@@ -1,0 +1,494 @@
+From 2b430ae50ed707decb2459363f74b5ff34c348f6 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 12 Dec 2026 17:24:28 -0300
+Subject: [PATCH] agent_servers, settings_ui: a jailed project can start its
+ agent in bypass
+
+Zed discussion #57402 asks for a YOLO mode. Upstream PR #67473
+auto-approves every permission request, and in Claude Agent Plus that
+channel also carries AskUserQuestion, ExitPlanMode and the classifier's
+escalations, so a blanket approve would answer the operator's own
+questions for them. Rejected (operator, 2026-12-10).
+
+What ships is the narrow form, only inside kekkai: a per-project
+switch, Start in Bypass, on the jail's host page (off by default). With
+it on and the project jailed, the session starts in the adapter's
+bypassPermissions mode -- both the session mode and the "mode" config
+option, since Plus exposes it as both. Questions, plan approval and
+classifier escalations still reach the operator: bypass skips tool
+permission prompts only, and the jail is what bounds the tools.
+
+Outside the jail a bypass default is dropped, whether it came from this
+switch or from a per-agent default_mode or default_config_options
+written by hand (operator, 2026-12-12): an unjailed agent never starts
+in bypass. The operator can still pick it in a running thread, as
+before.
+
+jail_bypass::start_mode_defaults decides it (four tests); custom.rs
+applies it after the launch is logged and logs agent_sandbox
+event=start_mode agent= jailed= outcome= when it changed anything.
+
+Strings: en-US and pt-BR in agent-sandbox.ftl; other languages fall back
+to English.
+
+Drafted for 0.56.0 as 0322 and renumbered when 0.56.0 shipped with its
+own 0319 and 0320 (2026-12-12).
+---
+
+diff --git a/crates/agent_sandbox/src/capabilities.rs b/crates/agent_sandbox/src/capabilities.rs
+index 76df017..ddd8887 100644
+--- a/crates/agent_sandbox/src/capabilities.rs
++++ b/crates/agent_sandbox/src/capabilities.rs
+@@ -415,6 +415,15 @@ pub fn set_project_gpu(root: &Path, on: bool, cx: &mut App) -> Task<bool> {
+     write_entry(root, "gpu", write, cx)
+ }
+ 
++/// Writes the project's `start_in_bypass` (Zeo, Zed #57402): its jailed agent starts in bypass
++/// mode. Off is written as removing the key, so the entry reads as it did before.
++pub fn set_project_start_in_bypass(root: &Path, on: bool, cx: &mut App) -> Task<bool> {
++    let write = move |entry: &mut AgentSandboxProjectSettingsContent| {
++        entry.start_in_bypass = on.then_some(true);
++    };
++    write_entry(root, "start_in_bypass", write, cx)
++}
++
+ /// Writes the project's `capabilities` through `update`, which also sees the default MCP server
+ /// list in the file (empty when the file has none, as `default.json` says). A `capabilities`
+ /// left with nothing set is removed, so a reset leaves the entry as it was.
+diff --git a/crates/agent_sandbox/src/settings.rs b/crates/agent_sandbox/src/settings.rs
+index 0966b5d..7502929 100644
+--- a/crates/agent_sandbox/src/settings.rs
++++ b/crates/agent_sandbox/src/settings.rs
+@@ -225,6 +225,8 @@ pub struct AgentSandboxProjectSettings {
+     pub gpu: Option<bool>,
+     /// `None` follows `agent_sandbox.kernel_release`.
+     pub kernel_release: Option<String>,
++    /// Zeo, Zed #57402: start the agent in bypass mode when jailed. Per project only.
++    pub start_in_bypass: Option<bool>,
+     /// What the project's jail may use, each `Some` replacing the default (§6.64 step 2).
+     pub capabilities: ProjectCapabilities,
+ }
+@@ -277,6 +279,14 @@ pub struct ProjectPolicy {
+ }
+ 
+ impl AgentSandboxSettings {
++    /// Whether the project under `key` asked its jailed agent to start in bypass mode
++    /// (Zeo, Zed #57402). Off unless the project turned it on: there is no global default.
++    pub fn start_in_bypass_for_key(&self, key: Option<&str>) -> bool {
++        key.and_then(|key| self.projects.get(key))
++            .and_then(|entry| entry.start_in_bypass)
++            .unwrap_or(false)
++    }
++
+     /// The policy for the project rooted at `root`, keyed by [`lexical_match`]: neither a string
+     /// prefix (`/w/app` for `/w/app2`) nor a parent (`/w/app` for `/w/app/sub`) applies. Reads no
+     /// file system; a key spelled through a symlink is found by [`resolve_project_key`] instead.
+@@ -660,6 +670,7 @@ impl Settings for AgentSandboxSettings {
+                             .limits
+                             .as_ref()
+                             .and_then(|limits| limits.reserve_cpus),
++                        start_in_bypass: project.start_in_bypass,
+                         capabilities: project
+                             .capabilities
+                             .map(|own| ProjectCapabilities {
+diff --git a/crates/agent_servers/src/agent_servers.rs b/crates/agent_servers/src/agent_servers.rs
+index 6be0857..e45d1c2 100644
+--- a/crates/agent_servers/src/agent_servers.rs
++++ b/crates/agent_servers/src/agent_servers.rs
+@@ -1,5 +1,7 @@
+ mod acp;
+ mod custom;
++// Zeo, Zed #57402: bypass as a starting mode only inside the jail.
++mod jail_bypass;
+ #[cfg(test)]
+ mod sandbox_hook_lifecycle_tests;
+ #[cfg(test)]
+diff --git a/crates/agent_servers/src/custom.rs b/crates/agent_servers/src/custom.rs
+index 7bacaac..46d28b8 100644
+--- a/crates/agent_servers/src/custom.rs
++++ b/crates/agent_servers/src/custom.rs
+@@ -2,6 +2,7 @@ use crate::acp::StdioLaunch;
+ use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
+ use acp_thread::AgentConnection;
+ use agent_client_protocol::v2::schema as acp_v2;
++use agent_sandbox::AgentSandboxSettings;
+ use agent_sandbox::launch::{self, LaunchDecision, LaunchError, LaunchRecord, LaunchRegistry};
+ use anyhow::{Context as _, Result};
+ use collections::HashSet;
+@@ -353,6 +354,24 @@ impl AgentServer for CustomAgentServer {
+                 }
+             };
+             log_launch(&record, jailed);
++            // Zeo, Zed #57402: bypass is a starting mode only inside the jail.
++            let start_in_bypass = cx.update(|cx| {
++                let sandbox = <AgentSandboxSettings as settings::Settings>::get_global(cx);
++                sandbox.start_in_bypass_for_key(launch::settings_key_now(&record, sandbox))
++            });
++            let (default_mode, default_config_options, start_mode) =
++                crate::jail_bypass::start_mode_defaults(
++                    default_mode,
++                    default_config_options,
++                    jailed,
++                    start_in_bypass,
++                );
++            if start_mode != crate::jail_bypass::StartModeOutcome::Unchanged {
++                log::info!(
++                    "agent_sandbox event=start_mode agent={} jailed={jailed} outcome={start_mode:?}",
++                    record.agent_id
++                );
++            }
+             let launch_id = cx.update(|cx| {
+                 let launch_id = LaunchRegistry::register(record, cx);
+                 // Zeo §6.63: held until the launch ends, so the next jail reserves around it.
+diff --git a/crates/agent_servers/src/jail_bypass.rs b/crates/agent_servers/src/jail_bypass.rs
+new file mode 100644
+index 0000000..4215301
+--- /dev/null
++++ b/crates/agent_servers/src/jail_bypass.rs
+@@ -0,0 +1,92 @@
++//! A session starts in bypass mode only inside the jail (Zed discussion #57402,
++//! operator 2026-12-10 and 2026-12-12).
++//!
++//! The upstream request (PR #67473) auto-approves every ACP permission request. In
++//! Claude Agent (Plus) that channel also carries AskUserQuestion, the plan approval
++//! (ExitPlanMode) and the classifier's escalations, so a blanket approval would answer
++//! the operator's questions for them. What Zeo does instead is choose the session's
++//! *starting mode*: the agent then stops asking for tool permissions on its own, and
++//! those three dialogs still reach a human.
++//!
++//! Two rules, both decided at launch, when Zeo knows whether the start is jailed:
++//! - a jailed project whose `agent_sandbox.projects.<root>.start_in_bypass` is on
++//!   starts in `bypassPermissions`;
++//! - outside the jail, a `bypassPermissions` default -- persisted with patch 0010's
++//!   Shift gesture, globally -- is dropped, so the session starts in the agent's own
++//!   default. Picking bypass in the thread by hand still works: only the default goes.
++
++use collections::HashMap;
++
++use agent_client_protocol::v2::schema as acp_v2;
++use settings::AgentConfigOptionValue;
++
++/// Claude Code's mode id for "skip permission prompts" (Plus `session-mode.ts`).
++pub(crate) const BYPASS_MODE_ID: &str = "bypassPermissions";
++/// The config option Plus exposes the permission mode through (`MODE_CONFIG_ID`).
++pub(crate) const MODE_CONFIG_ID: &str = "mode";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum StartModeOutcome {
++    /// The defaults go out as configured.
++    Unchanged,
++    /// A jailed project asked to start in bypass.
++    BypassInJail,
++    /// A bypass default was dropped because the start is not jailed.
++    BypassDroppedOutsideJail,
++}
++
++/// The mode defaults a launch sends, given whether it is jailed and whether its
++/// project asked to start in bypass.
++pub(crate) fn start_mode_defaults(
++    mut default_mode: Option<acp_v2::SessionConfigValueId>,
++    mut default_config_options: HashMap<String, AgentConfigOptionValue>,
++    jailed: bool,
++    start_in_bypass: bool,
++) -> (
++    Option<acp_v2::SessionConfigValueId>,
++    HashMap<String, AgentConfigOptionValue>,
++    StartModeOutcome,
++) {
++    if jailed {
++        if !start_in_bypass {
++            return (
++                default_mode,
++                default_config_options,
++                StartModeOutcome::Unchanged,
++            );
++        }
++        default_mode = Some(acp_v2::SessionConfigValueId::new(BYPASS_MODE_ID));
++        default_config_options.insert(
++            MODE_CONFIG_ID.to_string(),
++            AgentConfigOptionValue::ValueId(BYPASS_MODE_ID.to_string()),
++        );
++        return (
++            default_mode,
++            default_config_options,
++            StartModeOutcome::BypassInJail,
++        );
++    }
++
++    let mode_was_bypass = default_mode
++        .as_ref()
++        .is_some_and(|mode| mode.0.as_ref() == BYPASS_MODE_ID);
++    if mode_was_bypass {
++        default_mode = None;
++    }
++    let option_was_bypass = default_config_options
++        .get(MODE_CONFIG_ID)
++        .is_some_and(|value| value.as_value_id() == Some(BYPASS_MODE_ID));
++    if option_was_bypass {
++        default_config_options.remove(MODE_CONFIG_ID);
++    }
++    let outcome = if mode_was_bypass || option_was_bypass {
++        StartModeOutcome::BypassDroppedOutsideJail
++    } else {
++        StartModeOutcome::Unchanged
++    };
++    (default_mode, default_config_options, outcome)
++}
++
++#[cfg(test)]
++#[path = "jail_bypass_tests.rs"]
++mod jail_bypass_tests;
+diff --git a/crates/agent_servers/src/jail_bypass_tests.rs b/crates/agent_servers/src/jail_bypass_tests.rs
+new file mode 100644
+index 0000000..667f447
+--- /dev/null
++++ b/crates/agent_servers/src/jail_bypass_tests.rs
+@@ -0,0 +1,76 @@
++// Zed discussion #57402: bypass as a starting mode only inside the jail.
++// Filter: `jail_bypass_tests`.
++
++use collections::HashMap;
++
++use agent_client_protocol::v2::schema as acp_v2;
++use settings::AgentConfigOptionValue;
++
++use super::{BYPASS_MODE_ID, MODE_CONFIG_ID, StartModeOutcome, start_mode_defaults};
++
++fn mode(id: &str) -> Option<acp_v2::SessionConfigValueId> {
++    Some(acp_v2::SessionConfigValueId::new(id))
++}
++
++fn options(mode: &str) -> HashMap<String, AgentConfigOptionValue> {
++    HashMap::from_iter([
++        (
++            MODE_CONFIG_ID.to_string(),
++            AgentConfigOptionValue::ValueId(mode.to_string()),
++        ),
++        ("fast".to_string(), AgentConfigOptionValue::Boolean(true)),
++    ])
++}
++
++#[test]
++fn jail_bypass_starts_a_jailed_project_in_bypass_when_asked() {
++    let (mode_out, options_out, outcome) =
++        start_mode_defaults(mode("default"), options("default"), true, true);
++    assert_eq!(outcome, StartModeOutcome::BypassInJail);
++    assert_eq!(mode_out, mode(BYPASS_MODE_ID));
++    assert_eq!(
++        options_out
++            .get(MODE_CONFIG_ID)
++            .and_then(|v| v.as_value_id()),
++        Some(BYPASS_MODE_ID)
++    );
++    assert_eq!(
++        options_out.get("fast"),
++        Some(&AgentConfigOptionValue::Boolean(true)),
++        "other options are left alone"
++    );
++}
++
++#[test]
++fn jail_bypass_leaves_a_jailed_project_that_did_not_ask() {
++    let (mode_out, options_out, outcome) =
++        start_mode_defaults(mode("acceptEdits"), options("acceptEdits"), true, false);
++    assert_eq!(outcome, StartModeOutcome::Unchanged);
++    assert_eq!(mode_out, mode("acceptEdits"));
++    assert_eq!(options_out, options("acceptEdits"));
++}
++
++#[test]
++fn jail_bypass_drops_a_bypass_default_outside_the_jail() {
++    for (start_mode, start_options) in [
++        (mode(BYPASS_MODE_ID), HashMap::default()),
++        (None, options(BYPASS_MODE_ID)),
++        (mode(BYPASS_MODE_ID), options(BYPASS_MODE_ID)),
++    ] {
++        // `start_in_bypass` is ignored outside the jail too.
++        let (mode_out, options_out, outcome) =
++            start_mode_defaults(start_mode, start_options, false, true);
++        assert_eq!(outcome, StartModeOutcome::BypassDroppedOutsideJail);
++        assert_eq!(mode_out, None);
++        assert_eq!(options_out.get(MODE_CONFIG_ID), None);
++    }
++}
++
++#[test]
++fn jail_bypass_keeps_other_defaults_outside_the_jail() {
++    let (mode_out, options_out, outcome) =
++        start_mode_defaults(mode("plan"), options("acceptEdits"), false, false);
++    assert_eq!(outcome, StartModeOutcome::Unchanged);
++    assert_eq!(mode_out, mode("plan"));
++    assert_eq!(options_out, options("acceptEdits"));
++}
+diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
+index c6441eb..76192c1 100644
+--- a/crates/settings_content/src/settings_content.rs
++++ b/crates/settings_content/src/settings_content.rs
+@@ -747,6 +747,13 @@ pub struct AgentSandboxProjectSettingsContent {
+     ///
+     /// Default: false
+     pub gpu: Option<bool>,
++    /// Whether this project's agent starts in bypass mode -- no permission prompts for its
++    /// tools -- when it runs in the jail. Questions, plan approvals and the classifier's
++    /// escalations still reach you. Outside the jail it has no effect, and a bypass default
++    /// is dropped there (Zeo, Zed #57402).
++    ///
++    /// Default: false
++    pub start_in_bypass: Option<bool>,
+     /// What this project's jail may use, each field replacing the default it names. An empty
+     /// `mcp_servers` here means none, whatever the default.
+     pub capabilities: Option<AgentSandboxCapabilitiesContent>,
+diff --git a/crates/settings_ui/src/pages/agent_jail_host.rs b/crates/settings_ui/src/pages/agent_jail_host.rs
+index afde86e..ffd2702 100644
+--- a/crates/settings_ui/src/pages/agent_jail_host.rs
++++ b/crates/settings_ui/src/pages/agent_jail_host.rs
+@@ -14,13 +14,18 @@
+ //! "Give the GPU" (ai-jail's --gpu, 0.40.0) is the one switch here that shows more of the host
+ //! rather than less: the render devices, for a project that runs GPU work in its jail. Off unless
+ //! the project turns it on, and not a layer of the host view, so Hide the Host leaves it alone.
++//!
++//! "Start in Bypass" (Zed #57402) is not about the host at all but lives here with the other
++//! per-project choices that apply on the next start: the jailed agent starts without permission
++//! prompts for its tools. It exists only on this page, the jail's, because outside the jail a
++//! bypass start is refused (agent_servers `jail_bypass`).
+ 
+ use std::path::Path;
+ 
+ use agent_sandbox::AgentSandboxSettings;
+ use agent_sandbox::capabilities::{
+     set_project_gpu, set_project_mask_env_files, set_project_mask_host, set_project_minimal_etc,
+-    set_project_overlay_system, set_project_syscall_view,
++    set_project_overlay_system, set_project_start_in_bypass, set_project_syscall_view,
+ };
+ use agent_sandbox::confirm::set_project_reserve_cpus;
+ use gpui::{AnyElement, App, Entity, ScrollHandle};
+@@ -49,6 +54,8 @@ pub(crate) struct HostSwitches {
+     pub minimal_etc: bool,
+     /// The project's own `gpu` (Give the GPU), off unless it chose it.
+     pub gpu: bool,
++    /// The project's own `start_in_bypass` (Start in Bypass), off unless it chose it.
++    pub start_in_bypass: bool,
+ }
+ 
+ pub(crate) fn host_switches(sandbox: &AgentSandboxSettings, key: Option<&str>) -> HostSwitches {
+@@ -62,6 +69,7 @@ pub(crate) fn host_switches(sandbox: &AgentSandboxSettings, key: Option<&str>) -
+         syscall_view: sandbox.syscall_view_for_key(key),
+         minimal_etc: sandbox.minimal_etc_for_key(key),
+         gpu: sandbox.gpu_for_key(key),
++        start_in_bypass: sandbox.start_in_bypass_for_key(key),
+     }
+ }
+ 
+@@ -199,6 +207,19 @@ pub(crate) fn render_host_switches(
+         },
+     )
+     .tab_index(0);
++    let bypass = SwitchField::new(
++        "agent-jail-start-in-bypass",
++        Some(t!("agent-sandbox-start-in-bypass")),
++        Some(t!("agent-sandbox-start-in-bypass.note").into()),
++        switches.start_in_bypass,
++        {
++            let root = root.to_path_buf();
++            move |toggle, _, cx| {
++                set_project_start_in_bypass(&root, *toggle == ToggleState::Selected, cx).detach();
++            }
++        },
++    )
++    .tab_index(0);
+     v_flex()
+         .gap_2()
+         .child(Label::new(t!("agent-sandbox-host")))
+@@ -245,6 +266,13 @@ pub(crate) fn render_host_switches(
+             cx,
+         ))
+         .child(reveal(state, "agent-jail-gpu", scroll_handle, gpu, cx))
++        .child(reveal(
++            state,
++            "agent-jail-start-in-bypass",
++            scroll_handle,
++            bypass,
++            cx,
++        ))
+         .into_any_element()
+ }
+ 
+diff --git a/crates/settings_ui/src/pages/agent_jail_host_tests.rs b/crates/settings_ui/src/pages/agent_jail_host_tests.rs
+index 51eb071..7a3d5a7 100644
+--- a/crates/settings_ui/src/pages/agent_jail_host_tests.rs
++++ b/crates/settings_ui/src/pages/agent_jail_host_tests.rs
+@@ -53,6 +53,7 @@ fn agent_jail_host_switches_follow_the_project_then_the_default() {
+             syscall_view: false,
+             minimal_etc: false,
+             gpu: false,
++            start_in_bypass: false,
+         },
+         "the default hides the host, which reserves"
+     );
+@@ -76,6 +77,7 @@ fn agent_jail_host_switches_follow_the_project_then_the_default() {
+             syscall_view: false,
+             minimal_etc: false,
+             gpu: false,
++            start_in_bypass: false,
+         },
+         "the project's own choices replace the defaults"
+     );
+@@ -90,6 +92,7 @@ fn agent_jail_host_switches_follow_the_project_then_the_default() {
+             syscall_view: false,
+             minimal_etc: false,
+             gpu: false,
++            start_in_bypass: false,
+         }
+     );
+ }
+@@ -198,3 +201,23 @@ fn agent_jail_host_gpu_is_the_projects_choice_and_off_by_default() {
+         assert!(host_switches(&on, Some("/p")).gpu, "mask_host={mask_host}");
+     }
+ }
++
++/// Zed #57402: Start in Bypass is the project's own choice and off by default; there is no
++/// global value to inherit.
++#[test]
++fn agent_jail_host_start_in_bypass_is_the_projects_choice_and_off_by_default() {
++    assert!(!host_switches(&sandbox(true, false, Default::default()), Some("/p")).start_in_bypass);
++    let on = sandbox(
++        true,
++        false,
++        AgentSandboxProjectSettings {
++            start_in_bypass: Some(true),
++            ..AgentSandboxProjectSettings::default()
++        },
++    );
++    assert!(host_switches(&on, Some("/p")).start_in_bypass);
++    assert!(
++        !host_switches(&on, Some("/other")).start_in_bypass,
++        "another project does not inherit it"
++    );
++}
+diff --git a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+index 8b44345..34f8376 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+@@ -116,6 +116,9 @@ agent-sandbox-reserve-cpus = Reserve CPUs
+     .forced = On while Hide the Host is on: its CPU files must match the cores the jail runs on.
+ agent-sandbox-gpu = Give the GPU
+     .note = Let this project's jail use the GPU's render devices (/dev/dri, and NVIDIA's where present), for GPU work inside the jail. It hands the agent the graphics driver, a large part of the kernel, so it is off unless you turn it on here. Restart the agent to apply.
++# Zed #57402: the jailed agent starts in bypass mode; outside the jail a bypass start is refused.
++agent-sandbox-start-in-bypass = Start in Bypass
++    .note = Start this project's agent in bypass mode, with no permission prompts for its tools, while it runs in the jail. Its questions, plan approvals and the classifier's escalations still come to you. Outside the jail a bypass start is never used, even as a default. Applies to the next thread.
+ 
+ ## Page: capabilities
+ 
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+index f35c4d8..9e20cca 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+@@ -116,6 +116,8 @@ agent-sandbox-reserve-cpus = Reservar CPUs
+     .forced = Ligado enquanto Ocultar o host estiver ligado: os arquivos de CPU dele precisam bater com os núcleos em que o jail roda.
+ agent-sandbox-gpu = Dar a GPU
+     .note = Deixa o jail deste projeto usar os dispositivos de renderização da GPU (/dev/dri, e os da NVIDIA onde existirem), para trabalho com GPU dentro do jail. Isso entrega ao agente o driver gráfico, uma parte grande do kernel, por isso fica desligado até você ligar aqui. Reinicie o agente para aplicar.
++agent-sandbox-start-in-bypass = Iniciar em Bypass
++    .note = Inicia o agente deste projeto em modo bypass, sem pedidos de permissão para as ferramentas, enquanto ele roda no jail. As perguntas dele, as aprovações de plano e as escalações do classificador continuam chegando a você. Fora do jail um início em bypass nunca é usado, nem como padrão. Vale para a próxima thread.
+ 
+ ## Page: capabilities
+ 

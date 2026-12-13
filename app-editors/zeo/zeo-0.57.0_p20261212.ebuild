@@ -2100,6 +2100,8 @@ src_prepare() {
 		"${FILESDIR}/0310-project-settings-ui-zeo-s-reasons-an-mcp-server-is-not-running-are-translated.patch"
 		# 0312 (0.53.0): Appearance > Project Colours -- 0300/0301's colour in the settings window.
 		"${FILESDIR}/0312-settings-ui-workspace-the-project-s-colour-has-a-page-in-the-settings-window.patch"
+		# 0323 (0.57.0, Zed #56393): a gzip, zstd or bzip2 file opens read-only as its text; archives refused.
+		"${FILESDIR}/0323-worktree-language-a-gzip-zstd-or-bzip2-file-opens-read-only-as-its-text.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2561,6 +2563,12 @@ src_prepare() {
 			"${FILESDIR}/0319-agent-ui-upstream-s-fork-thread-is-hidden-where-zeo-s-fork-from-a-turn-is-offered.patch"
 			# 0320: a forked sub-thread's band opens the inherited messages, read-only. On 0070/0112/0113.
 			"${FILESDIR}/0320-agent-ui-a-forked-sub-thread-shows-the-messages-it-inherited-read-only-under-its-band.patch"
+			# 0321 (0.57.0, Zed #58330): Copy From Here / Copy Through Here, and Copy Thread as Markdown.
+			"${FILESDIR}/0321-agent-ui-copy-a-range-of-a-thread-or-the-whole-thread-as-markdown.patch"
+			# 0322 (0.57.0, Zed #68087): Shift-click in the + menu makes an agent the default, pinned.
+			"${FILESDIR}/0322-agent-ui-shift-click-in-the-menu-makes-an-agent-the-default-for-new-panels.patch"
+			# 0325 (0.57.0): the catalog follows 0321-0323. Last of the group, after 0320.
+			"${FILESDIR}/0325-zeo-i18n-the-catalog-follows-0321-0323-8-new-strings-in-sixteen-languages.patch"
 		)
 	fi
 
@@ -2711,6 +2719,8 @@ src_prepare() {
 			# recorded; a project's own choice still refuses. Linux unchanged. 0317: the lock names it.
 			"${FILESDIR}/0316-agent-sandbox-off-linux-a-default-the-jail-cannot-apply-is-skipped.patch"
 			"${FILESDIR}/0317-agent-ui-the-lock-says-which-default-the-jail-skipped.patch"
+			# 0324 (0.57.0, Zed #57402): Start in Bypass per jailed project; outside the jail it is dropped.
+			"${FILESDIR}/0324-agent-servers-settings-ui-a-jailed-project-can-start-its-agent-in-bypass.patch"
 		)
 	fi
 
