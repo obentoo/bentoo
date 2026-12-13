@@ -5,7 +5,9 @@
 # BENTOO-DIVERGENCE: RDEPEND - 51.1 meson.build raises glib_min_version to 2.80
 
 EAPI=8
-PYTHON_COMPAT=( python3_{12..14} )
+# BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT (python-any-r1, build-time only):
+# without it the build cannot start on a python3_15-only host.
+PYTHON_COMPAT=( python3_{12..15} )
 
 inherit gnome.org gnome2-utils python-any-r1 meson udev virtualx xdg
 
