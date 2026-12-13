@@ -4,9 +4,9 @@
 EAPI=8
 
 DISTUTILS_USE_PEP517="setuptools"
-# BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
-PYTHON_COMPAT=( python3_{12..15} )
+# BENTOO-DIVERGENCE: IUSE - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+# BENTOO-DIVERGENCE: REQUIRED_USE - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+PYTHON_COMPAT=( python3_{13..15} )
 
 inherit distutils-r1 pypi
 
@@ -18,14 +18,14 @@ HOMEPAGE="
 
 LICENSE="GPL-3+"
 SLOT="0"
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: 14.6.0 is a bump past ::gentoo's
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: 15.1.0 is a bump past ::gentoo's
 # 14.3.1, not a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 KEYWORDS="~amd64"
 RESTRICT="test"
 
 RDEPEND="
-	>=app-admin/ansible-core-2.21.6
-	<app-admin/ansible-core-2.22.0
+	>=app-admin/ansible-core-2.22.1
+	<app-admin/ansible-core-2.23.0
 "
 
 python_compile() {
