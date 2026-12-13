@@ -8,7 +8,9 @@
 # BENTOO-DIVERGENCE: PATCHES - meta-wayland-touch fix rebased onto 51.0 (still unfixed upstream)
 EAPI=8
 
-PYTHON_COMPAT=( python3_{12..14} )
+# BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT (python-any-r1, build-time only):
+# without it the build cannot start on a python3_15-only host.
+PYTHON_COMPAT=( python3_{12..15} )
 inherit gnome.org gnome2-utils meson python-any-r1 udev xdg
 
 DESCRIPTION="GNOME compositing window manager based on Clutter"
