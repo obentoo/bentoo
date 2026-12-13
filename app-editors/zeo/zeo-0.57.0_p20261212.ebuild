@@ -1749,7 +1749,7 @@ KEYWORDS="~amd64"
 IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 	+claude-code-ide +devtools-bridge +devtools-panel +epic +extensions-cli inspector
 	+azukari +kekkai +kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
-	+voice +wayland"
+	+voice +wayland gnome kde pdf"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
 # from the X and wayland flags this overlay adds (see the IUSE tag). ::gentoo
 # exposes neither, so it has nothing to constrain. kekkai? requires the agent
@@ -1850,6 +1850,9 @@ DEPEND="
 # 0.53.0: the floors of kekkai, kyomei, zeo-browser and the two adapters are the ones
 # zeo-patches' `companions` table names, each with the patch that needs it; check-sync.sh
 # fails when one here is lower. A floor rises only when a patch needs it.
+# pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
+# inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
+# neither -> mupdf.
 RDEPEND="
 	${DEPEND}
 	!app-editors/zed
@@ -1862,6 +1865,11 @@ RDEPEND="
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
+	pdf? (
+		kde? ( kde-apps/okular )
+		gnome? ( app-text/papers )
+		!kde? ( !gnome? ( app-text/mupdf ) )
+	)
 	neovim? ( app-editors/neovim )
 	system-node? ( >=net-libs/nodejs-24[npm] )
 	voice? ( app-accessibility/whisper-models[base] )
