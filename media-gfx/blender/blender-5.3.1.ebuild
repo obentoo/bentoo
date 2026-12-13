@@ -362,6 +362,8 @@ PATCHES=(
 	"${FILESDIR}/${PN}-5.1.0-eigen-3.4-jacobiSvd.patch"
 	# OpenVDB 14 removed delayed loading and the io::File::open() argument.
 	"${FILESDIR}/${PN}-5.2.3-openvdb-14.patch"
+	# Manifold 4.0 removed MeshGL::tolerance, read only by a debug dump.
+	"${FILESDIR}/${PN}-5.3.1-manifold-4.patch"
 )
 
 blender_check_requirements() {
