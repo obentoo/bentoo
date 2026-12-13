@@ -1243,6 +1243,11 @@ src_prepare() {
 		third_party/rust
 		third_party/ruy
 		third_party/s2cellid
+		# BENTOO-DIVERGENCE: KEEPLIBS - litert (new in 159) includes "SafeInt.hpp"
+		# through -I//third_party/safeint/src; stripping the bundled copy left
+		# the build depending on dev-cpp/safeint happening to be in /usr/include
+		# (issue #231).
+		third_party/safeint
 		third_party/search_engines_data
 		third_party/securemessage
 		third_party/selenium-atoms
