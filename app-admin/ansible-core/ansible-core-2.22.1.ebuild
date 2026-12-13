@@ -4,18 +4,18 @@
 EAPI=8
 
 DISTUTILS_USE_PEP517="setuptools"
-# Based on ::gentoo's 2.21.3 ebuild, bumped to 2.21.6 (app-admin/ansible-14.6.0
-# requires ansible-core~=2.21.6); python3_15 added, which needs the one-hunk
-# backport in PATCHES below. Fold back into ::gentoo once it ships >=2.21.6
-# with python3_15.
+# Based on ::gentoo's 2.21.3 ebuild, bumped to 2.22.1 (app-admin/ansible-15.1.0
+# requires ansible-core~=2.22.1) with python3_15 added; 2.22 carries upstream's
+# Python 3.15 import fix itself, so no patch is needed, and requires Python
+# >=3.13. Fold back into ::gentoo once it ships >=2.22.1 with python3_15.
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror,
 # so it follows the overlay baseline (amd64, x86-64-v3).
-# BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: RDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-PYTHON_COMPAT=( python3_{12..15} )
+# BENTOO-DIVERGENCE: IUSE - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+# BENTOO-DIVERGENCE: REQUIRED_USE - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+# BENTOO-DIVERGENCE: DEPEND - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+# BENTOO-DIVERGENCE: RDEPEND - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+# BENTOO-DIVERGENCE: BDEPEND - PYTHON_COMPAT is python3_{13..15}: python3_15 added, python3_12 dropped (upstream requires Python >=3.13).
+PYTHON_COMPAT=( python3_{13..15} )
 
 inherit distutils-r1
 
@@ -58,11 +58,6 @@ BDEPEND="
 
 distutils_enable_tests pytest
 
-# BENTOO-DIVERGENCE: PATCHES - upstream's 2.22.0 fix for the Python 3.15
-# import crash (dataclasses._is_type is gone), which 2.21 never received.
-PATCHES=(
-	"${FILESDIR}"/${P}-py315-patch-target.patch
-)
 
 python_compile() {
 	export ANSIBLE_SKIP_CONFLICT_CHECK=1
