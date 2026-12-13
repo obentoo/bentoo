@@ -55,7 +55,7 @@ KEYWORDS="-* ~amd64"
 # the flag only installs the program (operator, 2026-12-04).
 # kyomei >= 0.7.0 since 0.50.0: the AI Accounts page adds a setup token through
 # `kyomei add --setup-token` (0292), as app-editors/zeo requires.
-IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice"
+IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice gnome kde pdf"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
 
@@ -67,6 +67,9 @@ RESTRICT="mirror strip"
 # file dialogs and screen capture, from both its X11 and Wayland backends, so
 # app-editors/zeo carries it unconditionally and so does this binary since -r2.
 # The floors below are the ones zeo-patches' `companions` table names; check-sync.sh fails when one is lower.
+# pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
+# inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
+# neither -> mupdf.
 RDEPEND="
 	!app-editors/zed
 	!app-editors/zed-bin
@@ -92,6 +95,11 @@ RDEPEND="
 	voice? ( app-accessibility/whisper-models[base] )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
+	pdf? (
+		kde? ( kde-apps/okular )
+		gnome? ( app-text/papers )
+		!kde? ( !gnome? ( app-text/mupdf ) )
+	)
 "
 
 QA_PREBUILT="
