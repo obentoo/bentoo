@@ -1,0 +1,462 @@
+From 1ff26c0e239a00864422e71cc2f74af5475c040e Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Mon, 14 Dec 2026 22:30:00 -0300
+Subject: [PATCH] agent: native hooks -- ask on every tool, always_confirm
+ outranks allow, Stop ends a hook, none on a remote project
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The review of 0342-0344 (hub zeo-patches 5ed1c87, 2026-12-14) found four
+defects in 0343, each one a hook doing less, or more, than Claude Code's own:
+
+1. A hook's `ask` was a flag on the event stream, read only when the tool
+   called `authorize`. Most tools never do -- a read, a search, an edit inside
+   the project (`authorize_file_edit` returns Ok for an in-project path) -- so
+   the user was never asked. The prompt now happens in
+   run_tool_with_native_hooks itself, before the tool runs, through
+   `authorize_always_prompt`; a settings `deny` rule still refuses the call
+   first. Approved there, the call carries `NativeHookPermission::Approved` and
+   the tool's own prompt, if it has one, is not shown a second time. The `Ask`
+   variant is gone.
+
+2. A hook's `allow` answered every `Confirm`, including an explicit
+   `always_confirm` pattern the operator wrote for that command. Claude Code's
+   order is the other way round: permission rules outrank a hook's allow. It
+   now answers only a default `Confirm` (the global default or the tool's): the
+   decision is re-evaluated with every default set to `allow`, and a `Confirm`
+   that survives came from a pattern, so it prompts.
+
+3. Stop did not reach a PreToolUse hook still running, nor its `ask` prompt: the
+   call waited for the hook's timeout (60 s by default). Both now race the
+   stream's `cancelled_by_user()`; dropping the hook's future kills its command
+   (`kill_on_drop`, 0343), and a call cancelled before the tool starts never
+   runs it.
+
+4. On a remote project the hooks ran on this machine, with this machine's
+   files, against paths and a `cwd` that live on the other one. They are off
+   there, with one warning per process (`event=native_hooks_off
+   reason=remote_project`); the remote side has no hook runner yet.
+
+Findings 5-9 of the same review are lower severity and are not in this patch.
+
+Tests: one per fix in zeo_native_hooks_tool_tests.rs (allow vs an
+always_confirm pattern, an approved call not asked twice, which Confirm yields,
+an ask prompting for a tool that never prompts, a deny before the ask, Stop
+ending a pending ask). Not covered by a test: the race against a hook command
+still running (needs a Thread and a real shell) and the remote-project scope
+(needs a remote project).
+---
+
+diff --git a/crates/agent/src/thread.rs b/crates/agent/src/thread.rs
+index 36586012..6044c35a 100644
+--- a/crates/agent/src/thread.rs
++++ b/crates/agent/src/thread.rs
+@@ -6980,29 +6980,38 @@ impl ToolCallEventStream {
+         cx: &mut App,
+     ) -> Task<Result<()>> {
+         // Short-circuit when current settings yield a definitive answer.
+-        // A hook's `allow` skips the prompt and its `ask` forces it; a settings deny rule
+-        // refuses the call either way (Zeo, patch 0343).
++        // A hook's `allow` answers a default `Confirm` but not an explicit `always_confirm`;
++        // a call the user already approved in a hook's `ask` prompt is not asked again; a
++        // settings deny rule refuses the call either way (Zeo, patches 0343 and 0369).
+         use crate::zeo_native_hooks::NativeHookPermission;
++        use crate::zeo_native_hooks_tool::native_hook_allow_skips_confirm;
+         let hook = self.native_hook_permission;
+         if let Some(check) = check_settings.as_ref() {
+             match check(cx) {
+-                ToolPermissionDecision::Allow if hook != Some(NativeHookPermission::Ask) => {
++                ToolPermissionDecision::Allow => {
+                     return Task::ready(Ok(()));
+                 }
+                 ToolPermissionDecision::Deny(reason) => {
+                     return Task::ready(Err(anyhow!(reason)));
+                 }
+-                ToolPermissionDecision::Confirm if hook == Some(NativeHookPermission::Allow) => {
++                ToolPermissionDecision::Confirm if hook == Some(NativeHookPermission::Approved) => {
++                    return Task::ready(Ok(()));
++                }
++                ToolPermissionDecision::Confirm
++                    if hook == Some(NativeHookPermission::Allow)
++                        && context.as_ref().is_some_and(|context| {
++                            native_hook_allow_skips_confirm(
++                                &context.tool_name,
++                                &context.input_values,
++                                &agent_settings::AgentSettings::get_global(cx).tool_permissions,
++                            )
++                        }) =>
++                {
+                     return Task::ready(Ok(()));
+                 }
+                 _ => {}
+             }
+         }
+-        let check_settings = if hook == Some(NativeHookPermission::Ask) {
+-            None
+-        } else {
+-            check_settings
+-        };
+ 
+         let fs = self.fs.clone();
+         let stream = self.stream.clone();
+diff --git a/crates/agent/src/zeo_native_hooks.rs b/crates/agent/src/zeo_native_hooks.rs
+index 9c567f0d..50dd683f 100644
+--- a/crates/agent/src/zeo_native_hooks.rs
++++ b/crates/agent/src/zeo_native_hooks.rs
+@@ -73,10 +73,13 @@ pub const NATIVE_HOOK_DEFAULT_TIMEOUT_SECS: u64 = 60;
+ /// What a `PreToolUse` hook decided for the permission prompt of the call it ran for.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum NativeHookPermission {
+-    /// `allow`: the call runs without a prompt (a settings `deny` rule still refuses it).
++    /// `allow`: the call skips the prompt settings would show by default. A settings `deny` rule
++    /// still refuses it, and an explicit `always_confirm` pattern still prompts: Claude Code's
++    /// own permission rules outrank a hook's allow (patch 0369).
+     Allow,
+-    /// `ask`: the user is asked even when settings would allow the call.
+-    Ask,
++    /// The hook said `ask` and the user approved the call in the prompt it raised; the tool's
++    /// own prompt would ask the same question twice.
++    Approved,
+ }
+ 
+ impl NativeHooksConfig {
+diff --git a/crates/agent/src/zeo_native_hooks_tool.rs b/crates/agent/src/zeo_native_hooks_tool.rs
+index d21bea75..c6e81fc4 100644
+--- a/crates/agent/src/zeo_native_hooks_tool.rs
++++ b/crates/agent/src/zeo_native_hooks_tool.rs
+@@ -6,23 +6,40 @@ use crate::zeo_native_hooks::{
+     native_hook_tool_view, native_stop_hook_payload, native_tool_hook_payload,
+ };
+ use crate::zeo_native_hooks_run::{NativeHookScope, run_native_hooks};
+-use crate::{AgentToolOutput, AnyAgentTool, Thread, ToolCallEventStream, ToolInput};
++use crate::{
++    AgentToolOutput, AnyAgentTool, Thread, ToolCallEventStream, ToolInput, ToolPermissionContext,
++    ToolPermissionDecision, decide_permission_from_settings,
++};
+ use agent_settings::AgentSettings;
+ use anyhow::anyhow;
++use futures::FutureExt as _;
+ use gpui::{App, AsyncApp, Context, Task, WeakEntity};
+ use language_model::{LanguageModelToolResultContent, LanguageModelToolUseId};
+ use project::trusted_worktrees::TrustedWorktrees;
+ use serde_json::{Value, json};
+ use settings::Settings as _;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// The error a call stopped by the user returns while its hooks still decide.
++const NATIVE_HOOK_CANCELLED: &str = "Tool call cancelled by user while its hooks ran";
+ 
+ /// The scope of a thread's hooks, or `None` when `agent.zeo_extras` is off: then the agent runs
+-/// exactly as upstream's.
++/// exactly as upstream's. A remote project has none either: the hooks would run here, on this
++/// machine, against paths and a `cwd` that live on the other one (patch 0369).
+ pub(crate) fn native_hook_scope(thread: &Thread, cx: &App) -> Option<NativeHookScope> {
+     if !AgentSettings::get_global(cx).zeo_extras {
+         return None;
+     }
+     let project = thread.project().read(cx);
++    if !project.is_local() {
++        // Once per process: the scope is taken for every tool call.
++        static WARNED: AtomicBool = AtomicBool::new(false);
++        if !WARNED.swap(true, Ordering::Relaxed) {
++            log::warn!("event=native_hooks_off reason=remote_project");
++        }
++        return None;
++    }
+     let roots: Vec<_> = project
+         .visible_worktrees(cx)
+         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+@@ -96,14 +113,21 @@ pub(crate) fn run_tool_with_native_hooks(
+                 &tool_use_id.to_string(),
+                 None,
+             );
+-            let results = run_native_hooks(
+-                pre,
+-                NativeHookEvent::PreToolUse,
+-                &payload,
+-                &scope,
+-                executor.clone(),
+-            )
+-            .await;
++            // Stop interrupts a hook that is still running; dropping its future kills the
++            // command (`kill_on_drop`).
++            let results = futures::select_biased! {
++                _ = event_stream.cancelled_by_user().fuse() => {
++                    return Err(anyhow!(NATIVE_HOOK_CANCELLED).into());
++                }
++                results = run_native_hooks(
++                    pre,
++                    NativeHookEvent::PreToolUse,
++                    &payload,
++                    &scope,
++                    executor.clone(),
++                )
++                .fuse() => results,
++            };
+             let deciding = results
+                 .iter()
+                 .max_by_key(|(_, verdict)| verdict.rank())
+@@ -118,13 +142,18 @@ pub(crate) fn run_tool_with_native_hooks(
+                     event_stream =
+                         event_stream.with_native_hook_permission(NativeHookPermission::Allow);
+                 }
+-                Some((_, NativeHookVerdict::Ask { .. })) => {
++                Some((_, NativeHookVerdict::Ask { reason })) => {
++                    native_hook_ask(&event_stream, &tool_name, &claude_name, &reason, &input, cx)
++                        .await?;
+                     event_stream =
+-                        event_stream.with_native_hook_permission(NativeHookPermission::Ask);
++                        event_stream.with_native_hook_permission(NativeHookPermission::Approved);
+                 }
+                 _ => {}
+             }
+         }
++        if event_stream.was_cancelled_by_user() {
++            return Err(anyhow!(NATIVE_HOOK_CANCELLED).into());
++        }
+ 
+         let result = run_tool_on(
+             &this,
+@@ -189,6 +218,84 @@ pub(crate) fn run_tool_with_native_hooks(
+     })
+ }
+ 
++/// The values a tool's settings rules are matched against, read from its JSON input: the same
++/// fields each tool hands `ToolPermissionContext` (a terminal's command, a fetch's URL, a
++/// search's query, a path, both paths of a copy or a move).
++pub(crate) fn native_hook_permission_inputs(input: &Value) -> Vec<String> {
++    [
++        "command",
++        "url",
++        "query",
++        "path",
++        "source_path",
++        "destination_path",
++    ]
++    .iter()
++    .filter_map(|key| input.get(*key).and_then(Value::as_str))
++    .map(str::to_string)
++    .collect()
++}
++
++/// Whether a hook's `allow` may answer a `Confirm` from settings. Only when the `Confirm` is a
++/// default (the global one or the tool's): re-evaluated with every default set to `allow`, an
++/// explicit `always_confirm` pattern still says `Confirm`, and that one prompts.
++pub(crate) fn native_hook_allow_skips_confirm(
++    tool_name: &str,
++    inputs: &[String],
++    permissions: &agent_settings::ToolPermissions,
++) -> bool {
++    use settings::ToolPermissionMode;
++    let flip = |mode: ToolPermissionMode| match mode {
++        ToolPermissionMode::Confirm => ToolPermissionMode::Allow,
++        other => other,
++    };
++    let mut defaults_allow = permissions.clone();
++    defaults_allow.default = flip(defaults_allow.default);
++    for rules in defaults_allow.tools.values_mut() {
++        rules.default = rules.default.map(flip);
++    }
++    !matches!(
++        ToolPermissionDecision::from_input(
++            tool_name,
++            inputs,
++            &defaults_allow,
++            util::shell::ShellKind::system(),
++        ),
++        ToolPermissionDecision::Confirm
++    )
++}
++
++/// A hook's `ask`, prompted here rather than left to the tool: most tools never prompt (a read,
++/// a search, an edit inside the project), so an `ask` waiting for the tool's own prompt was
++/// never shown for them (patch 0369). A settings `deny` rule still refuses the call first.
++pub(crate) async fn native_hook_ask(
++    event_stream: &ToolCallEventStream,
++    tool_name: &str,
++    claude_name: &str,
++    reason: &str,
++    input: &Value,
++    cx: &mut AsyncApp,
++) -> Result<(), AgentToolOutput> {
++    let inputs = native_hook_permission_inputs(input);
++    let decision = cx.update(|cx| {
++        decide_permission_from_settings(tool_name, &inputs, AgentSettings::get_global(cx))
++    });
++    if let ToolPermissionDecision::Deny(reason) = decision {
++        return Err(anyhow!(reason).into());
++    }
++    let title = if reason.is_empty() {
++        format!("A hook asks before {claude_name}")
++    } else {
++        format!("A hook asks before {claude_name}: {reason}")
++    };
++    let context = ToolPermissionContext::new(tool_name, inputs);
++    let approval = cx.update(|cx| event_stream.authorize_always_prompt(title, context, cx));
++    futures::select_biased! {
++        _ = event_stream.cancelled_by_user().fuse() => Err(anyhow!(NATIVE_HOOK_CANCELLED).into()),
++        approval = approval.fuse() => approval.map_err(AgentToolOutput::from),
++    }
++}
++
+ async fn run_tool_on(
+     this: &WeakEntity<Thread>,
+     tool: Arc<dyn AnyAgentTool>,
+diff --git a/crates/agent/src/zeo_native_hooks_tool_tests.rs b/crates/agent/src/zeo_native_hooks_tool_tests.rs
+index 5635a838..0d993436 100644
+--- a/crates/agent/src/zeo_native_hooks_tool_tests.rs
++++ b/crates/agent/src/zeo_native_hooks_tool_tests.rs
+@@ -1,9 +1,16 @@
+ use crate::zeo_native_hooks::NativeHookPermission;
++use crate::zeo_native_hooks_tool::{
++    native_hook_allow_skips_confirm, native_hook_ask, native_hook_permission_inputs,
++};
+ use crate::{ToolCallEventStream, ToolPermissionContext};
+ use agent_settings::AgentSettings;
+ use gpui::{TestAppContext, UpdateGlobal as _};
++use serde_json::json;
+ use settings::{Settings as _, SettingsStore};
+ 
++const ALWAYS_CONFIRM_RM: &str = r#"{"agent": {"tool_permissions": {"default": "allow",
++    "tools": {"terminal": {"always_confirm": [{"pattern": "^rm"}]}}}}}"#;
++
+ fn init_settings(cx: &mut TestAppContext, user_settings: &str) {
+     cx.update(|cx| {
+         let store = SettingsStore::test(cx);
+@@ -33,25 +40,127 @@ async fn a_hook_allow_skips_the_prompt(cx: &mut TestAppContext) {
+ }
+ 
+ #[gpui::test]
+-async fn a_hook_ask_prompts_even_when_settings_allow(cx: &mut TestAppContext) {
++async fn a_settings_deny_rule_wins_over_a_hook_allow(cx: &mut TestAppContext) {
+     init_settings(
+         cx,
+-        r#"{"agent": {"tool_permissions": {"default": "allow"}}}"#,
++        r#"{"agent": {"tool_permissions": {"default": "deny"}}}"#,
+     );
++    let (stream, _receiver) = ToolCallEventStream::test();
++    let stream = stream.with_native_hook_permission(NativeHookPermission::Allow);
++    let task = cx.update(|cx| stream.authorize("Run ls?", terminal("ls"), cx));
++    assert!(task.await.is_err());
++}
++
++#[gpui::test]
++async fn a_hook_allow_still_prompts_for_an_always_confirm_pattern(cx: &mut TestAppContext) {
++    // Patch 0369, review finding 2: the operator's explicit always_confirm outranks a hook.
++    init_settings(cx, ALWAYS_CONFIRM_RM);
+     let (stream, mut receiver) = ToolCallEventStream::test();
+-    let stream = stream.with_native_hook_permission(NativeHookPermission::Ask);
+-    let _task = cx.update(|cx| stream.authorize("Run ls?", terminal("ls"), cx));
++    let stream = stream.with_native_hook_permission(NativeHookPermission::Allow);
++    let _task = cx.update(|cx| stream.authorize("Run rm?", terminal("rm -rf build"), cx));
+     receiver.expect_authorization().await;
+ }
+ 
+ #[gpui::test]
+-async fn a_settings_deny_rule_wins_over_a_hook_allow(cx: &mut TestAppContext) {
++async fn a_call_approved_in_the_hook_prompt_is_not_asked_again(cx: &mut TestAppContext) {
++    init_settings(cx, ALWAYS_CONFIRM_RM);
++    let (stream, _receiver) = ToolCallEventStream::test();
++    let stream = stream.with_native_hook_permission(NativeHookPermission::Approved);
++    let task = cx.update(|cx| stream.authorize("Run rm?", terminal("rm -rf build"), cx));
++    task.await.expect("the user already approved this call");
++}
++
++#[gpui::test]
++async fn only_a_default_confirm_yields_to_a_hook_allow(cx: &mut TestAppContext) {
++    init_settings(cx, ALWAYS_CONFIRM_RM);
++    cx.update(|cx| {
++        let permissions = &AgentSettings::get_global(cx).tool_permissions;
++        assert!(!native_hook_allow_skips_confirm(
++            "terminal",
++            &["rm -rf build".into()],
++            permissions
++        ));
++        assert!(native_hook_allow_skips_confirm(
++            "terminal",
++            &["ls".into()],
++            permissions
++        ));
++    });
++    init_settings(cx, "{}");
++    cx.update(|cx| {
++        let permissions = &AgentSettings::get_global(cx).tool_permissions;
++        assert!(native_hook_allow_skips_confirm(
++            "terminal",
++            &["ls".into()],
++            permissions
++        ));
++    });
++}
++
++#[test]
++fn permission_inputs_are_the_fields_tools_match_on() {
++    assert_eq!(
++        native_hook_permission_inputs(&json!({"command": "ls", "cd": "."})),
++        vec!["ls".to_string()]
++    );
++    assert_eq!(
++        native_hook_permission_inputs(&json!({"source_path": "a", "destination_path": "b"})),
++        vec!["a".to_string(), "b".to_string()]
++    );
++}
++
++#[gpui::test]
++async fn a_hook_ask_prompts_for_a_tool_that_never_prompts(cx: &mut TestAppContext) {
++    // Patch 0369, review finding 1: a read never calls authorize, so the ask prompts itself.
++    init_settings(
++        cx,
++        r#"{"agent": {"tool_permissions": {"default": "allow"}}}"#,
++    );
++    let (stream, mut receiver) = ToolCallEventStream::test();
++    let task = cx.update(|cx| {
++        cx.spawn(async move |cx| {
++            native_hook_ask(
++                &stream,
++                "read_file",
++                "Read",
++                "check",
++                &json!({"path": "a"}),
++                cx,
++            )
++            .await
++        })
++    });
++    let authorization = receiver.expect_authorization().await;
++    drop(authorization);
++    assert!(task.await.is_err(), "a dismissed prompt refuses the call");
++}
++
++#[gpui::test]
++async fn a_settings_deny_refuses_before_a_hook_ask_prompts(cx: &mut TestAppContext) {
+     init_settings(
+         cx,
+         r#"{"agent": {"tool_permissions": {"default": "deny"}}}"#,
+     );
+     let (stream, _receiver) = ToolCallEventStream::test();
+-    let stream = stream.with_native_hook_permission(NativeHookPermission::Allow);
+-    let task = cx.update(|cx| stream.authorize("Run ls?", terminal("ls"), cx));
++    let task = cx.update(|cx| {
++        cx.spawn(async move |cx| {
++            native_hook_ask(&stream, "read_file", "Read", "", &json!({"path": "a"}), cx).await
++        })
++    });
++    assert!(task.await.is_err());
++}
++
++#[gpui::test]
++async fn stop_ends_a_pending_hook_ask(cx: &mut TestAppContext) {
++    // Patch 0369, review finding 3: Stop does not wait on the hook's prompt.
++    init_settings(cx, "{}");
++    let (stream, mut receiver, mut cancel) = ToolCallEventStream::test_with_cancellation();
++    let task = cx.update(|cx| {
++        cx.spawn(async move |cx| {
++            native_hook_ask(&stream, "read_file", "Read", "", &json!({"path": "a"}), cx).await
++        })
++    });
++    let _authorization = receiver.expect_authorization().await;
++    cancel.send(true).expect("the stream is alive");
+     assert!(task.await.is_err());
+ }

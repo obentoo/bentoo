@@ -2134,6 +2134,9 @@ src_prepare() {
 		"${FILESDIR}/0343-agent-claude-code-hooks-for-the-native-agent-pretooluse-with-its-decision-posttooluse-stop.patch"
 		# 0344 (0.59.0): the i18n catalog follows 0342 and 0343.
 		"${FILESDIR}/0344-zeo-i18n-the-catalog-follows-0342-and-0343-the-native-agent-s-new-label.patch"
+		# 0369 (0.59.1): native hooks -- ask on every tool, always_confirm outranks a hook's allow,
+		# Stop ends a running hook, no hooks on a remote project.
+		"${FILESDIR}/0369-agent-native-hooks-ask-on-every-tool-always-confirm-outranks-allow-stop-ends-a-hook-none-on-remote.patch"
 	)
 
 	if use claude-agent-acp-plus; then
