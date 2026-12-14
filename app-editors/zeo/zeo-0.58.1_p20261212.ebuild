@@ -2810,6 +2810,9 @@ src_prepare() {
 			"${FILESDIR}/0317-agent-ui-the-lock-says-which-default-the-jail-skipped.patch"
 			# 0324 (0.57.0, Zed #57402): Start in Bypass per jailed project; outside the jail it is dropped.
 			"${FILESDIR}/0324-agent-servers-settings-ui-a-jailed-project-can-start-its-agent-in-bypass.patch"
+			# 0341 (0.58.1, zeo#1): the Hooks view reads a jailed agent's Claude folder from its
+			# launch record; 0337 builds without kekkai since 0.58.1. Last of the group.
+			"${FILESDIR}/0341-agent-ui-the-hooks-view-reads-a-jailed-agent-s-claude-folder-from-its-launch-record.patch"
 		)
 	fi
 
