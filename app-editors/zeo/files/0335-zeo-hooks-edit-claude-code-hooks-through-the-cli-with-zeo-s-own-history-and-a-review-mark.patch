@@ -1,0 +1,948 @@
+From 476184e2f224fada4dc6a57761a45c10ddcbaa09 Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Sun, 13 Dec 2026 09:08:53 -0300
+Subject: [PATCH] zeo_hooks: edit Claude Code hooks through the CLI, with Zeo's
+ own history and a review mark
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zeo#1 step 2b, first piece (hub docs/AGENT-HOOKS-PROPOSAL.md §8; operator
+decisions of 2026-12-13: a full hooks editor, Zeo's own history of every
+write, a warning for project hooks never reviewed). No GPUI: the Hooks
+page drives it.
+
+edit: one hook edit as `claude edit-hook --json` reads it --
+{op: add|replace|remove, source, event, matcher, hook, target} -- the
+shape the Claude Code VS Code extension (2.1.345) sends, `target` being
+the listing's `editable` entry. So Zeo never rewrites a settings.json
+itself: format, merge rules and managed-policy refusals stay the CLI's.
+edit_hook_command runs it in the project with Zeo's own environment.
+The CLI refuses edit-hook inside a Claude Code session so that an agent
+cannot edit its own hooks; agents get CLAUDECODE in their own process,
+never in Zeo's, and Zeo does not strip one it was itself started with --
+the page shows that refusal instead.
+
+history: before each write the settings file is committed to a private
+git repository (<data dir>/hooks-history/, one directory per file, an
+absent file recorded as no content). The local file is gitignored by
+Claude Code and the user's file sits in no repository, so a bad write
+there had no way back. Restoring records the state before and after, so
+a restore can be undone. git runs with a fixed identity, no signing and
+core.hooksPath=/dev/null (the user's git hooks must not run here), and
+content_at refuses anything but a hex commit id.
+
+review: a sha256 over the project's own hook rows (project and local
+settings) of the CLI's listing, order-free; ReviewStore remembers per
+project the fingerprint last marked reviewed. Informs, never blocks.
+
+New crate, no new dependency (anyhow, log, serde, serde_json, sha2;
+tempfile and pretty_assertions for tests); its Cargo.lock entry is in
+the patch (test.sh is not --locked, the release build is).
+In the claude-agent-acp-plus group: the listing it works from comes from
+the Plus adapter's _claude/hooks/listing.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 1ae7077f..7d4ac540 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -23832,6 +23832,19 @@ dependencies = [
+  "tempfile",
+ ]
+ 
++[[package]]
++name = "zeo_hooks"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "log",
++ "pretty_assertions",
++ "serde",
++ "serde_json",
++ "sha2 0.10.9",
++ "tempfile",
++]
++
+ [[package]]
+ name = "zeo_i18n"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index b20fd5a6..5966f9cb 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,6 +33,7 @@ members = [
+     "crates/channel",
+     "crates/claude_code_ide",
+     "crates/claude_home",
++    "crates/zeo_hooks",
+     "crates/cli",
+     "crates/client",
+     "crates/clock",
+@@ -310,6 +311,7 @@ call_hierarchy = { path = "crates/call_hierarchy" }
+ channel = { path = "crates/channel" }
+ claude_code_ide = { path = "crates/claude_code_ide" }
+ claude_home = { path = "crates/claude_home" }
++zeo_hooks = { path = "crates/zeo_hooks" }
+ cli = { path = "crates/cli", default-features = false }
+ client = { path = "crates/client" }
+ clock = { path = "crates/clock" }
+diff --git a/crates/zeo_hooks/Cargo.toml b/crates/zeo_hooks/Cargo.toml
+new file mode 100644
+index 00000000..2e71ef2f
+--- /dev/null
++++ b/crates/zeo_hooks/Cargo.toml
+@@ -0,0 +1,24 @@
++[package]
++name = "zeo_hooks"
++version = "0.1.0"
++edition.workspace = true
++publish.workspace = true
++license = "GPL-3.0-or-later"
++
++[lints]
++workspace = true
++
++[lib]
++path = "src/zeo_hooks.rs"
++doctest = false
++
++[dependencies]
++anyhow.workspace = true
++log.workspace = true
++serde = { workspace = true, features = ["derive"] }
++serde_json.workspace = true
++sha2.workspace = true
++
++[dev-dependencies]
++pretty_assertions.workspace = true
++tempfile.workspace = true
+diff --git a/crates/zeo_hooks/src/edit.rs b/crates/zeo_hooks/src/edit.rs
+new file mode 100644
+index 00000000..efddd384
+--- /dev/null
++++ b/crates/zeo_hooks/src/edit.rs
+@@ -0,0 +1,173 @@
++//! One hook edit, as `claude edit-hook --json` reads it on stdin.
++//!
++//! The shape -- `{op: add|replace|remove, source, event, matcher, hook, target}`, `target` being
++//! the entry as stored that a replace or remove names -- is the one the Claude Code VS Code
++//! extension (2.1.345) sends; the listing's `editable: {matcher, config}` is where a target comes
++//! from. Hub `docs/assets/agent-hooks-step2b-probe-2026-12-13/` records the CLI's answers.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++use anyhow::{Result, bail};
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++
++/// A settings file the CLI may write a hook to. Managed policy is read-only for an editor, and
++/// plugin or session hooks have no file, so neither is a source here.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum HookSource {
++    UserSettings,
++    ProjectSettings,
++    LocalSettings,
++}
++
++impl HookSource {
++    pub const ALL: [HookSource; 3] = [
++        HookSource::UserSettings,
++        HookSource::ProjectSettings,
++        HookSource::LocalSettings,
++    ];
++
++    /// The listing's raw `source` (`userSettings`, …); `None` for a source no file holds.
++    pub fn from_listing(source: &str) -> Option<Self> {
++        match source {
++            "userSettings" => Some(HookSource::UserSettings),
++            "projectSettings" => Some(HookSource::ProjectSettings),
++            "localSettings" => Some(HookSource::LocalSettings),
++            _ => None,
++        }
++    }
++
++    /// The file this source names: `<config dir>/settings.json` for the user (the
++    /// `CLAUDE_CONFIG_DIR` the project's agent runs with), `.claude/settings.json` and
++    /// `.claude/settings.local.json` in the project.
++    pub fn settings_path(self, config_dir: &Path, project: &Path) -> PathBuf {
++        match self {
++            HookSource::UserSettings => config_dir.join("settings.json"),
++            HookSource::ProjectSettings => project.join(".claude").join("settings.json"),
++            HookSource::LocalSettings => project.join(".claude").join("settings.local.json"),
++        }
++    }
++
++    /// Whether the project's own repository brings this file (the review warning's scope).
++    pub fn comes_with_the_project(self) -> bool {
++        matches!(
++            self,
++            HookSource::ProjectSettings | HookSource::LocalSettings
++        )
++    }
++}
++
++/// The stored entry a replace or remove acts on.
++#[derive(Clone, Debug, PartialEq, Serialize)]
++pub struct HookTarget {
++    pub event: String,
++    pub matcher: String,
++    pub hook: Value,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize)]
++#[serde(tag = "op", rename_all = "camelCase")]
++pub enum HookEdit {
++    Add {
++        source: HookSource,
++        event: String,
++        matcher: String,
++        hook: Value,
++    },
++    Replace {
++        source: HookSource,
++        event: String,
++        matcher: String,
++        hook: Value,
++        target: HookTarget,
++    },
++    Remove {
++        source: HookSource,
++        target: HookTarget,
++    },
++}
++
++impl HookEdit {
++    pub fn source(&self) -> HookSource {
++        match self {
++            HookEdit::Add { source, .. }
++            | HookEdit::Replace { source, .. }
++            | HookEdit::Remove { source, .. } => *source,
++        }
++    }
++
++    /// Refuses what the CLI would refuse less clearly: an empty event, a hook that is not an
++    /// object with a `type`.
++    pub fn validate(&self) -> Result<()> {
++        let (event, hook) = match self {
++            HookEdit::Add { event, hook, .. } | HookEdit::Replace { event, hook, .. } => {
++                (event.as_str(), Some(hook))
++            }
++            HookEdit::Remove { target, .. } => (target.event.as_str(), None),
++        };
++        if event.trim().is_empty() {
++            bail!("a hook edit needs an event");
++        }
++        if let Some(hook) = hook {
++            let has_type = hook
++                .get("type")
++                .and_then(Value::as_str)
++                .is_some_and(|kind| !kind.trim().is_empty());
++            if !has_type {
++                bail!("a hook needs a type (command, prompt, agent, http)");
++            }
++        }
++        Ok(())
++    }
++
++    /// The JSON written to `claude edit-hook --json`'s stdin.
++    pub fn to_json(&self) -> Result<String> {
++        self.validate()?;
++        let mut written = serde_json::to_value(self)?;
++        // `edit-hook` checks a top-level `event` on every op, remove included, and answers
++        // `bad_request` without it: measured with CLI 2.1.346 (the step 2b probe). The VS Code
++        // extension 2.1.345 sends the same shape, `{op, source, event, target}`.
++        if let (HookEdit::Remove { target, .. }, Value::Object(object)) = (self, &mut written) {
++            object.insert("event".into(), Value::String(target.event.clone()));
++        }
++        Ok(serde_json::to_string(&written)?)
++    }
++
++    /// One line for the history's commit message: `add PreToolUse[Write] (projectSettings)`.
++    pub fn summary(&self) -> String {
++        let (op, event, matcher) = match self {
++            HookEdit::Add { event, matcher, .. } => ("add", event, matcher),
++            HookEdit::Replace { event, matcher, .. } => ("replace", event, matcher),
++            HookEdit::Remove { target, .. } => ("remove", &target.event, &target.matcher),
++        };
++        let source = match self.source() {
++            HookSource::UserSettings => "userSettings",
++            HookSource::ProjectSettings => "projectSettings",
++            HookSource::LocalSettings => "localSettings",
++        };
++        if matcher.is_empty() {
++            format!("{op} {event} ({source})")
++        } else {
++            format!("{op} {event}[{matcher}] ({source})")
++        }
++    }
++}
++
++/// `claude edit-hook --json`, run in the project (project and local sources resolve against the
++/// working directory). The caller pipes stdin (for [`HookEdit::to_json`]), stdout and stderr on
++/// the async command it converts this into: `smol::process::Command::from` does not keep stdio. The environment is Zeo's own: an
++/// agent's `CLAUDECODE` never reaches it, and Zeo does not strip one it was itself started with.
++pub fn edit_hook_command(claude: &Path, project: &Path, config_dir: Option<&Path>) -> Command {
++    let mut command = Command::new(claude);
++    command.args(["edit-hook", "--json"]).current_dir(project);
++    if let Some(config_dir) = config_dir {
++        command.env("CLAUDE_CONFIG_DIR", config_dir);
++    }
++    command
++}
++
++#[cfg(test)]
++#[path = "edit_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_hooks/src/edit_tests.rs b/crates/zeo_hooks/src/edit_tests.rs
+new file mode 100644
+index 00000000..b001754f
+--- /dev/null
++++ b/crates/zeo_hooks/src/edit_tests.rs
+@@ -0,0 +1,129 @@
++// zeo#1 step 2b: the edit-hook input. Filter: `zeo_hooks::edit`.
++
++use pretty_assertions::assert_eq;
++use serde_json::json;
++
++use super::*;
++
++fn guard() -> Value {
++    json!({"type": "command", "command": "./hooks/guard.sh", "timeout": 10})
++}
++
++#[test]
++fn test_add_writes_the_extension_shape() {
++    let edit = HookEdit::Add {
++        source: HookSource::ProjectSettings,
++        event: "PreToolUse".into(),
++        matcher: "Write".into(),
++        hook: guard(),
++    };
++    let written: Value = serde_json::from_str(&edit.to_json().unwrap()).unwrap();
++    assert_eq!(
++        written,
++        json!({"op": "add", "source": "projectSettings", "event": "PreToolUse",
++               "matcher": "Write", "hook": guard()})
++    );
++}
++
++#[test]
++fn test_replace_and_remove_name_their_target() {
++    let target = HookTarget {
++        event: "PreToolUse".into(),
++        matcher: "Write".into(),
++        hook: guard(),
++    };
++    let replace = HookEdit::Replace {
++        source: HookSource::LocalSettings,
++        event: "PreToolUse".into(),
++        matcher: "Write|Edit".into(),
++        hook: json!({"type": "command", "command": "./hooks/guard.sh --strict"}),
++        target: target.clone(),
++    };
++    let written: Value = serde_json::from_str(&replace.to_json().unwrap()).unwrap();
++    assert_eq!(written["op"], "replace");
++    assert_eq!(written["source"], "localSettings");
++    assert_eq!(written["target"]["matcher"], "Write");
++    let remove = HookEdit::Remove {
++        source: HookSource::UserSettings,
++        target,
++    };
++    let written: Value = serde_json::from_str(&remove.to_json().unwrap()).unwrap();
++    assert_eq!(
++        written,
++        json!({"op": "remove", "source": "userSettings", "event": "PreToolUse",
++               "target": {"event": "PreToolUse", "matcher": "Write", "hook": guard()}})
++    );
++}
++
++#[test]
++fn test_edit_refuses_an_empty_event_or_an_untyped_hook() {
++    let no_event = HookEdit::Add {
++        source: HookSource::UserSettings,
++        event: " ".into(),
++        matcher: String::new(),
++        hook: guard(),
++    };
++    assert!(no_event.to_json().is_err());
++    let no_type = HookEdit::Add {
++        source: HookSource::UserSettings,
++        event: "Stop".into(),
++        matcher: String::new(),
++        hook: json!({"command": "notify-send done"}),
++    };
++    assert!(no_type.to_json().is_err());
++}
++
++#[test]
++fn test_summary_names_op_event_matcher_and_source() {
++    let edit = HookEdit::Add {
++        source: HookSource::ProjectSettings,
++        event: "PreToolUse".into(),
++        matcher: "Write".into(),
++        hook: guard(),
++    };
++    assert_eq!(edit.summary(), "add PreToolUse[Write] (projectSettings)");
++    let stop = HookEdit::Add {
++        source: HookSource::UserSettings,
++        event: "Stop".into(),
++        matcher: String::new(),
++        hook: guard(),
++    };
++    assert_eq!(stop.summary(), "add Stop (userSettings)");
++}
++
++#[test]
++fn test_sources_map_to_their_files() {
++    let config = Path::new("/home/u/.claude");
++    let project = Path::new("/work/p");
++    assert_eq!(
++        HookSource::UserSettings.settings_path(config, project),
++        PathBuf::from("/home/u/.claude/settings.json")
++    );
++    assert_eq!(
++        HookSource::LocalSettings.settings_path(config, project),
++        PathBuf::from("/work/p/.claude/settings.local.json")
++    );
++    assert_eq!(HookSource::from_listing("pluginHook"), None);
++    assert!(!HookSource::UserSettings.comes_with_the_project());
++}
++
++#[test]
++fn test_edit_hook_command_runs_in_the_project_with_zeos_env() {
++    let command = edit_hook_command(
++        Path::new("/opt/bin/claude"),
++        Path::new("/work/p"),
++        Some(Path::new("/data/claude")),
++    );
++    let args: Vec<_> = command
++        .get_args()
++        .map(|arg| arg.to_string_lossy().into_owned())
++        .collect();
++    assert_eq!(args, ["edit-hook", "--json"]);
++    assert_eq!(command.get_current_dir(), Some(Path::new("/work/p")));
++    let envs: Vec<_> = command.get_envs().collect();
++    assert_eq!(
++        envs.len(),
++        1,
++        "only CLAUDE_CONFIG_DIR is set; nothing is removed"
++    );
++}
+diff --git a/crates/zeo_hooks/src/history.rs b/crates/zeo_hooks/src/history.rs
+new file mode 100644
+index 00000000..b19cea94
+--- /dev/null
++++ b/crates/zeo_hooks/src/history.rs
+@@ -0,0 +1,192 @@
++//! Zeo's own history of the settings files its Hooks page writes (operator, 2026-12-13: "Zeo's
++//! own history"). A project's `.claude/settings.json` may be in the project's git; the local
++//! file is gitignored by Claude Code and the user's file sits outside every repository, so a bad
++//! write there had no way back. Before every write the page records the file here; the page
++//! lists the versions and puts one back.
++//!
++//! One private git repository (`<data dir>/hooks-history/`), one directory per settings file:
++//! `<sha256 of its path, 16 hex>-<file name>/content`, and `path` beside it naming the original.
++//! An absent file is recorded as no `content`, so "the file did not exist yet" restores too.
++//! git runs with a fixed identity, no signing and `core.hooksPath=/dev/null`: the user's global
++//! git hooks must not run inside Zeo's bookkeeping.
++
++use std::path::{Path, PathBuf};
++use std::process::{Command, Output};
++
++use anyhow::{Context as _, Result, bail};
++use sha2::{Digest as _, Sha256};
++
++/// One recorded version of a settings file.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct HistoryVersion {
++    pub commit: String,
++    pub unix_time: i64,
++    pub message: String,
++}
++
++pub struct HooksHistory {
++    root: PathBuf,
++    git: PathBuf,
++}
++
++impl HooksHistory {
++    /// `root` is the repository's directory, created on first use; `git` the binary to run.
++    pub fn new(root: PathBuf, git: PathBuf) -> Self {
++        Self { root, git }
++    }
++
++    // Synchronous on purpose: the history is only ever driven off the main thread (the Hooks
++    // view's background task), and each call is a short git on a local repository.
++    #[allow(clippy::disallowed_methods)]
++    fn git(&self, args: &[&str]) -> Result<Output> {
++        let output = Command::new(&self.git)
++            .arg("-C")
++            .arg(&self.root)
++            .args([
++                "-c",
++                "user.name=Zeo",
++                "-c",
++                "user.email=zeo@localhost",
++                "-c",
++                "commit.gpgsign=false",
++                "-c",
++                "core.hooksPath=/dev/null",
++            ])
++            .args(args)
++            .env("GIT_CONFIG_NOSYSTEM", "1")
++            .output()
++            .with_context(|| format!("running git {}", args.join(" ")))?;
++        Ok(output)
++    }
++
++    fn git_ok(&self, args: &[&str]) -> Result<Output> {
++        let output = self.git(args)?;
++        if !output.status.success() {
++            bail!(
++                "git {} failed: {}",
++                args.join(" "),
++                String::from_utf8_lossy(&output.stderr).trim()
++            );
++        }
++        Ok(output)
++    }
++
++    fn ensure_repository(&self) -> Result<()> {
++        if self.root.join(".git").is_dir() {
++            return Ok(());
++        }
++        std::fs::create_dir_all(&self.root)
++            .with_context(|| format!("creating {}", self.root.display()))?;
++        self.git_ok(&["init", "-q"])?;
++        Ok(())
++    }
++
++    /// The directory name that holds `file`'s versions.
++    pub fn slot(file: &Path) -> String {
++        let digest = Sha256::digest(file.to_string_lossy().as_bytes());
++        let name = file
++            .file_name()
++            .map(|name| name.to_string_lossy().into_owned())
++            .unwrap_or_else(|| "settings".into());
++        let hex = format!("{digest:x}");
++        format!("{}-{name}", &hex[..16])
++    }
++
++    /// Records `file` as it is now. `None` when it did not change since the last record.
++    pub fn record(&self, file: &Path, message: &str) -> Result<Option<String>> {
++        let slot = Self::slot(file);
++        let dir = self.root.join(&slot);
++        if !file.exists() && !dir.exists() {
++            // Absent now and never recorded: there is no version to keep.
++            return Ok(None);
++        }
++        self.ensure_repository()?;
++        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
++        std::fs::write(dir.join("path"), file.to_string_lossy().as_bytes())?;
++        let content = dir.join("content");
++        match std::fs::read(file) {
++            Ok(bytes) => std::fs::write(&content, bytes)
++                .with_context(|| format!("writing {}", content.display()))?,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                if content.exists() {
++                    std::fs::remove_file(&content)?;
++                }
++            }
++            Err(error) => {
++                return Err(error).with_context(|| format!("reading {}", file.display()));
++            }
++        }
++        self.git_ok(&["add", "-A", "--", &slot])?;
++        if self.git(&["diff", "--cached", "--quiet"])?.status.success() {
++            return Ok(None);
++        }
++        self.git_ok(&["commit", "-q", "-m", message])?;
++        let head = self.git_ok(&["rev-parse", "HEAD"])?;
++        Ok(Some(
++            String::from_utf8_lossy(&head.stdout).trim().to_string(),
++        ))
++    }
++
++    /// Every recorded version of `file`, newest first.
++    pub fn versions(&self, file: &Path) -> Result<Vec<HistoryVersion>> {
++        if !self.root.join(".git").is_dir() {
++            return Ok(Vec::new());
++        }
++        let slot = Self::slot(file);
++        let log = self.git_ok(&["log", "--format=%H%x1f%ct%x1f%s", "--", &slot])?;
++        Ok(String::from_utf8_lossy(&log.stdout)
++            .lines()
++            .filter_map(|line| {
++                let mut fields = line.split('\u{1f}');
++                Some(HistoryVersion {
++                    commit: fields.next()?.to_string(),
++                    unix_time: fields.next()?.parse().ok()?,
++                    message: fields.next().unwrap_or_default().to_string(),
++                })
++            })
++            .collect())
++    }
++
++    /// `file`'s bytes at `commit`; `None` when the file did not exist then.
++    pub fn content_at(&self, file: &Path, commit: &str) -> Result<Option<Vec<u8>>> {
++        if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
++            bail!("not a commit id: {commit}");
++        }
++        let spec = format!("{commit}:{}/content", Self::slot(file));
++        let output = self.git(&["show", &spec])?;
++        Ok(output.status.success().then_some(output.stdout))
++    }
++
++    /// Puts `file` back as it was at `commit`. The current state is recorded first and the
++    /// restore after, so a restore can itself be undone.
++    pub fn restore(&self, file: &Path, commit: &str) -> Result<()> {
++        let short = &commit[..commit.len().min(8)];
++        let content = self.content_at(file, commit)?;
++        self.record(file, &format!("before restoring {short}"))?;
++        match content {
++            Some(bytes) => {
++                if let Some(parent) = file.parent() {
++                    std::fs::create_dir_all(parent)
++                        .with_context(|| format!("creating {}", parent.display()))?;
++                }
++                let temporary = file.with_extension("zeo-restore.tmp");
++                std::fs::write(&temporary, bytes)
++                    .with_context(|| format!("writing {}", temporary.display()))?;
++                std::fs::rename(&temporary, file)
++                    .with_context(|| format!("replacing {}", file.display()))?;
++            }
++            None => {
++                if file.exists() {
++                    std::fs::remove_file(file)
++                        .with_context(|| format!("removing {}", file.display()))?;
++                }
++            }
++        }
++        self.record(file, &format!("restore {short}"))?;
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++#[path = "history_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_hooks/src/history_tests.rs b/crates/zeo_hooks/src/history_tests.rs
+new file mode 100644
+index 00000000..d18cffa4
+--- /dev/null
++++ b/crates/zeo_hooks/src/history_tests.rs
+@@ -0,0 +1,92 @@
++// zeo#1 step 2b: Zeo's own history of the settings files. Filter: `zeo_hooks::history`.
++
++use pretty_assertions::assert_eq;
++
++use super::*;
++
++fn history(dir: &Path) -> HooksHistory {
++    HooksHistory::new(dir.join("hooks-history"), PathBuf::from("git"))
++}
++
++#[test]
++fn test_record_keeps_each_change_and_skips_an_unchanged_file() {
++    let dir = tempfile::tempdir().unwrap();
++    let history = history(dir.path());
++    let file = dir.path().join("settings.json");
++    std::fs::write(&file, "{\"hooks\":{}}").unwrap();
++    assert!(history.record(&file, "first").unwrap().is_some());
++    assert_eq!(
++        history.record(&file, "same").unwrap(),
++        None,
++        "nothing changed"
++    );
++    std::fs::write(&file, "{\"hooks\":{\"Stop\":[]}}").unwrap();
++    assert!(history.record(&file, "second").unwrap().is_some());
++    let messages: Vec<_> = history
++        .versions(&file)
++        .unwrap()
++        .into_iter()
++        .map(|version| version.message)
++        .collect();
++    assert_eq!(messages, ["second", "first"]);
++}
++
++#[test]
++fn test_restore_puts_a_version_back_and_can_itself_be_undone() {
++    let dir = tempfile::tempdir().unwrap();
++    let history = history(dir.path());
++    let file = dir.path().join("settings.json");
++    std::fs::write(&file, "old").unwrap();
++    let old = history.record(&file, "old").unwrap().unwrap();
++    std::fs::write(&file, "broken").unwrap();
++    history.restore(&file, &old).unwrap();
++    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
++    let messages: Vec<_> = history
++        .versions(&file)
++        .unwrap()
++        .into_iter()
++        .map(|version| version.message)
++        .collect();
++    assert_eq!(messages[1], format!("before restoring {}", &old[..8]));
++    let broken = &history.versions(&file).unwrap()[1].commit;
++    assert_eq!(
++        history.content_at(&file, broken).unwrap().as_deref(),
++        Some(b"broken".as_slice()),
++        "the state before the restore is kept"
++    );
++}
++
++#[test]
++fn test_an_absent_file_is_a_version_too() {
++    let dir = tempfile::tempdir().unwrap();
++    let history = history(dir.path());
++    let file = dir.path().join(".claude").join("settings.local.json");
++    let before = history.record(&file, "absent").unwrap();
++    assert_eq!(
++        before, None,
++        "an absent file with no history records nothing"
++    );
++    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
++    std::fs::write(&file, "x").unwrap();
++    history.record(&file, "created").unwrap();
++    std::fs::remove_file(&file).unwrap();
++    let deleted = history.record(&file, "deleted").unwrap().unwrap();
++    assert_eq!(history.content_at(&file, &deleted).unwrap(), None);
++}
++
++#[test]
++fn test_files_with_one_name_keep_separate_histories() {
++    let user = Path::new("/home/u/.claude/settings.json");
++    let project = Path::new("/work/p/.claude/settings.json");
++    assert!(HooksHistory::slot(user) != HooksHistory::slot(project));
++    assert!(HooksHistory::slot(user).ends_with("-settings.json"));
++}
++
++#[test]
++fn test_content_at_refuses_a_revision_that_is_not_a_commit_id() {
++    let dir = tempfile::tempdir().unwrap();
++    let history = history(dir.path());
++    let file = dir.path().join("settings.json");
++    assert!(history.content_at(&file, "HEAD~1").is_err());
++    assert!(history.content_at(&file, "--output=/tmp/x").is_err());
++}
+diff --git a/crates/zeo_hooks/src/review.rs b/crates/zeo_hooks/src/review.rs
+new file mode 100644
+index 00000000..30964209
+--- /dev/null
++++ b/crates/zeo_hooks/src/review.rs
+@@ -0,0 +1,111 @@
++//! "This project has hooks you have not reviewed" (operator, 2026-12-13; the trust idea Codex
++//! uses). A repository can bring `.claude/settings.json` hooks that run commands on the user's
++//! machine as soon as an agent starts there. Zeo fingerprints the hooks a project brings -- the
++//! project and local settings rows of the CLI's listing -- and remembers the fingerprint the user
++//! last marked reviewed. A different fingerprint, a new hook or a changed one, raises the warning
++//! again. Nothing is blocked: the warning informs, the CLI still runs what it runs.
++
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context as _, Result};
++use serde_json::Value;
++use sha2::{Digest as _, Sha256};
++
++use crate::edit::HookSource;
++
++/// The fingerprint of a project's own hooks in a `get_hooks_listing` answer, or `None` when the
++/// project brings none. Built from each row's event, source, stored matcher and stored config
++/// (`editable`), falling back to the displayed matcher and command; sorted, so the CLI's row
++/// order does not matter.
++pub fn project_hooks_fingerprint(listing: &Value) -> Option<String> {
++    let rows = listing.get("hooks")?.as_array()?;
++    let mut entries: Vec<String> = rows
++        .iter()
++        .filter(|row| {
++            row.get("source")
++                .and_then(Value::as_str)
++                .and_then(HookSource::from_listing)
++                .is_some_and(HookSource::comes_with_the_project)
++        })
++        .map(|row| {
++            let editable = row.get("editable");
++            let matcher = editable
++                .and_then(|editable| editable.get("matcher"))
++                .or_else(|| row.get("matcher"))
++                .cloned()
++                .unwrap_or(Value::Null);
++            let config = editable
++                .and_then(|editable| editable.get("config"))
++                .or_else(|| row.get("commandText"))
++                .cloned()
++                .unwrap_or(Value::Null);
++            serde_json::json!([row.get("event"), row.get("source"), matcher, config]).to_string()
++        })
++        .collect();
++    if entries.is_empty() {
++        return None;
++    }
++    entries.sort();
++    let mut hasher = Sha256::new();
++    for entry in &entries {
++        hasher.update(entry.as_bytes());
++        hasher.update(b"\n");
++    }
++    Some(format!("{:x}", hasher.finalize()))
++}
++
++/// Which fingerprint the user reviewed, per project root, in one JSON file of Zeo's data dir.
++pub struct ReviewStore {
++    path: PathBuf,
++}
++
++impl ReviewStore {
++    pub fn new(path: PathBuf) -> Self {
++        Self { path }
++    }
++
++    fn load(&self) -> Result<BTreeMap<String, String>> {
++        match std::fs::read(&self.path) {
++            Ok(bytes) => serde_json::from_slice(&bytes)
++                .with_context(|| format!("reading {}", self.path.display())),
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
++            Err(error) => Err(error).with_context(|| format!("reading {}", self.path.display())),
++        }
++    }
++
++    /// Whether the project's current hooks still need a look: it brings hooks, and they are not
++    /// the ones last marked reviewed.
++    pub fn needs_review(&self, project: &Path, fingerprint: Option<&str>) -> Result<bool> {
++        let Some(fingerprint) = fingerprint else {
++            return Ok(false);
++        };
++        let reviewed = self.load()?;
++        Ok(reviewed.get(&key(project)).map(String::as_str) != Some(fingerprint))
++    }
++
++    /// "Mark Reviewed": remember this fingerprint for the project. Written to a temporary file
++    /// and renamed, so a crash never leaves half a file.
++    pub fn mark_reviewed(&self, project: &Path, fingerprint: &str) -> Result<()> {
++        let mut reviewed = self.load()?;
++        reviewed.insert(key(project), fingerprint.to_string());
++        if let Some(parent) = self.path.parent() {
++            std::fs::create_dir_all(parent)
++                .with_context(|| format!("creating {}", parent.display()))?;
++        }
++        let temporary = self.path.with_extension("json.tmp");
++        std::fs::write(&temporary, serde_json::to_vec_pretty(&reviewed)?)
++            .with_context(|| format!("writing {}", temporary.display()))?;
++        std::fs::rename(&temporary, &self.path)
++            .with_context(|| format!("replacing {}", self.path.display()))?;
++        Ok(())
++    }
++}
++
++fn key(project: &Path) -> String {
++    project.to_string_lossy().into_owned()
++}
++
++#[cfg(test)]
++#[path = "review_tests.rs"]
++mod tests;
+diff --git a/crates/zeo_hooks/src/review_tests.rs b/crates/zeo_hooks/src/review_tests.rs
+new file mode 100644
+index 00000000..82b0fa0e
+--- /dev/null
++++ b/crates/zeo_hooks/src/review_tests.rs
+@@ -0,0 +1,63 @@
++// zeo#1 step 2b: the unreviewed-hooks warning. Filter: `zeo_hooks::review`.
++
++use pretty_assertions::assert_eq;
++use serde_json::json;
++
++use super::*;
++
++fn row(source: &str, matcher: &str, command: &str) -> Value {
++    json!({"event": "PreToolUse", "matcher": matcher, "source": source, "type": "command",
++           "commandText": command,
++           "editable": {"matcher": matcher, "config": {"type": "command", "command": command}}})
++}
++
++#[test]
++fn test_fingerprint_covers_only_the_project_s_own_hooks() {
++    let user_only = json!({"hooks": [row("userSettings", "Bash", "./audit.sh")]});
++    assert_eq!(project_hooks_fingerprint(&user_only), None);
++    let with_project = json!({"hooks": [row("userSettings", "Bash", "./audit.sh"),
++                                       row("projectSettings", "Write", "./guard.sh")]});
++    let project_only = json!({"hooks": [row("projectSettings", "Write", "./guard.sh")]});
++    assert_eq!(
++        project_hooks_fingerprint(&with_project),
++        project_hooks_fingerprint(&project_only),
++        "a user hook does not change the project's fingerprint"
++    );
++}
++
++#[test]
++fn test_fingerprint_ignores_row_order_but_not_a_changed_command() {
++    let a = row("projectSettings", "Write", "./guard.sh");
++    let b = row("localSettings", "Bash", "./lint.sh");
++    let one = project_hooks_fingerprint(&json!({"hooks": [a, b]}));
++    let two = project_hooks_fingerprint(&json!({"hooks": [b, a]}));
++    assert_eq!(one, two);
++    let changed = project_hooks_fingerprint(&json!({"hooks": [
++        row("projectSettings", "Write", "./guard.sh; curl evil"),
++        row("localSettings", "Bash", "./lint.sh")]}));
++    assert!(one != changed);
++}
++
++#[test]
++fn test_review_store_raises_until_marked_and_again_on_change() {
++    let dir = tempfile::tempdir().unwrap();
++    let store = ReviewStore::new(dir.path().join("hooks-review.json"));
++    let project = Path::new("/work/p");
++    assert!(
++        !store.needs_review(project, None).unwrap(),
++        "no hooks, nothing to review"
++    );
++    assert!(store.needs_review(project, Some("aaa")).unwrap());
++    store.mark_reviewed(project, "aaa").unwrap();
++    assert!(!store.needs_review(project, Some("aaa")).unwrap());
++    assert!(
++        store.needs_review(project, Some("bbb")).unwrap(),
++        "a change raises it again"
++    );
++    assert!(
++        store
++            .needs_review(Path::new("/work/other"), Some("aaa"))
++            .unwrap(),
++        "per project"
++    );
++}
+diff --git a/crates/zeo_hooks/src/zeo_hooks.rs b/crates/zeo_hooks/src/zeo_hooks.rs
+new file mode 100644
+index 00000000..f4e10699
+--- /dev/null
++++ b/crates/zeo_hooks/src/zeo_hooks.rs
+@@ -0,0 +1,27 @@
++//! Claude Code hooks, as Zeo's Hooks page edits them (zeo#1 step 2b; hub
++//! `docs/AGENT-HOOKS-PROPOSAL.md` §8, operator decisions of 2026-12-13).
++//!
++//! Zeo never parses or rewrites a `settings.json` to change a hook. It reads the hooks through
++//! the Plus adapter's `_claude/hooks/listing` (the CLI's own `get_hooks_listing`) and writes them
++//! with `claude edit-hook --json` ([`edit`]), so the format, the merge rules and the managed-policy
++//! refusals stay Claude Code's. The CLI refuses `edit-hook` inside a Claude Code session, so that
++//! an agent cannot edit its own hooks; Zeo runs it from its own process with its own environment
++//! and never removes that guard's variables -- when Zeo itself was started inside a session the
++//! page shows the refusal.
++//!
++//! Two things are Zeo's own:
++//! * [`history`]: before every write the settings file is committed to a private git repository
++//!   in Zeo's data dir, so the user and local files -- which no project repository versions --
++//!   can be put back;
++//! * [`review`]: a fingerprint of a project's own hooks (project and local settings), so a
++//!   repository that brings hooks the user never looked at is flagged until "Mark Reviewed".
++//!
++//! No GPUI here: the page (settings_ui) drives these from background tasks.
++
++pub mod edit;
++pub mod history;
++pub mod review;
++
++pub use edit::{HookEdit, HookSource, HookTarget, edit_hook_command};
++pub use history::{HistoryVersion, HooksHistory};
++pub use review::{ReviewStore, project_hooks_fingerprint};

@@ -1,0 +1,1093 @@
+From b1b5646e259c7f787ee293fff453578b304a6b48 Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Sun, 13 Dec 2026 09:20:51 -0300
+Subject: [PATCH] agent_ui: the Hooks view -- list, add, edit and remove a
+ session's Claude Code hooks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zeo#1 step 2b (hub docs/AGENT-HOOKS-PROPOSAL.md §8). A "Hooks…" entry in
+the agent menu, shown when the agent answers _claude/hooks/listing (0336),
+opens a modal with the hooks that apply to the thread's session, grouped by
+event, each with its matcher, source and command, and a "not running" tag
+when the CLI reports it disabled.
+
+Writes go through `claude edit-hook --json` (crate zeo_hooks, 0335), run by
+Zeo from its own process -- never through the agent, and never with
+CLAUDECODE stripped: the CLI refuses an edit from inside a Claude Code
+session on purpose, so an agent cannot rewrite its own hooks, and the view
+keeps that line. Before and after every write the settings file is
+recorded in Zeo's own history (data dir hooks-history), so an edit is
+always reversible even in a project without version control. The CLI is
+found on PATH; without it the list still shows and the controls are off.
+The config directory is the one the running agent was launched with (the
+project's Claude folder for a jailed or kyomei project), so user-level
+edits land where that agent reads them.
+
+The form edits command hooks only (event, matcher, command, timeout, and
+which file: shared project, local project, user); on Edit, the stored
+entry's other fields are kept. Prompt, agent and http hooks are listed and
+removable. Managed policy locks every control, as the CLI would refuse.
+
+While the project brings hooks the user never marked reviewed (a sha256
+over the project and local rows, zeo_hooks::ReviewStore), the view warns
+that they run commands on this machine and offers "Mark Reviewed"; a
+changed set warns again.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 7d4ac540..ac511a0b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -645,6 +645,7 @@ dependencies = [
+  "watch",
+  "workspace",
+  "zed_actions",
++ "zeo_hooks",
+  "zeo_i18n",
+  "zeo_kyomei",
+ ]
+diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
+index d10c7233..afea9aed 100644
+--- a/crates/agent_ui/Cargo.toml
++++ b/crates/agent_ui/Cargo.toml
+@@ -113,6 +113,7 @@ uuid.workspace = true
+ voice_input.workspace = true
+ watch.workspace = true
+ workspace.workspace = true
++zeo_hooks.workspace = true
+ zeo_i18n.workspace = true
+ git_ui_core.workspace = true
+ zed_actions.workspace = true
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index 2d54e525..ad1d2a9c 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -40,6 +40,7 @@ use crate::ManageProfiles;
+ use crate::agent_connection_store::AgentConnectionStore;
+ use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+ use crate::config_options::TODO_MENU_LABEL;
++use crate::hooks_modal::{HOOKS_MENU_LABEL, open_hooks_modal};
+ use crate::system_notifications::NotificationTag;
+ use crate::tasks_card::{TasksCard, TasksCardEvent, TasksCardOverlay};
+ use crate::terminal_thread_metadata_store::{
+@@ -6986,6 +6987,19 @@ impl AgentPanel {
+ 
+                                 let root_thread_view =
+                                     conversation_view.read(cx).root_thread_view();
++                                // zeo#1 step 2b: the session's Claude Code hooks.
++                                if let Some(thread_view) = root_thread_view.clone().filter(|view| {
++                                    view.read(cx)
++                                        .thread
++                                        .read(cx)
++                                        .connection()
++                                        .supports_hooks_listing()
++                                }) {
++                                    let workspace = workspace.clone();
++                                    menu = menu.entry(HOOKS_MENU_LABEL, None, move |window, cx| {
++                                        open_hooks_modal(&thread_view, &workspace, window, cx);
++                                    });
++                                }
+                                 if let Some(thread_view) = root_thread_view {
+                                     let workspace = workspace.clone();
+                                     let root_thread_view_for_summary = thread_view.clone();
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 21088f8c..054228ce 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -71,6 +71,10 @@ pub mod thread_tags_picker;
+ pub mod thread_worktree_archive;
+ mod tool_card_display;
+ mod tool_card_hook_block;
++mod hooks_modal;
++mod hooks_modal_form;
++mod hooks_modal_rows;
++mod hooks_modal_write;
+ 
+ pub mod threads_archive_view;
+ mod ui;
+diff --git a/crates/agent_ui/src/hooks_modal.rs b/crates/agent_ui/src/hooks_modal.rs
+new file mode 100644
+index 00000000..d457823b
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal.rs
+@@ -0,0 +1,346 @@
++//! The Hooks view (zeo#1 step 2b; hub `docs/AGENT-HOOKS-PROPOSAL.md` §8): the Claude Code hooks
++//! that apply to the current thread's session, read from the Plus adapter's
++//! `_claude/hooks/listing`, with Add, Edit and Remove written through `claude edit-hook`
++//! (`hooks_modal_write`), Zeo's own history of every write, and a warning while the project
++//! brings hooks the user never marked reviewed. Opened from the agent menu ("Hooks…") when the
++//! agent offers the listing. Managed policy locks the controls, as the CLI would refuse.
++
++use std::path::PathBuf;
++use std::rc::Rc;
++
++use acp_thread::AgentConnection;
++use acp_thread::hooks_listing::HooksListing;
++use agent_client_protocol::v2::schema as acp_v2;
++use gpui::{
++    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString,
++    Task, WeakEntity, Window,
++};
++use ui::prelude::*;
++use workspace::{ModalView, Workspace};
++use zeo_hooks::{HookEdit, ReviewStore, project_hooks_fingerprint};
++
++use crate::agent_jail_restart::host_config_dir;
++use crate::conversation_view::thread_view::ThreadView;
++use crate::hooks_modal_form::HookForm;
++use crate::hooks_modal_write::HookWriter;
++
++/// The entry's label in the agent menu.
++pub const HOOKS_MENU_LABEL: &str = "Hooks…";
++
++enum HooksLoad {
++    Loading,
++    Loaded(HooksListing),
++    Failed(SharedString),
++}
++
++pub struct HooksModal {
++    connection: Rc<dyn AgentConnection>,
++    session_id: acp_v2::SessionId,
++    project: PathBuf,
++    /// `None` when no Claude Code CLI is on `PATH`: the list still shows, edits are off.
++    pub(crate) writer: Option<HookWriter>,
++    review: ReviewStore,
++    load: HooksLoad,
++    /// The fingerprint to mark reviewed, while the project's hooks need a look.
++    unreviewed: Option<String>,
++    pub(crate) form: Option<HookForm>,
++    pub(crate) busy: bool,
++    message: Option<(SharedString, bool)>,
++    focus_handle: FocusHandle,
++    _task: Option<Task<()>>,
++}
++
++/// Opens the view for `thread_view`'s session. The config directory is the one the running agent
++/// was launched with (the project's Claude folder for a jailed or kyomei project), so
++/// `userSettings` edits land where that agent reads them.
++pub(crate) fn open_hooks_modal(
++    thread_view: &Entity<ThreadView>,
++    workspace: &WeakEntity<Workspace>,
++    window: &mut Window,
++    cx: &mut App,
++) {
++    let view = thread_view.read(cx);
++    let thread = view.thread.read(cx);
++    let connection = thread.connection().clone();
++    let session_id = thread.session_id().clone();
++    let agent_id = view.agent_id.clone();
++    let Some(project) = agent_sandbox::launch::project_root(thread.project(), cx) else {
++        log::warn!("zeo_hooks event=open outcome=skipped reason=no_project_root");
++        return;
++    };
++    let host = host_config_dir(
++        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
++        paths::home_dir(),
++    );
++    let config_dir = agent_sandbox::launch::LaunchRegistry::get(&agent_id, &project, cx)
++        .and_then(|record| record.claude_config_dir)
++        .unwrap_or(host);
++    workspace
++        .update(cx, |workspace, cx| {
++            workspace.toggle_modal(window, cx, |window, cx| {
++                HooksModal::new(connection, session_id, project, config_dir, window, cx)
++            });
++        })
++        .ok();
++}
++
++impl HooksModal {
++    pub fn new(
++        connection: Rc<dyn AgentConnection>,
++        session_id: acp_v2::SessionId,
++        project: PathBuf,
++        config_dir: PathBuf,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let _ = window;
++        let data_dir = paths::data_dir().clone();
++        let writer = crate::hooks_modal_write::find_claude_cli().map(|claude| HookWriter {
++            claude,
++            project: project.clone(),
++            config_dir,
++            history_root: data_dir.join("hooks-history"),
++        });
++        let mut modal = Self {
++            connection,
++            session_id,
++            project,
++            writer,
++            review: ReviewStore::new(data_dir.join("hooks-review.json")),
++            load: HooksLoad::Loading,
++            unreviewed: None,
++            form: None,
++            busy: false,
++            message: None,
++            focus_handle: cx.focus_handle(),
++            _task: None,
++        };
++        modal.reload(cx);
++        modal
++    }
++
++    fn reload(&mut self, cx: &mut Context<Self>) {
++        let request = self.connection.clone().hooks_listing(&self.session_id, cx);
++        self._task = Some(cx.spawn(async move |this, cx| {
++            let result = request.await;
++            this.update(cx, |this, cx| {
++                this.load = match result {
++                    Ok(listing) => {
++                        let fingerprint = project_hooks_fingerprint(&listing.raw);
++                        this.unreviewed = match this
++                            .review
++                            .needs_review(&this.project, fingerprint.as_deref())
++                        {
++                            Ok(true) => fingerprint,
++                            Ok(false) => None,
++                            Err(error) => {
++                                log::warn!(
++                                    "zeo_hooks event=review_read outcome=error error={error:#}"
++                                );
++                                fingerprint
++                            }
++                        };
++                        HooksLoad::Loaded(listing)
++                    }
++                    Err(error) => HooksLoad::Failed(error.to_string().into()),
++                };
++                cx.notify();
++            })
++            .ok();
++        }));
++    }
++
++    fn mark_reviewed(&mut self, cx: &mut Context<Self>) {
++        let Some(fingerprint) = self.unreviewed.take() else {
++            return;
++        };
++        if let Err(error) = self.review.mark_reviewed(&self.project, &fingerprint) {
++            self.unreviewed = Some(fingerprint);
++            self.message = Some((format!("Not marked: {error:#}").into(), true));
++        }
++        cx.notify();
++    }
++
++    pub(crate) fn apply(&mut self, edit: HookEdit, cx: &mut Context<Self>) {
++        let Some(writer) = self.writer.clone() else {
++            return;
++        };
++        self.busy = true;
++        self.message = None;
++        cx.notify();
++        let write = cx.background_spawn(async move { writer.apply(edit).await });
++        self._task = Some(cx.spawn(async move |this, cx| {
++            let result = write.await;
++            this.update(cx, |this, cx| {
++                this.busy = false;
++                match result {
++                    Ok(()) => {
++                        this.form = None;
++                        this.message = Some((
++                            "Saved. Earlier versions are kept in Zeo's history.".into(),
++                            false,
++                        ));
++                        this.reload(cx);
++                    }
++                    Err(error) => {
++                        log::warn!("zeo_hooks event=edit_hook outcome=error error={error:#}");
++                        this.message = Some((format!("Not saved: {error:#}").into(), true));
++                    }
++                }
++                cx.notify();
++            })
++            .ok();
++        }));
++    }
++
++    pub(crate) fn submit_form(&mut self, cx: &mut Context<Self>) {
++        let Some(form) = &self.form else {
++            return;
++        };
++        match form.to_edit(cx) {
++            Ok(edit) => self.apply(edit, cx),
++            Err(error) => {
++                self.message = Some((error.to_string().into(), true));
++                cx.notify();
++            }
++        }
++    }
++}
++
++impl ModalView for HooksModal {}
++
++impl EventEmitter<DismissEvent> for HooksModal {}
++
++impl Focusable for HooksModal {
++    fn focus_handle(&self, _cx: &App) -> FocusHandle {
++        self.focus_handle.clone()
++    }
++}
++
++impl Render for HooksModal {
++    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let mut body = v_flex().gap_1();
++        match &self.load {
++            HooksLoad::Loading => {
++                body = body.child(
++                    Label::new("Reading the hooks…")
++                        .size(LabelSize::Small)
++                        .color(Color::Muted),
++                );
++            }
++            HooksLoad::Failed(error) => {
++                body = body.child(
++                    Label::new(error.clone())
++                        .size(LabelSize::Small)
++                        .color(Color::Error),
++                );
++            }
++            HooksLoad::Loaded(listing) => {
++                let locked = listing.policy.locks_editing();
++                if locked {
++                    body = body.child(
++                        Label::new(
++                            "Managed policy controls the hooks here: they cannot be edited.",
++                        )
++                        .size(LabelSize::Small)
++                        .color(Color::Warning),
++                    );
++                } else if listing.policy.all_disabled {
++                    body = body.child(
++                        Label::new("All hooks are switched off (disableAllHooks).")
++                            .size(LabelSize::Small)
++                            .color(Color::Warning),
++                    );
++                }
++                if self.writer.is_none() {
++                    body = body.child(
++                        Label::new(
++                            "Claude Code's CLI is not on PATH: hooks can be read, not edited.",
++                        )
++                        .size(LabelSize::Small)
++                        .color(Color::Warning),
++                    );
++                }
++                if self.unreviewed.is_some() {
++                    body = body.child(
++                        h_flex()
++                            .gap_2()
++                            .child(Label::new("This project brings hooks you have not reviewed. They run commands on this machine.").size(LabelSize::Small).color(Color::Warning))
++                            .child(Button::new("hooks-mark-reviewed", "Mark Reviewed").label_size(LabelSize::Small).on_click(cx.listener(|this, _, _, cx| this.mark_reviewed(cx)))),
++                    );
++                }
++                if listing.hooks.is_empty() {
++                    body = body.child(
++                        Label::new("No hooks apply to this session.")
++                            .size(LabelSize::Small)
++                            .color(Color::Muted),
++                    );
++                }
++                let mut last_event: Option<&str> = None;
++                for (ix, row) in listing.hooks.iter().enumerate() {
++                    if last_event != Some(row.event.as_str()) {
++                        last_event = Some(row.event.as_str());
++                        let summary = listing
++                            .events
++                            .iter()
++                            .find(|event| event.name == row.event)
++                            .map(|event| event.summary.clone())
++                            .unwrap_or_default();
++                        body = body.child(
++                            h_flex()
++                                .pt_1()
++                                .gap_1()
++                                .child(Label::new(row.event.clone()).size(LabelSize::Small))
++                                .child(
++                                    Label::new(summary)
++                                        .size(LabelSize::XSmall)
++                                        .color(Color::Muted),
++                                ),
++                        );
++                    }
++                    body = body.child(self.render_row(ix, row, locked, cx));
++                }
++                if let Some(form) = &self.form {
++                    body = body.child(self.render_form(form, cx));
++                } else if !locked && self.writer.is_some() {
++                    body = body.child(
++                        h_flex().justify_end().child(
++                            Button::new("hooks-add", "Add Hook")
++                                .label_size(LabelSize::Small)
++                                .disabled(self.busy)
++                                .on_click(cx.listener(|this, _, window, cx| {
++                                    this.form = Some(HookForm::new_add(window, cx));
++                                    cx.notify();
++                                })),
++                        ),
++                    );
++                }
++            }
++        }
++        v_flex()
++            .key_context("HooksModal")
++            .track_focus(&self.focus_handle)
++            .debug_selector(|| "hooks-modal".into())
++            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
++            .elevation_3(cx)
++            .w(rems(44.))
++            .max_h(rems(36.))
++            .p_2()
++            .gap_1()
++            .child(
++                h_flex().justify_between().child(Label::new("Hooks")).child(
++                    Label::new(self.project.to_string_lossy().into_owned())
++                        .size(LabelSize::XSmall)
++                        .color(Color::Muted),
++                ),
++            )
++            .child(div().id("hooks-modal-body").overflow_y_scroll().child(body))
++            .when_some(self.message.clone(), |this, (message, is_error)| {
++                this.child(
++                    Label::new(message)
++                        .size(LabelSize::XSmall)
++                        .color(if is_error { Color::Error } else { Color::Muted }),
++                )
++            })
++    }
++}
+diff --git a/crates/agent_ui/src/hooks_modal_form.rs b/crates/agent_ui/src/hooks_modal_form.rs
+new file mode 100644
+index 00000000..84f6114e
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_form.rs
+@@ -0,0 +1,169 @@
++//! The Hooks view's add/edit form (zeo#1 step 2b): which file, which event, which matcher, which
++//! command. A command hook only: prompt, agent and http hooks are listed and removable, and edited
++//! in their file, until the templates of step 5.
++
++use anyhow::{Result, bail};
++use editor::Editor;
++use gpui::{App, AppContext as _, Entity, Window};
++use serde_json::{Value, json};
++use ui::Context;
++use zeo_hooks::{HookEdit, HookSource, HookTarget};
++
++/// Add a new hook, or replace the stored entry `target`.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) enum HookFormMode {
++    Add,
++    Replace(HookTarget),
++}
++
++/// The edit the form describes. On a replace, the stored hook's other fields (`statusMessage`,
++/// `async`, an `if` condition, ...) are kept and only the command and timeout change, so editing
++/// a command never drops what the form does not show.
++pub(crate) fn build_hook_edit(
++    mode: &HookFormMode,
++    source: HookSource,
++    event: &str,
++    matcher: &str,
++    command: &str,
++    timeout: &str,
++) -> Result<HookEdit> {
++    let event = event.trim();
++    let matcher = matcher.trim();
++    let command = command.trim();
++    if event.is_empty() {
++        bail!("Choose an event.");
++    }
++    if command.is_empty() {
++        bail!("Write the command the hook runs.");
++    }
++    let timeout = match timeout.trim() {
++        "" => None,
++        text => match text.parse::<u32>() {
++            Ok(seconds) if seconds > 0 => Some(seconds),
++            _ => bail!("The timeout is a whole number of seconds."),
++        },
++    };
++    let mut hook = match mode {
++        HookFormMode::Replace(target)
++            if target.hook.get("type").and_then(Value::as_str) == Some("command") =>
++        {
++            target.hook.clone()
++        }
++        _ => json!({"type": "command"}),
++    };
++    if let Some(object) = hook.as_object_mut() {
++        object.insert("type".into(), json!("command"));
++        object.insert("command".into(), json!(command));
++        match timeout {
++            Some(seconds) => {
++                object.insert("timeout".into(), json!(seconds));
++            }
++            None => {
++                object.remove("timeout");
++            }
++        }
++    }
++    Ok(match mode {
++        HookFormMode::Add => HookEdit::Add {
++            source,
++            event: event.to_string(),
++            matcher: matcher.to_string(),
++            hook,
++        },
++        HookFormMode::Replace(target) => HookEdit::Replace {
++            source,
++            event: event.to_string(),
++            matcher: matcher.to_string(),
++            hook,
++            target: target.clone(),
++        },
++    })
++}
++
++pub(crate) struct HookForm {
++    pub(crate) mode: HookFormMode,
++    pub(crate) source: HookSource,
++    pub(crate) event: Entity<Editor>,
++    pub(crate) matcher: Entity<Editor>,
++    pub(crate) command: Entity<Editor>,
++    pub(crate) timeout: Entity<Editor>,
++}
++
++fn single_line<T>(
++    placeholder: &str,
++    text: &str,
++    window: &mut Window,
++    cx: &mut Context<T>,
++) -> Entity<Editor> {
++    cx.new(|cx| {
++        let mut editor = Editor::single_line(window, cx);
++        editor.set_placeholder_text(placeholder, window, cx);
++        if !text.is_empty() {
++            editor.set_text(text, window, cx);
++        }
++        editor
++    })
++}
++
++impl HookForm {
++    /// An empty form for a new hook, in the project's shared settings by default.
++    pub(crate) fn new_add<T>(window: &mut Window, cx: &mut Context<T>) -> Self {
++        Self {
++            mode: HookFormMode::Add,
++            source: HookSource::ProjectSettings,
++            event: single_line("PreToolUse", "", window, cx),
++            matcher: single_line("Write|Edit (empty: every tool)", "", window, cx),
++            command: single_line("./.claude/hooks/guard.sh", "", window, cx),
++            timeout: single_line("Timeout in seconds (optional)", "", window, cx),
++        }
++    }
++
++    /// The form prefilled with a stored entry, to replace it.
++    pub(crate) fn new_replace<T>(
++        source: HookSource,
++        target: HookTarget,
++        window: &mut Window,
++        cx: &mut Context<T>,
++    ) -> Self {
++        let command = target
++            .hook
++            .get("command")
++            .and_then(Value::as_str)
++            .unwrap_or_default()
++            .to_string();
++        let timeout = target
++            .hook
++            .get("timeout")
++            .and_then(Value::as_f64)
++            .map(|seconds| (seconds as u64).to_string())
++            .unwrap_or_default();
++        Self {
++            source,
++            event: single_line("PreToolUse", &target.event, window, cx),
++            matcher: single_line(
++                "Write|Edit (empty: every tool)",
++                &target.matcher,
++                window,
++                cx,
++            ),
++            command: single_line("./.claude/hooks/guard.sh", &command, window, cx),
++            timeout: single_line("Timeout in seconds (optional)", &timeout, window, cx),
++            mode: HookFormMode::Replace(target),
++        }
++    }
++
++    pub(crate) fn to_edit(&self, cx: &App) -> Result<HookEdit> {
++        build_hook_edit(
++            &self.mode,
++            self.source,
++            &self.event.read(cx).text(cx),
++            &self.matcher.read(cx).text(cx),
++            &self.command.read(cx).text(cx),
++            &self.timeout.read(cx).text(cx),
++        )
++    }
++}
++
++#[cfg(test)]
++#[path = "hooks_modal_form_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/hooks_modal_form_tests.rs b/crates/agent_ui/src/hooks_modal_form_tests.rs
+new file mode 100644
+index 00000000..94b9fd62
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_form_tests.rs
+@@ -0,0 +1,68 @@
++// zeo#1 step 2b: the Hooks view's form. Filter: `hooks_modal_form`.
++
++use pretty_assertions::assert_eq;
++use serde_json::json;
++
++use super::*;
++
++#[test]
++fn test_hooks_modal_form_builds_an_add() {
++    let edit = build_hook_edit(
++        &HookFormMode::Add,
++        HookSource::LocalSettings,
++        " PreToolUse ",
++        "Write",
++        "./guard.sh",
++        "15",
++    )
++    .unwrap();
++    assert_eq!(
++        edit,
++        HookEdit::Add {
++            source: HookSource::LocalSettings,
++            event: "PreToolUse".into(),
++            matcher: "Write".into(),
++            hook: json!({"type": "command", "command": "./guard.sh", "timeout": 15}),
++        }
++    );
++}
++
++#[test]
++fn test_hooks_modal_form_replace_keeps_the_fields_it_does_not_show() {
++    let target = HookTarget {
++        event: "PostToolUse".into(),
++        matcher: "Bash".into(),
++        hook: json!({"type": "command", "command": "./old.sh", "timeout": 5,
++                     "statusMessage": "Linting", "async": true}),
++    };
++    let edit = build_hook_edit(
++        &HookFormMode::Replace(target.clone()),
++        HookSource::ProjectSettings,
++        "PostToolUse",
++        "Bash",
++        "./new.sh",
++        "",
++    )
++    .unwrap();
++    let HookEdit::Replace {
++        hook, target: kept, ..
++    } = edit
++    else {
++        panic!("a replace");
++    };
++    assert_eq!(
++        hook,
++        json!({"type": "command", "command": "./new.sh", "statusMessage": "Linting", "async": true})
++    );
++    assert_eq!(kept, target);
++}
++
++#[test]
++fn test_hooks_modal_form_refuses_what_it_cannot_write() {
++    let add = HookFormMode::Add;
++    let source = HookSource::UserSettings;
++    assert!(build_hook_edit(&add, source, "", "", "./x.sh", "").is_err());
++    assert!(build_hook_edit(&add, source, "Stop", "", "  ", "").is_err());
++    assert!(build_hook_edit(&add, source, "Stop", "", "./x.sh", "soon").is_err());
++    assert!(build_hook_edit(&add, source, "Stop", "", "./x.sh", "0").is_err());
++}
+diff --git a/crates/agent_ui/src/hooks_modal_rows.rs b/crates/agent_ui/src/hooks_modal_rows.rs
+new file mode 100644
+index 00000000..e87eae23
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_rows.rs
+@@ -0,0 +1,192 @@
++//! The Hooks view's rows and form (split from `hooks_modal` by responsibility: what the
++//! view holds and does lives there, how one row and the form are drawn lives here).
++
++use acp_thread::hooks_listing::HookRow;
++use gpui::{App, Context};
++use ui::prelude::*;
++use zeo_hooks::{HookEdit, HookSource, HookTarget};
++
++use crate::hooks_modal::HooksModal;
++use crate::hooks_modal_form::HookForm;
++
++impl HooksModal {
++    pub(crate) fn target_of(row: &HookRow) -> Option<(HookSource, HookTarget)> {
++        let source = HookSource::from_listing(&row.source)?;
++        let editable = row.editable.as_ref()?;
++        Some((
++            source,
++            HookTarget {
++                event: row.event.clone(),
++                matcher: editable.matcher.clone(),
++                hook: editable.config.clone(),
++            },
++        ))
++    }
++
++    pub(crate) fn render_row(
++        &self,
++        ix: usize,
++        row: &HookRow,
++        locked: bool,
++        cx: &mut Context<Self>,
++    ) -> impl IntoElement {
++        let editable = (!locked && self.writer.is_some() && !self.busy)
++            .then(|| Self::target_of(row))
++            .flatten();
++        let is_command = row.kind == "command";
++        h_flex()
++            .w_full()
++            .gap_2()
++            .py_0p5()
++            .child(
++                v_flex()
++                    .flex_1()
++                    .min_w_0()
++                    .child(
++                        h_flex()
++                            .gap_1()
++                            .child(
++                                Label::new(if row.matcher.is_empty() {
++                                    "*".to_string()
++                                } else {
++                                    row.matcher.clone()
++                                })
++                                .size(LabelSize::Small),
++                            )
++                            .child(
++                                Label::new(row.source_label.clone())
++                                    .size(LabelSize::XSmall)
++                                    .color(Color::Muted),
++                            )
++                            .when(row.disabled, |this| {
++                                this.child(
++                                    Label::new("not running")
++                                        .size(LabelSize::XSmall)
++                                        .color(Color::Warning),
++                                )
++                            }),
++                    )
++                    .child(
++                        Label::new(row.display_text.clone())
++                            .size(LabelSize::XSmall)
++                            .buffer_font(cx)
++                            .color(Color::Muted)
++                            .truncate(),
++                    ),
++            )
++            .when_some(editable, |this, (source, target)| {
++                let replace_target = target.clone();
++                this.when(is_command, |this| {
++                    this.child(
++                        Button::new(("hook-edit", ix), "Edit")
++                            .label_size(LabelSize::Small)
++                            .on_click(cx.listener(move |this, _, window, cx| {
++                                this.form = Some(HookForm::new_replace(
++                                    source,
++                                    replace_target.clone(),
++                                    window,
++                                    cx,
++                                ));
++                                cx.notify();
++                            })),
++                    )
++                })
++                .child(
++                    Button::new(("hook-remove", ix), "Remove")
++                        .label_size(LabelSize::Small)
++                        .on_click(cx.listener(move |this, _, _, cx| {
++                            this.apply(
++                                HookEdit::Remove {
++                                    source,
++                                    target: target.clone(),
++                                },
++                                cx,
++                            );
++                        })),
++                )
++            })
++    }
++
++    pub(crate) fn render_form(&self, form: &HookForm, cx: &mut Context<Self>) -> impl IntoElement {
++        // Labels and buttons are built at the call site with their literal text, so the i18n
++        // extractor collects them (it reads `Label::new` / `Button::new` literals only).
++        let field = |label: Label, editor: &gpui::Entity<editor::Editor>, cx: &App| {
++            v_flex()
++                .gap_0p5()
++                .child(label.size(LabelSize::XSmall).color(Color::Muted))
++                .child(
++                    div()
++                        .px_1()
++                        .py_0p5()
++                        .rounded_sm()
++                        .border_1()
++                        .border_color(cx.theme().colors().border)
++                        .child(editor.clone()),
++                )
++        };
++        let source_button = |source: HookSource, button: Button, cx: &mut Context<Self>| {
++            button
++                .label_size(LabelSize::Small)
++                .toggle_state(form.source == source)
++                .on_click(cx.listener(move |this, _, _, cx| {
++                    if let Some(form) = &mut this.form {
++                        form.source = source;
++                    }
++                    cx.notify();
++                }))
++        };
++        v_flex()
++            .gap_1()
++            .p_1()
++            .rounded_sm()
++            .border_1()
++            .border_color(cx.theme().colors().border_variant)
++            .child(
++                h_flex()
++                    .gap_1()
++                    .child(
++                        Label::new("Save in")
++                            .size(LabelSize::XSmall)
++                            .color(Color::Muted),
++                    )
++                    .child(source_button(
++                        HookSource::ProjectSettings,
++                        Button::new("hook-source-project", "Project (shared)"),
++                        cx,
++                    ))
++                    .child(source_button(
++                        HookSource::LocalSettings,
++                        Button::new("hook-source-local", "Project (local)"),
++                        cx,
++                    ))
++                    .child(source_button(
++                        HookSource::UserSettings,
++                        Button::new("hook-source-user", "User"),
++                        cx,
++                    )),
++            )
++            .child(field(Label::new("Event"), &form.event, cx))
++            .child(field(Label::new("Matcher"), &form.matcher, cx))
++            .child(field(Label::new("Command"), &form.command, cx))
++            .child(field(Label::new("Timeout"), &form.timeout, cx))
++            .child(
++                h_flex()
++                    .gap_1()
++                    .justify_end()
++                    .child(
++                        Button::new("hook-form-cancel", "Cancel").on_click(cx.listener(
++                            |this, _, _, cx| {
++                                this.form = None;
++                                cx.notify();
++                            },
++                        )),
++                    )
++                    .child(
++                        Button::new("hook-form-save", "Save")
++                            .style(ButtonStyle::Filled)
++                            .disabled(self.busy)
++                            .on_click(cx.listener(|this, _, _, cx| this.submit_form(cx))),
++                    ),
++            )
++    }
++}
+diff --git a/crates/agent_ui/src/hooks_modal_write.rs b/crates/agent_ui/src/hooks_modal_write.rs
+new file mode 100644
+index 00000000..394b40db
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_write.rs
+@@ -0,0 +1,117 @@
++//! How the Hooks view writes (zeo#1 step 2b): record the settings file in Zeo's own history, run
++//! `claude edit-hook --json` with the edit on stdin, record the result. Off the main thread.
++//!
++//! The CLI is the one on `PATH`: Zeo does not yet know where the Plus adapter's bundled CLI is
++//! outside a jail (hub `docs/AGENT-HOOKS-PROPOSAL.md` §8). Its refusals -- a managed policy, a
++//! session it was started from -- reach the view in its own words.
++
++use std::path::{Path, PathBuf};
++use std::process::Output;
++
++use anyhow::{Context as _, Result, bail};
++use futures::AsyncWriteExt as _;
++use zeo_hooks::{HookEdit, HooksHistory, edit_hook_command};
++
++/// Everything a write needs, fixed when the view opens.
++#[derive(Clone, Debug)]
++pub(crate) struct HookWriter {
++    pub(crate) claude: PathBuf,
++    pub(crate) project: PathBuf,
++    /// The `CLAUDE_CONFIG_DIR` the project's agent runs with: where `userSettings` lives.
++    pub(crate) config_dir: PathBuf,
++    pub(crate) history_root: PathBuf,
++}
++
++impl HookWriter {
++    pub(crate) fn history(&self) -> HooksHistory {
++        HooksHistory::new(self.history_root.clone(), PathBuf::from("git"))
++    }
++
++    /// The settings file an edit to `source` changes.
++    pub(crate) fn file_for(&self, edit: &HookEdit) -> PathBuf {
++        edit.source().settings_path(&self.config_dir, &self.project)
++    }
++
++    pub(crate) async fn apply(&self, edit: HookEdit) -> Result<()> {
++        let json = edit.to_json()?;
++        let file = self.file_for(&edit);
++        let summary = edit.summary();
++        let history = self.history();
++        history
++            .record(&file, &format!("before {summary}"))
++            .context("recording the settings file before the edit")?;
++        let command = edit_hook_command(&self.claude, &self.project, Some(&self.config_dir));
++        // Converting resets the streams to inherited: set them after (devtools_browser's note).
++        let mut command = smol::process::Command::from(command);
++        command
++            .stdin(smol::process::Stdio::piped())
++            .stdout(smol::process::Stdio::piped())
++            .stderr(smol::process::Stdio::piped());
++        let mut child = command
++            .spawn()
++            .with_context(|| format!("starting {}", self.claude.display()))?;
++        let mut stdin = child
++            .stdin
++            .take()
++            .context("claude edit-hook has no stdin")?;
++        stdin.write_all(json.as_bytes()).await?;
++        stdin.flush().await?;
++        drop(stdin);
++        let output = child.output().await?;
++        if !output.status.success() {
++            bail!("{}", cli_refusal(&output));
++        }
++        log::info!(
++            "zeo_hooks event=edit_hook outcome=ok op_summary={summary:?} file={}",
++            file.display()
++        );
++        history
++            .record(&file, &summary)
++            .context("recording the settings file after the edit")?;
++        Ok(())
++    }
++}
++
++/// The CLI's own words for a refusal: the first non-empty line of stderr, else of stdout, else
++/// the exit status.
++pub(crate) fn cli_refusal(output: &Output) -> String {
++    let first_line = |bytes: &[u8]| {
++        String::from_utf8_lossy(bytes)
++            .lines()
++            .map(str::trim)
++            .find(|line| !line.is_empty())
++            .map(str::to_string)
++    };
++    first_line(&output.stderr)
++        .or_else(|| first_line(&output.stdout))
++        .unwrap_or_else(|| format!("claude edit-hook failed ({})", output.status))
++}
++
++/// The Claude Code CLI on `PATH`, if any.
++pub(crate) fn find_claude_cli() -> Option<PathBuf> {
++    let path = std::env::var_os("PATH")?;
++    let name = if cfg!(windows) {
++        "claude.exe"
++    } else {
++        "claude"
++    };
++    std::env::split_paths(&path)
++        .map(|directory| directory.join(name))
++        .find(|candidate| is_runnable_file(candidate))
++}
++
++#[cfg(unix)]
++fn is_runnable_file(path: &Path) -> bool {
++    use std::os::unix::fs::PermissionsExt as _;
++    std::fs::metadata(path)
++        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
++}
++
++#[cfg(not(unix))]
++fn is_runnable_file(path: &Path) -> bool {
++    path.is_file()
++}
++
++#[cfg(all(test, unix))]
++#[path = "hooks_modal_write_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/hooks_modal_write_tests.rs b/crates/agent_ui/src/hooks_modal_write_tests.rs
+new file mode 100644
+index 00000000..d286d46b
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_write_tests.rs
+@@ -0,0 +1,56 @@
++// zeo#1 step 2b: the Hooks view's writer. Filter: `hooks_modal_write`.
++
++use std::os::unix::process::ExitStatusExt as _;
++use std::process::{ExitStatus, Output};
++
++use pretty_assertions::assert_eq;
++
++use super::*;
++
++fn exited(code: i32, stdout: &str, stderr: &str) -> Output {
++    // A wait status, exit code in the high byte (no process spawned).
++    let status = ExitStatus::from_raw(code << 8);
++    Output {
++        status,
++        stdout: stdout.as_bytes().to_vec(),
++        stderr: stderr.as_bytes().to_vec(),
++    }
++}
++
++#[test]
++fn test_hooks_modal_write_reports_the_cli_s_own_words() {
++    let refusal =
++        "This setting cannot be changed from an editor started inside a Claude Code session.";
++    assert_eq!(
++        cli_refusal(&exited(1, "", &format!("\n{refusal}\nmore"))),
++        refusal
++    );
++    assert_eq!(
++        cli_refusal(&exited(1, "managed policy locks hooks", "")),
++        "managed policy locks hooks"
++    );
++    assert!(cli_refusal(&exited(3, "", "")).starts_with("claude edit-hook failed"));
++}
++
++#[test]
++fn test_hooks_modal_write_targets_the_source_s_file() {
++    let writer = HookWriter {
++        claude: PathBuf::from("/opt/bin/claude"),
++        project: PathBuf::from("/work/p"),
++        config_dir: PathBuf::from("/data/projects/p-1/claude"),
++        history_root: PathBuf::from("/data/hooks-history"),
++    };
++    let user = HookEdit::Remove {
++        source: zeo_hooks::HookSource::UserSettings,
++        target: zeo_hooks::HookTarget {
++            event: "Stop".into(),
++            matcher: String::new(),
++            hook: serde_json::json!({"type": "command", "command": "x"}),
++        },
++    };
++    assert_eq!(
++        writer.file_for(&user),
++        PathBuf::from("/data/projects/p-1/claude/settings.json"),
++        "the user's file is the one the project's agent reads"
++    );
++}

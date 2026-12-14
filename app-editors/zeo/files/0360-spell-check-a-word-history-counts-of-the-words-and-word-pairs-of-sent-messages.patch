@@ -1,0 +1,464 @@
+From c5ffb3a9d9888171cd509b64e75fb892c9d9de8d Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 13 Dec 2026 21:18:41 -0300
+Subject: [PATCH] spell_check: a word history -- counts of the words and word
+ pairs of sent messages
+
+Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 2, items 10 and 11): what the
+suggestion strip finishes words from and predicts the next word with. The
+operator chose (2026-12-13) frequencies from their own history only, no
+bundled corpus.
+
+- WordHistory::learn counts a word only when the dictionaries accept it, so a
+  typo, a name the operator never added, a token or a pasted secret is never
+  stored; such a word also breaks the pair chain, and so do a line break and
+  a sentence end, so no pair spans two thoughts.
+- Keys are lowercase; completions are offered in the case of the typed
+  prefix's first letter.
+- The file (`1\tword\tcount`, `2\tw1\tw2\tcount`) is written through a
+  temporary file in the same directory, mode 0600 on unix, then renamed: a
+  crash never leaves half of it, and only its owner can read it. A missing
+  file is an empty history, a bad line is skipped.
+- Bounded at 20 000 words and 50 000 pairs; past a bound the rarest go,
+  keeping nine tenths, so pruning does not run on every message.
+- prose_words_with_single_letters: the history needs "o", "e", "a" for its
+  pairs, which the squiggle tokenizer skips on purpose.
+
+tempfile moves from dev-dependencies to dependencies; it was already in the
+lockfile for this package.
+---
+
+diff --git a/crates/spell_check/Cargo.toml b/crates/spell_check/Cargo.toml
+index 0cfcb42..e0b8fe2 100644
+--- a/crates/spell_check/Cargo.toml
++++ b/crates/spell_check/Cargo.toml
+@@ -16,6 +16,5 @@ doctest = false
+ anyhow.workspace = true
+ encoding_rs.workspace = true
+ spellbook.workspace = true
+-
+-[dev-dependencies]
++# The word history is written through a temporary file, so a crash never leaves half of it.
+ tempfile.workspace = true
+diff --git a/crates/spell_check/src/history.rs b/crates/spell_check/src/history.rs
+new file mode 100644
+index 0000000..c0c83e0
+--- /dev/null
++++ b/crates/spell_check/src/history.rs
+@@ -0,0 +1,214 @@
++//! The operator's own word history (Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md, phase 2 items 10
++//! and 11): how often each word, and each pair of words, appeared in the messages they sent. The
++//! suggestion strip completes a word from it and predicts the next one.
++//!
++//! The counts come only from what the operator sent (their decision of 2026-12-13): no external
++//! word list. Only words a dictionary or the personal dictionary accepts are learned, so a token,
++//! a key or a name typed once never lands in the file. Nothing in it leaves the machine.
++
++use std::collections::HashMap;
++use std::io::Write as _;
++use std::path::Path;
++
++use anyhow::Context as _;
++
++use super::{SpellChecker, prose_words_with_single_letters};
++
++/// Beyond these, the rarest entries are dropped. A year of daily prompts stays well under them;
++/// the cap only bounds the file and the prefix scan.
++pub const HISTORY_MAX_WORDS: usize = 20_000;
++pub const HISTORY_MAX_PAIRS: usize = 50_000;
++
++const HISTORY_HEADER: &str = "# Zeo composer word history: counts from your own sent messages, kept on this machine only.\n# 1<TAB>word<TAB>count | 2<TAB>word<TAB>next word<TAB>count\n";
++
++/// Word and word-pair counts, keyed in lower case.
++#[derive(Debug, Default, Clone, PartialEq, Eq)]
++pub struct WordHistory {
++    words: HashMap<String, u32>,
++    pairs: HashMap<(String, String), u32>,
++}
++
++impl WordHistory {
++    /// Counts the prose words of a sent message that `checker` accepts, one-letter words included,
++    /// and each pair of them
++    /// that follow each other with only spaces or a comma between. A sentence end, a line
++    /// break, code or a word the dictionaries reject breaks the chain, so no pair spans them.
++    pub fn learn(&mut self, text: &str, checker: &SpellChecker) {
++        let mut previous: Option<(String, usize)> = None;
++        for range in prose_words_with_single_letters(text) {
++            let word = &text[range.clone()];
++            if !checker.is_correct(word) {
++                previous = None;
++                continue;
++            }
++            let key = word.to_lowercase();
++            *self.words.entry(key.clone()).or_default() += 1;
++            if let Some((before, end)) = previous.take()
++                && joins_a_pair(&text[end..range.start])
++            {
++                *self.pairs.entry((before, key.clone())).or_default() += 1;
++            }
++            previous = Some((key, range.end));
++        }
++        self.prune();
++    }
++
++    /// Up to `limit` words that start with `prefix` (in any case) and are longer than it, most
++    /// frequent first, in the case `prefix` starts with: `Conf` → `Configuração`.
++    pub fn completions(&self, prefix: &str, limit: usize) -> Vec<String> {
++        let lower = prefix.to_lowercase();
++        if lower.is_empty() {
++            return Vec::new();
++        }
++        let mut found: Vec<(&String, u32)> = self
++            .words
++            .iter()
++            .filter(|(word, _)| word.len() > lower.len() && word.starts_with(&lower))
++            .map(|(word, count)| (word, *count))
++            .collect();
++        found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
++        found
++            .into_iter()
++            .take(limit)
++            .map(|(word, _)| match_case(word, prefix))
++            .collect()
++    }
++
++    /// Up to `limit` words that most often followed `previous`, most frequent first.
++    pub fn next_words(&self, previous: &str, limit: usize) -> Vec<String> {
++        let previous = previous.to_lowercase();
++        let mut found: Vec<(&String, u32)> = self
++            .pairs
++            .iter()
++            .filter(|((before, _), _)| *before == previous)
++            .map(|((_, next), count)| (next, *count))
++            .collect();
++        found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
++        found
++            .into_iter()
++            .take(limit)
++            .map(|(word, _)| word.clone())
++            .collect()
++    }
++
++    /// How often `word` was sent; 0 when never.
++    pub fn word_count(&self, word: &str) -> u32 {
++        self.words.get(&word.to_lowercase()).copied().unwrap_or(0)
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.words.is_empty()
++    }
++
++    /// Reads the history file; a missing file is an empty history. A malformed line is skipped,
++    /// not fatal: the file is a cache of counts, and losing one entry costs nothing.
++    pub fn read(path: &Path) -> anyhow::Result<Self> {
++        let text = match std::fs::read_to_string(path) {
++            Ok(text) => text,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                return Ok(Self::default());
++            }
++            Err(error) => {
++                return Err(error).with_context(|| format!("reading {}", path.display()));
++            }
++        };
++        let mut history = Self::default();
++        for line in text.lines() {
++            if line.starts_with('#') || line.is_empty() {
++                continue;
++            }
++            let fields: Vec<&str> = line.split('\t').collect();
++            match fields.as_slice() {
++                ["1", word, count] => {
++                    if let Ok(count) = count.parse() {
++                        history.words.insert(word.to_string(), count);
++                    }
++                }
++                ["2", before, next, count] => {
++                    if let Ok(count) = count.parse() {
++                        history
++                            .pairs
++                            .insert((before.to_string(), next.to_string()), count);
++                    }
++                }
++                _ => {}
++            }
++        }
++        Ok(history)
++    }
++
++    /// Writes the history to `path` through a temporary file in the same directory, so a crash
++    /// mid-write never leaves a half file; readable by the owner only (Unix), since it holds the
++    /// words of every message sent.
++    pub fn write(&self, path: &Path) -> anyhow::Result<()> {
++        let dir = path
++            .parent()
++            .with_context(|| format!("{} has no parent directory", path.display()))?;
++        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
++        let mut out = String::from(HISTORY_HEADER);
++        let mut words: Vec<_> = self.words.iter().collect();
++        words.sort();
++        for (word, count) in words {
++            out.push_str(&format!("1\t{word}\t{count}\n"));
++        }
++        let mut pairs: Vec<_> = self.pairs.iter().collect();
++        pairs.sort();
++        for ((before, next), count) in pairs {
++            out.push_str(&format!("2\t{before}\t{next}\t{count}\n"));
++        }
++        let mut file = tempfile::NamedTempFile::new_in(dir)
++            .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt as _;
++            file.as_file()
++                .set_permissions(std::fs::Permissions::from_mode(0o600))
++                .context("restricting the history file to its owner")?;
++        }
++        file.write_all(out.as_bytes())
++            .context("writing the history file")?;
++        file.persist(path)
++            .with_context(|| format!("replacing {}", path.display()))?;
++        Ok(())
++    }
++
++    fn prune(&mut self) {
++        prune_rarest(&mut self.words, HISTORY_MAX_WORDS);
++        prune_rarest(&mut self.pairs, HISTORY_MAX_PAIRS);
++    }
++}
++
++/// Whether the text between two words keeps them a pair: spaces, or a comma and spaces.
++fn joins_a_pair(gap: &str) -> bool {
++    !gap.contains('\n') && gap.chars().all(|c| c.is_whitespace() || c == ',')
++}
++
++/// `word` (lower case) in the case `typed` starts with: an upper-case first letter carries over.
++fn match_case(word: &str, typed: &str) -> String {
++    if typed.chars().next().is_some_and(char::is_uppercase) {
++        let mut chars = word.chars();
++        match chars.next() {
++            Some(first) => first.to_uppercase().chain(chars).collect(),
++            None => String::new(),
++        }
++    } else {
++        word.to_string()
++    }
++}
++
++/// Keeps the `max` most frequent entries, dropping down to nine tenths of it so pruning does
++/// not run on every message once the cap is reached.
++fn prune_rarest<K: Clone + Eq + std::hash::Hash + Ord>(map: &mut HashMap<K, u32>, max: usize) {
++    if map.len() <= max {
++        return;
++    }
++    let keep = max - max / 10;
++    let mut entries: Vec<(K, u32)> = map.drain().collect();
++    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
++    entries.truncate(keep);
++    map.extend(entries);
++}
++
++#[cfg(test)]
++#[path = "history_tests.rs"]
++mod tests;
+diff --git a/crates/spell_check/src/history_tests.rs b/crates/spell_check/src/history_tests.rs
+new file mode 100644
+index 0000000..8d4f391
+--- /dev/null
++++ b/crates/spell_check/src/history_tests.rs
+@@ -0,0 +1,86 @@
++// Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 2 items 10 and 11): the word history.
++
++use std::collections::HashSet;
++
++use spellbook::Dictionary;
++
++use super::*;
++
++fn checker() -> SpellChecker {
++    let aff = "SET UTF-8\n";
++    let dic = "9\nconfiguração\nconfigurar\nconfig\nfaz\no\nteste\nagora\nisto\nrodar\n";
++    let dictionary = Dictionary::new(aff, dic).expect("test dictionary");
++    SpellChecker::from_dictionaries(
++        vec![("pt_BR".to_string(), dictionary)],
++        HashSet::from(["kyomei".to_string()]),
++        None,
++    )
++}
++
++#[test]
++fn history_learns_only_accepted_words_and_pairs_inside_a_sentence() {
++    let checker = checker();
++    let mut history = WordHistory::default();
++    history.learn(
++        "Rodar o teste agora, isto faz. Configuração sk3cr3tTok segredoxyz kyomei",
++        &checker,
++    );
++    assert_eq!(history.word_count("rodar"), 1);
++    assert_eq!(history.word_count("configuração"), 1);
++    // Personal words are learned; anything the dictionaries reject is not.
++    assert_eq!(history.word_count("kyomei"), 1);
++    assert_eq!(history.word_count("segredoxyz"), 0);
++    assert_eq!(history.next_words("rodar", 3), ["o"]);
++    assert_eq!(history.next_words("o", 3), ["teste"]);
++    assert_eq!(history.next_words("agora", 3), ["isto"]);
++    // A sentence end breaks the chain.
++    assert!(history.next_words("faz", 3).is_empty());
++    // So does a rejected word between two accepted ones.
++    assert!(history.next_words("configuração", 3).is_empty());
++}
++
++#[test]
++fn history_completes_by_frequency_in_the_typed_case() {
++    let checker = checker();
++    let mut history = WordHistory::default();
++    history.learn("configurar configuração configuração config", &checker);
++    assert_eq!(
++        history.completions("conf", 3),
++        ["configuração", "config", "configurar"]
++    );
++    assert_eq!(history.completions("Conf", 1), ["Configuração"]);
++    // The typed word itself is not a completion of itself.
++    assert_eq!(
++        history.completions("config", 3),
++        ["configuração", "configurar"]
++    );
++    assert!(history.completions("", 3).is_empty());
++}
++
++#[test]
++fn history_round_trips_through_its_file_readable_by_its_owner_only() {
++    let checker = checker();
++    let mut history = WordHistory::default();
++    history.learn("rodar o teste agora", &checker);
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("spelling").join("history.tsv");
++    assert_eq!(WordHistory::read(&path).unwrap(), WordHistory::default());
++    history.write(&path).unwrap();
++    assert_eq!(WordHistory::read(&path).unwrap(), history);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt as _;
++        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
++        assert_eq!(mode & 0o777, 0o600);
++    }
++}
++
++#[test]
++fn history_prune_keeps_the_most_frequent() {
++    let mut map: std::collections::HashMap<String, u32> =
++        (0..20).map(|i| (format!("w{i:02}"), i)).collect();
++    prune_rarest(&mut map, 10);
++    assert_eq!(map.len(), 9);
++    assert!(map.contains_key("w19"));
++    assert!(!map.contains_key("w00"));
++}
+diff --git a/crates/spell_check/src/prose.rs b/crates/spell_check/src/prose.rs
+index 58e1194..5f22ae7 100644
+--- a/crates/spell_check/src/prose.rs
++++ b/crates/spell_check/src/prose.rs
+@@ -27,6 +27,17 @@ const TRAILING_PUNCTUATION: &[char] = &[
+ /// addresses, `snake_case`, anything with a digit. Then words with an inner capital
+ /// (`camelCase`, `ACRONYM`) and one-letter words.
+ pub fn prose_words(text: &str) -> Vec<Range<usize>> {
++    words_with_at_least(text, 2)
++}
++
++/// [`prose_words`], one-letter words included (`o`, `e`, `a`, `I`): for the word history, where
++/// the commonest words of Portuguese are the ones a pair most often goes through. Spell checking
++/// leaves them out because a lone letter is as often a list marker or a variable as a word.
++pub fn prose_words_with_single_letters(text: &str) -> Vec<Range<usize>> {
++    words_with_at_least(text, 1)
++}
++
++fn words_with_at_least(text: &str, min_letters: usize) -> Vec<Range<usize>> {
+     let mut words = Vec::new();
+     let mut in_fence = false;
+     let mut line_start = 0;
+@@ -35,27 +46,27 @@ pub fn prose_words(text: &str) -> Vec<Range<usize>> {
+         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+             in_fence = !in_fence;
+         } else if !in_fence {
+-            words_in_line(line, line_start, &mut words);
++            words_in_line(line, line_start, min_letters, &mut words);
+         }
+         line_start += line.len();
+     }
+     words
+ }
+ 
+-fn words_in_line(line: &str, offset: usize, words: &mut Vec<Range<usize>>) {
++fn words_in_line(line: &str, offset: usize, min_letters: usize, words: &mut Vec<Range<usize>>) {
+     let masked = mask_code_and_link_targets(line);
+     let mut token_start = None;
+     for (index, character) in masked.char_indices() {
+         if character.is_whitespace() {
+             if let Some(start) = token_start.take() {
+-                word_in_token(&masked[start..index], offset + start, words);
++                word_in_token(&masked[start..index], offset + start, min_letters, words);
+             }
+         } else if token_start.is_none() {
+             token_start = Some(index);
+         }
+     }
+     if let Some(start) = token_start {
+-        word_in_token(&masked[start..], offset + start, words);
++        word_in_token(&masked[start..], offset + start, min_letters, words);
+     }
+ }
+ 
+@@ -112,10 +123,10 @@ fn find_closing_run(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
+     None
+ }
+ 
+-fn word_in_token(token: &str, offset: usize, words: &mut Vec<Range<usize>>) {
++fn word_in_token(token: &str, offset: usize, min_letters: usize, words: &mut Vec<Range<usize>>) {
+     let leading = token.len() - token.trim_start_matches(LEADING_PUNCTUATION).len();
+     let core = token[leading..].trim_end_matches(TRAILING_PUNCTUATION);
+-    if core.is_empty() || !is_plain_word(core) {
++    if core.is_empty() || !is_plain_word(core, min_letters) {
+         return;
+     }
+     let start = offset + leading;
+@@ -123,8 +134,8 @@ fn word_in_token(token: &str, offset: usize, words: &mut Vec<Range<usize>>) {
+ }
+ 
+ /// Letters, with hyphens and apostrophes inside (`guarda-chuva`, `don't`), no inner capital in
+-/// any hyphen-separated part, and more than one letter.
+-fn is_plain_word(core: &str) -> bool {
++/// any hyphen-separated part, and at least `min_letters` letters.
++fn is_plain_word(core: &str, min_letters: usize) -> bool {
+     let joiner = |character: char| matches!(character, '-' | '\'' | '\u{2019}');
+     if core.starts_with(joiner) || core.ends_with(joiner) {
+         return false;
+@@ -139,7 +150,7 @@ fn is_plain_word(core: &str) -> bool {
+         .chars()
+         .filter(|character| character.is_alphabetic())
+         .count()
+-        < 2
++        < min_letters
+     {
+         return false;
+     }
+diff --git a/crates/spell_check/src/spell_check.rs b/crates/spell_check/src/spell_check.rs
+index b6d4588..84d76f0 100644
+--- a/crates/spell_check/src/spell_check.rs
++++ b/crates/spell_check/src/spell_check.rs
+@@ -9,6 +9,7 @@
+ mod accents;
+ mod autocorrect;
+ mod dictionaries;
++mod history;
+ mod personal;
+ mod prose;
+ 
+@@ -26,8 +27,9 @@ pub use autocorrect::{AUTOCORRECT_MIN_LETTERS, edit_distance};
+ pub use dictionaries::{
+     DictionaryFiles, default_languages, find_dictionary, hunspell_name, system_dictionary_dirs,
+ };
++pub use history::{HISTORY_MAX_PAIRS, HISTORY_MAX_WORDS, WordHistory};
+ pub use personal::{append_personal_word, read_personal_words};
+-pub use prose::prose_words;
++pub use prose::{prose_words, prose_words_with_single_letters};
+ 
+ /// What [`SpellChecker::load`] found, for the caller to log: a missing dictionary is the
+ /// usual reason a language is silently not checked.

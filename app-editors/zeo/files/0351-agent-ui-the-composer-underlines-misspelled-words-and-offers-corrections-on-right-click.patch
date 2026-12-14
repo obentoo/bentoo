@@ -1,0 +1,821 @@
+From c1f06d96929e415f00daad3c98b0bff22e55d847 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 13 Dec 2026 10:59:29 -0300
+Subject: [PATCH] agent_ui: the composer underlines misspelled words and offers
+ corrections on right click
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 1), on 0350's
+spell_check crate. The agent composer now marks a misspelled word with
+a wavy underline in the theme's error colour, as a diagnostic, and a
+right click on it offers up to five corrections (each replaces the
+word), Add to Dictionary and Ignore in This Message, above the existing
+Cut/Copy/Paste entries. Offline: nothing leaves the machine.
+
+How (crates/agent_ui/src/composer_spelling.rs):
+- One checker for every composer, a gpui Global: dictionaries are
+  megabytes and loading pt_BR took 85 ms on bentoo-lab. It loads in the
+  background on first use and again when the languages or the
+  dictionary directory change; a load overtaken by a newer settings
+  change is dropped. Each dictionary loaded, missing or unreadable is
+  logged once (composer_spelling event=dictionary_loaded|_missing|
+  _failed), the usual answer to "why is my language not checked".
+- Per composer, every buffer edit and every settings change schedules a
+  recheck 300 ms later, replacing the pending one, so a word is not
+  judged while it is still being typed. The check runs on the
+  background executor over a snapshot; its ranges are anchored to that
+  snapshot, so they follow any edit made meanwhile (which has already
+  scheduled the next recheck). The result is a text highlight under the
+  new HighlightKey::ComposerSpelling.
+- An empty composer is a sent or discarded message: its ignored words
+  are forgotten. A read-only composer -- a sent message, §6.39 -- is
+  never marked up. Add to Dictionary writes off the UI thread and logs
+  no word, only its length on failure.
+
+Settings (agent, all three in default.json):
+- spell_check (default true): off clears every underline at once.
+- spell_check_languages (default []): Hunspell names or language tags;
+  empty means Zeo's interface language plus en_US (the operator's
+  choice of defaults, 2026-12-13: conservative, marking on).
+- spell_check_dictionaries_dir (default null): searched before the
+  system's; on macOS and Windows the only source. A leading ~/ is the
+  home directory.
+
+The personal dictionary is $XDG_DATA_HOME/zeo/spelling/personal.txt
+(paths::data_dir), next to the user translation catalogs.
+
+Tests (composer_spelling_tests, a one-word-list dictionary of their
+own, so no test depends on what the machine has installed): the
+underline appears only after the debounce and skips code and a
+mention; turning the setting off clears it; a sent message is left
+alone; a right click on the word finds it and offers "world" for
+"wrold", and a click beside it finds nothing.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2715751..f5faad9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -574,6 +574,7 @@ dependencies = [
+  "serde_json_lenient",
+  "settings",
+  "shlex 2.0.1",
++ "spell_check",
+  "task",
+  "telemetry",
+  "tempfile",
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index faf9d86..fab70c1 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1465,6 +1465,22 @@
+     //
+     // Default: true
+     "zeo_terminals": true,
++    // Zeo: whether the agent composer underlines misspelled words and offers corrections on
++    // right click. Offline, from the system's Hunspell dictionaries; code, paths, URLs and
++    // mentions are never checked.
++    //
++    // Default: true
++    "spell_check": true,
++    // The dictionaries the composer checks against, by Hunspell name ("pt_BR", "en_US") or
++    // language tag ("pt-BR", "de"). Empty: Zeo's interface language plus "en_US".
++    //
++    // Default: []
++    "spell_check_languages": [],
++    // A directory of Hunspell dictionaries (<name>.aff and <name>.dic) searched before the
++    // system's. On macOS and Windows it is the only source.
++    //
++    // Default: null
++    "spell_check_dictionaries_dir": null,
+     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+     // The command is sent to the shell as if typed, so it is interpreted by your
+     // configured shell (including on Windows and remote/WSL projects).
+diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
+index 0fdad0d..ea532a6 100644
+--- a/crates/agent_ui/Cargo.toml
++++ b/crates/agent_ui/Cargo.toml
+@@ -94,6 +94,7 @@ serde.workspace = true
+ serde_json.workspace = true
+ serde_json_lenient.workspace = true
+ settings.workspace = true
++spell_check.workspace = true
+ task.workspace = true
+ telemetry.workspace = true
+ terminal.workspace = true
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index a8ef4ff..c92909f 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -10,6 +10,7 @@ pub mod claude_home_ui;
+ mod completion_provider;
+ mod composer_blocks;
+ mod composer_quotations;
++mod composer_spelling;
+ mod config_options;
+ mod context_server_configuration;
+ pub(crate) mod conversation_view;
+diff --git a/crates/agent_ui/src/composer_spelling.rs b/crates/agent_ui/src/composer_spelling.rs
+new file mode 100644
+index 0000000..9656013
+--- /dev/null
++++ b/crates/agent_ui/src/composer_spelling.rs
+@@ -0,0 +1,361 @@
++//! Spell checking in the agent composer (Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md, phase 1):
++//! a wavy underline under each misspelled word, and suggestions on right click.
++//!
++//! The checking itself is `spell_check`'s, which knows nothing of GPUI. This module owns the
++//! two GPUI-shaped parts: one loaded checker shared by every composer (dictionaries are
++//! megabytes; loading pt_BR took 85 ms on bentoo-lab), and, per composer, a debounced recheck
++//! that runs off the UI thread and lays the result down as text highlights.
++
++use std::cell::RefCell;
++use std::collections::HashSet;
++use std::ops::Range;
++use std::path::PathBuf;
++use std::rc::{Rc, Weak};
++use std::sync::Arc;
++use std::time::Duration;
++
++use editor::{Anchor, Bias, DisplayPoint, Editor, HighlightKey, MultiBufferOffset, ToOffset as _};
++use futures::FutureExt as _;
++use futures::future::Shared;
++use gpui::{App, Context, Global, HighlightStyle, Task, UnderlineStyle, WeakEntity, px};
++use settings::SettingsStore;
++use spell_check::SpellChecker;
++use ui::{ContextMenu, prelude::*};
++
++/// Long enough that a word is not judged while it is still being typed; short enough that the
++/// underline appears while the eye is still on it.
++const SPELLING_DEBOUNCE: Duration = Duration::from_millis(300);
++
++/// How many suggestions the right-click menu offers.
++const SPELLING_SUGGESTIONS: usize = 5;
++
++/// What decides which checker a composer uses: changing either loads a new one.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct ComposerSpellingConfig {
++    languages: Vec<String>,
++    dirs: Vec<PathBuf>,
++}
++
++/// The spell check settings as they stand; `None` when spell checking is off.
++fn composer_spelling_config(cx: &App) -> Option<ComposerSpellingConfig> {
++    // A test app may run without a settings store; the defaults apply there.
++    let agent = cx
++        .try_global::<SettingsStore>()
++        .and_then(|store| store.merged_settings().agent.as_ref());
++    if !agent.and_then(|agent| agent.spell_check).unwrap_or(true) {
++        return None;
++    }
++    let languages = agent
++        .and_then(|agent| agent.spell_check_languages.clone())
++        .filter(|languages| !languages.is_empty())
++        .unwrap_or_else(|| spell_check::default_languages(&zeo_i18n::current_language()));
++    let mut dirs = Vec::new();
++    if let Some(dir) = agent.and_then(|agent| agent.spell_check_dictionaries_dir.as_deref()) {
++        dirs.push(expand_home(dir));
++    }
++    dirs.extend(spell_check::system_dictionary_dirs());
++    Some(ComposerSpellingConfig { languages, dirs })
++}
++
++fn expand_home(dir: &str) -> PathBuf {
++    match dir.strip_prefix("~/") {
++        Some(rest) => paths::home_dir().join(rest),
++        None => PathBuf::from(dir),
++    }
++}
++
++/// Where the personal dictionary lives, next to the user translation catalogs.
++fn personal_dictionary_path() -> PathBuf {
++    paths::data_dir().join("spelling").join("personal.txt")
++}
++
++type SharedChecker = Shared<Task<Option<Arc<SpellChecker>>>>;
++
++/// The one checker every composer shares, and the load in flight, if any.
++#[derive(Default)]
++struct ComposerSpellChecker {
++    loaded: Option<(ComposerSpellingConfig, Arc<SpellChecker>)>,
++    loading: Option<(ComposerSpellingConfig, SharedChecker)>,
++}
++
++impl Global for ComposerSpellChecker {}
++
++enum CheckerState {
++    Ready(Arc<SpellChecker>),
++    Loading(SharedChecker),
++}
++
++/// The checker for `config`, loading it in the background on first use or after a settings
++/// change.
++fn checker_for(config: ComposerSpellingConfig, cx: &mut App) -> CheckerState {
++    let state = cx.default_global::<ComposerSpellChecker>();
++    if let Some((loaded_config, checker)) = &state.loaded
++        && *loaded_config == config
++    {
++        return CheckerState::Ready(checker.clone());
++    }
++    if let Some((loading_config, task)) = &state.loading
++        && *loading_config == config
++    {
++        return CheckerState::Loading(task.clone());
++    }
++
++    let load_config = config.clone();
++    let load = cx.background_spawn(async move {
++        let (checker, report) = SpellChecker::load(
++            &load_config.languages,
++            &load_config.dirs,
++            Some(personal_dictionary_path()),
++        );
++        (Arc::new(checker), report)
++    });
++    let task_config = config.clone();
++    let task = cx
++        .spawn(async move |cx| {
++            let (checker, report) = load.await;
++            for (name, path, took) in &report.loaded {
++                log::info!(
++                    "composer_spelling event=dictionary_loaded dictionary={name} path={} ms={}",
++                    path.display(),
++                    took.as_millis()
++                );
++            }
++            for language in &report.missing {
++                log::warn!(
++                    "composer_spelling event=dictionary_missing language={language} dirs={:?}",
++                    task_config.dirs
++                );
++            }
++            for (name, error) in &report.failed {
++                log::error!(
++                    "composer_spelling event=dictionary_failed dictionary={name} error={error}"
++                );
++            }
++            cx.update(|cx| {
++                let state = cx.default_global::<ComposerSpellChecker>();
++                // A later settings change may have started another load; this one is stale then.
++                if state
++                    .loading
++                    .as_ref()
++                    .is_some_and(|(loading, _)| *loading == task_config)
++                {
++                    state.loading = None;
++                    state.loaded = Some((task_config, checker.clone()));
++                }
++            });
++            Some(checker)
++        })
++        .shared();
++    cx.default_global::<ComposerSpellChecker>().loading = Some((config, task.clone()));
++    CheckerState::Loading(task)
++}
++
++/// The loaded checker, if any; never starts a load. For the right-click menu, which must not
++/// wait.
++fn loaded_checker(cx: &App) -> Option<Arc<SpellChecker>> {
++    let config = composer_spelling_config(cx)?;
++    let (loaded_config, checker) = cx.try_global::<ComposerSpellChecker>()?.loaded.as_ref()?;
++    (*loaded_config == config).then(|| checker.clone())
++}
++
++/// One composer's spelling state: the words ignored for the message being written, and the
++/// pending recheck.
++#[derive(Default)]
++pub(crate) struct ComposerSpellingDraft {
++    ignored: RefCell<HashSet<String>>,
++    recheck: RefCell<Option<Task<()>>>,
++}
++
++/// Rechecks the composer's text after [`SPELLING_DEBOUNCE`], replacing any recheck pending.
++/// Called on every buffer edit and settings change.
++pub(crate) fn schedule_composer_spelling(
++    editor: &mut Editor,
++    draft: &Rc<ComposerSpellingDraft>,
++    cx: &mut Context<Editor>,
++) {
++    let snapshot = editor.buffer().read(cx).snapshot(cx);
++    // A sent message is a read-only composer (§6.39): what was sent is not marked up.
++    let config = composer_spelling_config(cx).filter(|_| !editor.read_only(cx));
++    let Some(config) = config else {
++        draft.recheck.borrow_mut().take();
++        editor.clear_highlights(HighlightKey::ComposerSpelling, cx);
++        return;
++    };
++    // An empty composer is a sent (or discarded) message: its ignored words go with it.
++    if snapshot.is_empty() {
++        draft.ignored.borrow_mut().clear();
++        draft.recheck.borrow_mut().take();
++        editor.clear_highlights(HighlightKey::ComposerSpelling, cx);
++        return;
++    }
++    let checker = checker_for(config, cx);
++    let ignored = draft.ignored.borrow().clone();
++    let recheck = cx.spawn(async move |editor, cx| {
++        cx.background_executor().timer(SPELLING_DEBOUNCE).await;
++        let checker = match checker {
++            CheckerState::Ready(checker) => checker,
++            CheckerState::Loading(task) => match task.await {
++                Some(checker) => checker,
++                None => return,
++            },
++        };
++        let text = snapshot.text();
++        let misspelled = cx
++            .background_spawn(async move {
++                checker
++                    .misspellings(&text)
++                    .into_iter()
++                    .filter(|range| !ignored.contains(&text[range.clone()]))
++                    .collect::<Vec<_>>()
++            })
++            .await;
++        // Anchors made from the snapshot that was checked follow any edit made since, and an
++        // edit since has already scheduled the next recheck.
++        let ranges = misspelled
++            .into_iter()
++            .map(|range| {
++                snapshot.anchor_after(MultiBufferOffset(range.start))
++                    ..snapshot.anchor_before(MultiBufferOffset(range.end))
++            })
++            .collect::<Vec<_>>();
++        editor
++            .update(cx, |editor, cx| {
++                if ranges.is_empty() {
++                    editor.clear_highlights(HighlightKey::ComposerSpelling, cx);
++                } else {
++                    let style = misspelling_style(cx);
++                    editor.highlight_text(HighlightKey::ComposerSpelling, ranges, style, cx);
++                }
++            })
++            .ok();
++    });
++    *draft.recheck.borrow_mut() = Some(recheck);
++}
++
++/// A wavy underline in the theme's error colour, as a diagnostic's.
++fn misspelling_style(cx: &App) -> HighlightStyle {
++    HighlightStyle {
++        underline: Some(UnderlineStyle {
++            color: Some(cx.theme().status().error),
++            thickness: px(1.),
++            wavy: true,
++        }),
++        ..HighlightStyle::default()
++    }
++}
++
++/// The misspelled word under a right click, if the click landed on one.
++pub(crate) struct ComposerMisspelling {
++    range: Range<Anchor>,
++    word: String,
++    suggestions: Vec<String>,
++}
++
++pub(crate) fn composer_misspelling_at(
++    editor: &mut Editor,
++    point: DisplayPoint,
++    cx: &mut Context<Editor>,
++) -> Option<ComposerMisspelling> {
++    let checker = loaded_checker(cx)?;
++    let display_snapshot = editor.display_snapshot(cx);
++    let offset = point.to_offset(&display_snapshot, Bias::Left);
++    let snapshot = editor.buffer().read(cx).snapshot(cx);
++    let (_, ranges) = editor.text_highlights(HighlightKey::ComposerSpelling, cx)?;
++    let range = ranges.iter().find(|range| {
++        range.start.to_offset(&snapshot) <= offset && offset <= range.end.to_offset(&snapshot)
++    })?;
++    let word: String = snapshot.text_for_range(range.clone()).collect();
++    let suggestions = checker.suggestions(&word, SPELLING_SUGGESTIONS);
++    Some(ComposerMisspelling {
++        range: range.clone(),
++        word,
++        suggestions,
++    })
++}
++
++/// The menu's spelling part: the suggestions (each replaces the word), then *Add to
++/// Dictionary* and *Ignore in This Message*, then a separator before the editing entries.
++pub(crate) fn composer_spelling_entries(
++    mut menu: ContextMenu,
++    misspelling: ComposerMisspelling,
++    editor: WeakEntity<Editor>,
++    draft: &Rc<ComposerSpellingDraft>,
++) -> ContextMenu {
++    if misspelling.suggestions.is_empty() {
++        menu = menu.label("No Spelling Suggestions");
++    }
++    for suggestion in misspelling.suggestions {
++        let editor = editor.clone();
++        let range = misspelling.range.clone();
++        menu = menu.entry(suggestion.clone(), None, move |_, cx| {
++            editor
++                .update(cx, |editor, cx| {
++                    editor.edit([(range.clone(), suggestion.clone())], cx);
++                })
++                .ok();
++        });
++    }
++
++    let word = misspelling.word.clone();
++    let add_editor = editor.clone();
++    let add_draft = Rc::downgrade(draft);
++    menu = menu.entry("Add to Dictionary", None, move |_, cx| {
++        add_to_personal_dictionary(word.clone(), add_editor.clone(), add_draft.clone(), cx);
++    });
++
++    let word = misspelling.word;
++    let ignore_draft = Rc::downgrade(draft);
++    menu = menu.entry("Ignore in This Message", None, move |_, cx| {
++        let Some(draft) = ignore_draft.upgrade() else {
++            return;
++        };
++        draft.ignored.borrow_mut().insert(word.clone());
++        editor
++            .update(cx, |editor, cx| {
++                schedule_composer_spelling(editor, &draft, cx)
++            })
++            .ok();
++    });
++    menu.separator()
++}
++
++fn add_to_personal_dictionary(
++    word: String,
++    editor: WeakEntity<Editor>,
++    draft: Weak<ComposerSpellingDraft>,
++    cx: &mut App,
++) {
++    let Some(checker) = loaded_checker(cx) else {
++        return;
++    };
++    let write = cx.background_spawn(async move {
++        let result = checker.add_personal_word(&word);
++        (word, result)
++    });
++    cx.spawn(async move |cx| {
++        let (word, result) = write.await;
++        match result {
++            Ok(()) => log::info!("composer_spelling event=personal_word_added"),
++            Err(error) => {
++                log::error!(
++                    "composer_spelling event=personal_word_failed word_len={} error={error:#}",
++                    word.chars().count()
++                );
++                return;
++            }
++        }
++        let Some(draft) = draft.upgrade() else {
++            return;
++        };
++        editor
++            .update(cx, |editor, cx| {
++                schedule_composer_spelling(editor, &draft, cx)
++            })
++            .ok();
++    })
++    .detach();
++}
++
++#[cfg(test)]
++#[path = "composer_spelling_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/composer_spelling_tests.rs b/crates/agent_ui/src/composer_spelling_tests.rs
+new file mode 100644
+index 0000000..80c5669
+--- /dev/null
++++ b/crates/agent_ui/src/composer_spelling_tests.rs
+@@ -0,0 +1,204 @@
++// Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 1): misspelled words underlined in the composer.
++// Filter: `composer_spelling`.
++
++use std::path::Path;
++
++use editor::{Bias, Editor, EditorMode, HighlightKey};
++use fs::FakeFs;
++use gpui::{Entity, TestAppContext, UpdateGlobal as _, VisualTestContext};
++use pretty_assertions::assert_eq;
++use project::Project;
++use serde_json::json;
++use settings::SettingsStore;
++use util::path;
++use workspace::MultiWorkspace;
++
++use super::*;
++use crate::conversation_view::tests::init_test;
++use crate::message_editor::MessageEditor;
++use agent_client_protocol::v2::schema as acp_v2;
++
++/// A one-language dictionary in a directory of its own, named by the settings below, so the
++/// test never depends on what the machine has installed.
++fn write_test_dictionary(dir: &Path) {
++    std::fs::write(
++        dir.join("en_US.aff"),
++        "SET UTF-8\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n",
++    )
++    .unwrap();
++    std::fs::write(dir.join("en_US.dic"), "4\nhello\nworld\nplain\ntext\n").unwrap();
++}
++
++fn set_spelling_settings(value: serde_json::Value, cx: &mut VisualTestContext) {
++    cx.update(|_, cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&value.to_string(), cx)
++                .result()
++                .expect("settings");
++        })
++    });
++}
++
++/// The composer, its editor, and the dictionary directory the settings point at (held, so it
++/// outlives the test).
++async fn spelling_composer(
++    cx: &mut TestAppContext,
++) -> (
++    Entity<MessageEditor>,
++    Entity<Editor>,
++    tempfile::TempDir,
++    &mut VisualTestContext,
++) {
++    init_test(cx);
++    let dictionaries = tempfile::tempdir().unwrap();
++    write_test_dictionary(dictionaries.path());
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/project", json!({"file": ""})).await;
++    let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    set_spelling_settings(
++        json!({"agent": {
++            "spell_check_languages": ["en_US"],
++            "spell_check_dictionaries_dir": dictionaries.path(),
++        }}),
++        cx,
++    );
++    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
++    let message_editor = cx.update(|window, cx| {
++        cx.new(|cx| {
++            MessageEditor::new(
++                workspace.downgrade(),
++                project.downgrade(),
++                None,
++                Default::default(),
++                "Test Agent".into(),
++                "Test",
++                EditorMode::AutoHeight {
++                    min_lines: 1,
++                    max_lines: None,
++                },
++                window,
++                cx,
++            )
++        })
++    });
++    let editor = message_editor.read_with(cx, |message_editor, _| message_editor.editor().clone());
++    cx.run_until_parked();
++    (message_editor, editor, dictionaries, cx)
++}
++
++/// The underlined words, as text.
++fn underlined(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<String> {
++    editor.update(cx, |editor, cx| {
++        let snapshot = editor.buffer().read(cx).snapshot(cx);
++        editor
++            .text_highlights(HighlightKey::ComposerSpelling, cx)
++            .map(|(_, ranges)| {
++                ranges
++                    .iter()
++                    .map(|range| snapshot.text_for_range(range.clone()).collect())
++                    .collect()
++            })
++            .unwrap_or_default()
++    })
++}
++
++fn settle_spelling(cx: &mut VisualTestContext) {
++    cx.run_until_parked();
++    cx.executor().advance_clock(SPELLING_DEBOUNCE);
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn composer_spelling_underlines_after_the_debounce_and_skips_code(cx: &mut TestAppContext) {
++    let (_message_editor, editor, _dictionaries, cx) = spelling_composer(cx).await;
++    editor.update_in(cx, |editor, window, cx| {
++        editor.set_text(
++            "hello wrold `wrold` [@flie](file:///flie) plian",
++            window,
++            cx,
++        )
++    });
++    cx.run_until_parked();
++    // Nothing is judged while the word may still be being typed.
++    assert!(underlined(&editor, cx).is_empty());
++    settle_spelling(cx);
++    assert_eq!(underlined(&editor, cx), ["wrold", "plian"]);
++
++    editor.update_in(cx, |editor, window, cx| {
++        editor.set_text("plain text", window, cx)
++    });
++    settle_spelling(cx);
++    assert!(underlined(&editor, cx).is_empty());
++}
++
++#[gpui::test]
++async fn composer_spelling_off_clears_the_underlines(cx: &mut TestAppContext) {
++    let (_message_editor, editor, dictionaries, cx) = spelling_composer(cx).await;
++    editor.update_in(cx, |editor, window, cx| {
++        editor.set_text("hello wrold", window, cx)
++    });
++    settle_spelling(cx);
++    assert_eq!(underlined(&editor, cx), ["wrold"]);
++
++    set_spelling_settings(
++        json!({"agent": {
++            "spell_check": false,
++            "spell_check_languages": ["en_US"],
++            "spell_check_dictionaries_dir": dictionaries.path(),
++        }}),
++        cx,
++    );
++    settle_spelling(cx);
++    assert!(underlined(&editor, cx).is_empty());
++}
++
++#[gpui::test]
++async fn composer_spelling_leaves_a_sent_message_alone(cx: &mut TestAppContext) {
++    let (message_editor, editor, _dictionaries, cx) = spelling_composer(cx).await;
++    message_editor.update_in(cx, |message_editor, window, cx| {
++        message_editor.set_read_only(true, cx);
++        message_editor.set_source_message(
++            vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
++                "hello wrold",
++            ))],
++            window,
++            cx,
++        );
++    });
++    settle_spelling(cx);
++    assert!(underlined(&editor, cx).is_empty());
++}
++
++#[gpui::test]
++async fn composer_spelling_right_click_offers_corrections_for_the_word_under_it(
++    cx: &mut TestAppContext,
++) {
++    let (_message_editor, editor, _dictionaries, cx) = spelling_composer(cx).await;
++    editor.update_in(cx, |editor, window, cx| {
++        editor.set_text("hello wrold", window, cx)
++    });
++    settle_spelling(cx);
++
++    let (on_word, off_word) = editor.update(cx, |editor, cx| {
++        let display_snapshot = editor.display_snapshot(cx);
++        let on_word = display_snapshot
++            .point_to_display_point(multi_buffer::MultiBufferPoint::new(0, 8), Bias::Left);
++        let off_word = display_snapshot
++            .point_to_display_point(multi_buffer::MultiBufferPoint::new(0, 2), Bias::Left);
++        (
++            composer_misspelling_at(editor, on_word, cx),
++            composer_misspelling_at(editor, off_word, cx),
++        )
++    });
++    let on_word = on_word.expect("a misspelling under the click");
++    assert_eq!(on_word.word, "wrold");
++    assert!(
++        on_word.suggestions.contains(&"world".to_string()),
++        "{:?}",
++        on_word.suggestions
++    );
++    assert!(off_word.is_none());
++}
+diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
+index 27e5d26..487906e 100644
+--- a/crates/agent_ui/src/message_editor.rs
++++ b/crates/agent_ui/src/message_editor.rs
+@@ -37,7 +37,7 @@ use project::{
+     Worktree,
+ };
+ use rope::Point;
+-use settings::Settings;
++use settings::{Settings, SettingsStore};
+ use std::{cell::Cell, cmp::min, fmt::Write, ops::Range, rc::Rc, sync::Arc};
+ use text::LineEnding;
+ use theme_settings::ThemeSettings;
+@@ -584,6 +584,7 @@ impl MessageEditor {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> Self {
++        let spelling = Rc::new(crate::composer_spelling::ComposerSpellingDraft::default());
+         let language_registry = project
+             .upgrade()
+             .map(|project| project.read(cx).languages().clone());
+@@ -614,10 +615,25 @@ impl MessageEditor {
+             editor.set_context_menu_entry_range(12..=12);
+             editor.register_addon(MessageEditorAddon::new(question_pending.clone()));
+ 
+-            editor.set_custom_context_menu(|editor, _point, window, cx| {
++            let menu_spelling = spelling.clone();
++            editor.set_custom_context_menu(move |editor, point, window, cx| {
+                 let has_selection = editor.has_non_empty_selection(&editor.display_snapshot(cx));
+-
+-                Some(ContextMenu::build(window, cx, |menu, _, _| {
++                // Zeo: a right click on a misspelled word offers its corrections first.
++                let misspelling =
++                    crate::composer_spelling::composer_misspelling_at(editor, point, cx);
++                let editor_handle = cx.entity().downgrade();
++                let spelling = menu_spelling.clone();
++
++                Some(ContextMenu::build(window, cx, move |menu, _, _| {
++                    let menu = match misspelling {
++                        Some(misspelling) => crate::composer_spelling::composer_spelling_entries(
++                            menu,
++                            misspelling,
++                            editor_handle,
++                            &spelling,
++                        ),
++                        None => menu,
++                    };
+                     menu.action("Cut", Box::new(editor::actions::Cut))
+                         .action_disabled_when(
+                             !has_selection,
+@@ -654,6 +670,17 @@ impl MessageEditor {
+         let mut has_hint = false;
+         let mut subscriptions = Vec::new();
+ 
++        // Zeo: turning spell checking off, or changing its languages, applies at once.
++        subscriptions.push(cx.observe_global::<SettingsStore>({
++            let spelling = spelling.clone();
++            move |this, cx| {
++                this.editor.update(cx, |editor, cx| {
++                    crate::composer_spelling::schedule_composer_spelling(editor, &spelling, cx)
++                });
++            }
++        }));
++
++        let edit_spelling = spelling.clone();
+         subscriptions.push(cx.subscribe_in(&editor, window, {
+             move |this, editor, event, window, cx| {
+                 let input_attempted_text = match event {
+@@ -690,6 +717,14 @@ impl MessageEditor {
+                 // transaction: the closing fence itself, `insert_selections`.
+                 if let EditorEvent::BufferEdited = event {
+                     editor.update(cx, crate::composer_blocks::refresh_composer_blocks);
++                    // Zeo: the draft is rechecked for spelling, debounced, off the UI thread.
++                    editor.update(cx, |editor, cx| {
++                        crate::composer_spelling::schedule_composer_spelling(
++                            editor,
++                            &edit_spelling,
++                            cx,
++                        )
++                    });
+                 }
+ 
+                 if let EditorEvent::Edited { .. } = event
+diff --git a/crates/editor/src/display_map.rs b/crates/editor/src/display_map.rs
+index 66cda84..4304a47 100644
+--- a/crates/editor/src/display_map.rs
++++ b/crates/editor/src/display_map.rs
+@@ -164,6 +164,8 @@ pub enum HighlightKey {
+     BufferSearchHighlights,
+     // Zeo next §6.40: quoted text in the agent composer and in a sent message.
+     ComposerQuotation,
++    // Zeo: misspelled words in the agent composer (docs/COMPOSER-SPELLCHECK-PROPOSAL.md).
++    ComposerSpelling,
+     ConsoleAnsiHighlight(usize),
+     DocumentHighlightRead,
+     DocumentHighlightWrite,
+diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
+index ceea2d0..a50ea90 100644
+--- a/crates/settings_content/src/agent.rs
++++ b/crates/settings_content/src/agent.rs
+@@ -501,6 +501,24 @@ pub struct AgentSettingsContent {
+     ///
+     /// Default: true
+     pub zeo_terminals: Option<bool>,
++    /// Whether the agent composer underlines misspelled words and offers corrections on right
++    /// click. Offline: the dictionaries are the system's Hunspell files. Code, paths, URLs and
++    /// mentions are never checked. Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md.
++    ///
++    /// Default: true
++    pub spell_check: Option<bool>,
++    /// The dictionaries the composer checks against, by Hunspell name (`pt_BR`, `en_US`) or
++    /// language tag (`pt-BR`, `de`). A word is correct if any of them accepts it. Empty or
++    /// unset: Zeo's interface language plus `en_US`.
++    ///
++    /// Default: []
++    pub spell_check_languages: Option<Vec<String>>,
++    /// A directory of Hunspell dictionaries (`<name>.aff` and `<name>.dic`) searched before the
++    /// system's. On macOS and Windows, which have no system directory Zeo reads, it is the only
++    /// source.
++    ///
++    /// Default: null
++    pub spell_check_dictionaries_dir: Option<String>,
+     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+     /// The command is sent to the shell as if typed, so it is interpreted by your
+     /// configured shell (including on Windows and remote/WSL projects).

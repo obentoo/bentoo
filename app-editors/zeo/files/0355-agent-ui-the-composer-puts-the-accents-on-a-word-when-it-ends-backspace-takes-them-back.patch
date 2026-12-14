@@ -1,0 +1,578 @@
+From dc340d2b4b9630368ca3685bfc39acde68d89206 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 13 Dec 2026 15:52:02 -0300
+Subject: [PATCH] agent_ui: the composer puts the accents on a word when it
+ ends, Backspace takes them back
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 2, item 8), on 0354's
+accent_fix and 0351's composer spelling. Typing "nao " in the agent
+composer leaves "não ", as a phone keyboard does.
+
+When (crates/agent_ui/src/composer_accents.rs):
+- On EditorEvent::InputHandled, which fires only for typed input, never
+  for a paste or a programmatic edit, when the text is a single space or
+  one of . , ; : ! ? ) ] ". The apostrophe is not a separator: it lives
+  inside words (don't).
+- The word before it must be one of spell_check::prose_words over the text
+  up to it, so a word inside code, a path or a link target never reaches
+  the dictionaries. A word ignored for the message is skipped.
+- The lookup runs on the background executor and never waits for the
+  dictionaries to load. A word typed over while it ran is dropped.
+- The swap is its own undo step (finalize_last_transaction on both
+  sides), so Ctrl+Z takes back the swap alone.
+- Each lookup is detached and runs to its end. Keeping only the newest
+  one dropped a word's swap whenever the next word ended first: the Xvfb
+  proof left "funcao." as typed in a debug build, and
+  composer_accents_a_word_typed_before_the_last_lookup_ends_does_not_cancel_it
+  failed the same way before the fix.
+
+Backspace right after the swap, over the separator that triggered it, puts
+back the word as typed and adds it to the message's ignored words, so it
+is neither swapped again nor underlined for the rest of that message. Any
+other edit ends that window. The swap is re-anchored on the new text: the
+anchors of a word replaced whole collapse onto its edges, and the restore
+then never matched (the first test run caught it).
+
+Setting agent.spell_check_accents (default true, in default.json): the
+operator's conservative defaults of 2026-12-13 keep accents on. It needs
+agent.spell_check, which provides the dictionaries.
+
+0351's composer_spelling exposes what this needs: the config, the loaded
+checker, SPELLING_DEBOUNCE (for the tests), and the draft's ignored words
+and accent state. Its edit hook restores before rechecking.
+
+Tests (composer_accents_tests, a pt_BR dictionary of their own, typed one
+character at a time through the platform input path, as a keyboard does):
+the accents go on only when the word ends; a valid, an ambiguous and an
+inline-code word are left alone; Backspace puts back "nao" and a second
+"nao" stays as typed; the setting off leaves the word.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index fab70c1..1a1ceba 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1481,6 +1481,12 @@
+     //
+     // Default: null
+     "spell_check_dictionaries_dir": null,
++    // Zeo: whether a word typed without its accents gets them when it ends ("nao " becomes
++    // "não "). Only a word wrong in every dictionary with exactly one accented spelling;
++    // Backspace right after puts back what was typed. Needs "spell_check".
++    //
++    // Default: true
++    "spell_check_accents": true,
+     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+     // The command is sent to the shell as if typed, so it is interpreted by your
+     // configured shell (including on Windows and remote/WSL projects).
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index c92909f..26c8826 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -8,6 +8,7 @@ mod card_fade;
+ mod claude_home_modals;
+ pub mod claude_home_ui;
+ mod completion_provider;
++mod composer_accents;
+ mod composer_blocks;
+ mod composer_quotations;
+ mod composer_spelling;
+diff --git a/crates/agent_ui/src/composer_accents.rs b/crates/agent_ui/src/composer_accents.rs
+new file mode 100644
+index 0000000..43dd159
+--- /dev/null
++++ b/crates/agent_ui/src/composer_accents.rs
+@@ -0,0 +1,192 @@
++//! Automatic accents in the agent composer (Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md, phase 2
++//! item 8): typing `nao ` leaves `não `, as a phone keyboard does.
++//!
++//! The rule is `spell_check`'s ([`spell_check::SpellChecker::accent_fix`]): only a word wrong in
++//! every dictionary, and only when exactly one accented spelling exists. This module decides
++//! *when* to ask (a space or punctuation typed right after a word) and makes the swap undoable:
++//! Backspace right after it puts back what was typed, and that word is then left alone for the
++//! rest of the message.
++
++use std::cell::RefCell;
++use std::ops::Range;
++use std::rc::Rc;
++
++use editor::{Anchor, Editor, MultiBufferOffset, ToOffset as _};
++use gpui::{App, AppContext as _, Context};
++use settings::SettingsStore;
++
++use crate::composer_spelling::{
++    ComposerSpellingDraft, composer_spelling_config, loaded_checker, schedule_composer_spelling,
++};
++
++/// What ends a word and may trigger the swap. The apostrophe is not here: it is inside words
++/// (`don't`), and the tokenizer keeps it there.
++fn ends_a_word(text: &str) -> bool {
++    let mut chars = text.chars();
++    match (chars.next(), chars.next()) {
++        (Some(c), None) => {
++            c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '"')
++        }
++        _ => false,
++    }
++}
++
++/// Whether automatic accents are on. They depend on spell checking: with it off, there are no
++/// dictionaries to ask.
++fn accents_enabled(cx: &App) -> bool {
++    composer_spelling_config(cx).is_some()
++        && cx
++            .try_global::<SettingsStore>()
++            .and_then(|store| store.merged_settings().agent.as_ref())
++            .and_then(|agent| agent.spell_check_accents)
++            .unwrap_or(true)
++}
++
++/// The last swap made, for Backspace to undo while it is still the last thing that happened.
++struct AccentSwap {
++    range: Range<Anchor>,
++    typed: String,
++    fixed: String,
++    /// The buffer's length right after the swap, separator included.
++    len_after: usize,
++    separator_len: usize,
++}
++
++/// One composer's accent state; lives in its [`ComposerSpellingDraft`].
++#[derive(Default)]
++pub(crate) struct ComposerAccents {
++    last_swap: RefCell<Option<AccentSwap>>,
++}
++
++/// Called on every typed input: when `text` ends a word, looks the word up off the UI thread
++/// and puts its accents on if [`spell_check::SpellChecker::accent_fix`] finds them.
++pub(crate) fn accent_word_before_input(
++    editor: &mut Editor,
++    text: &str,
++    draft: &Rc<ComposerSpellingDraft>,
++    cx: &mut Context<Editor>,
++) {
++    if !ends_a_word(text) || editor.read_only(cx) || !accents_enabled(cx) {
++        return;
++    }
++    // Never waits for the dictionaries: while they load, words are left as typed.
++    let Some(checker) = loaded_checker(cx) else {
++        return;
++    };
++    let display_snapshot = editor.display_snapshot(cx);
++    let selection = editor
++        .selections
++        .newest::<MultiBufferOffset>(&display_snapshot);
++    if !selection.is_empty() {
++        return;
++    }
++    let cursor = selection.head().0;
++    let snapshot = editor.buffer().read(cx).snapshot(cx);
++    let buffer_text = snapshot.text();
++    let Some(word_end) = cursor.checked_sub(text.len()) else {
++        return;
++    };
++    if buffer_text.get(word_end..cursor) != Some(text) {
++        return;
++    }
++    // The tokenizer's rules decide what is prose: a word inside code, a path or a link target
++    // is not one of its words, so it never reaches the dictionaries.
++    let Some(word_range) = spell_check::prose_words(&buffer_text[..word_end])
++        .into_iter()
++        .rfind(|range| range.end == word_end)
++    else {
++        return;
++    };
++    let word = buffer_text[word_range.clone()].to_string();
++    if draft.ignored.borrow().contains(&word) {
++        return;
++    }
++    let range = snapshot.anchor_after(MultiBufferOffset(word_range.start))
++        ..snapshot.anchor_before(MultiBufferOffset(word_range.end));
++    let separator_len = text.len();
++    let lookup_word = word.clone();
++    let lookup = cx.background_spawn(async move { checker.accent_fix(&lookup_word) });
++    let weak_draft = Rc::downgrade(draft);
++    // Each lookup runs to its end, detached: a fast typist ends the next word before this one's
++    // answer is back, and replacing the pending lookup dropped it (the Xvfb proof of 2026-12-13
++    // left "funcao." as typed). A stale answer is dropped below, by the text check.
++    cx.spawn(async move |editor, cx| {
++        let Some(fixed) = lookup.await else {
++            return;
++        };
++        let Some(draft) = weak_draft.upgrade() else {
++            return;
++        };
++        editor
++            .update(cx, |editor, cx| {
++                let snapshot = editor.buffer().read(cx).snapshot(cx);
++                // Typed over while the lookup ran: the answer is for a word that is gone.
++                let current: String = snapshot.text_for_range(range.clone()).collect();
++                if current != word {
++                    return;
++                }
++                // Its own undo step, apart from the typing around it, so Ctrl+Z takes back the
++                // swap alone.
++                let start = range.start.to_offset(&snapshot);
++                editor.finalize_last_transaction(cx);
++                editor.edit([(range, fixed.clone())], cx);
++                editor.finalize_last_transaction(cx);
++                // Re-anchored on the swapped text: the old anchors sat on the edges of a word
++                // that was replaced whole, and collapse there.
++                let snapshot = editor.buffer().read(cx).snapshot(cx);
++                let swapped = snapshot.anchor_before(start)
++                    ..snapshot.anchor_after(MultiBufferOffset(start.0 + fixed.len()));
++                let len_after = snapshot.len().0;
++                *draft.accents.last_swap.borrow_mut() = Some(AccentSwap {
++                    range: swapped,
++                    typed: word,
++                    fixed,
++                    len_after,
++                    separator_len,
++                });
++                log::debug!("composer_accents event=accent_applied");
++            })
++            .ok();
++    })
++    .detach();
++}
++
++/// Called on every buffer edit. When the edit was Backspace over the separator that triggered
++/// the last swap, puts back the word as typed and leaves it alone for the rest of the message.
++/// Any other edit means the swap is no longer the last thing that happened.
++pub(crate) fn restore_on_backspace(
++    editor: &mut Editor,
++    draft: &Rc<ComposerSpellingDraft>,
++    cx: &mut Context<Editor>,
++) {
++    let Some(swap) = draft.accents.last_swap.borrow_mut().take() else {
++        return;
++    };
++    let snapshot = editor.buffer().read(cx).snapshot(cx);
++    let len = snapshot.len().0;
++    // The swap's own edit, or a settings change: nothing typed since.
++    if len == swap.len_after {
++        *draft.accents.last_swap.borrow_mut() = Some(swap);
++        return;
++    }
++    if len + swap.separator_len != swap.len_after {
++        return;
++    }
++    let current: String = snapshot.text_for_range(swap.range.clone()).collect();
++    let display_snapshot = editor.display_snapshot(cx);
++    let cursor = editor
++        .selections
++        .newest::<MultiBufferOffset>(&display_snapshot)
++        .head();
++    if current != swap.fixed || cursor != swap.range.end.to_offset(&snapshot) {
++        return;
++    }
++    editor.edit([(swap.range.clone(), swap.typed.clone())], cx);
++    draft.ignored.borrow_mut().insert(swap.typed);
++    log::debug!("composer_accents event=accent_restored");
++    schedule_composer_spelling(editor, draft, cx);
++}
++
++#[cfg(test)]
++#[path = "composer_accents_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/composer_accents_tests.rs b/crates/agent_ui/src/composer_accents_tests.rs
+new file mode 100644
+index 0000000..857d18e
+--- /dev/null
++++ b/crates/agent_ui/src/composer_accents_tests.rs
+@@ -0,0 +1,191 @@
++// Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 2 item 8): automatic accents in the composer.
++// Filter: `composer_accents`.
++
++use std::path::Path;
++
++use editor::{Editor, EditorMode, actions::Backspace};
++use fs::FakeFs;
++use gpui::{
++    AppContext as _, Entity, EntityInputHandler as _, TestAppContext, UpdateGlobal as _,
++    VisualTestContext,
++};
++use pretty_assertions::assert_eq;
++use project::Project;
++use serde_json::json;
++use settings::SettingsStore;
++use util::path;
++use workspace::MultiWorkspace;
++
++use crate::composer_spelling::SPELLING_DEBOUNCE;
++use crate::conversation_view::tests::init_test;
++use crate::message_editor::MessageEditor;
++
++/// A small Portuguese dictionary whose TRY line lets the suggester reach the accented letters,
++/// as pt_BR's own MAP and TRY lines do.
++fn write_test_dictionary(dir: &Path) {
++    std::fs::write(
++        dir.join("pt_BR.aff"),
++        "SET UTF-8\nTRY aeiouãáâéêíóõôúçAEIOUÃÁÂÉÊÍÓÕÔÚÇ\n",
++    )
++    .unwrap();
++    std::fs::write(
++        dir.join("pt_BR.dic"),
++        "6\nnão\nfunção\nsábia\nsabiá\nisto\né\n",
++    )
++    .unwrap();
++}
++
++fn set_accent_settings(value: serde_json::Value, cx: &mut VisualTestContext) {
++    cx.update(|_, cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&value.to_string(), cx)
++                .result()
++                .expect("settings");
++        })
++    });
++}
++
++/// The composer's editor with the dictionary loaded, and the dictionary directory (held, so it
++/// outlives the test).
++async fn accent_composer(
++    cx: &mut TestAppContext,
++) -> (
++    Entity<MessageEditor>,
++    Entity<Editor>,
++    tempfile::TempDir,
++    &mut VisualTestContext,
++) {
++    init_test(cx);
++    let dictionaries = tempfile::tempdir().unwrap();
++    write_test_dictionary(dictionaries.path());
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/project", json!({"file": ""})).await;
++    let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    set_accent_settings(
++        json!({"agent": {
++            "spell_check_languages": ["pt_BR"],
++            "spell_check_dictionaries_dir": dictionaries.path(),
++        }}),
++        cx,
++    );
++    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
++    let message_editor = cx.update(|window, cx| {
++        cx.new(|cx| {
++            MessageEditor::new(
++                workspace.downgrade(),
++                project.downgrade(),
++                None,
++                Default::default(),
++                "Test Agent".into(),
++                "Test",
++                EditorMode::AutoHeight {
++                    min_lines: 1,
++                    max_lines: None,
++                },
++                window,
++                cx,
++            )
++        })
++    });
++    let editor = message_editor.read_with(cx, |message_editor, _| message_editor.editor().clone());
++    // The swap never waits for the dictionaries, so they are loaded first: a spelling recheck
++    // starts the load.
++    editor.update_in(cx, |editor, window, cx| editor.set_text("isto", window, cx));
++    settle(cx);
++    editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
++    settle(cx);
++    (message_editor, editor, dictionaries, cx)
++}
++
++fn settle(cx: &mut VisualTestContext) {
++    cx.run_until_parked();
++    cx.executor().advance_clock(SPELLING_DEBOUNCE);
++    cx.run_until_parked();
++}
++
++/// Types `text` one character at a time through the platform input path, as a keyboard does:
++/// that path is the one that reports typed input to the composer.
++fn type_text(editor: &Entity<Editor>, text: &str, cx: &mut VisualTestContext) {
++    for c in text.chars() {
++        editor.update_in(cx, |editor, window, cx| {
++            editor.replace_text_in_range(None, &c.to_string(), window, cx)
++        });
++        cx.run_until_parked();
++    }
++}
++
++/// Types `text` without letting any lookup finish in between, as a fast typist does.
++fn type_text_fast(editor: &Entity<Editor>, text: &str, cx: &mut VisualTestContext) {
++    for c in text.chars() {
++        editor.update_in(cx, |editor, window, cx| {
++            editor.replace_text_in_range(None, &c.to_string(), window, cx)
++        });
++    }
++    cx.run_until_parked();
++}
++
++fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
++    editor.read_with(cx, |editor, cx| editor.text(cx))
++}
++
++#[gpui::test]
++async fn composer_accents_go_on_when_the_word_ends(cx: &mut TestAppContext) {
++    let (_message_editor, editor, _dictionaries, cx) = accent_composer(cx).await;
++    type_text(&editor, "isto nao", cx);
++    // Not while the word may still be being typed.
++    assert_eq!(text(&editor, cx), "isto nao");
++    type_text(&editor, " e funcao.", cx);
++    assert_eq!(text(&editor, cx), "isto não e função.");
++}
++
++#[gpui::test]
++async fn composer_accents_a_word_typed_before_the_last_lookup_ends_does_not_cancel_it(
++    cx: &mut TestAppContext,
++) {
++    let (_message_editor, editor, _dictionaries, cx) = accent_composer(cx).await;
++    // The Xvfb proof of 2026-12-13 left "funcao." as typed: the next word's lookup had replaced
++    // its pending one.
++    type_text_fast(&editor, "funcao. nao ", cx);
++    assert_eq!(text(&editor, cx), "função. não ");
++}
++
++#[gpui::test]
++async fn composer_accents_leave_valid_ambiguous_and_code_words_alone(cx: &mut TestAppContext) {
++    let (_message_editor, editor, _dictionaries, cx) = accent_composer(cx).await;
++    // `sabia` has two accented spellings; `nao` inside inline code is not prose.
++    type_text(&editor, "sabia `nao ", cx);
++    assert_eq!(text(&editor, cx), "sabia `nao ");
++}
++
++#[gpui::test]
++async fn composer_accents_backspace_puts_back_what_was_typed(cx: &mut TestAppContext) {
++    let (_message_editor, editor, _dictionaries, cx) = accent_composer(cx).await;
++    type_text(&editor, "nao ", cx);
++    assert_eq!(text(&editor, cx), "não ");
++    editor.update_in(cx, |editor, window, cx| {
++        editor.backspace(&Backspace, window, cx)
++    });
++    cx.run_until_parked();
++    assert_eq!(text(&editor, cx), "nao");
++    // Left alone for the rest of the message.
++    type_text(&editor, " nao ", cx);
++    assert_eq!(text(&editor, cx), "nao nao ");
++}
++
++#[gpui::test]
++async fn composer_accents_off_leave_the_word_as_typed(cx: &mut TestAppContext) {
++    let (_message_editor, editor, dictionaries, cx) = accent_composer(cx).await;
++    set_accent_settings(
++        json!({"agent": {
++            "spell_check_accents": false,
++            "spell_check_languages": ["pt_BR"],
++            "spell_check_dictionaries_dir": dictionaries.path(),
++        }}),
++        cx,
++    );
++    type_text(&editor, "nao ", cx);
++    assert_eq!(text(&editor, cx), "nao ");
++}
+diff --git a/crates/agent_ui/src/composer_spelling.rs b/crates/agent_ui/src/composer_spelling.rs
+index 9656013..b32ec5b 100644
+--- a/crates/agent_ui/src/composer_spelling.rs
++++ b/crates/agent_ui/src/composer_spelling.rs
+@@ -24,20 +24,20 @@ use ui::{ContextMenu, prelude::*};
+ 
+ /// Long enough that a word is not judged while it is still being typed; short enough that the
+ /// underline appears while the eye is still on it.
+-const SPELLING_DEBOUNCE: Duration = Duration::from_millis(300);
++pub(crate) const SPELLING_DEBOUNCE: Duration = Duration::from_millis(300);
+ 
+ /// How many suggestions the right-click menu offers.
+ const SPELLING_SUGGESTIONS: usize = 5;
+ 
+ /// What decides which checker a composer uses: changing either loads a new one.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+-struct ComposerSpellingConfig {
++pub(crate) struct ComposerSpellingConfig {
+     languages: Vec<String>,
+     dirs: Vec<PathBuf>,
+ }
+ 
+ /// The spell check settings as they stand; `None` when spell checking is off.
+-fn composer_spelling_config(cx: &App) -> Option<ComposerSpellingConfig> {
++pub(crate) fn composer_spelling_config(cx: &App) -> Option<ComposerSpellingConfig> {
+     // A test app may run without a settings store; the defaults apply there.
+     let agent = cx
+         .try_global::<SettingsStore>()
+@@ -152,18 +152,19 @@ fn checker_for(config: ComposerSpellingConfig, cx: &mut App) -> CheckerState {
+ 
+ /// The loaded checker, if any; never starts a load. For the right-click menu, which must not
+ /// wait.
+-fn loaded_checker(cx: &App) -> Option<Arc<SpellChecker>> {
++pub(crate) fn loaded_checker(cx: &App) -> Option<Arc<SpellChecker>> {
+     let config = composer_spelling_config(cx)?;
+     let (loaded_config, checker) = cx.try_global::<ComposerSpellChecker>()?.loaded.as_ref()?;
+     (*loaded_config == config).then(|| checker.clone())
+ }
+ 
+-/// One composer's spelling state: the words ignored for the message being written, and the
+-/// pending recheck.
++/// One composer's spelling state: the words ignored for the message being written, the
++/// pending recheck, and the automatic accents' last swap.
+ #[derive(Default)]
+ pub(crate) struct ComposerSpellingDraft {
+-    ignored: RefCell<HashSet<String>>,
++    pub(crate) ignored: RefCell<HashSet<String>>,
+     recheck: RefCell<Option<Task<()>>>,
++    pub(crate) accents: crate::composer_accents::ComposerAccents,
+ }
+ 
+ /// Rechecks the composer's text after [`SPELLING_DEBOUNCE`], replacing any recheck pending.
+@@ -173,6 +174,8 @@ pub(crate) fn schedule_composer_spelling(
+     draft: &Rc<ComposerSpellingDraft>,
+     cx: &mut Context<Editor>,
+ ) {
++    // Backspace right after an automatic accent puts the word back as typed.
++    crate::composer_accents::restore_on_backspace(editor, draft, cx);
+     let snapshot = editor.buffer().read(cx).snapshot(cx);
+     // A sent message is a read-only composer (§6.39): what was sent is not marked up.
+     let config = composer_spelling_config(cx).filter(|_| !editor.read_only(cx));
+diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
+index 487906e..6e0e5ad 100644
+--- a/crates/agent_ui/src/message_editor.rs
++++ b/crates/agent_ui/src/message_editor.rs
+@@ -727,6 +727,18 @@ impl MessageEditor {
+                     });
+                 }
+ 
++                // Zeo: a typed space or punctuation may put the accents on the word it ends.
++                if let EditorEvent::InputHandled { text, .. } = event {
++                    editor.update(cx, |editor, cx| {
++                        crate::composer_accents::accent_word_before_input(
++                            editor,
++                            text,
++                            &edit_spelling,
++                            cx,
++                        )
++                    });
++                }
++
+                 if let EditorEvent::Edited { .. } = event
+                     && !editor.read(cx).read_only(cx)
+                 {
+diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
+index a50ea90..a68d8a1 100644
+--- a/crates/settings_content/src/agent.rs
++++ b/crates/settings_content/src/agent.rs
+@@ -519,6 +519,12 @@ pub struct AgentSettingsContent {
+     ///
+     /// Default: null
+     pub spell_check_dictionaries_dir: Option<String>,
++    /// Whether a word typed without its accents gets them when it ends (`nao ` → `não `), as a
++    /// phone keyboard does. Only a word wrong in every dictionary with exactly one accented
++    /// spelling; Backspace right after puts back what was typed. Needs `spell_check`.
++    ///
++    /// Default: true
++    pub spell_check_accents: Option<bool>,
+     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+     /// The command is sent to the shell as if typed, so it is interpreted by your
+     /// configured shell (including on Windows and remote/WSL projects).

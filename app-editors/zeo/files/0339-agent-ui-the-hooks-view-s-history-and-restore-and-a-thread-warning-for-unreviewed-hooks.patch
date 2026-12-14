@@ -1,0 +1,600 @@
+From e905b871dcab61d241c6202b6ac170dca13d5137 Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Sun, 13 Dec 2026 10:06:16 -0300
+Subject: [PATCH] agent_ui: the Hooks view's history and restore, and a thread
+ warning for unreviewed hooks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zeo#1 step 2b, second part (hub docs/AGENT-HOOKS-PROPOSAL.md §8).
+
+History: a "History" button in the Hooks view (0337) lists every version
+Zeo recorded of the three settings files a session's hooks live in --
+user, shared project, local project -- newest first, with the change that
+made it ("before add PreToolUse[Write] (projectSettings)", "restore
+1a2b3c4d"). "Restore" puts the whole file back as it was in that version:
+hooks and every other setting in it. The state it replaces is recorded
+first (zeo_hooks::HooksHistory::restore, 0335), so a restore is undone the
+same way. Restores are off while managed policy locks editing, since the
+CLI would refuse an edit then. A restore writes the file directly rather
+than through `claude edit-hook`, which takes one hook edit at a time;
+like every other control here it is reachable only from Zeo's UI, never
+from the agent.
+
+Thread warning: when a thread opens on an agent that lists hooks (0336),
+Zeo asks for the listing once and, if the project's hooks (shared and
+local project settings) carry a fingerprint the user never marked
+reviewed -- the same store as the view's --, shows a warning callout
+above the composer: "This project brings hooks you have not reviewed."
+with "Review Hooks…" (opens the view) and "Mark Reviewed". Nothing is
+blocked; either button hides it for the thread. Lives in
+thread_view/hooks_review_callout.rs; thread_view.rs only gains the field,
+the start call and the render line.
+
+No disableAllHooks switch: Claude Code has no edit for it (`edit-hook`
+edits one hook; the CLI's own /hooks menu says to remove the key from the
+settings file), and Zeo does not rewrite settings.json itself. The view
+keeps its banner when the key is set.
+---
+
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 054228ce..25ad11e1 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -73,6 +73,7 @@ mod tool_card_display;
+ mod tool_card_hook_block;
+ mod hooks_modal;
+ mod hooks_modal_form;
++mod hooks_modal_history;
+ mod hooks_modal_rows;
+ mod hooks_modal_write;
+ 
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index c71cfac8..3ef6d24e 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -600,6 +600,7 @@ fn highlight_code_runs(
+ mod content_column;
+ mod context_usage_card;
+ mod context_usage_report;
++mod hooks_review_callout;
+ mod copy_range;
+ mod pinned_message;
+ mod plan_completed_filter;
+@@ -865,6 +866,8 @@ pub struct ThreadView {
+     copy_range_start: copy_range::CopyRangeStart,
+     /// §6.34: the context ring's breakdown card, while it is open.
+     context_usage_card: Option<context_usage_card::ContextUsageCard>,
++    /// zeo#1 step 2b: the unreviewed-project-hooks warning, when the agent lists hooks.
++    hooks_review: Option<hooks_review_callout::HooksReviewCallout>,
+     /// §6.8: the `/btw` card, while it is open.
+     side_question_card: Option<side_question_card::SideQuestionCard>,
+     /// The session summary card (operator, 2026-11-25), above the composer like `/btw`'s.
+@@ -1499,6 +1502,7 @@ impl ThreadView {
+             pinned_message_fit: Default::default(),
+             copy_range_start: Default::default(),
+             context_usage_card: None,
++            hooks_review: None,
+             side_question_card: None,
+             session_summary_card: None,
+             top_overlay_bottom: Default::default(),
+@@ -1561,6 +1565,8 @@ impl ThreadView {
+                 });
+             });
+ 
++        this.hooks_review = hooks_review_callout::HooksReviewCallout::start(&this, cx);
++
+         if should_auto_submit {
+             // A Run's first message skips the slash-command check for this send
+             // only: the flag is cleared before anything else can send.
+@@ -17477,6 +17483,7 @@ impl Render for ThreadView {
+             )
+             .child(conversation)
+             .children(self.render_multi_root_callout(cx))
++            .children(self.render_hooks_review_callout(cx))
+             .children({
+                 let plan_items = self.render_scrollable_plan_items(window, cx);
+                 self.render_activity_bar(plan_items, window, cx)
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/hooks_review_callout.rs b/crates/agent_ui/src/conversation_view/thread_view/hooks_review_callout.rs
+new file mode 100644
+index 00000000..06483c01
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/thread_view/hooks_review_callout.rs
+@@ -0,0 +1,145 @@
++//! zeo#1 step 2b: the thread warns when its project brings Claude Code hooks the user never
++//! marked reviewed -- they run commands on this machine as soon as the agent works. The same
++//! fingerprint and store as the Hooks view (`zeo_hooks::ReviewStore`), read once when the thread
++//! opens. Nothing is blocked: the callout offers the view and "Mark Reviewed", and hides for this
++//! thread once either is used.
++
++use std::path::PathBuf;
++
++use gpui::{Context, Task, Window};
++use ui::{Callout, IconName, prelude::*};
++use zeo_hooks::{ReviewStore, project_hooks_fingerprint};
++
++use super::ThreadView;
++
++pub(crate) struct HooksReviewCallout {
++    project: PathBuf,
++    /// The fingerprint to mark reviewed; `None` until the listing answered, or when nothing
++    /// needs a look.
++    unreviewed: Option<String>,
++    hidden: bool,
++    _fetch: Task<()>,
++}
++
++fn review_store() -> ReviewStore {
++    ReviewStore::new(paths::data_dir().join("hooks-review.json"))
++}
++
++impl HooksReviewCallout {
++    /// Starts the one listing request, when the agent offers it and the thread has a project.
++    pub(crate) fn start(thread_view: &ThreadView, cx: &mut Context<ThreadView>) -> Option<Self> {
++        let thread = thread_view.thread.read(cx);
++        let connection = thread.connection().clone();
++        if !connection.supports_hooks_listing() {
++            return None;
++        }
++        let session_id = thread.session_id().clone();
++        let project_entity = thread.project().clone();
++        let project = agent_sandbox::launch::project_root(&project_entity, cx)?;
++        let request = connection.hooks_listing(&session_id, cx);
++        let store_project = project.clone();
++        let fetch = cx.spawn(async move |this, cx| {
++            let listing = match request.await {
++                Ok(listing) => listing,
++                Err(error) => {
++                    log::debug!("zeo_hooks event=review_listing outcome=error error={error:#}");
++                    return;
++                }
++            };
++            let Some(fingerprint) = project_hooks_fingerprint(&listing.raw) else {
++                return;
++            };
++            let needs = cx
++                .background_spawn({
++                    let fingerprint = fingerprint.clone();
++                    async move { review_store().needs_review(&store_project, Some(&fingerprint)) }
++                })
++                .await
++                .unwrap_or_else(|error| {
++                    log::warn!("zeo_hooks event=review_read outcome=error error={error:#}");
++                    true
++                });
++            if needs {
++                this.update(cx, |this, cx| {
++                    if let Some(callout) = &mut this.hooks_review {
++                        callout.unreviewed = Some(fingerprint);
++                        cx.notify();
++                    }
++                })
++                .ok();
++            }
++        });
++        Some(Self {
++            project,
++            unreviewed: None,
++            hidden: false,
++            _fetch: fetch,
++        })
++    }
++}
++
++impl ThreadView {
++    pub(super) fn render_hooks_review_callout(&self, cx: &mut Context<Self>) -> Option<Callout> {
++        let callout = self.hooks_review.as_ref()?;
++        if callout.hidden || callout.unreviewed.is_none() {
++            return None;
++        }
++        Some(
++            Callout::new()
++                .severity(Severity::Warning)
++                .icon(IconName::Warning)
++                .title("This project brings hooks you have not reviewed.")
++                .description("They run commands on this machine while the agent works.")
++                .border_position(self.callout_border_position())
++                .actions_slot(
++                    h_flex()
++                        .gap_1()
++                        .child(
++                            Button::new("hooks-review-open", "Review Hooks…")
++                                .label_size(LabelSize::Small)
++                                .on_click(cx.listener(|this, _, window, cx| {
++                                    this.open_hooks_review(window, cx);
++                                })),
++                        )
++                        .child(
++                            Button::new("hooks-review-mark", "Mark Reviewed")
++                                .label_size(LabelSize::Small)
++                                .on_click(cx.listener(|this, _, _, cx| {
++                                    this.mark_hooks_reviewed(cx);
++                                })),
++                        ),
++                ),
++        )
++    }
++
++    fn open_hooks_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if let Some(callout) = &mut self.hooks_review {
++            callout.hidden = true;
++        }
++        // Deferred: the view reads this thread view, which is being updated right now.
++        let thread_view = cx.entity();
++        let workspace = self.workspace.clone();
++        window.defer(cx, move |window, cx| {
++            crate::hooks_modal::open_hooks_modal(&thread_view, &workspace, window, cx);
++        });
++        cx.notify();
++    }
++
++    fn mark_hooks_reviewed(&mut self, cx: &mut Context<Self>) {
++        let Some(callout) = &mut self.hooks_review else {
++            return;
++        };
++        let Some(fingerprint) = callout.unreviewed.take() else {
++            return;
++        };
++        callout.hidden = true;
++        let project = callout.project.clone();
++        cx.background_spawn(async move {
++            if let Err(error) = review_store().mark_reviewed(&project, &fingerprint) {
++                log::warn!("zeo_hooks event=review_mark outcome=error error={error:#}");
++            }
++        })
++        .detach();
++        cx.notify();
++    }
++}
+diff --git a/crates/agent_ui/src/hooks_modal.rs b/crates/agent_ui/src/hooks_modal.rs
+index d457823b..97782b33 100644
+--- a/crates/agent_ui/src/hooks_modal.rs
++++ b/crates/agent_ui/src/hooks_modal.rs
+@@ -22,6 +22,7 @@ use zeo_hooks::{HookEdit, ReviewStore, project_hooks_fingerprint};
+ use crate::agent_jail_restart::host_config_dir;
+ use crate::conversation_view::thread_view::ThreadView;
+ use crate::hooks_modal_form::HookForm;
++use crate::hooks_modal_history::HooksHistoryState;
+ use crate::hooks_modal_write::HookWriter;
+ 
+ /// The entry's label in the agent menu.
+@@ -46,6 +47,9 @@ pub struct HooksModal {
+     pub(crate) form: Option<HookForm>,
+     pub(crate) busy: bool,
+     message: Option<(SharedString, bool)>,
++    /// The history list, while it is open (`hooks_modal_history`).
++    pub(crate) history: Option<HooksHistoryState>,
++    pub(crate) history_task: Option<Task<()>>,
+     focus_handle: FocusHandle,
+     _task: Option<Task<()>>,
+ }
+@@ -113,13 +117,19 @@ impl HooksModal {
+             busy: false,
+             message: None,
+             focus_handle: cx.focus_handle(),
++            history: None,
++            history_task: None,
+             _task: None,
+         };
+         modal.reload(cx);
+         modal
+     }
+ 
+-    fn reload(&mut self, cx: &mut Context<Self>) {
++    pub(crate) fn set_message(&mut self, message: impl Into<SharedString>, is_error: bool) {
++        self.message = Some((message.into(), is_error));
++    }
++
++    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+         let request = self.connection.clone().hooks_listing(&self.session_id, cx);
+         self._task = Some(cx.spawn(async move |this, cx| {
+             let result = request.await;
+@@ -302,19 +312,35 @@ impl Render for HooksModal {
+                 }
+                 if let Some(form) = &self.form {
+                     body = body.child(self.render_form(form, cx));
+-                } else if !locked && self.writer.is_some() {
++                } else if self.writer.is_some() {
+                     body = body.child(
+-                        h_flex().justify_end().child(
+-                            Button::new("hooks-add", "Add Hook")
+-                                .label_size(LabelSize::Small)
+-                                .disabled(self.busy)
+-                                .on_click(cx.listener(|this, _, window, cx| {
+-                                    this.form = Some(HookForm::new_add(window, cx));
+-                                    cx.notify();
+-                                })),
+-                        ),
++                        h_flex()
++                            .justify_end()
++                            .gap_1()
++                            .child(
++                                Button::new("hooks-history", "History")
++                                    .label_size(LabelSize::Small)
++                                    .toggle_state(self.history.is_some())
++                                    .on_click(cx.listener(|this, _, _, cx| {
++                                        this.toggle_history(cx);
++                                    })),
++                            )
++                            .when(!locked, |this| {
++                                this.child(
++                                    Button::new("hooks-add", "Add Hook")
++                                        .label_size(LabelSize::Small)
++                                        .disabled(self.busy)
++                                        .on_click(cx.listener(|this, _, window, cx| {
++                                            this.form = Some(HookForm::new_add(window, cx));
++                                            cx.notify();
++                                        })),
++                                )
++                            }),
+                     );
+                 }
++                if self.history.is_some() {
++                    body = body.child(self.render_history(locked, cx));
++                }
+             }
+         }
+         v_flex()
+diff --git a/crates/agent_ui/src/hooks_modal_history.rs b/crates/agent_ui/src/hooks_modal_history.rs
+new file mode 100644
+index 00000000..d0942a23
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_history.rs
+@@ -0,0 +1,198 @@
++//! The Hooks view's history (zeo#1 step 2b): every version Zeo recorded of the three settings
++//! files this session's hooks live in (user, shared project, local project), newest first, each
++//! restorable. A restore puts the whole file back as it was -- hooks and every other setting in
++//! it -- and is itself recorded first, so it can be undone the same way. Restores are off while
++//! managed policy locks editing, as the CLI would refuse an edit then.
++
++use std::path::PathBuf;
++
++use chrono::{Local, TimeZone as _};
++use gpui::{Context, SharedString};
++use ui::prelude::*;
++use zeo_hooks::{HistoryVersion, HookSource};
++
++use crate::hooks_modal::HooksModal;
++
++/// One recorded version of one settings file.
++#[derive(Clone, Debug)]
++pub(crate) struct HooksHistoryRow {
++    pub(crate) file: PathBuf,
++    pub(crate) file_label: &'static str,
++    pub(crate) version: HistoryVersion,
++}
++
++pub(crate) enum HooksHistoryState {
++    Loading,
++    Loaded(Vec<HooksHistoryRow>),
++    Failed(SharedString),
++}
++
++/// Newest first across the files; a stable order for versions recorded in the same second.
++pub(crate) fn merge_history(mut rows: Vec<HooksHistoryRow>) -> Vec<HooksHistoryRow> {
++    rows.sort_by_key(|row| std::cmp::Reverse(row.version.unix_time));
++    rows
++}
++
++fn file_label(source: HookSource) -> &'static str {
++    match source {
++        HookSource::UserSettings => "User",
++        HookSource::ProjectSettings => "Project (shared)",
++        HookSource::LocalSettings => "Project (local)",
++    }
++}
++
++impl HooksModal {
++    pub(crate) fn toggle_history(&mut self, cx: &mut Context<Self>) {
++        if self.history.take().is_none() {
++            self.load_history(cx);
++        }
++        cx.notify();
++    }
++
++    pub(crate) fn load_history(&mut self, cx: &mut Context<Self>) {
++        let Some(writer) = self.writer.clone() else {
++            return;
++        };
++        self.history = Some(HooksHistoryState::Loading);
++        let read = cx.background_spawn(async move {
++            let history = writer.history();
++            let mut rows = Vec::new();
++            for source in [
++                HookSource::ProjectSettings,
++                HookSource::LocalSettings,
++                HookSource::UserSettings,
++            ] {
++                let file = source.settings_path(&writer.config_dir, &writer.project);
++                for version in history.versions(&file)? {
++                    rows.push(HooksHistoryRow {
++                        file: file.clone(),
++                        file_label: file_label(source),
++                        version,
++                    });
++                }
++            }
++            anyhow::Ok(merge_history(rows))
++        });
++        self.history_task = Some(cx.spawn(async move |this, cx| {
++            let result = read.await;
++            this.update(cx, |this, cx| {
++                this.history = Some(match result {
++                    Ok(rows) => HooksHistoryState::Loaded(rows),
++                    Err(error) => HooksHistoryState::Failed(error.to_string().into()),
++                });
++                cx.notify();
++            })
++            .ok();
++        }));
++    }
++
++    fn restore(&mut self, row: HooksHistoryRow, cx: &mut Context<Self>) {
++        let Some(writer) = self.writer.clone() else {
++            return;
++        };
++        self.busy = true;
++        cx.notify();
++        let restore = cx.background_spawn(async move {
++            writer
++                .history()
++                .restore(&row.file, &row.version.commit)
++                .map(|()| row)
++        });
++        self.history_task = Some(cx.spawn(async move |this, cx| {
++            let result = restore.await;
++            this.update(cx, |this, cx| {
++                this.busy = false;
++                match result {
++                    Ok(row) => {
++                        log::info!(
++                            "zeo_hooks event=restore outcome=ok file={} commit={}",
++                            row.file.display(),
++                            row.version.commit
++                        );
++                        this.set_message(
++                            "Restored. The state before it is kept in the history.",
++                            false,
++                        );
++                        this.reload(cx);
++                        this.load_history(cx);
++                    }
++                    Err(error) => {
++                        log::warn!("zeo_hooks event=restore outcome=error error={error:#}");
++                        this.set_message(format!("Not restored: {error:#}"), true);
++                    }
++                }
++                cx.notify();
++            })
++            .ok();
++        }));
++    }
++
++    pub(crate) fn render_history(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
++        let mut list = v_flex()
++            .gap_0p5()
++            .pt_1()
++            .child(Label::new("History").size(LabelSize::Small));
++        match &self.history {
++            None => {}
++            Some(HooksHistoryState::Loading) => {
++                list = list.child(
++                    Label::new("Reading the history…")
++                        .size(LabelSize::XSmall)
++                        .color(Color::Muted),
++                );
++            }
++            Some(HooksHistoryState::Failed(error)) => {
++                list = list.child(
++                    Label::new(error.clone())
++                        .size(LabelSize::XSmall)
++                        .color(Color::Error),
++                );
++            }
++            Some(HooksHistoryState::Loaded(rows)) if rows.is_empty() => {
++                list = list.child(
++                    Label::new("No versions yet: Zeo records a file before and after each change it makes.")
++                        .size(LabelSize::XSmall)
++                        .color(Color::Muted),
++                );
++            }
++            Some(HooksHistoryState::Loaded(rows)) => {
++                for (ix, row) in rows.iter().enumerate() {
++                    let when = Local
++                        .timestamp_opt(row.version.unix_time, 0)
++                        .single()
++                        .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
++                        .unwrap_or_default();
++                    let restore_row = row.clone();
++                    list = list.child(
++                        h_flex()
++                            .w_full()
++                            .gap_2()
++                            .child(Label::new(when).size(LabelSize::XSmall).color(Color::Muted))
++                            .child(Label::new(row.file_label).size(LabelSize::XSmall))
++                            .child(
++                                div().flex_1().min_w_0().child(
++                                    Label::new(row.version.message.clone())
++                                        .size(LabelSize::XSmall)
++                                        .buffer_font(cx)
++                                        .truncate(),
++                                ),
++                            )
++                            .child(
++                                Button::new(("hook-history-restore", ix), "Restore")
++                                    .label_size(LabelSize::Small)
++                                    .disabled(locked || self.busy)
++                                    .on_click(cx.listener(move |this, _, _, cx| {
++                                        this.restore(restore_row.clone(), cx);
++                                    })),
++                            ),
++                    );
++                }
++            }
++        }
++        list
++    }
++}
++
++#[cfg(test)]
++#[path = "hooks_modal_history_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/hooks_modal_history_tests.rs b/crates/agent_ui/src/hooks_modal_history_tests.rs
+new file mode 100644
+index 00000000..77564dad
+--- /dev/null
++++ b/crates/agent_ui/src/hooks_modal_history_tests.rs
+@@ -0,0 +1,52 @@
++// zeo#1 step 2b: the Hooks view's history list. Filter: `hooks_modal_history`.
++
++use std::path::PathBuf;
++
++use pretty_assertions::assert_eq;
++use zeo_hooks::HistoryVersion;
++
++use super::*;
++
++fn row(label: &'static str, unix_time: i64, message: &str) -> HooksHistoryRow {
++    HooksHistoryRow {
++        file: PathBuf::from(format!("/p/{label}.json")),
++        file_label: label,
++        version: HistoryVersion {
++            commit: format!("{unix_time:040x}"),
++            unix_time,
++            message: message.to_string(),
++        },
++    }
++}
++
++#[test]
++fn test_hooks_modal_history_lists_every_file_newest_first() {
++    let merged = merge_history(vec![
++        row("Project (shared)", 10, "before add"),
++        row("Project (shared)", 30, "add"),
++        row("User", 20, "remove"),
++    ]);
++    let order: Vec<_> = merged
++        .iter()
++        .map(|row| (row.file_label, row.version.message.as_str()))
++        .collect();
++    assert_eq!(
++        order,
++        vec![
++            ("Project (shared)", "add"),
++            ("User", "remove"),
++            ("Project (shared)", "before add"),
++        ]
++    );
++}
++
++#[test]
++fn test_hooks_modal_history_keeps_the_order_of_versions_in_the_same_second() {
++    // git log lists a file newest first; the merge must not reorder within a second.
++    let merged = merge_history(vec![row("User", 5, "add"), row("User", 5, "before add")]);
++    let messages: Vec<_> = merged
++        .iter()
++        .map(|row| row.version.message.as_str())
++        .collect();
++    assert_eq!(messages, vec!["add", "before add"]);
++}

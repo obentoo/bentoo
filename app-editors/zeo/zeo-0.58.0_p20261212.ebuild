@@ -1080,6 +1080,7 @@ CRATES="
 	socket2@0.5.10
 	socket2@0.6.5
 	spdx@0.10.9
+	spellbook@0.4.2
 	spin@0.10.0
 	spin@0.9.8
 	spirv@0.4.0+sdk-1.4.341.0
@@ -2110,6 +2111,21 @@ src_prepare() {
 		"${FILESDIR}/0312-settings-ui-workspace-the-project-s-colour-has-a-page-in-the-settings-window.patch"
 		# 0323 (0.57.0, Zed #56393): a gzip, zstd or bzip2 file opens read-only as its text; archives refused.
 		"${FILESDIR}/0323-worktree-language-a-gzip-zstd-or-bzip2-file-opens-read-only-as-its-text.patch"
+		# 0326-0331 (0.58.0, Zed discussion #25936): Jupyter notebooks. Five open Zed PRs carried with
+		# their authors, then the editor turned on. UNGROUPED: they touch crates/repl, gpui's
+		# svg_renderer.rs and the notebook flag, lines no other patch in any USE group touches.
+		# 0326 (Zed PR #63064): saving keeps image, table, JSON and Markdown outputs; the precondition of 0331.
+		"${FILESDIR}/0326-repl-a-notebook-keeps-its-outputs-on-save.patch"
+		# 0327 (Zed PR #64349): an image output shrinks with a narrow pane instead of being clipped.
+		"${FILESDIR}/0327-repl-an-image-output-shrinks-to-fit-a-narrow-notebook-or-editor.patch"
+		# 0328 (Zed PR #62889): image/svg+xml renders, sharp at its laid-out size; merges with 0327's wrapper.
+		"${FILESDIR}/0328-repl-gpui-an-svg-cell-output-renders-as-an-image.patch"
+		# 0329 (Zed PR #65469): a vertical scrollbar on the cell list.
+		"${FILESDIR}/0329-repl-the-notebook-s-cell-list-has-a-vertical-scrollbar.patch"
+		# 0330 (Zed PR #62422): a local kernel starts with the project's environment (direnv, a venv).
+		"${FILESDIR}/0330-repl-a-local-kernel-starts-with-the-project-s-environment.patch"
+		# 0331: the notebook editor on for everyone; "feature_flags": { "notebooks": "off" } turns it off.
+		"${FILESDIR}/0331-feature-flags-repl-the-notebook-editor-is-on-for-everyone-with-an-off-switch.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2577,6 +2593,71 @@ src_prepare() {
 			"${FILESDIR}/0322-agent-ui-shift-click-in-the-menu-makes-an-agent-the-default-for-new-panels.patch"
 			# 0325 (0.57.0): the catalog follows 0321-0323. Last of the group, after 0320.
 			"${FILESDIR}/0325-zeo-i18n-the-catalog-follows-0321-0323-8-new-strings-in-sixteen-languages.patch"
+			# 0332 (0.58.0): the catalog follows 0328 -- 2 strings, en-US and fifteen translations drafted
+			# by hand. Last of this group, after 0325, for 0325's reason.
+			"${FILESDIR}/0332-zeo-i18n-the-catalog-follows-0328-2-new-strings-in-sixteen-languages.patch"
+			# 0333 (0.58.0, zeo#1 step 2): a tool card a Claude Code hook refused names the hook, from the
+			# Plus adapter's _meta.claudeCode.blockedByHook stamp. Here because only Plus sends it.
+			"${FILESDIR}/0333-agent-ui-a-tool-card-a-claude-code-hook-refused-names-the-hook.patch"
+			# 0334 (0.58.0): the catalog follows 0333 -- 3 strings, en-US and fifteen translations drafted by
+			# hand. Last of this group, for 0325's reason.
+			"${FILESDIR}/0334-zeo-i18n-the-catalog-follows-0333-3-new-strings-in-sixteen-languages.patch"
+			# 0335 (0.58.0, zeo#1 step 2b): crate zeo_hooks -- hook edits through `claude edit-hook`, Zeo's own
+			# history of each write, the unreviewed-project-hooks fingerprint. Here because the Hooks page reads
+			# Plus's _claude/hooks/listing.
+			"${FILESDIR}/0335-zeo-hooks-edit-claude-code-hooks-through-the-cli-with-zeo-s-own-history-and-a-review-mark.patch"
+			# 0336 (0.58.0, zeo#1 step 2b): AgentConnection::hooks_listing over Plus's _claude/hooks/listing.
+			"${FILESDIR}/0336-acp-thread-agent-servers-the-hooks-that-apply-to-a-session-from-plus-s-claude-hooks-listing.patch"
+			# 0337 (0.58.0, zeo#1 step 2b): the Hooks view -- list, add, edit, remove through claude edit-hook,
+			# Zeo's own history, a warning for unreviewed project hooks. On 0335 and 0336.
+			"${FILESDIR}/0337-agent-ui-the-hooks-view-list-add-edit-and-remove-a-session-s-claude-code-hooks.patch"
+			# 0338 (0.58.0): the i18n catalog follows 0336/0337 -- 22 strings, 15 translations.
+			"${FILESDIR}/0338-zeo-i18n-the-catalog-follows-0336-and-0337-22-new-strings-in-sixteen-languages.patch"
+			# 0339 (0.58.0, zeo#1 step 2b): the Hooks view's history and restore; a thread callout for unreviewed
+			# project hooks. On 0337.
+			"${FILESDIR}/0339-agent-ui-the-hooks-view-s-history-and-restore-and-a-thread-warning-for-unreviewed-hooks.patch"
+			# 0340 (0.58.0): the i18n catalog follows 0337/0339 -- 8 strings, 15 translations. Last in the group.
+			"${FILESDIR}/0340-zeo-i18n-the-catalog-follows-0337-and-0339-8-new-strings-in-sixteen-languages.patch"
+			# 0350: the composer's spell checker, the checker alone (crate spell_check, on spellbook 0.4.2):
+			# finds the misspelled prose words of a draft. docs/COMPOSER-SPELLCHECK-PROPOSAL.md, phase 1.
+			"${FILESDIR}/0350-spell-check-a-crate-that-finds-the-misspelled-prose-words-of-a-draft.patch"
+			# 0351: on 0350, the composer underlines misspelled words (debounced, off the UI thread) and a
+			# right click offers corrections, Add to Dictionary, Ignore in This Message; agent.spell_check*.
+			"${FILESDIR}/0351-agent-ui-the-composer-underlines-misspelled-words-and-offers-corrections-on-right-click.patch"
+			# 0352: on 0351, the Spell Check switch on the agent settings page (Zeo badge).
+			"${FILESDIR}/0352-settings-ui-the-agent-page-gets-a-spell-check-switch.patch"
+			# 0353: the catalog follows 0351 and 0352 -- 5 new strings in sixteen languages.
+			"${FILESDIR}/0353-zeo-i18n-the-catalog-follows-0351-and-0352-5-new-strings-in-sixteen-languages.patch"
+			# 0354: automatic accents, the rule alone (spell_check): a word wrong in every dictionary with
+			# exactly one accented spelling (nao -> não); valid and ambiguous words are never touched.
+			"${FILESDIR}/0354-spell-check-automatic-accents-the-one-accented-spelling-of-a-word-typed-without-it.patch"
+			# 0355: on 0354, the composer puts the accents on when a typed space or punctuation ends the word;
+			# Backspace right after takes them back (setting agent.spell_check_accents, default true).
+			"${FILESDIR}/0355-agent-ui-the-composer-puts-the-accents-on-a-word-when-it-ends-backspace-takes-them-back.patch"
+			# 0356: on 0355, the Automatic Accents switch on the agent settings page (Zeo badge).
+			"${FILESDIR}/0356-settings-ui-the-agent-page-gets-an-automatic-accents-switch.patch"
+			# 0357: the catalog follows 0356 -- 2 new strings in sixteen languages.
+			"${FILESDIR}/0357-zeo-i18n-the-catalog-follows-0356-2-new-strings-in-sixteen-languages.patch"
+			# 0358: conservative autocorrection (spell_check + composer): a word of 4+ letters with exactly one
+			# candidate one edit away, after the accent fix; setting agent.spell_check_autocorrect, default false.
+			"${FILESDIR}/0358-spell-check-agent-ui-conservative-autocorrection-one-candidate-one-edit-away-off-by-default.patch"
+			# 0359: the Autocorrect switch and its 2 strings in sixteen languages.
+			"${FILESDIR}/0359-settings-ui-zeo-i18n-the-autocorrect-switch-and-its-2-strings-in-sixteen-languages.patch"
+			# 0360: a word history (spell_check): counts of the accepted words and word pairs of sent messages,
+			# in a 0600 file written through a temporary one.
+			"${FILESDIR}/0360-spell-check-a-word-history-counts-of-the-words-and-word-pairs-of-sent-messages.patch"
+			# 0361: the composer's suggestion strip and next-word prediction; Ctrl+Alt+1..3; settings
+			# agent.spell_check_suggestion_strip and agent.spell_check_prediction, default false.
+			"${FILESDIR}/0361-agent-ui-the-composer-s-suggestion-strip-and-next-word-prediction-both-off-by-default.patch"
+			# 0362: their switches and 7 strings in sixteen languages.
+			"${FILESDIR}/0362-settings-ui-zeo-i18n-the-strip-and-prediction-switches-and-their-7-strings-in-sixteen-languages.patch"
+			# 0363: corrections ranked by the history (spell_check): the autocorrection candidate and the
+			# accented form clearly sent most, 3 sends and 3 times the runner-up.
+			"${FILESDIR}/0363-spell-check-corrections-ranked-by-the-word-history-the-candidate-clearly-sent-most.patch"
+			# 0364: the composer's accents and autocorrection use them while the strip or prediction learns.
+			"${FILESDIR}/0364-agent-ui-the-composer-s-accents-and-autocorrection-rank-by-the-learned-history.patch"
+			# 0365: the two descriptions say so, in sixteen languages; last in the group for 0325's reason.
+			"${FILESDIR}/0365-settings-ui-zeo-i18n-the-accents-and-autocorrect-descriptions-say-what-ranks-by-the-history.patch"
 		)
 	fi
 

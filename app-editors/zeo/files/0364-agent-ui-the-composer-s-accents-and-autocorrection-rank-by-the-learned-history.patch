@@ -1,0 +1,249 @@
+From 6381dcd6311491dc96dc17c18443ebb72cef81ea Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sun, 13 Dec 2026 22:08:47 -0300
+Subject: [PATCH] agent_ui: the composer's accents and autocorrection rank by
+ the learned history
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zeo, docs/COMPOSER-SPELLCHECK-PROPOSAL.md (phase 2 items 8, 9 and 11), on
+0355/0358's trigger: when a word ends, after accent_fix finds nothing,
+- with accents on, accent_in_context with the word before it in the same
+  pair (`isto e ` -> `isto é `); one-letter words now reach the trigger, the
+  commonest case, but only this fix, since no dictionary can call them
+  misspelled;
+- with autocorrection on, autocorrection_ranked.
+Both use the history only while the strip or prediction is on: the only
+times anything is learned (0361), so an operator who never turned them on
+gets exactly 0355/0358's behaviour. Backspace still puts back what was typed.
+
+The settings' docs in settings_content and default.json say so.
+
+Tests (composer_strip_tests): accents follow the word before, after three
+sends and not after another word; ranked autocorrection picks `world` for
+`wrold` after three sends; with strip and prediction off, neither fires.
+Red probe: with the history used while off, the last test fails.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 024ff1f..9a7cb61 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1482,15 +1482,18 @@
+     // Default: null
+     "spell_check_dictionaries_dir": null,
+     // Zeo: whether a word typed without its accents gets them when it ends ("nao " becomes
+-    // "não "). Only a word wrong in every dictionary with exactly one accented spelling;
+-    // Backspace right after puts back what was typed. Needs "spell_check".
++    // "não "). Only a word wrong in every dictionary with exactly one accented spelling, or,
++    // while the suggestion strip or prediction learns your words, a word you clearly most often
++    // send accented after the word before it ("isto e " becomes "isto é "); Backspace right
++    // after puts back what was typed. Needs "spell_check".
+     //
+     // Default: true
+     "spell_check_accents": true,
+     // Zeo: whether a misspelled word is corrected on its own when it ends ("diferetne " becomes
+     // "diferente "). Only a word of four letters or more, wrong in every dictionary, with
+-    // exactly one candidate one edit away; Backspace right after puts back what was typed.
+-    // Needs "spell_check".
++    // exactly one candidate one edit away, or, while the suggestion strip or prediction learns
++    // your words, the candidate you clearly send most; Backspace right after puts back what was
++    // typed. Needs "spell_check".
+     //
+     // Default: false
+     "spell_check_autocorrect": false,
+diff --git a/crates/agent_ui/src/composer_accents.rs b/crates/agent_ui/src/composer_accents.rs
+index fe12eaa..39efaa8 100644
+--- a/crates/agent_ui/src/composer_accents.rs
++++ b/crates/agent_ui/src/composer_accents.rs
+@@ -75,6 +75,12 @@ pub(crate) struct ComposerAccents {
+ /// and swaps in what [`spell_check::SpellChecker::accent_fix`] finds, or, with autocorrection
+ /// on and no accent fix, what [`spell_check::SpellChecker::autocorrection`] finds. Accents go
+ /// first: they are the surer of the two.
++///
++/// While the strip or prediction is on, so the operator's history is learned, two more fixes
++/// rank by it: the accents of a valid word the word before it is clearly most often followed
++/// by in that form ([`spell_check::WordHistory::accent_in_context`], `isto e ` → `isto é `),
++/// and the autocorrection candidate clearly sent most
++/// ([`spell_check::SpellChecker::autocorrection_ranked`]).
+ pub(crate) fn accent_word_before_input(
+     editor: &mut Editor,
+     text: &str,
+@@ -108,7 +114,8 @@ pub(crate) fn accent_word_before_input(
+     }
+     // The tokenizer's rules decide what is prose: a word inside code, a path or a link target
+     // is not one of its words, so it never reaches the dictionaries.
+-    let Some(word_range) = spell_check::prose_words(&buffer_text[..word_end])
++    // One-letter words count here: `e` → `é` is the context fix's commonest case.
++    let Some(word_range) = spell_check::prose_words_with_single_letters(&buffer_text[..word_end])
+         .into_iter()
+         .rfind(|range| range.end == word_end)
+     else {
+@@ -122,13 +129,30 @@ pub(crate) fn accent_word_before_input(
+         ..snapshot.anchor_before(MultiBufferOffset(word_range.end));
+     let separator_len = text.len();
+     let lookup_word = word.clone();
++    let previous = spell_check::previous_word_in_pair(&buffer_text, word_range.start)
++        .map(|previous| buffer_text[previous].to_string());
++    let history = crate::composer_strip::learned_history(cx);
+     let lookup = cx.background_spawn(async move {
++        let history = history.as_ref().and_then(|history| history.lock().ok());
++        // A one-letter word is never misspelled in a way the dictionaries can tell; only its
++        // context can say it wanted accents.
++        let several_letters = lookup_word.chars().count() > 1;
+         accents
+-            .then(|| checker.accent_fix(&lookup_word))
++            .then(|| several_letters.then(|| checker.accent_fix(&lookup_word)))
+             .flatten()
++            .flatten()
++            .or_else(|| {
++                let (history, previous) = (history.as_deref()?, previous.as_deref()?);
++                accents
++                    .then(|| history.accent_in_context(previous, &lookup_word))
++                    .flatten()
++            })
+             .or_else(|| {
+                 autocorrect
+-                    .then(|| checker.autocorrection(&lookup_word))
++                    .then(|| match history.as_deref() {
++                        Some(history) => checker.autocorrection_ranked(&lookup_word, history),
++                        None => checker.autocorrection(&lookup_word),
++                    })
+                     .flatten()
+             })
+     });
+diff --git a/crates/agent_ui/src/composer_strip.rs b/crates/agent_ui/src/composer_strip.rs
+index 2a02fb9..d0afa35 100644
+--- a/crates/agent_ui/src/composer_strip.rs
++++ b/crates/agent_ui/src/composer_strip.rs
+@@ -116,6 +116,15 @@ fn word_history(cx: &mut App) -> Option<Arc<Mutex<WordHistory>>> {
+     None
+ }
+ 
++/// The history, for the corrections that rank by it ([`spell_check::SpellChecker::autocorrection_ranked`],
++/// [`spell_check::WordHistory::accent_in_context`]); `None` while neither the strip nor
++/// prediction is on, the only times anything is learned, or while it loads.
++pub(crate) fn learned_history(cx: &mut App) -> Option<Arc<Mutex<WordHistory>>> {
++    (strip_enabled(cx) || prediction_enabled(cx))
++        .then(|| word_history(cx))
++        .flatten()
++}
++
+ /// Called with the text of every message sent: counts its words, off the UI thread, and saves
+ /// the history. Does nothing while neither the strip nor prediction is on, so nothing is ever
+ /// stored for an operator who did not turn them on.
+diff --git a/crates/agent_ui/src/composer_strip_tests.rs b/crates/agent_ui/src/composer_strip_tests.rs
+index 1827388..5fb18b4 100644
+--- a/crates/agent_ui/src/composer_strip_tests.rs
++++ b/crates/agent_ui/src/composer_strip_tests.rs
+@@ -27,7 +27,7 @@ fn write_test_dictionary(dir: &Path) {
+     std::fs::write(dir.join("pt_BR.aff"), "SET UTF-8\nTRY aeiouãáâéêíóõôúç\n").unwrap();
+     std::fs::write(
+         dir.join("pt_BR.dic"),
+-        "7\nnão\nisto\ndiferente\ndiferença\nteste\nrodar\no\n",
++        "12\nnão\nisto\ndiferente\ndiferença\nteste\nrodar\no\ne\né\nbom\nworld\nwold\n",
+     )
+     .unwrap();
+ }
+@@ -46,11 +46,23 @@ fn set_strip_settings(
+     prediction: bool,
+     composer: &StripComposer,
+     cx: &mut VisualTestContext,
++) {
++    set_composer_settings(strip, prediction, false, false, composer, cx);
++}
++
++fn set_composer_settings(
++    strip: bool,
++    prediction: bool,
++    accents: bool,
++    autocorrect: bool,
++    composer: &StripComposer,
++    cx: &mut VisualTestContext,
+ ) {
+     let value = json!({"agent": {
+         "spell_check_languages": ["pt_BR"],
+         "spell_check_dictionaries_dir": composer.dictionaries.path(),
+-        "spell_check_accents": false,
++        "spell_check_accents": accents,
++        "spell_check_autocorrect": autocorrect,
+         "spell_check_suggestion_strip": strip,
+         "spell_check_prediction": prediction,
+     }});
+@@ -239,3 +251,50 @@ async fn composer_strip_predicts_the_next_word_only_when_asked_for(cx: &mut Test
+     // The prediction chains: after the taken word, the next one.
+     assert_eq!(candidates(&composer, cx), ["teste".to_string()]);
+ }
++
++#[gpui::test]
++async fn composer_ranked_accents_follow_the_word_before(cx: &mut TestAppContext) {
++    let (composer, cx) = strip_composer(true, false, cx).await;
++    set_composer_settings(true, false, true, false, &composer, cx);
++    // `e` and `é` are both valid: nothing to go on yet.
++    type_text(&composer, "isto e ", cx);
++    assert_eq!(text(&composer, cx), "isto e ");
++    for _ in 0..3 {
++        send(&composer, "isto é bom", cx);
++    }
++    type_text(&composer, "isto e ", cx);
++    assert_eq!(text(&composer, cx), "isto é ");
++    // Another word before it: left as typed.
++    set_text(&composer, "", cx);
++    type_text(&composer, "rodar e ", cx);
++    assert_eq!(text(&composer, cx), "rodar e ");
++}
++
++#[gpui::test]
++async fn composer_ranked_autocorrection_takes_the_word_clearly_sent_most(cx: &mut TestAppContext) {
++    let (composer, cx) = strip_composer(true, false, cx).await;
++    set_composer_settings(true, false, false, true, &composer, cx);
++    // `world` and `wold` are both one edit away.
++    type_text(&composer, "wrold ", cx);
++    assert_eq!(text(&composer, cx), "wrold ");
++    for _ in 0..3 {
++        send(&composer, "world", cx);
++    }
++    set_text(&composer, "", cx);
++    type_text(&composer, "wrold ", cx);
++    assert_eq!(text(&composer, cx), "world ");
++}
++
++#[gpui::test]
++async fn composer_ranked_fixes_need_the_history_to_be_learned(cx: &mut TestAppContext) {
++    let (composer, cx) = strip_composer(true, false, cx).await;
++    set_composer_settings(true, false, true, true, &composer, cx);
++    for _ in 0..3 {
++        send(&composer, "isto é world", cx);
++    }
++    // Strip and prediction off: nothing learned is used either.
++    set_composer_settings(false, false, true, true, &composer, cx);
++    set_text(&composer, "", cx);
++    type_text(&composer, "isto e wrold ", cx);
++    assert_eq!(text(&composer, cx), "isto e wrold ");
++}
+diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
+index 15e2f93..cf335c1 100644
+--- a/crates/settings_content/src/agent.rs
++++ b/crates/settings_content/src/agent.rs
+@@ -521,14 +521,17 @@ pub struct AgentSettingsContent {
+     pub spell_check_dictionaries_dir: Option<String>,
+     /// Whether a word typed without its accents gets them when it ends (`nao ` → `não `), as a
+     /// phone keyboard does. Only a word wrong in every dictionary with exactly one accented
+-    /// spelling; Backspace right after puts back what was typed. Needs `spell_check`.
++    /// spelling, or, while the suggestion strip or prediction learns your words, a word you
++    /// clearly most often send accented after the word before it (`isto e ` → `isto é `);
++    /// Backspace right after puts back what was typed. Needs `spell_check`.
+     ///
+     /// Default: true
+     pub spell_check_accents: Option<bool>,
+     /// Whether a misspelled word is corrected on its own when it ends (`diferetne ` →
+     /// `diferente `). Only a word of four letters or more, wrong in every dictionary, with
+-    /// exactly one candidate one edit away; Backspace right after puts back what was typed.
+-    /// Needs `spell_check`.
++    /// exactly one candidate one edit away, or, while the suggestion strip or prediction learns
++    /// your words, the candidate you clearly send most; Backspace right after puts back what
++    /// was typed. Needs `spell_check`.
+     ///
+     /// Default: false
+     pub spell_check_autocorrect: Option<bool>,

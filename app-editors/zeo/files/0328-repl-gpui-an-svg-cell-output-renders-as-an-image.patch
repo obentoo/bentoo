@@ -1,0 +1,566 @@
+From f1ef571938bb7aa278f9c10e2b434a5a255fc847 Mon Sep 17 00:00:00 2001
+From: Arnesh Banerjee <linkrinku13@gmail.com>
+Date: Sun, 13 Dec 2026 00:57:03 -0300
+Subject: [PATCH] repl, gpui: an SVG cell output renders as an image (Zed PR
+ #62889)
+
+Carried from Zed PR #62889 by Arnesh Banerjee, open and unreviewed
+upstream on 2026-12-13 (closes Zed issue #61717; Zed discussion #25936).
+
+A kernel's image/svg+xml output showed "Unsupported media type":
+rank_mime_type ranked SVG 0. matplotlib, plotly and others emit SVG.
+It now renders through GPUI's SVG renderer in the existing ImageView
+(ImageView::from_svg): parsed in the background, with a "Rendering
+SVG..." state only when parsing is slow, and rasterized at the size it
+is laid out at, capped at 2000 device pixels, so it stays sharp. SVG
+ranks above PNG and JPEG, so a kernel offering both shows the vector.
+GPUI gains ParsedSvg::size, the document's intrinsic size in logical
+pixels.
+
+Not covered, as in the PR: a bundle that also carries text/html still
+shows the HTML (Zed issue #60203).
+
+Why Zeo carries it: the notebook editor is on in Zeo (0331), and SVG is
+a common plot format (operator, 2026-12-13).
+
+Adapted to 3eac46f:
+- GPUI is its own archive since Zed 2b464f8ca, so the svg_renderer.rs
+  hunks moved from crates/gpui/ to gpui/crates/gpui/.
+- The type is MediaType here, MimeType upstream: the four outputs.rs
+  hunks were renamed back.
+- ImageView::render merges with 0327: the SVG's failed and pending
+  states and its rasterization come first, then 0327's wrapper lays the
+  image out at most at the capped size, shrinking with the output area.
+---
+
+diff --git a/crates/repl/src/outputs.rs b/crates/repl/src/outputs.rs
+index 297bff82..0bb38294 100644
+--- a/crates/repl/src/outputs.rs
++++ b/crates/repl/src/outputs.rs
+@@ -66,9 +66,12 @@ use settings::Settings;
+ /// When deciding what to render from a collection of mediatypes, we need to rank them in order of importance
+ fn rank_mime_type(mimetype: &MediaType) -> usize {
+     match mimetype {
+-        MediaType::DataTable(_) => 7,
+-        MediaType::Html(_) => 6,
+-        MediaType::Json(_) => 5,
++        MediaType::DataTable(_) => 8,
++        MediaType::Html(_) => 7,
++        MediaType::Json(_) => 6,
++        // Rank SVG above raster images so a kernel that offers both is shown
++        // as the scalable version.
++        MediaType::Svg(_) => 5,
+         MediaType::Png(_) => 4,
+         MediaType::Jpeg(_) => 3,
+         MediaType::Markdown(_) => 2,
+@@ -380,6 +383,10 @@ impl Output {
+                 },
+                 Err(error) => Output::Message(format!("Failed to load image: {}", error)),
+             },
++            Some(MediaType::Svg(data)) => Output::Image {
++                content: cx.new(|cx| ImageView::from_svg(data, cx)),
++                display_id,
++            },
+             Some(MediaType::DataTable(data)) => Output::Table {
+                 content: cx.new(|cx| TableView::new(data, window, cx)),
+                 display_id,
+@@ -815,14 +822,16 @@ mod tests {
+         let data_table = MediaType::DataTable(Box::default());
+         let html = MediaType::Html(String::new());
+         let json = MediaType::Json(serde_json::json!({}));
++        let svg = MediaType::Svg(String::new());
+         let png = MediaType::Png(String::new());
+         let jpeg = MediaType::Jpeg(String::new());
+         let markdown = MediaType::Markdown(String::new());
+         let plain = MediaType::Plain(String::new());
+ 
+-        assert_eq!(rank_mime_type(&data_table), 7);
+-        assert_eq!(rank_mime_type(&html), 6);
+-        assert_eq!(rank_mime_type(&json), 5);
++        assert_eq!(rank_mime_type(&data_table), 8);
++        assert_eq!(rank_mime_type(&html), 7);
++        assert_eq!(rank_mime_type(&json), 6);
++        assert_eq!(rank_mime_type(&svg), 5);
+         assert_eq!(rank_mime_type(&png), 4);
+         assert_eq!(rank_mime_type(&jpeg), 3);
+         assert_eq!(rank_mime_type(&markdown), 2);
+@@ -830,7 +839,8 @@ mod tests {
+ 
+         assert!(rank_mime_type(&data_table) > rank_mime_type(&html));
+         assert!(rank_mime_type(&html) > rank_mime_type(&json));
+-        assert!(rank_mime_type(&json) > rank_mime_type(&png));
++        assert!(rank_mime_type(&json) > rank_mime_type(&svg));
++        assert!(rank_mime_type(&svg) > rank_mime_type(&png));
+         assert!(rank_mime_type(&png) > rank_mime_type(&jpeg));
+         assert!(rank_mime_type(&jpeg) > rank_mime_type(&markdown));
+         assert!(rank_mime_type(&markdown) > rank_mime_type(&plain));
+@@ -838,10 +848,8 @@ mod tests {
+ 
+     #[test]
+     fn test_rank_mime_type_unsupported_returns_zero() {
+-        let svg = MediaType::Svg(String::new());
+         let latex = MediaType::Latex(String::new());
+ 
+-        assert_eq!(rank_mime_type(&svg), 0);
+         assert_eq!(rank_mime_type(&latex), 0);
+     }
+ 
+diff --git a/crates/repl/src/outputs/image.rs b/crates/repl/src/outputs/image.rs
+index 7714e9f8..b6003171 100644
+--- a/crates/repl/src/outputs/image.rs
++++ b/crates/repl/src/outputs/image.rs
+@@ -3,9 +3,14 @@ use base64::{
+     Engine as _, alphabet,
+     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+ };
+-use gpui::{App, ClipboardItem, Image, ImageFormat, Pixels, RenderImage, Window, img};
++use futures::{FutureExt as _, select_biased};
++use gpui::{
++    App, ClipboardItem, DevicePixels, Empty, Image, ImageFormat, ParsedSvg, Pixels, RenderImage,
++    SharedString, Size, SvgSize, Task, Window, img, size,
++};
+ use settings::Settings as _;
+ use std::sync::Arc;
++use std::time::Duration;
+ use ui::{IntoElement, Styled, prelude::*};
+ 
+ use crate::outputs::{OutputContent, plain};
+@@ -14,11 +19,40 @@ use crate::repl_settings::ReplSettings;
+ /// ImageView renders an image inline in an editor, adapting to the line height to fit the image.
+ pub struct ImageView {
+     clipboard_image: Arc<Image>,
+-    height: u32,
+-    width: u32,
+-    image: Arc<RenderImage>,
++    source: ImageSource,
++    task: Option<Task<()>>,
++}
++
++enum ImageSource {
++    Raster {
++        image: Arc<RenderImage>,
++        size: Size<Pixels>,
++    },
++    Svg(SvgImage),
++}
++
++enum SvgImage {
++    Parsing {
++        /// Set once parsing has run long enough to be worth telling the user about.
++        slow: bool,
++    },
++    Ready {
++        parsed: Arc<ParsedSvg>,
++        /// The raster being displayed, and the device size it was made at.
++        raster: Option<(Size<DevicePixels>, Arc<RenderImage>)>,
++        /// The device size of a rasterization that is currently running.
++        rendering: Option<Size<DevicePixels>>,
++    },
++    Failed(SharedString),
+ }
+ 
++/// Rasters are capped so that a large document cannot ask for a huge texture.
++const MAX_RASTER_SIZE: f32 = 2000.;
++
++/// How long to let an SVG parse before showing a loading state, so that the
++/// common case of a small document does not flash one.
++const SLOW_PARSE_THRESHOLD: Duration = Duration::from_millis(2);
++
+ pub const STANDARD_INDIFFERENT: GeneralPurpose = GeneralPurpose::new(
+     &alphabet::STANDARD,
+     GeneralPurposeConfig::new()
+@@ -64,27 +98,149 @@ impl ImageView {
+ 
+         Ok(ImageView {
+             clipboard_image,
+-            height,
+-            width,
+-            image: Arc::new(gpui_image_data),
++            source: ImageSource::Raster {
++                image: Arc::new(gpui_image_data),
++                size: size(px(width as f32), px(height as f32)),
++            },
++            task: None,
+         })
+     }
+ 
++    pub fn from_svg(svg: &str, cx: &mut Context<Self>) -> Self {
++        let clipboard_image =
++            Arc::new(Image::from_bytes(ImageFormat::Svg, svg.as_bytes().to_vec()));
++        let svg_renderer = cx.svg_renderer();
++
++        let task = cx.spawn({
++            let clipboard_image = clipboard_image.clone();
++            async move |this, cx| {
++                let mut parse = cx
++                    .background_spawn(
++                        async move { svg_renderer.parse_svg(clipboard_image.bytes()) },
++                    )
++                    .fuse();
++                let mut slow = cx.background_executor().timer(SLOW_PARSE_THRESHOLD).fuse();
++
++                let parsed = select_biased! {
++                    parsed = parse => parsed,
++                    _ = slow => {
++                        this.update(cx, |this, cx| {
++                            if let ImageSource::Svg(SvgImage::Parsing { slow }) = &mut this.source {
++                                *slow = true;
++                                cx.notify();
++                            }
++                        })
++                        .ok();
++                        parse.await
++                    }
++                };
++
++                this.update(cx, |this, cx| {
++                    this.source = ImageSource::Svg(match parsed {
++                        Ok(parsed) => SvgImage::Ready {
++                            parsed: Arc::new(parsed),
++                            raster: None,
++                            rendering: None,
++                        },
++                        Err(error) => SvgImage::Failed(error.to_string().into()),
++                    });
++                    cx.notify();
++                })
++                .ok();
++            }
++        });
++
++        ImageView {
++            clipboard_image,
++            source: ImageSource::Svg(SvgImage::Parsing { slow: false }),
++            task: Some(task),
++        }
++    }
++
++    /// Rasterizes the SVG at the size it is laid out at, so that it stays sharp
++    /// instead of being scaled from a raster made at some other size.
++    fn rasterize_svg(
++        &mut self,
++        display_size: Size<Pixels>,
++        scale_factor: f32,
++        cx: &mut Context<Self>,
++    ) {
++        let ImageSource::Svg(SvgImage::Ready {
++            parsed,
++            raster,
++            rendering,
++        }) = &mut self.source
++        else {
++            return;
++        };
++
++        let target = raster_size(display_size, scale_factor);
++        if target.width.0 <= 0
++            || target.height.0 <= 0
++            || raster.as_ref().map(|(size, _)| *size) == Some(target)
++            || *rendering == Some(target)
++        {
++            return;
++        }
++
++        *rendering = Some(target);
++        let parsed = parsed.clone();
++        let svg_renderer = cx.svg_renderer();
++
++        self.task = Some(cx.spawn(async move |this, cx| {
++            let rendered = cx
++                .background_spawn(async move {
++                    svg_renderer.render_parsed(&parsed, SvgSize::ExactSize(target))
++                })
++                .await;
++
++            this.update(cx, |this, cx| {
++                let ImageSource::Svg(svg) = &mut this.source else {
++                    return;
++                };
++                match rendered {
++                    Ok(image) => {
++                        if let SvgImage::Ready {
++                            raster, rendering, ..
++                        } = svg
++                        {
++                            *rendering = None;
++                            if let Some((_, previous)) = raster.replace((target, image)) {
++                                cx.drop_image(previous, None);
++                            }
++                        }
++                    }
++                    Err(error) => *svg = SvgImage::Failed(error.to_string().into()),
++                }
++                cx.notify();
++            })
++            .ok();
++        }));
++    }
++
++    fn render_pending(&self) -> AnyElement {
++        match &self.source {
++            ImageSource::Svg(SvgImage::Parsing { slow: false }) => Empty.into_any_element(),
++            _ => div().child("Rendering SVG...").into_any_element(),
++        }
++    }
++
+     fn scaled_size(
+         &self,
+         line_height: Pixels,
+         max_width: Option<Pixels>,
+         max_height: Option<Pixels>,
+-    ) -> (Pixels, Pixels) {
+-        let (mut height, mut width) = if self.height as f32 / f32::from(line_height)
+-            == u8::MAX as f32
+-        {
+-            let height = u8::MAX as f32 * line_height;
+-            let width = Pixels::from(self.width as f32 * f32::from(height) / self.height as f32);
+-            (height, width)
+-        } else {
+-            (self.height.into(), self.width.into())
+-        };
++    ) -> Option<Size<Pixels>> {
++        let intrinsic_size = self.source.size()?;
++
++        let (mut height, mut width) =
++            if f32::from(intrinsic_size.height) / f32::from(line_height) == u8::MAX as f32 {
++                let height = u8::MAX as f32 * line_height;
++                let width = intrinsic_size.width * (height / intrinsic_size.height);
++                (height, width)
++            } else {
++                (intrinsic_size.height, intrinsic_size.width)
++            };
+ 
+         let mut scale: f32 = 1.0;
+         if let Some(max_width) = max_width {
+@@ -104,10 +260,43 @@ impl ImageView {
+             height *= scale;
+         }
+ 
+-        (height, width)
++        Some(size(width, height))
++    }
++}
++
++impl ImageSource {
++    /// The intrinsic size of the image, once it is known.
++    fn size(&self) -> Option<Size<Pixels>> {
++        match self {
++            ImageSource::Raster { size, .. } => Some(*size),
++            ImageSource::Svg(SvgImage::Ready { parsed, .. }) => Some(parsed.size()),
++            ImageSource::Svg(_) => None,
++        }
++    }
++
++    fn image(&self) -> Option<&Arc<RenderImage>> {
++        match self {
++            ImageSource::Raster { image, .. } => Some(image),
++            ImageSource::Svg(SvgImage::Ready { raster, .. }) => {
++                raster.as_ref().map(|(_, image)| image)
++            }
++            ImageSource::Svg(_) => None,
++        }
+     }
+ }
+ 
++/// The device size to rasterize at, capped so that a large document cannot ask
++/// for a huge texture.
++fn raster_size(display_size: Size<Pixels>, scale_factor: f32) -> Size<DevicePixels> {
++    let longest_side = f32::from(display_size.width).max(f32::from(display_size.height));
++    let mut scale = scale_factor;
++    if longest_side * scale > MAX_RASTER_SIZE {
++        scale = MAX_RASTER_SIZE / longest_side;
++    }
++
++    display_size.map(|side| DevicePixels((f32::from(side) * scale).round() as i32))
++}
++
+ impl Render for ImageView {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let settings = ReplSettings::get_global(cx);
+@@ -121,17 +310,32 @@ impl Render for ImageView {
+             None
+         };
+ 
+-        let (height, width) = self.scaled_size(line_height, max_width, max_height);
++        if let ImageSource::Svg(SvgImage::Failed(error)) = &self.source {
++            return div()
++                .child(format!("Failed to render SVG: {error}"))
++                .into_any_element();
++        }
+ 
+-        let image = self.image.clone();
++        let Some(display_size) = self.scaled_size(line_height, max_width, max_height) else {
++            return self.render_pending();
++        };
+ 
+-        // `img` turns an auto height into the image's natural height, so the
+-        // aspect ratio lives on a wrapper that can shrink with the output area.
+-        div()
+-            .w_full()
+-            .max_w(width)
+-            .aspect_ratio(f32::from(width) / f32::from(height))
+-            .child(img(image).size_full())
++        // Zeo: an SVG is rasterized at the capped size. The wrapper below can
++        // lay it out narrower, in which case the raster is downscaled, which
++        // stays sharp; it is never laid out larger than this.
++        self.rasterize_svg(display_size, window.scale_factor(), cx);
++
++        match self.source.image() {
++            // `img` turns an auto height into the image's natural height, so the
++            // aspect ratio lives on a wrapper that can shrink with the output area.
++            Some(image) => div()
++                .w_full()
++                .max_w(display_size.width)
++                .aspect_ratio(f32::from(display_size.width) / f32::from(display_size.height))
++                .child(img(image.clone()).size_full())
++                .into_any_element(),
++            None => self.render_pending(),
++        }
+     }
+ }
+ 
+@@ -165,6 +369,87 @@ mod tests {
+         base64::engine::general_purpose::STANDARD.encode(bytes)
+     }
+ 
++    const TEST_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="red"/></svg>"#;
++
++    #[gpui::test]
++    async fn test_image_view_parses_svg_in_the_background(cx: &mut gpui::TestAppContext) {
++        let view = cx.new(|cx| ImageView::from_svg(TEST_SVG, cx));
++
++        view.read_with(cx, |view, _| {
++            assert!(matches!(
++                view.source,
++                ImageSource::Svg(SvgImage::Parsing { .. })
++            ));
++        });
++
++        cx.run_until_parked();
++
++        view.read_with(cx, |view, _| {
++            assert_eq!(view.source.size(), Some(size(px(120.0), px(80.0))));
++            assert!(view.source.image().is_none());
++        });
++    }
++
++    #[gpui::test]
++    async fn test_image_view_reports_invalid_svg(cx: &mut gpui::TestAppContext) {
++        let view = cx.new(|cx| ImageView::from_svg("not an svg", cx));
++        cx.run_until_parked();
++
++        view.read_with(cx, |view, _| {
++            assert!(matches!(view.source, ImageSource::Svg(SvgImage::Failed(_))));
++        });
++    }
++
++    #[gpui::test]
++    async fn test_image_view_rasterizes_svg_at_display_size(cx: &mut gpui::TestAppContext) {
++        let view = cx.new(|cx| ImageView::from_svg(TEST_SVG, cx));
++        cx.run_until_parked();
++
++        view.update(cx, |view, cx| {
++            view.rasterize_svg(size(px(60.0), px(40.0)), 2.0, cx)
++        });
++        cx.run_until_parked();
++
++        let image = view
++            .read_with(cx, |view, _| view.source.image().cloned())
++            .expect("SVG should have been rasterized");
++        assert_eq!(image.size(0), size(DevicePixels(120), DevicePixels(80)));
++
++        // Laying out at the same size again reuses the raster.
++        view.update(cx, |view, cx| {
++            view.rasterize_svg(size(px(60.0), px(40.0)), 2.0, cx)
++        });
++        cx.run_until_parked();
++        view.read_with(cx, |view, _| {
++            assert!(Arc::ptr_eq(
++                &image,
++                view.source.image().expect("raster should be kept")
++            ));
++        });
++
++        view.update(cx, |view, cx| {
++            view.rasterize_svg(size(px(30.0), px(20.0)), 1.0, cx)
++        });
++        cx.run_until_parked();
++        view.read_with(cx, |view, _| {
++            assert_eq!(
++                view.source
++                    .image()
++                    .expect("SVG should have been rasterized")
++                    .size(0),
++                size(DevicePixels(30), DevicePixels(20))
++            );
++        });
++    }
++
++    #[test]
++    fn test_raster_size_is_capped() {
++        let capped = raster_size(size(px(4000.0), px(2000.0)), 2.0);
++
++        assert_eq!(capped.width, DevicePixels(MAX_RASTER_SIZE as i32));
++        assert_eq!(capped.height, DevicePixels(MAX_RASTER_SIZE as i32 / 2));
++    }
++
+     #[test]
+     fn test_image_view_scaled_size_respects_limits() {
+         let encoded = encode_test_image(200, 120);
+@@ -176,11 +461,11 @@ mod tests {
+         let line_height = Pixels::from(10.0);
+         let max_width = Pixels::from(50.0);
+         let max_height = Pixels::from(40.0);
+-        let (height, width) =
+-            image_view.scaled_size(line_height, Some(max_width), Some(max_height));
++        let display_size = image_view
++            .scaled_size(line_height, Some(max_width), Some(max_height))
++            .expect("raster images have a known size");
+ 
+-        assert_eq!(f32::from(width), 50.0);
+-        assert_eq!(f32::from(height), 30.0);
++        assert_eq!(display_size, size(px(50.0), px(30.0)));
+     }
+ 
+     #[test]
+@@ -192,10 +477,11 @@ mod tests {
+         };
+ 
+         let line_height = Pixels::from(10.0);
+-        let (height, width) = image_view.scaled_size(line_height, None, None);
++        let display_size = image_view
++            .scaled_size(line_height, None, None)
++            .expect("raster images have a known size");
+ 
+-        assert_eq!(f32::from(width), 200.0);
+-        assert_eq!(f32::from(height), 120.0);
++        assert_eq!(display_size, size(px(200.0), px(120.0)));
+     }
+ 
+     fn laid_out_height(
+diff --git a/gpui/crates/gpui/src/svg_renderer.rs b/gpui/crates/gpui/src/svg_renderer.rs
+index 81fa71b5..071f7dfe 100644
+--- a/gpui/crates/gpui/src/svg_renderer.rs
++++ b/gpui/crates/gpui/src/svg_renderer.rs
+@@ -1,5 +1,5 @@
+ use crate::{
+-    AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
++    AssetSource, DevicePixels, IsZero, Pixels, RenderImage, Result, SharedString, Size, px,
+     swap_rgba_pa_to_bgra,
+ };
+ use gpui_util::collections::FxHashMap;
+@@ -106,6 +106,14 @@ pub struct SvgTextFont<'a> {
+     pub style: &'a str,
+ }
+ 
++impl ParsedSvg {
++    /// The intrinsic size of the document, in logical pixels.
++    pub fn size(&self) -> Size<Pixels> {
++        let size = self.0.size();
++        crate::size(px(size.width()), px(size.height()))
++    }
++}
++
+ /// The size in which to rasterize the SVG.
+ #[derive(Clone, Copy)]
+ pub enum SvgSize {
