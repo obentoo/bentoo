@@ -11,8 +11,12 @@ inherit chromium-2 desktop pax-utils unpacker xdg optfeature shell-completion
 
 # curl -sL "https://www.cursor.com/api/download?platform=linux-x64&releaseTrack=latest" | jq -r '.commitSha'
 BUILD_ID="7150af14776f93fecc5aa6e07b0ad37930f6e921"
-DESCRIPTION="Cursor App - AI-first coding environment"
-HOMEPAGE="https://www.cursor.com/"
+# Upstream rebranded Cursor as Grok Build after joining SpaceX/xAI (cursor.com:
+# "Cursor is now Grok Build"). The download API, the .deb, the binary and
+# product.json are all still named "cursor", so the package keeps its name;
+# only the launcher Name= in the .deb reads "Grok Build" since 3.34.
+DESCRIPTION="Grok Build desktop app (formerly Cursor), an AI-first coding environment"
+HOMEPAGE="https://grok.com/product/build https://cursor.com/"
 SRC_URI="
 	amd64? (
 		https://downloads.cursor.com/production/${BUILD_ID}/linux/x64/deb/amd64/deb/cursor_${PV}_amd64.deb
