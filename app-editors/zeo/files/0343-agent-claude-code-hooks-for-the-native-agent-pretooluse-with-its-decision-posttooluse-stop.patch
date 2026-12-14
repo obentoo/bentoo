@@ -1,0 +1,1461 @@
+From 96242a5a099c11a442dbe0e6cd65a1b3a03d9c7f Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Mon, 14 Dec 2026 11:27:28 -0300
+Subject: [PATCH] agent: Claude Code hooks for the native agent -- PreToolUse
+ with its decision, PostToolUse, Stop
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zeo#1, step 3, first cut (hub docs/AGENT-HOOKS-PROPOSAL.md §9). The Claude
+adapters already run every Claude Code hook, because they run Claude Code; the
+native agent had none. Upstream's own attempt (Zed PR #52729, closed) added
+agent.hooks with a format of its own. Zeo instead reads Claude Code's files, so
+one file serves every agent and the Hooks view (0337) already edits it:
+
+  <config dir>/settings.json        user  (the project's own Claude folder when
+                                           it has one, 0237 -- the directory the
+                                           Hooks view edits; else ~/.claude or
+                                           Zeo's CLAUDE_CONFIG_DIR)
+  .claude/settings.json             project  } only when no worktree is
+  .claude/settings.local.json       local    } restricted: a cloned repository's
+                                               hooks are its code, run with the
+                                               user's rights
+disableAllHooks: true in any of them turns every hook off. Only {"type":
+"command"} hooks run; prompt/agent/http hooks need Claude Code itself.
+
+A hook receives Claude Code's JSON. Zed's tools are mapped to Claude Code's
+names and inputs -- terminal->Bash {command}, edit_file->Edit {file_path,
+old_string, new_string} (several edits: an edits list), write_file->Write,
+read_file->Read, grep->Grep, find_path->Glob, fetch->WebFetch,
+search_web->WebSearch -- with paths made absolute from the worktree roots, so
+existing scripts and matchers ("Bash", "Edit|Write") work unchanged. Any other
+tool keeps its Zed name and input; zed_tool_name and zed_tool_input always ride
+along. The matcher follows Claude Code: empty or * is every tool, a name or A|B
+list matches exactly, anything else is a whole-name regex.
+
+PreToolUse runs before the tool, all of an event's hooks in parallel, the most
+restrictive verdict winning (deny > ask > allow), as in Claude Code:
+  * exit 2, permissionDecision "deny" or decision "block": the call is refused,
+    the reason goes to the model, and the card carries
+    _meta.claudeCode.blockedByHook -- the stamp 0333 already shows as "Blocked by
+    hook PreToolUse:<matcher>" for the Claude adapters;
+  * "allow" (or "approve"): no permission prompt -- a settings deny rule still
+    refuses the call;
+  * "ask": the prompt shows even when settings would allow.
+The decision rides on the call's ToolCallEventStream into
+run_authorization_loop. A tool with a PreToolUse hook waits for its whole input
+(a hook decides on the complete call); a tool with no hook keeps its input stream
+untouched, so a streaming edit still streams.
+
+PostToolUse runs after the tool with tool_response {output, is_error}; a block
+(exit 2 or decision "block") joins the tool's result as "PostToolUse hook
+feedback: <reason>", which is how Claude Code shows it to the model.
+
+Stop runs when a turn ends successfully, detached: the turn is already over for
+the user. A Stop "block" that asks the agent to continue is not in this cut, nor
+are SessionStart, UserPromptSubmit and PermissionDenied.
+
+Each command runs through sh -c (cmd /C on Windows) in the project directory
+with CLAUDE_PROJECT_DIR set, its JSON on stdin, killed at its timeout (60 s by
+default). One log line per run: event, source, matcher, outcome, duration --
+never the command or its output, which may carry a secret.
+
+Only with agent.zeo_extras on (0342); off, run_tool and the authorization loop
+behave exactly as upstream's. Ungrouped, like 0342: claude_home (0237) is
+ungrouped too, so the agent crate gains it without a USE flag.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ac511a0b..46bdb520 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -257,6 +257,7 @@ dependencies = [
+  "async-channel 2.5.0",
+  "async-io",
+  "chrono",
++ "claude_home",
+  "client",
+  "clock",
+  "cloud_api_types",
+diff --git a/crates/agent/Cargo.toml b/crates/agent/Cargo.toml
+index 89b61be6..9bfad669 100644
+--- a/crates/agent/Cargo.toml
++++ b/crates/agent/Cargo.toml
+@@ -27,6 +27,7 @@ agent_settings.workspace = true
+ agent_skills.workspace = true
+ anyhow.workspace = true
+ chrono.workspace = true
++claude_home.workspace = true
+ client.workspace = true
+ cloud_api_types.workspace = true
+ cloud_llm_client.workspace = true
+@@ -97,6 +98,7 @@ fs = { workspace = true, "features" = ["test-support"] }
+ git = { workspace = true, "features" = ["test-support"] }
+ gpui = { workspace = true, "features" = ["test-support"] }
+ gpui_tokio.workspace = true
++tempfile.workspace = true
+ language = { workspace = true, "features" = ["test-support"] }
+ language_model = { workspace = true, "features" = ["test-support"] }
+ language_models = { workspace = true, features = ["test-support"] }
+diff --git a/crates/agent/src/agent.rs b/crates/agent/src/agent.rs
+index 3425a192..907e4e23 100644
+--- a/crates/agent/src/agent.rs
++++ b/crates/agent/src/agent.rs
+@@ -12,6 +12,9 @@ mod thread;
+ mod thread_store;
+ mod tool_permissions;
+ mod tools;
++mod zeo_native_hooks;
++mod zeo_native_hooks_run;
++mod zeo_native_hooks_tool;
+ 
+ use context_server::ContextServerId;
+ pub use db::*;
+diff --git a/crates/agent/src/thread.rs b/crates/agent/src/thread.rs
+index f8d8c8da..df158ec0 100644
+--- a/crates/agent/src/thread.rs
++++ b/crates/agent/src/thread.rs
+@@ -3087,6 +3087,12 @@ impl Thread {
+                 match turn_result {
+                     Ok(()) => {
+                         log::debug!("Turn execution completed");
++                        // Claude Code `Stop` hooks (Zeo, patch 0343).
++                        if let Ok(Some(scope)) = this.read_with(cx, |this, cx| {
++                            crate::zeo_native_hooks_tool::native_hook_scope(this, cx)
++                        }) {
++                            crate::zeo_native_hooks_tool::run_native_stop_hooks(scope, cx);
++                        }
+                         event_stream.send_stop(acp_v2::StopReason::EndTurn);
+                     }
+                     Err(error) => {
+@@ -4124,7 +4130,19 @@ impl Thread {
+         );
+         tool_event_stream.update_fields(|update| update.status(acp_v2::ToolCallStatus::InProgress));
+         let supports_images = self.model().is_some_and(|model| model.supports_images());
+-        let tool_result = tool.run(tool_input, tool_event_stream, cx);
++        // Claude Code hooks around the call when Zeo's extras are on (patch 0343).
++        let tool_result = match crate::zeo_native_hooks_tool::native_hook_scope(self, cx) {
++            Some(scope) => crate::zeo_native_hooks_tool::run_tool_with_native_hooks(
++                tool,
++                tool_input,
++                tool_event_stream,
++                scope,
++                tool_name.clone(),
++                tool_use_id.clone(),
++                cx,
++            ),
++            None => tool.run(tool_input, tool_event_stream, cx),
++        };
+         cx.foreground_executor().spawn(async move {
+             let (is_error, output) = match tool_result.await {
+                 Ok(mut output) => {
+@@ -6131,6 +6149,8 @@ pub struct ToolCallEventStream {
+     /// sandbox grant is recorded so it survives reopening. `None` in tests and
+     /// for streams not tied to a live thread.
+     thread: Option<WeakEntity<Thread>>,
++    /// A `PreToolUse` hook's decision for this call's permission prompt (Zeo, patch 0343).
++    native_hook_permission: Option<crate::zeo_native_hooks::NativeHookPermission>,
+ }
+ 
+ impl ToolCallEventStream {
+@@ -6215,9 +6235,18 @@ impl ToolCallEventStream {
+             cancellation_rx,
+             sandbox_grants,
+             thread,
++            native_hook_permission: None,
+         }
+     }
+ 
++    pub(crate) fn with_native_hook_permission(
++        mut self,
++        permission: crate::zeo_native_hooks::NativeHookPermission,
++    ) -> Self {
++        self.native_hook_permission = Some(permission);
++        self
++    }
++
+     /// Whether the owning thread is a subagent, so prompts can say "for this
+     /// subagent" instead of "for this thread".
+     fn is_subagent(&self, cx: &App) -> bool {
+@@ -6979,15 +7008,29 @@ impl ToolCallEventStream {
+         cx: &mut App,
+     ) -> Task<Result<()>> {
+         // Short-circuit when current settings yield a definitive answer.
++        // A hook's `allow` skips the prompt and its `ask` forces it; a settings deny rule
++        // refuses the call either way (Zeo, patch 0343).
++        use crate::zeo_native_hooks::NativeHookPermission;
++        let hook = self.native_hook_permission;
+         if let Some(check) = check_settings.as_ref() {
+             match check(cx) {
+-                ToolPermissionDecision::Allow => return Task::ready(Ok(())),
++                ToolPermissionDecision::Allow if hook != Some(NativeHookPermission::Ask) => {
++                    return Task::ready(Ok(()));
++                }
+                 ToolPermissionDecision::Deny(reason) => {
+                     return Task::ready(Err(anyhow!(reason)));
+                 }
+-                ToolPermissionDecision::Confirm => {}
++                ToolPermissionDecision::Confirm if hook == Some(NativeHookPermission::Allow) => {
++                    return Task::ready(Ok(()));
++                }
++                _ => {}
+             }
+         }
++        let check_settings = if hook == Some(NativeHookPermission::Ask) {
++            None
++        } else {
++            check_settings
++        };
+ 
+         let fs = self.fs.clone();
+         let stream = self.stream.clone();
+diff --git a/crates/agent/src/zeo_native_hooks.rs b/crates/agent/src/zeo_native_hooks.rs
+new file mode 100644
+index 00000000..9c567f0d
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks.rs
+@@ -0,0 +1,456 @@
++//! Claude Code hooks for the native agent (Zeo, zeo#1 step 3).
++//!
++//! The native agent reads the hooks from Claude Code's own settings files, the same ones the
++//! Claude adapters load and Zeo's Hooks view edits, so one file serves every agent. A hook
++//! receives Claude Code's JSON: Zed's tool names and inputs are mapped to Claude Code's
++//! (`terminal` -> `Bash`, `edit_file` -> `Edit`, ...), so the same scripts and matchers work
++//! unchanged; the original name and input ride along as `zed_tool_name` / `zed_tool_input`.
++//! The protocol (exit code 2 blocks, `hookSpecificOutput.permissionDecision`, "most restrictive
++//! decision wins") follows Claude Code's hooks reference, read 2026-12-14.
++//!
++//! This module is pure: parsing, matching and mapping. Running a command is
++//! `zeo_native_hooks_run`.
++
++use regex::Regex;
++use serde_json::{Map, Value, json};
++use std::path::{Component, Path, PathBuf};
++
++/// The events of the first cut (hub docs/AGENT-HOOKS-PROPOSAL.md §9). `SessionStart`,
++/// `UserPromptSubmit` and `PermissionDenied` are read by nobody yet.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NativeHookEvent {
++    PreToolUse,
++    PostToolUse,
++    Stop,
++}
++
++impl NativeHookEvent {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::PreToolUse => "PreToolUse",
++            Self::PostToolUse => "PostToolUse",
++            Self::Stop => "Stop",
++        }
++    }
++}
++
++/// Which settings file a hook came from, as Claude Code names its sources.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NativeHookSource {
++    User,
++    Project,
++    Local,
++}
++
++/// One `{"type": "command"}` hook. Other hook types (`prompt`, `agent`, `http`) need Claude
++/// Code itself and are skipped.
++#[derive(Clone, Debug, PartialEq)]
++pub struct NativeHookCommand {
++    pub command: String,
++    /// Seconds; Claude Code's default is 60.
++    pub timeout_secs: u64,
++    pub source: NativeHookSource,
++    /// The group's matcher as written, for the card's "Blocked by hook <event>:<matcher>".
++    pub matcher: String,
++}
++
++#[derive(Clone, Debug, Default)]
++struct NativeHookGroup {
++    matcher: String,
++    commands: Vec<NativeHookCommand>,
++}
++
++/// The hooks that apply to one project, from every settings file read.
++#[derive(Clone, Debug, Default)]
++pub struct NativeHooksConfig {
++    pre_tool_use: Vec<NativeHookGroup>,
++    post_tool_use: Vec<NativeHookGroup>,
++    stop: Vec<NativeHookGroup>,
++}
++
++pub const NATIVE_HOOK_DEFAULT_TIMEOUT_SECS: u64 = 60;
++
++/// What a `PreToolUse` hook decided for the permission prompt of the call it ran for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NativeHookPermission {
++    /// `allow`: the call runs without a prompt (a settings `deny` rule still refuses it).
++    Allow,
++    /// `ask`: the user is asked even when settings would allow the call.
++    Ask,
++}
++
++impl NativeHooksConfig {
++    /// Builds the config from the files' text, in precedence order. A file that does not parse
++    /// is skipped with a warning, as Claude Code skips an invalid settings file. `disableAllHooks:
++    /// true` in any file turns every hook off.
++    pub fn from_settings_texts(files: &[(NativeHookSource, &str)]) -> Self {
++        let mut config = Self::default();
++        let mut disabled = false;
++        for (source, text) in files {
++            let settings: Value = match serde_json::from_str(text) {
++                Ok(value) => value,
++                Err(error) => {
++                    log::warn!(
++                        "event=native_hooks_settings_skipped source={source:?} error={error}"
++                    );
++                    continue;
++                }
++            };
++            if settings.get("disableAllHooks").and_then(Value::as_bool) == Some(true) {
++                disabled = true;
++            }
++            let Some(hooks) = settings.get("hooks").and_then(Value::as_object) else {
++                continue;
++            };
++            for (event, target) in [
++                ("PreToolUse", &mut config.pre_tool_use),
++                ("PostToolUse", &mut config.post_tool_use),
++                ("Stop", &mut config.stop),
++            ] {
++                if let Some(groups) = hooks.get(event).and_then(Value::as_array) {
++                    target.extend(groups.iter().map(|group| parse_group(group, *source)));
++                }
++            }
++        }
++        if disabled {
++            return Self::default();
++        }
++        config
++    }
++
++    #[cfg(test)]
++    pub fn is_empty(&self) -> bool {
++        self.pre_tool_use.is_empty() && self.post_tool_use.is_empty() && self.stop.is_empty()
++    }
++
++    /// The commands of `event` whose matcher accepts `tool_name` (Claude Code's name). `Stop`
++    /// has no matcher: every group applies.
++    pub fn commands_for(
++        &self,
++        event: NativeHookEvent,
++        tool_name: Option<&str>,
++    ) -> Vec<NativeHookCommand> {
++        let groups = match event {
++            NativeHookEvent::PreToolUse => &self.pre_tool_use,
++            NativeHookEvent::PostToolUse => &self.post_tool_use,
++            NativeHookEvent::Stop => &self.stop,
++        };
++        groups
++            .iter()
++            .filter(|group| match (event, tool_name) {
++                (NativeHookEvent::Stop, _) => true,
++                (_, Some(name)) => native_hook_matcher_accepts(&group.matcher, name),
++                (_, None) => false,
++            })
++            .flat_map(|group| group.commands.iter().cloned())
++            .collect()
++    }
++}
++
++fn parse_group(group: &Value, source: NativeHookSource) -> NativeHookGroup {
++    let matcher = group
++        .get("matcher")
++        .and_then(Value::as_str)
++        .unwrap_or("")
++        .to_string();
++    let commands = group
++        .get("hooks")
++        .and_then(Value::as_array)
++        .into_iter()
++        .flatten()
++        .filter(|hook| hook.get("type").and_then(Value::as_str) == Some("command"))
++        .filter_map(|hook| {
++            let command = hook.get("command")?.as_str()?.trim();
++            (!command.is_empty()).then(|| NativeHookCommand {
++                command: command.to_string(),
++                timeout_secs: hook
++                    .get("timeout")
++                    .and_then(Value::as_u64)
++                    .filter(|secs| *secs > 0)
++                    .unwrap_or(NATIVE_HOOK_DEFAULT_TIMEOUT_SECS),
++                source,
++                matcher: matcher.clone(),
++            })
++        })
++        .collect();
++    NativeHookGroup { matcher, commands }
++}
++
++/// Claude Code's matcher: empty or `*` matches every tool; a plain name or `A|B` list matches
++/// exactly; anything else is a regex over the whole name. An invalid regex matches nothing.
++pub fn native_hook_matcher_accepts(matcher: &str, tool_name: &str) -> bool {
++    let matcher = matcher.trim();
++    if matcher.is_empty() || matcher == "*" {
++        return true;
++    }
++    if matcher
++        .chars()
++        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|')
++    {
++        return matcher.split('|').any(|name| name == tool_name);
++    }
++    Regex::new(&format!("^(?:{matcher})$")).is_ok_and(|regex| regex.is_match(tool_name))
++}
++
++/// A Zed tool as a Claude Code hook sees it: `(tool_name, tool_input)`. `roots` are the
++/// project's worktree roots, absolute: Zed's paths start with a root's directory name, Claude
++/// Code's `file_path` is absolute. A tool with no Claude Code counterpart keeps its Zed name and
++/// input, so a matcher can still name it (`delete_path`, an MCP tool).
++pub fn native_hook_tool_view(zed_name: &str, input: &Value, roots: &[PathBuf]) -> (String, Value) {
++    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
++    let file_path = |key: &str| {
++        Value::String(
++            resolve_zed_path(text(key), roots)
++                .to_string_lossy()
++                .into_owned(),
++        )
++    };
++    match zed_name {
++        "terminal" => {
++            let mut bash = Map::new();
++            bash.insert("command".into(), Value::String(text("command").into()));
++            if let Some(timeout) = input.get("timeout_ms") {
++                bash.insert("timeout".into(), timeout.clone());
++            }
++            ("Bash".into(), Value::Object(bash))
++        }
++        "edit_file" => {
++            let edits: Vec<Value> = input
++                .get("edits")
++                .and_then(Value::as_array)
++                .into_iter()
++                .flatten()
++                .map(|edit| {
++                    json!({
++                        "old_string": edit.get("old_text").cloned().unwrap_or(Value::Null),
++                        "new_string": edit.get("new_text").cloned().unwrap_or(Value::Null),
++                    })
++                })
++                .collect();
++            let mut edit = Map::new();
++            edit.insert("file_path".into(), file_path("path"));
++            if let [single] = edits.as_slice() {
++                edit.insert("old_string".into(), single["old_string"].clone());
++                edit.insert("new_string".into(), single["new_string"].clone());
++            } else {
++                edit.insert("edits".into(), Value::Array(edits));
++            }
++            ("Edit".into(), Value::Object(edit))
++        }
++        "write_file" => (
++            "Write".into(),
++            json!({"file_path": file_path("path"), "content": text("content")}),
++        ),
++        "read_file" => {
++            let mut read = Map::new();
++            read.insert("file_path".into(), file_path("path"));
++            if let Some(start) = input.get("start_line").and_then(Value::as_u64) {
++                read.insert("offset".into(), start.into());
++                if let Some(end) = input.get("end_line").and_then(Value::as_u64) {
++                    read.insert("limit".into(), (end.saturating_sub(start) + 1).into());
++                }
++            }
++            ("Read".into(), Value::Object(read))
++        }
++        "grep" => {
++            let mut grep = Map::new();
++            grep.insert("pattern".into(), Value::String(text("regex").into()));
++            if let Some(glob) = input.get("include_pattern").filter(|v| v.is_string()) {
++                grep.insert("glob".into(), glob.clone());
++            }
++            ("Grep".into(), Value::Object(grep))
++        }
++        "find_path" => ("Glob".into(), json!({"pattern": text("glob")})),
++        "fetch" => ("WebFetch".into(), json!({"url": text("url")})),
++        "search_web" => ("WebSearch".into(), json!({"query": text("query")})),
++        other => (other.to_string(), input.clone()),
++    }
++}
++
++/// A Zed tool path made absolute: a path that starts with a root's directory name is under that
++/// root; an absolute path stays; anything else is taken under the first root.
++pub fn resolve_zed_path(path: &str, roots: &[PathBuf]) -> PathBuf {
++    let candidate = Path::new(path);
++    if candidate.is_absolute() {
++        return candidate.to_path_buf();
++    }
++    let mut components = candidate.components();
++    if let Some(Component::Normal(first)) = components.next() {
++        if let Some(root) = roots.iter().find(|root| root.file_name() == Some(first)) {
++            return root.join(components.as_path());
++        }
++    }
++    roots
++        .first()
++        .map(|root| root.join(candidate))
++        .unwrap_or_else(|| candidate.to_path_buf())
++}
++
++/// What one hook run decided, read from its exit code and output.
++#[derive(Clone, Debug, PartialEq)]
++pub enum NativeHookVerdict {
++    /// Nothing to act on (exit 0 without a decision).
++    Proceed,
++    /// `PreToolUse` `allow`: no permission prompt.
++    Allow { reason: String },
++    /// `PreToolUse` `ask`: always prompt, even when settings would allow.
++    Ask { reason: String },
++    /// `PreToolUse` `deny` / exit 2; `PostToolUse` and `Stop` `block` / exit 2. The reason goes
++    /// to the model.
++    Deny { reason: String },
++    /// The hook failed in a way that does not block (another exit code, a timeout, no shell).
++    Failed { message: String },
++}
++
++impl NativeHookVerdict {
++    pub(crate) fn rank(&self) -> u8 {
++        match self {
++            Self::Deny { .. } => 4,
++            Self::Ask { .. } => 3,
++            Self::Allow { .. } => 2,
++            Self::Failed { .. } => 1,
++            Self::Proceed => 0,
++        }
++    }
++
++    /// Claude Code's rule for several hooks on one call: the most restrictive decision wins.
++    pub fn strictest(verdicts: impl IntoIterator<Item = Self>) -> Self {
++        verdicts
++            .into_iter()
++            .max_by_key(Self::rank)
++            .unwrap_or(Self::Proceed)
++    }
++}
++
++/// Reads a finished hook: exit 2 blocks with stderr as the reason; exit 0 may carry a JSON
++/// decision on stdout; any other code (or none: killed) is a non-blocking failure.
++pub fn native_hook_verdict(
++    event: NativeHookEvent,
++    exit_code: Option<i32>,
++    stdout: &str,
++    stderr: &str,
++) -> NativeHookVerdict {
++    match exit_code {
++        Some(2) => NativeHookVerdict::Deny {
++            reason: non_empty(stderr.trim(), "Blocked by a hook"),
++        },
++        Some(0) => verdict_from_stdout(event, stdout.trim()),
++        Some(code) => NativeHookVerdict::Failed {
++            message: non_empty(stderr.trim(), &format!("hook exited with code {code}")),
++        },
++        None => NativeHookVerdict::Failed {
++            message: "hook was terminated".into(),
++        },
++    }
++}
++
++fn verdict_from_stdout(event: NativeHookEvent, stdout: &str) -> NativeHookVerdict {
++    if !stdout.starts_with('{') {
++        return NativeHookVerdict::Proceed;
++    }
++    let Ok(output) = serde_json::from_str::<Value>(stdout) else {
++        return NativeHookVerdict::Proceed;
++    };
++    let reason_of = |key: &str, from: &Value| {
++        from.get(key)
++            .and_then(Value::as_str)
++            .unwrap_or_default()
++            .to_string()
++    };
++    if event == NativeHookEvent::PreToolUse {
++        if let Some(specific) = output.get("hookSpecificOutput") {
++            let reason = reason_of("permissionDecisionReason", specific);
++            match specific.get("permissionDecision").and_then(Value::as_str) {
++                Some("allow") => return NativeHookVerdict::Allow { reason },
++                Some("ask") => return NativeHookVerdict::Ask { reason },
++                Some("deny") => {
++                    return NativeHookVerdict::Deny {
++                        reason: non_empty(&reason, "Denied by a hook"),
++                    };
++                }
++                _ => {}
++            }
++        }
++    }
++    // The older top-level form, still read by Claude Code: `approve` / `block`.
++    let reason = reason_of("reason", &output);
++    match output.get("decision").and_then(Value::as_str) {
++        Some("block") => NativeHookVerdict::Deny {
++            reason: non_empty(&reason, "Blocked by a hook"),
++        },
++        Some("approve") if event == NativeHookEvent::PreToolUse => {
++            NativeHookVerdict::Allow { reason }
++        }
++        _ => NativeHookVerdict::Proceed,
++    }
++}
++
++fn non_empty(text: &str, fallback: &str) -> String {
++    if text.is_empty() {
++        fallback.to_string()
++    } else {
++        text.to_string()
++    }
++}
++
++/// The stdin of a tool hook, in Claude Code's shape.
++pub fn native_tool_hook_payload(
++    event: NativeHookEvent,
++    session_id: &str,
++    cwd: &Path,
++    zed_name: &str,
++    zed_input: &Value,
++    roots: &[PathBuf],
++    tool_use_id: &str,
++    tool_response: Option<Value>,
++) -> Value {
++    let (tool_name, tool_input) = native_hook_tool_view(zed_name, zed_input, roots);
++    let mut payload = json!({
++        "session_id": session_id,
++        "transcript_path": "",
++        "cwd": cwd,
++        "permission_mode": "default",
++        "hook_event_name": event.as_str(),
++        "tool_name": tool_name,
++        "tool_input": tool_input,
++        "tool_use_id": tool_use_id,
++        "zed_tool_name": zed_name,
++        "zed_tool_input": zed_input,
++    });
++    if let (Some(response), Some(object)) = (tool_response, payload.as_object_mut()) {
++        object.insert("tool_response".into(), response);
++    }
++    payload
++}
++
++/// The stdin of a `Stop` hook.
++pub fn native_stop_hook_payload(session_id: &str, cwd: &Path) -> Value {
++    json!({
++        "session_id": session_id,
++        "transcript_path": "",
++        "cwd": cwd,
++        "permission_mode": "default",
++        "hook_event_name": "Stop",
++        "stop_hook_active": false,
++    })
++}
++
++/// The stamp Zeo's tool card reads (patch 0333, `_meta.claudeCode.blockedByHook`): the card of a
++/// call a hook refused says "Blocked by hook PreToolUse:<matcher>", as for the Claude adapters.
++pub fn native_hook_block_meta(matcher: &str) -> Map<String, Value> {
++    let name = if matcher.trim().is_empty() {
++        "PreToolUse".to_string()
++    } else {
++        format!("PreToolUse:{matcher}")
++    };
++    let mut meta = Map::new();
++    meta.insert(
++        "claudeCode".into(),
++        json!({"blockedByHook": {"hookName": name, "hookEvent": "PreToolUse"}}),
++    );
++    meta
++}
++
++#[cfg(test)]
++#[path = "zeo_native_hooks_tests.rs"]
++mod zeo_native_hooks_tests;
+diff --git a/crates/agent/src/zeo_native_hooks_run.rs b/crates/agent/src/zeo_native_hooks_run.rs
+new file mode 100644
+index 00000000..33cbe26b
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_run.rs
+@@ -0,0 +1,178 @@
++//! Running the native agent's Claude Code hooks (zeo#1 step 3): which files apply to a project,
++//! and one hook command with its JSON on stdin, its timeout and its verdict.
++
++use crate::zeo_native_hooks::{
++    NativeHookCommand, NativeHookEvent, NativeHookSource, NativeHookVerdict, NativeHooksConfig,
++    native_hook_verdict,
++};
++use futures::{AsyncWriteExt as _, FutureExt as _};
++use gpui::BackgroundExecutor;
++use serde_json::Value;
++use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
++use util::command::{Stdio, new_command};
++
++/// Where a native thread's hooks come from, captured on the foreground when a tool call or a
++/// turn's end needs them; the files themselves are read on the background.
++#[derive(Clone, Debug)]
++pub struct NativeHookScope {
++    /// The Claude config dir whose `settings.json` holds the user's hooks: the project's own
++    /// Claude folder when the project uses one (patch 0237), else the operator's own -- the
++    /// directory the Hooks view edits for the same project.
++    pub config_dir: PathBuf,
++    /// The first visible worktree: the hooks' `cwd` and `CLAUDE_PROJECT_DIR`.
++    pub project_dir: Option<PathBuf>,
++    /// Every visible worktree root, to make Zed's tool paths absolute.
++    pub roots: Vec<PathBuf>,
++    /// Project hooks (`.claude/settings.json`, `.claude/settings.local.json`) run only when no
++    /// worktree is restricted: a cloned repository's hooks are its code, run with the user's
++    /// rights, and Zed's worktree trust is the gate it already asks for.
++    pub project_trusted: bool,
++    pub session_id: String,
++}
++
++impl NativeHookScope {
++    /// The settings files in Claude Code's precedence order (user, project, local). Blocking file
++    /// reads: call it on the background executor.
++    pub fn load(&self) -> NativeHooksConfig {
++        let mut files = vec![(
++            NativeHookSource::User,
++            self.config_dir.join("settings.json"),
++        )];
++        if let (true, Some(project)) = (self.project_trusted, self.project_dir.as_ref()) {
++            let claude = project.join(".claude");
++            files.push((NativeHookSource::Project, claude.join("settings.json")));
++            files.push((NativeHookSource::Local, claude.join("settings.local.json")));
++        }
++        let texts: Vec<(NativeHookSource, String)> = files
++            .into_iter()
++            .filter_map(|(source, path)| std::fs::read_to_string(&path).ok().map(|t| (source, t)))
++            .collect();
++        let borrowed: Vec<(NativeHookSource, &str)> = texts
++            .iter()
++            .map(|(source, text)| (*source, text.as_str()))
++            .collect();
++        NativeHooksConfig::from_settings_texts(&borrowed)
++    }
++
++    fn cwd(&self) -> PathBuf {
++        self.project_dir
++            .clone()
++            .unwrap_or_else(|| self.config_dir.clone())
++    }
++}
++
++/// Runs every command of one event in parallel, as Claude Code does, and returns each command
++/// with its verdict.
++pub async fn run_native_hooks(
++    commands: Vec<NativeHookCommand>,
++    event: NativeHookEvent,
++    payload: &Value,
++    scope: &NativeHookScope,
++    executor: BackgroundExecutor,
++) -> Vec<(NativeHookCommand, NativeHookVerdict)> {
++    let stdin = payload.to_string();
++    let cwd = scope.cwd();
++    let runs = commands.into_iter().map(|command| {
++        let stdin = stdin.clone();
++        let cwd = cwd.clone();
++        let project_dir = scope.project_dir.clone();
++        let executor = executor.clone();
++        async move {
++            let verdict = run_native_hook(
++                &command,
++                event,
++                &stdin,
++                &cwd,
++                project_dir.as_deref(),
++                executor,
++            )
++            .await;
++            (command, verdict)
++        }
++    });
++    futures::future::join_all(runs).await
++}
++
++async fn run_native_hook(
++    hook: &NativeHookCommand,
++    event: NativeHookEvent,
++    stdin: &str,
++    cwd: &Path,
++    project_dir: Option<&Path>,
++    executor: BackgroundExecutor,
++) -> NativeHookVerdict {
++    let started = Instant::now();
++    let run = async {
++        // Claude Code runs a command hook through a shell; on Windows Zeo uses cmd, which a
++        // POSIX-only hook script will not suit.
++        let mut command = if cfg!(windows) {
++            let mut command = new_command("cmd");
++            command.arg("/C").arg(&hook.command);
++            command
++        } else {
++            let mut command = new_command("sh");
++            command.arg("-c").arg(&hook.command);
++            command
++        };
++        command
++            .current_dir(cwd)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .kill_on_drop(true);
++        if let Some(project_dir) = project_dir {
++            command.env("CLAUDE_PROJECT_DIR", project_dir);
++        }
++        let mut child = command.spawn()?;
++        if let Some(mut input) = child.stdin.take() {
++            // A hook that never reads stdin closes it early; that is not its failure.
++            input.write_all(stdin.as_bytes()).await.ok();
++            input.close().await.ok();
++        }
++        child.output().await
++    };
++    let timeout = executor.timer(Duration::from_secs(hook.timeout_secs));
++    let verdict = futures::select_biased! {
++        output = run.fuse() => match output {
++            Ok(output) => native_hook_verdict(
++                event,
++                output.status.code(),
++                &String::from_utf8_lossy(&output.stdout),
++                &String::from_utf8_lossy(&output.stderr),
++            ),
++            Err(error) => NativeHookVerdict::Failed {
++                message: format!("could not start the hook: {error}"),
++            },
++        },
++        _ = timeout.fuse() => NativeHookVerdict::Failed {
++            message: format!("hook timed out after {}s", hook.timeout_secs),
++        },
++    };
++    // One line per external call. The command and its output are never logged: a hook's command
++    // line or stderr may carry a secret.
++    let outcome = match &verdict {
++        NativeHookVerdict::Proceed => "proceed",
++        NativeHookVerdict::Allow { .. } => "allow",
++        NativeHookVerdict::Ask { .. } => "ask",
++        NativeHookVerdict::Deny { .. } => "deny",
++        NativeHookVerdict::Failed { .. } => "failed",
++    };
++    let fields = format!(
++        "hook_event={} source={:?} matcher={:?} outcome={outcome} duration_ms={}",
++        event.as_str(),
++        hook.source,
++        hook.matcher,
++        started.elapsed().as_millis()
++    );
++    if matches!(verdict, NativeHookVerdict::Failed { .. }) {
++        log::warn!("event=native_hook_run {fields}");
++    } else {
++        log::info!("event=native_hook_run {fields}");
++    }
++    verdict
++}
++
++#[cfg(test)]
++#[path = "zeo_native_hooks_run_tests.rs"]
++mod zeo_native_hooks_run_tests;
+diff --git a/crates/agent/src/zeo_native_hooks_run_tests.rs b/crates/agent/src/zeo_native_hooks_run_tests.rs
+new file mode 100644
+index 00000000..2f2bb856
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_run_tests.rs
+@@ -0,0 +1,85 @@
++use super::*;
++use crate::zeo_native_hooks::NATIVE_HOOK_DEFAULT_TIMEOUT_SECS;
++use gpui::TestAppContext;
++use serde_json::json;
++
++fn scope(project: &Path, config: &Path, trusted: bool) -> NativeHookScope {
++    NativeHookScope {
++        config_dir: config.to_path_buf(),
++        project_dir: Some(project.to_path_buf()),
++        roots: vec![project.to_path_buf()],
++        project_trusted: trusted,
++        session_id: "session-1".into(),
++    }
++}
++
++fn hook(command: &str) -> NativeHookCommand {
++    NativeHookCommand {
++        command: command.into(),
++        timeout_secs: NATIVE_HOOK_DEFAULT_TIMEOUT_SECS,
++        source: NativeHookSource::Project,
++        matcher: "Bash".into(),
++    }
++}
++
++#[test]
++fn project_hooks_load_only_in_a_trusted_project() {
++    let project = tempfile::tempdir().unwrap();
++    let config = tempfile::tempdir().unwrap();
++    std::fs::create_dir(project.path().join(".claude")).unwrap();
++    std::fs::write(
++        project.path().join(".claude/settings.json"),
++        json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "p.sh"}]}]}})
++            .to_string(),
++    )
++    .unwrap();
++    std::fs::write(
++        config.path().join("settings.json"),
++        json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "u.sh"}]}]}})
++            .to_string(),
++    )
++    .unwrap();
++
++    let trusted = scope(project.path(), config.path(), true).load();
++    let names: Vec<String> = trusted
++        .commands_for(NativeHookEvent::Stop, None)
++        .into_iter()
++        .map(|c| c.command)
++        .collect();
++    assert_eq!(names, ["u.sh", "p.sh"]);
++
++    let restricted = scope(project.path(), config.path(), false).load();
++    let names: Vec<String> = restricted
++        .commands_for(NativeHookEvent::Stop, None)
++        .into_iter()
++        .map(|c| c.command)
++        .collect();
++    assert_eq!(names, ["u.sh"]);
++}
++
++#[cfg(unix)]
++#[gpui::test]
++async fn a_hook_reads_its_json_and_exit_2_denies(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let project = tempfile::tempdir().unwrap();
++    let config = tempfile::tempdir().unwrap();
++    let scope = scope(project.path(), config.path(), true);
++    let payload = json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}});
++    // The hook sees its JSON on stdin and CLAUDE_PROJECT_DIR in its environment.
++    let script = r#"input=$(cat); case "$input" in *rm\ -rf*) echo "no rm in $CLAUDE_PROJECT_DIR" >&2; exit 2;; esac"#;
++    let results = run_native_hooks(
++        vec![hook(script), hook("exit 0")],
++        NativeHookEvent::PreToolUse,
++        &payload,
++        &scope,
++        cx.background_executor.clone(),
++    )
++    .await;
++    assert_eq!(
++        results[0].1,
++        NativeHookVerdict::Deny {
++            reason: format!("no rm in {}", project.path().display())
++        }
++    );
++    assert_eq!(results[1].1, NativeHookVerdict::Proceed);
++}
+diff --git a/crates/agent/src/zeo_native_hooks_tests.rs b/crates/agent/src/zeo_native_hooks_tests.rs
+new file mode 100644
+index 00000000..399c015e
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_tests.rs
+@@ -0,0 +1,208 @@
++use super::*;
++use serde_json::json;
++
++fn settings(event: &str, matcher: &str, command: &str) -> String {
++    json!({"hooks": {event: [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}})
++        .to_string()
++}
++
++#[test]
++fn reads_command_hooks_from_every_file_in_order() {
++    let user = settings("PreToolUse", "Bash", "user.sh");
++    let project = settings("PreToolUse", "Edit|Write", "project.sh");
++    let config = NativeHooksConfig::from_settings_texts(&[
++        (NativeHookSource::User, &user),
++        (NativeHookSource::Project, &project),
++    ]);
++    let bash = config.commands_for(NativeHookEvent::PreToolUse, Some("Bash"));
++    assert_eq!(bash.len(), 1);
++    assert_eq!(bash[0].command, "user.sh");
++    assert_eq!(bash[0].source, NativeHookSource::User);
++    assert_eq!(bash[0].timeout_secs, NATIVE_HOOK_DEFAULT_TIMEOUT_SECS);
++    let write = config.commands_for(NativeHookEvent::PreToolUse, Some("Write"));
++    assert_eq!(write[0].command, "project.sh");
++    assert!(
++        config
++            .commands_for(NativeHookEvent::PostToolUse, Some("Bash"))
++            .is_empty()
++    );
++}
++
++#[test]
++fn skips_other_hook_types_an_invalid_file_and_honours_disable_all_hooks() {
++    let mixed = json!({"hooks": {"Stop": [{"hooks": [
++        {"type": "prompt", "prompt": "check"},
++        {"type": "command", "command": "notify.sh", "timeout": 5}
++    ]}]}})
++    .to_string();
++    let config = NativeHooksConfig::from_settings_texts(&[
++        (NativeHookSource::User, "{ not json"),
++        (NativeHookSource::Project, &mixed),
++    ]);
++    let stop = config.commands_for(NativeHookEvent::Stop, None);
++    assert_eq!(stop.len(), 1);
++    assert_eq!(stop[0].timeout_secs, 5);
++
++    let off = json!({"disableAllHooks": true}).to_string();
++    let config = NativeHooksConfig::from_settings_texts(&[
++        (NativeHookSource::Project, &mixed),
++        (NativeHookSource::Local, &off),
++    ]);
++    assert!(config.is_empty());
++}
++
++#[test]
++fn matcher_follows_claude_code() {
++    assert!(native_hook_matcher_accepts("", "Bash"));
++    assert!(native_hook_matcher_accepts("*", "Bash"));
++    assert!(native_hook_matcher_accepts("Bash", "Bash"));
++    assert!(!native_hook_matcher_accepts("Bash", "BashOutput"));
++    assert!(native_hook_matcher_accepts("Edit|Write", "Write"));
++    assert!(native_hook_matcher_accepts("Notebook.*", "NotebookEdit"));
++    assert!(!native_hook_matcher_accepts("mcp__.*", "Bash"));
++    assert!(!native_hook_matcher_accepts("([", "Bash"));
++}
++
++#[test]
++fn zed_tools_are_seen_with_claude_code_names_and_absolute_paths() {
++    let roots = vec![PathBuf::from("/work/app")];
++    let (name, input) = native_hook_tool_view(
++        "terminal",
++        &json!({"command": "rm -rf build", "cd": "app"}),
++        &roots,
++    );
++    assert_eq!(name, "Bash");
++    assert_eq!(input, json!({"command": "rm -rf build"}));
++
++    let (name, input) = native_hook_tool_view(
++        "edit_file",
++        &json!({"path": "app/src/main.rs", "edits": [{"old_text": "a", "new_text": "b"}]}),
++        &roots,
++    );
++    assert_eq!(name, "Edit");
++    assert_eq!(
++        input,
++        json!({"file_path": "/work/app/src/main.rs", "old_string": "a", "new_string": "b"})
++    );
++
++    let (name, input) = native_hook_tool_view(
++        "write_file",
++        &json!({"path": "app/a.txt", "content": "x"}),
++        &roots,
++    );
++    assert_eq!(name, "Write");
++    assert_eq!(input["file_path"], "/work/app/a.txt");
++
++    let (name, input) = native_hook_tool_view("delete_path", &json!({"path": "app/a"}), &roots);
++    assert_eq!(name, "delete_path");
++    assert_eq!(input, json!({"path": "app/a"}));
++}
++
++#[test]
++fn several_edits_become_an_edits_list() {
++    let (_, input) = native_hook_tool_view(
++        "edit_file",
++        &json!({"path": "/abs/f", "edits": [
++            {"old_text": "a", "new_text": "b"}, {"old_text": "c", "new_text": "d"}
++        ]}),
++        &[],
++    );
++    assert_eq!(input["file_path"], "/abs/f");
++    assert_eq!(
++        input["edits"][1],
++        json!({"old_string": "c", "new_string": "d"})
++    );
++}
++
++#[test]
++fn verdicts_from_exit_codes_and_json() {
++    let pre = NativeHookEvent::PreToolUse;
++    assert_eq!(
++        native_hook_verdict(pre, Some(2), "", "no rm here\n"),
++        NativeHookVerdict::Deny {
++            reason: "no rm here".into()
++        }
++    );
++    assert_eq!(
++        native_hook_verdict(pre, Some(0), "plain text", ""),
++        NativeHookVerdict::Proceed
++    );
++    assert!(matches!(
++        native_hook_verdict(pre, Some(1), "", "oops"),
++        NativeHookVerdict::Failed { .. }
++    ));
++    let allow = json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
++        "permissionDecision": "allow", "permissionDecisionReason": "read-only"}})
++    .to_string();
++    assert_eq!(
++        native_hook_verdict(pre, Some(0), &allow, ""),
++        NativeHookVerdict::Allow {
++            reason: "read-only".into()
++        }
++    );
++    let ask = json!({"hookSpecificOutput": {"permissionDecision": "ask"}}).to_string();
++    assert!(matches!(
++        native_hook_verdict(pre, Some(0), &ask, ""),
++        NativeHookVerdict::Ask { .. }
++    ));
++    let block = json!({"decision": "block", "reason": "lint failed"}).to_string();
++    assert_eq!(
++        native_hook_verdict(NativeHookEvent::PostToolUse, Some(0), &block, ""),
++        NativeHookVerdict::Deny {
++            reason: "lint failed".into()
++        }
++    );
++    let approve = json!({"decision": "approve"}).to_string();
++    assert_eq!(
++        native_hook_verdict(NativeHookEvent::PostToolUse, Some(0), &approve, ""),
++        NativeHookVerdict::Proceed
++    );
++}
++
++#[test]
++fn the_most_restrictive_verdict_wins() {
++    let allow = NativeHookVerdict::Allow {
++        reason: String::new(),
++    };
++    let deny = NativeHookVerdict::Deny {
++        reason: "no".into(),
++    };
++    let ask = NativeHookVerdict::Ask {
++        reason: String::new(),
++    };
++    assert_eq!(
++        NativeHookVerdict::strictest([allow.clone(), deny.clone(), ask.clone()]),
++        deny
++    );
++    assert_eq!(NativeHookVerdict::strictest([allow, ask.clone()]), ask);
++    assert_eq!(NativeHookVerdict::strictest([]), NativeHookVerdict::Proceed);
++}
++
++#[test]
++fn payload_and_block_stamp_have_claude_code_s_shape() {
++    let payload = native_tool_hook_payload(
++        NativeHookEvent::PreToolUse,
++        "session-1",
++        Path::new("/work/app"),
++        "terminal",
++        &json!({"command": "ls", "cd": "app"}),
++        &[PathBuf::from("/work/app")],
++        "tool-1",
++        None,
++    );
++    assert_eq!(payload["hook_event_name"], "PreToolUse");
++    assert_eq!(payload["tool_name"], "Bash");
++    assert_eq!(payload["tool_input"]["command"], "ls");
++    assert_eq!(payload["zed_tool_name"], "terminal");
++    assert!(payload.get("tool_response").is_none());
++
++    let meta = native_hook_block_meta("Bash");
++    assert_eq!(
++        meta["claudeCode"]["blockedByHook"]["hookName"],
++        "PreToolUse:Bash"
++    );
++    assert_eq!(
++        native_hook_block_meta("")["claudeCode"]["blockedByHook"]["hookName"],
++        "PreToolUse"
++    );
++}
+diff --git a/crates/agent/src/zeo_native_hooks_tool.rs b/crates/agent/src/zeo_native_hooks_tool.rs
+new file mode 100644
+index 00000000..d21bea75
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_tool.rs
+@@ -0,0 +1,229 @@
++//! Where the native agent's Claude Code hooks meet its loop (zeo#1 step 3): `PreToolUse` and
++//! `PostToolUse` around one tool call, and `Stop` at the end of a turn.
++
++use crate::zeo_native_hooks::{
++    NativeHookEvent, NativeHookPermission, NativeHookVerdict, native_hook_block_meta,
++    native_hook_tool_view, native_stop_hook_payload, native_tool_hook_payload,
++};
++use crate::zeo_native_hooks_run::{NativeHookScope, run_native_hooks};
++use crate::{AgentToolOutput, AnyAgentTool, Thread, ToolCallEventStream, ToolInput};
++use agent_settings::AgentSettings;
++use anyhow::anyhow;
++use gpui::{App, AsyncApp, Context, Task, WeakEntity};
++use language_model::{LanguageModelToolResultContent, LanguageModelToolUseId};
++use project::trusted_worktrees::TrustedWorktrees;
++use serde_json::{Value, json};
++use settings::Settings as _;
++use std::sync::Arc;
++
++/// The scope of a thread's hooks, or `None` when `agent.zeo_extras` is off: then the agent runs
++/// exactly as upstream's.
++pub(crate) fn native_hook_scope(thread: &Thread, cx: &App) -> Option<NativeHookScope> {
++    if !AgentSettings::get_global(cx).zeo_extras {
++        return None;
++    }
++    let project = thread.project().read(cx);
++    let roots: Vec<_> = project
++        .visible_worktrees(cx)
++        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
++        .collect();
++    let project_dir = roots.first().cloned();
++    let config_dir = match project_dir.as_ref() {
++        // The same choice as the Hooks view's (0337): a project that runs in its own Claude
++        // folder keeps its user hooks there.
++        Some(dir) => {
++            let state = claude_home::project_state(dir, cx);
++            let own_folder = state
++                .marker
++                .as_ref()
++                .is_some_and(|marker| marker.mode == claude_home::Mode::Zeo);
++            if own_folder {
++                state.paths.claude_dir
++            } else {
++                state.paths.host_dir
++            }
++        }
++        None => claude_home::host_config_dir(),
++    };
++    let project_trusted =
++        !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx);
++    Some(NativeHookScope {
++        config_dir,
++        project_dir,
++        roots,
++        project_trusted,
++        session_id: thread.id().to_string(),
++    })
++}
++
++/// Runs one tool call between its hooks. With no hook for the tool, the tool runs on its own
++/// input stream untouched (a streaming edit still streams). With a `PreToolUse` hook, the tool
++/// waits for its whole input: a hook decides on the complete call.
++pub(crate) fn run_tool_with_native_hooks(
++    tool: Arc<dyn AnyAgentTool>,
++    tool_input: ToolInput<Value>,
++    event_stream: ToolCallEventStream,
++    scope: NativeHookScope,
++    tool_name: Arc<str>,
++    tool_use_id: LanguageModelToolUseId,
++    cx: &mut Context<Thread>,
++) -> Task<Result<AgentToolOutput, AgentToolOutput>> {
++    cx.spawn(async move |this, cx| {
++        let executor = cx.background_executor().clone();
++        let config = executor
++            .spawn({
++                let scope = scope.clone();
++                async move { scope.load() }
++            })
++            .await;
++        let (claude_name, _) = native_hook_tool_view(&tool_name, &Value::Null, &[]);
++        let pre = config.commands_for(NativeHookEvent::PreToolUse, Some(&claude_name));
++        let post = config.commands_for(NativeHookEvent::PostToolUse, Some(&claude_name));
++        if pre.is_empty() && post.is_empty() {
++            return run_tool_on(&this, tool, tool_input, event_stream, cx).await;
++        }
++
++        let input: Value = tool_input.recv().await.map_err(AgentToolOutput::from)?;
++        let mut event_stream = event_stream;
++        if !pre.is_empty() {
++            let payload = native_tool_hook_payload(
++                NativeHookEvent::PreToolUse,
++                &scope.session_id,
++                &scope.project_dir.clone().unwrap_or_default(),
++                &tool_name,
++                &input,
++                &scope.roots,
++                &tool_use_id.to_string(),
++                None,
++            );
++            let results = run_native_hooks(
++                pre,
++                NativeHookEvent::PreToolUse,
++                &payload,
++                &scope,
++                executor.clone(),
++            )
++            .await;
++            let deciding = results
++                .iter()
++                .max_by_key(|(_, verdict)| verdict.rank())
++                .map(|(command, verdict)| (command.matcher.clone(), verdict.clone()));
++            match deciding {
++                Some((matcher, NativeHookVerdict::Deny { reason })) => {
++                    let meta = native_hook_block_meta(&matcher);
++                    event_stream.update_fields(|update| update.meta(meta));
++                    return Err(anyhow!("Blocked by a PreToolUse hook: {reason}").into());
++                }
++                Some((_, NativeHookVerdict::Allow { .. })) => {
++                    event_stream =
++                        event_stream.with_native_hook_permission(NativeHookPermission::Allow);
++                }
++                Some((_, NativeHookVerdict::Ask { .. })) => {
++                    event_stream =
++                        event_stream.with_native_hook_permission(NativeHookPermission::Ask);
++                }
++                _ => {}
++            }
++        }
++
++        let result = run_tool_on(
++            &this,
++            tool,
++            ToolInput::ready(input.clone()),
++            event_stream,
++            cx,
++        )
++        .await;
++        if post.is_empty() {
++            return result;
++        }
++        let (is_error, output) = match &result {
++            Ok(output) => (false, output),
++            Err(output) => (true, output),
++        };
++        let text: Vec<&str> = output
++            .llm_output
++            .iter()
++            .filter_map(|part| match part {
++                LanguageModelToolResultContent::Text(text) => Some(text.as_ref()),
++                _ => None,
++            })
++            .collect();
++        let payload = native_tool_hook_payload(
++            NativeHookEvent::PostToolUse,
++            &scope.session_id,
++            &scope.project_dir.clone().unwrap_or_default(),
++            &tool_name,
++            &input,
++            &scope.roots,
++            &tool_use_id.to_string(),
++            Some(json!({"output": text.join("\n"), "is_error": is_error})),
++        );
++        let results = run_native_hooks(
++            post,
++            NativeHookEvent::PostToolUse,
++            &payload,
++            &scope,
++            executor,
++        )
++        .await;
++        let verdict = NativeHookVerdict::strictest(results.into_iter().map(|(_, v)| v));
++        // Claude Code shows a PostToolUse block (exit 2, `decision: block`) to the model: the tool
++        // already ran, so the reason joins its result.
++        let NativeHookVerdict::Deny { reason } = verdict else {
++            return result;
++        };
++        let feedback = LanguageModelToolResultContent::Text(Arc::from(format!(
++            "PostToolUse hook feedback: {reason}"
++        )));
++        match result {
++            Ok(mut output) => {
++                output.llm_output.push(feedback);
++                Ok(output)
++            }
++            Err(mut output) => {
++                output.llm_output.push(feedback);
++                Err(output)
++            }
++        }
++    })
++}
++
++async fn run_tool_on(
++    this: &WeakEntity<Thread>,
++    tool: Arc<dyn AnyAgentTool>,
++    input: ToolInput<Value>,
++    event_stream: ToolCallEventStream,
++    cx: &mut AsyncApp,
++) -> Result<AgentToolOutput, AgentToolOutput> {
++    let task = this
++        .update(cx, |_, cx| tool.run(input, event_stream, cx))
++        .map_err(AgentToolOutput::from)?;
++    task.await
++}
++
++/// `Stop` at the end of a successful turn. Run detached: the turn has already ended for the user,
++/// and a `block` that asks the agent to go on is not in this first cut (hub
++/// docs/AGENT-HOOKS-PROPOSAL.md §9) -- it is logged like any other verdict.
++pub(crate) fn run_native_stop_hooks(scope: NativeHookScope, cx: &mut AsyncApp) {
++    let executor = cx.background_executor().clone();
++    executor
++        .clone()
++        .spawn(async move {
++            let config = scope.load();
++            let stop = config.commands_for(NativeHookEvent::Stop, None);
++            if stop.is_empty() {
++                return;
++            }
++            let payload = native_stop_hook_payload(
++                &scope.session_id,
++                &scope.project_dir.clone().unwrap_or_default(),
++            );
++            run_native_hooks(stop, NativeHookEvent::Stop, &payload, &scope, executor).await;
++        })
++        .detach();
++}
++
++#[cfg(test)]
++#[path = "zeo_native_hooks_tool_tests.rs"]
++mod zeo_native_hooks_tool_tests;
+diff --git a/crates/agent/src/zeo_native_hooks_tool_tests.rs b/crates/agent/src/zeo_native_hooks_tool_tests.rs
+new file mode 100644
+index 00000000..5635a838
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_tool_tests.rs
+@@ -0,0 +1,57 @@
++use crate::zeo_native_hooks::NativeHookPermission;
++use crate::{ToolCallEventStream, ToolPermissionContext};
++use agent_settings::AgentSettings;
++use gpui::{TestAppContext, UpdateGlobal as _};
++use settings::{Settings as _, SettingsStore};
++
++fn init_settings(cx: &mut TestAppContext, user_settings: &str) {
++    cx.update(|cx| {
++        let store = SettingsStore::test(cx);
++        cx.set_global(store);
++        project::DisableAiSettings::register(cx);
++        AgentSettings::register(cx);
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(user_settings, cx)
++                .expect("user settings should load");
++        });
++    });
++}
++
++fn terminal(command: &str) -> ToolPermissionContext {
++    ToolPermissionContext::new("terminal", vec![command.to_string()])
++}
++
++#[gpui::test]
++async fn a_hook_allow_skips_the_prompt(cx: &mut TestAppContext) {
++    // Settings would prompt ("confirm" is the default); the hook's allow answers instead.
++    init_settings(cx, "{}");
++    let (stream, _receiver) = ToolCallEventStream::test();
++    let stream = stream.with_native_hook_permission(NativeHookPermission::Allow);
++    let task = cx.update(|cx| stream.authorize("Run ls?", terminal("ls"), cx));
++    task.await.expect("a hook's allow needs no prompt");
++}
++
++#[gpui::test]
++async fn a_hook_ask_prompts_even_when_settings_allow(cx: &mut TestAppContext) {
++    init_settings(
++        cx,
++        r#"{"agent": {"tool_permissions": {"default": "allow"}}}"#,
++    );
++    let (stream, mut receiver) = ToolCallEventStream::test();
++    let stream = stream.with_native_hook_permission(NativeHookPermission::Ask);
++    let _task = cx.update(|cx| stream.authorize("Run ls?", terminal("ls"), cx));
++    receiver.expect_authorization().await;
++}
++
++#[gpui::test]
++async fn a_settings_deny_rule_wins_over_a_hook_allow(cx: &mut TestAppContext) {
++    init_settings(
++        cx,
++        r#"{"agent": {"tool_permissions": {"default": "deny"}}}"#,
++    );
++    let (stream, _receiver) = ToolCallEventStream::test();
++    let stream = stream.with_native_hook_permission(NativeHookPermission::Allow);
++    let task = cx.update(|cx| stream.authorize("Run ls?", terminal("ls"), cx));
++    assert!(task.await.is_err());
++}

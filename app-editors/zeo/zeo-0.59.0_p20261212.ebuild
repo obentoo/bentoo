@@ -2126,6 +2126,14 @@ src_prepare() {
 		"${FILESDIR}/0330-repl-a-local-kernel-starts-with-the-project-s-environment.patch"
 		# 0331: the notebook editor on for everyone; "feature_flags": { "notebooks": "off" } turns it off.
 		"${FILESDIR}/0331-feature-flags-repl-the-notebook-editor-is-on-for-everyone-with-an-off-switch.patch"
+		# 0342 (0.59.0, zeo#1 step 3): agent.zeo_extras (default on) and the native agent shown as
+		# "Zed Agent (Plus)" -- only the label changes, the stored id stays "Zed Agent".
+		"${FILESDIR}/0342-agent-settings-agent-ui-agent-zeo-extras-and-the-native-agent-shown-as-zed-agent-plus.patch"
+		# 0343 (0.59.0, zeo#1 step 3): Claude Code hooks for the native agent -- PreToolUse with
+		# allow/deny/ask, PostToolUse, Stop; project hooks only in a trusted project.
+		"${FILESDIR}/0343-agent-claude-code-hooks-for-the-native-agent-pretooluse-with-its-decision-posttooluse-stop.patch"
+		# 0344 (0.59.0): the i18n catalog follows 0342 and 0343.
+		"${FILESDIR}/0344-zeo-i18n-the-catalog-follows-0342-and-0343-the-native-agent-s-new-label.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2860,6 +2868,11 @@ src_prepare() {
 			"${FILESDIR}/0292-zeo-kyomei-settings-ui-a-one-year-setup-token-is-an-opt-in-of-the-ai-accounts-page.patch"
 			# 0294 (0.50.0): the context ring takes kyomei's cached five-hour reading when newer.
 			"${FILESDIR}/0294-zeo-kyomei-agent-ui-the-context-ring-reads-kyomei-s-usage-during-a-long-turn.patch"
+			# 0366 (0.59.0): a kyomei team member's accounts (kyomei 0.8.0's teamAccounts) are listed
+			# and picked by their slot (t4).
+			"${FILESDIR}/0366-zeo-kyomei-a-team-member-s-accounts-from-kyomei-are-listed-and-picked-by-slot.patch"
+			# 0368 (0.59.0): the kyomei group builds without kekkai, broken since 0.50.0.
+			"${FILESDIR}/0368-settings-ui-the-ai-accounts-page-builds-without-the-jail-use-kyomei-kekkai.patch"
 		)
 	fi
 
@@ -2879,6 +2892,8 @@ src_prepare() {
 			"${FILESDIR}/0291-agent-sandbox-a-jail-s-account-change-is-delivered-into-its-claude-folder-the-jail-goes-on.patch"
 			# 0293 (0.50.0): the jail's test fixtures learn 0292's long_lived field.
 			"${FILESDIR}/0293-agent-sandbox-settings-ui-the-jail-s-account-fixtures-name-long-lived.patch"
+			# 0367 (0.59.0): the jail's account picker names a team account by its slot.
+			"${FILESDIR}/0367-agent-sandbox-settings-ui-the-jail-s-account-picker-names-a-team-account-by-its-slot.patch"
 		)
 	fi
 
