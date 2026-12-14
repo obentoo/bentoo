@@ -57,18 +57,18 @@ ADDONS_SRC=(
 	# because their newest is 25.2, which still wants the 2.x API.
 	# >=26.8 detects system box2d through pkg-config and wants the 3.x API;
 	# games-engines/box2d is stuck at 2.4.x and ships no box2d.pc at all.
-	"${ADDONS_URI}/box2d-3.1.1.tar.gz"
+	"${ADDONS_URI}/box2d-3.2.0.tar.gz"
 	# not packaged in Gentoo, https://github.com/serge-sans-paille/frozen
 	"${ADDONS_URI}/frozen-1.2.0.tar.gz"
 	# not packaged in Gentoo, https://skia.org/
-	"${ADDONS_URI}/skia-m147-ad8ecedbfdef9f4ae4b1e73347b6dd56e6637d38.tar.xz"
+	"${ADDONS_URI}/skia-m150-31238c6efe24011a423df82c2816876f700cf58b.tar.xz"
 	# BENTOO-DIVERGENCE: SRC_URI - libeot, which ::gentoo does not fetch.
 	# Embedded OpenType is default-on for Linux from the 26.2 series onwards
 	# (configure.ac forces enable_eot=yes), so libeot is always needed: the
 	# system copy under USE=eot, the bundled one otherwise. The bundled build
 	# looks the tarball up in DISTDIR through --with-external-tar, so without
-	# this entry USE=-eot dies on UnpackedTarget/libeot-0.01.tar.bz2.
-	"!eot? ( ${ADDONS_URI}/libeot-0.01.tar.bz2 )"
+	# this entry USE=-eot dies on UnpackedTarget/libeot-0.0.3.tar.gz.
+	"!eot? ( ${ADDONS_URI}/libeot-0.0.3.tar.gz )"
 
 	"base? (
 		${ADDONS_URI}/ba2930200c9f019c2d93a8c88c651a0f-flow-engine-0.9.4.zip
@@ -129,6 +129,8 @@ REQUIRED_USE="${PYTHON_REQUIRED_USE}
 
 RESTRICT="!test? ( test )"
 
+# 27.2 raised harfbuzz_required_version to 14.3.0; ::gentoo stops at 12.x, so
+# only ::bentoo's media-libs/harfbuzz (15.x) satisfies the bound below.
 # dev-libs/md4c: --with-system-libs makes configure require it ("md4c.h not
 # found"); it was only ever present through dev-qt/qtbase (lab build, 2026-11-28).
 COMMON_DEPEND="${PYTHON_DEPS}
@@ -141,7 +143,7 @@ COMMON_DEPEND="${PYTHON_DEPS}
 	>=app-text/libebook-0.1
 	app-text/libepubgen
 	>=app-text/libetonyek-0.1
-	app-text/libexttextcat:=
+	>=app-text/libexttextcat-3.4.9:=
 	app-text/liblangtag
 	>=app-text/libmspub-0.1.0
 	>=app-text/libmwaw-0.3.21
@@ -179,13 +181,14 @@ COMMON_DEPEND="${PYTHON_DEPS}
 	media-gfx/graphite2
 	media-libs/fontconfig
 	>=media-libs/freetype-2.11.0-r1:2
-	>=media-libs/harfbuzz-8.3.1:=[graphite,icu]
+	>=media-libs/harfbuzz-14.3.0:=[graphite,icu]
 	media-libs/lcms:2
 	>=media-libs/libcdr-0.1.0
 	eot? ( media-libs/libeot )
 	>=media-libs/libepoxy-1.3.1
 	>=media-libs/libfreehand-0.1.0
 	media-libs/libjpeg-turbo:=
+	media-libs/libjxl:=
 	media-libs/libpagemaker
 	>=media-libs/libpng-1.4:0=
 	>=media-libs/libvisio-0.1.0
@@ -195,7 +198,6 @@ COMMON_DEPEND="${PYTHON_DEPS}
 	media-libs/tiff:=
 	media-libs/zxing-cpp:=
 	net-misc/curl
-	sci-mathematics/lpsolve:=
 	virtual/zlib:=
 	virtual/opengl
 	x11-libs/cairo
@@ -209,7 +211,7 @@ COMMON_DEPEND="${PYTHON_DEPS}
 		dev-libs/glib:2
 		net-wireless/bluez
 	)
-	coinmp? ( sci-libs/coinor-mp )
+	coinmp? ( sci-libs/coinor-cbc:= )
 	cups? ( net-print/cups )
 	dbus? ( sys-apps/dbus )
 	eds? (
@@ -271,9 +273,9 @@ COMMON_DEPEND="${PYTHON_DEPS}
 # system-vs-bundled switch, not a feature switch: LibreOffice bundles libeot,
 # so --without-system-libeot builds the bundled copy and Embedded OpenType
 # keeps working either way -- true only because ADDONS_SRC carries a matching
-# "!eot? ( ... libeot-0.01.tar.bz2 )" entry. The bundled build reads that
+# "!eot? ( ... libeot-0.0.3.tar.gz )" entry. The bundled build reads that
 # tarball out of DISTDIR, so dropping the entry makes USE=-eot die on
-# UnpackedTarget/libeot-0.01.tar.bz2. It is gated because media-libs/libeot is
+# UnpackedTarget/libeot-0.0.3.tar.gz. It is gated because media-libs/libeot is
 # keyworded only amd64/x86/riscv, and a hard dependency on it made this package
 # unresolvable on the arm, arm64, loong and ppc64 keywords it carries -- an
 # overlay that exists to cover third-party hardware should not lose four
@@ -344,6 +346,12 @@ PATCHES=(
 	# not upstreamable stuff
 	"${FILESDIR}/${PN}-6.1-nomancompress.patch"
 	"${FILESDIR}/${PN}-25.2-cflags.patch"
+
+	# BENTOO-DIVERGENCE: PATCHES - bundled libeot (USE=-eot) is a static
+	# library since 27.2, but RepositoryExternal.mk still points at the old
+	# ExternalProject; with every other external a system library the build
+	# dies on its .done target. Not fixed upstream yet (master, 2026-11-28).
+	"${FILESDIR}/${PN}-27.2-libeot-static.patch"
 
 	# ${PN}-24.2-qtdetect.patch dropped: upstream reworked moc detection, the
 	# MOC6 search path now starts with ${QT6DIR}/libexec:${QT6DIR}/bin and the
