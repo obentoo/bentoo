@@ -3,8 +3,10 @@
 
 EAPI=8
 
-DESCRIPTION="Grok Build, xAI's terminal AI coding agent (the grok command)"
-HOMEPAGE="https://x.ai/build https://github.com/xai-org/grok-build"
+# Terminal side of Grok Build, the product Cursor was renamed to; the desktop
+# editor of the same product is app-editors/cursor.
+DESCRIPTION="Grok Build (formerly Cursor) terminal coding agent, the grok command"
+HOMEPAGE="https://grok.com/product/build https://github.com/xai-org/grok-build"
 # The Rust source in xai-org/grok-build has no tags or releases and trails the
 # shipped binary by months, so the released build is packaged instead. The npm
 # per-platform package is the payload behind the @xai-official/grok wrapper's
