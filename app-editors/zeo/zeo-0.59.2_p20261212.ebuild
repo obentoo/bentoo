@@ -2137,6 +2137,11 @@ src_prepare() {
 		# 0369 (0.59.1): native hooks -- ask on every tool, always_confirm outranks a hook's allow,
 		# Stop ends a running hook, no hooks on a remote project.
 		"${FILESDIR}/0369-agent-native-hooks-ask-on-every-tool-always-confirm-outranks-allow-stop-ends-a-hook-none-on-remote.patch"
+		# 0370 (0.59.2): native hooks -- the tool input a hook sees, SubagentStop, the marker off the
+		# UI thread, the hook in its own process group (review of 0343, findings 5-8).
+		"${FILESDIR}/0370-agent-native-hooks-tool-input-as-claude-code-sees-it-subagentstop-no-file-read-per-call-background-deny.patch"
+		# 0371 (0.59.2): the en-US catalog follows 0369.
+		"${FILESDIR}/0371-zeo-i18n-the-catalog-follows-0369-the-hook-ask-prompt-and-its-cancel-message.patch"
 	)
 
 	if use claude-agent-acp-plus; then

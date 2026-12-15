@@ -1,0 +1,1041 @@
+From 81e391222408511e5512c390fa5d3a6fd01300c8 Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Mon, 14 Dec 2026 20:58:31 -0300
+Subject: [PATCH] agent: native hooks -- tool input as Claude Code sees it,
+ SubagentStop, no file read per call, a deny no background process can undo
+
+Findings 5-8 of the review of 0343 (Claude Code hooks for the native agent).
+0369 fixed 1-4.
+
+9 (a jailed project's hooks run outside the jail) stays as it is, by the
+operator's decision of 2026-12-14. The kekkai jail wraps only the external
+agents (agent_servers launches Plus and the TUI). The native agent's own tools
+run outside it, and its terminal uses Zed's sandbox. A hook that runs with the
+user's rights matches the agent it guards.
+
+5. The tool input a hook sees. Four gaps in the mapping to Claude Code's:
+   - `edits` sent by the model as a JSON string (the edit tool parses it)
+     reached the hook as `[]`. It is parsed the same way now.
+   - `.` and `..` were kept, so `proj/../../etc/passwd` passed a guard that
+     checks the path prefix. Paths are resolved on the text now. The disk is
+     not touched, since a file being created does not exist yet.
+   - `~/...` (the skills Zed reads from `~/.agents/skills`) was taken under the
+     first worktree root. It is under the home directory now.
+   - The terminal's `cd` was dropped. Claude Code's Bash input has no such
+     field (its session `cwd` is where a command runs), so the resolved `cd`
+     becomes the payload's `cwd`. A Bash hook still sees `{"command": ...}`.
+
+6. Stop hooks fired at the end of a subagent's turn. Claude Code fires
+   `SubagentStop` there, so a Stop hook meant for the end of the user's turn
+   ran once per subagent too. A thread with a parent now runs `SubagentStop`.
+
+7. Every tool call read the project's Claude folder state on the UI thread
+   (`claude_home::project_state`: the marker, the conflicts dir, the jail
+   block). The scope now carries paths only (`project_paths`). The marker
+   that picks the project's own folder or the operator's is read in `load()`,
+   on the background, with the settings files.
+
+8. The hook process:
+   - Timeouts. A timeout killed `sh` only. The hook now runs in its own process
+     group (a job object on Windows, `util::process::Child`). A timeout or a
+     Stop kills the whole group. After a normal exit, what the hook left
+     running in the background is left alone.
+   - A background process holding a pipe. Such a process kept the hook's
+     stdout/stderr open, so `output()` waited for the timeout, and an exit 2
+     came back as a failure, which proceeds. The verdict now comes from the
+     shell's exit status. The pipes are read for at most 1 s more, into
+     buffers that keep what arrived.
+   - Output size. Each stream keeps its first 1 MiB; the rest is read and
+     dropped.
+   - Duplicate commands. The same command in two files or groups runs once,
+     as Claude Code dedupes. The copy kept is the one from the
+     highest-precedence file.
+
+zeo_native_hooks.rs passed 500 lines with this, so the mapping moved to
+zeo_native_hooks_view.rs; zeo_native_hooks re-exports the two
+the agent's other modules use.
+
+Tests:
+- view: edits as a string, dots, `~`, cd as cwd;
+- config: dedupe, SubagentStop;
+- runner: the marker picks the folder; the output cap; an exit 2 with a
+  background `sleep` holding both pipes still denies, with its reason.
+
+Not covered by a test: the process-group kill on a timeout or a Stop. It
+needs a hook whose child outlives a killed shell, observed from outside.
+
+Ungrouped, after 0369.
+---
+
+diff --git a/crates/agent/src/agent.rs b/crates/agent/src/agent.rs
+index 907e4e23..1bd997a4 100644
+--- a/crates/agent/src/agent.rs
++++ b/crates/agent/src/agent.rs
+@@ -15,6 +15,7 @@ mod tools;
+ mod zeo_native_hooks;
+ mod zeo_native_hooks_run;
+ mod zeo_native_hooks_tool;
++mod zeo_native_hooks_view;
+ 
+ use context_server::ContextServerId;
+ pub use db::*;
+diff --git a/crates/agent/src/thread.rs b/crates/agent/src/thread.rs
+index 726b4f42..5cf96453 100644
+--- a/crates/agent/src/thread.rs
++++ b/crates/agent/src/thread.rs
+@@ -3088,10 +3088,13 @@ impl Thread {
+                     Ok(()) => {
+                         log::debug!("Turn execution completed");
+                         // Claude Code `Stop` hooks (Zeo, patch 0343).
+-                        if let Ok(Some(scope)) = this.read_with(cx, |this, cx| {
++                        if let Ok(Some((scope, subagent))) = this.read_with(cx, |this, cx| {
+                             crate::zeo_native_hooks_tool::native_hook_scope(this, cx)
++                                .map(|scope| (scope, this.parent_thread_id().is_some()))
+                         }) {
+-                            crate::zeo_native_hooks_tool::run_native_stop_hooks(scope, cx);
++                            crate::zeo_native_hooks_tool::run_native_stop_hooks(
++                                scope, subagent, cx,
++                            );
+                         }
+                         event_stream.send_stop(acp_v2::StopReason::EndTurn);
+                     }
+diff --git a/crates/agent/src/zeo_native_hooks.rs b/crates/agent/src/zeo_native_hooks.rs
+index 50dd683f..23b1fad8 100644
+--- a/crates/agent/src/zeo_native_hooks.rs
++++ b/crates/agent/src/zeo_native_hooks.rs
+@@ -11,17 +11,20 @@
+ //! This module is pure: parsing, matching and mapping. Running a command is
+ //! `zeo_native_hooks_run`.
+ 
++pub use crate::zeo_native_hooks_view::{native_hook_call_cwd, native_hook_tool_view};
+ use regex::Regex;
+ use serde_json::{Map, Value, json};
+-use std::path::{Component, Path, PathBuf};
++use std::path::{Path, PathBuf};
+ 
+ /// The events of the first cut (hub docs/AGENT-HOOKS-PROPOSAL.md §9). `SessionStart`,
+-/// `UserPromptSubmit` and `PermissionDenied` are read by nobody yet.
++/// `UserPromptSubmit` and `PermissionDenied` are read by nobody yet. A subagent's turn ends with
++/// `SubagentStop`, not `Stop`, as in Claude Code (review of 0343, finding 6).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum NativeHookEvent {
+     PreToolUse,
+     PostToolUse,
+     Stop,
++    SubagentStop,
+ }
+ 
+ impl NativeHookEvent {
+@@ -30,6 +33,7 @@ impl NativeHookEvent {
+             Self::PreToolUse => "PreToolUse",
+             Self::PostToolUse => "PostToolUse",
+             Self::Stop => "Stop",
++            Self::SubagentStop => "SubagentStop",
+         }
+     }
+ }
+@@ -66,6 +70,7 @@ pub struct NativeHooksConfig {
+     pre_tool_use: Vec<NativeHookGroup>,
+     post_tool_use: Vec<NativeHookGroup>,
+     stop: Vec<NativeHookGroup>,
++    subagent_stop: Vec<NativeHookGroup>,
+ }
+ 
+ pub const NATIVE_HOOK_DEFAULT_TIMEOUT_SECS: u64 = 60;
+@@ -109,6 +114,7 @@ impl NativeHooksConfig {
+                 ("PreToolUse", &mut config.pre_tool_use),
+                 ("PostToolUse", &mut config.post_tool_use),
+                 ("Stop", &mut config.stop),
++                ("SubagentStop", &mut config.subagent_stop),
+             ] {
+                 if let Some(groups) = hooks.get(event).and_then(Value::as_array) {
+                     target.extend(groups.iter().map(|group| parse_group(group, *source)));
+@@ -123,29 +129,37 @@ impl NativeHooksConfig {
+ 
+     #[cfg(test)]
+     pub fn is_empty(&self) -> bool {
+-        self.pre_tool_use.is_empty() && self.post_tool_use.is_empty() && self.stop.is_empty()
++        self.pre_tool_use.is_empty()
++            && self.post_tool_use.is_empty()
++            && self.stop.is_empty()
++            && self.subagent_stop.is_empty()
+     }
+ 
+     /// The commands of `event` whose matcher accepts `tool_name` (Claude Code's name). `Stop`
+-    /// has no matcher: every group applies.
++    /// and `SubagentStop` have no matcher: every group applies. A command written in more than one file or group
++    /// runs once, as Claude Code dedupes identical commands; the first one kept is the one in
++    /// the file of highest precedence.
+     pub fn commands_for(
+         &self,
+         event: NativeHookEvent,
+         tool_name: Option<&str>,
+     ) -> Vec<NativeHookCommand> {
++        let mut seen = std::collections::HashSet::new();
+         let groups = match event {
+             NativeHookEvent::PreToolUse => &self.pre_tool_use,
+             NativeHookEvent::PostToolUse => &self.post_tool_use,
+             NativeHookEvent::Stop => &self.stop,
++            NativeHookEvent::SubagentStop => &self.subagent_stop,
+         };
+         groups
+             .iter()
+             .filter(|group| match (event, tool_name) {
+-                (NativeHookEvent::Stop, _) => true,
++                (NativeHookEvent::Stop | NativeHookEvent::SubagentStop, _) => true,
+                 (_, Some(name)) => native_hook_matcher_accepts(&group.matcher, name),
+                 (_, None) => false,
+             })
+             .flat_map(|group| group.commands.iter().cloned())
++            .filter(|command| seen.insert(command.command.clone()))
+             .collect()
+     }
+ }
+@@ -195,100 +209,6 @@ pub fn native_hook_matcher_accepts(matcher: &str, tool_name: &str) -> bool {
+     Regex::new(&format!("^(?:{matcher})$")).is_ok_and(|regex| regex.is_match(tool_name))
+ }
+ 
+-/// A Zed tool as a Claude Code hook sees it: `(tool_name, tool_input)`. `roots` are the
+-/// project's worktree roots, absolute: Zed's paths start with a root's directory name, Claude
+-/// Code's `file_path` is absolute. A tool with no Claude Code counterpart keeps its Zed name and
+-/// input, so a matcher can still name it (`delete_path`, an MCP tool).
+-pub fn native_hook_tool_view(zed_name: &str, input: &Value, roots: &[PathBuf]) -> (String, Value) {
+-    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+-    let file_path = |key: &str| {
+-        Value::String(
+-            resolve_zed_path(text(key), roots)
+-                .to_string_lossy()
+-                .into_owned(),
+-        )
+-    };
+-    match zed_name {
+-        "terminal" => {
+-            let mut bash = Map::new();
+-            bash.insert("command".into(), Value::String(text("command").into()));
+-            if let Some(timeout) = input.get("timeout_ms") {
+-                bash.insert("timeout".into(), timeout.clone());
+-            }
+-            ("Bash".into(), Value::Object(bash))
+-        }
+-        "edit_file" => {
+-            let edits: Vec<Value> = input
+-                .get("edits")
+-                .and_then(Value::as_array)
+-                .into_iter()
+-                .flatten()
+-                .map(|edit| {
+-                    json!({
+-                        "old_string": edit.get("old_text").cloned().unwrap_or(Value::Null),
+-                        "new_string": edit.get("new_text").cloned().unwrap_or(Value::Null),
+-                    })
+-                })
+-                .collect();
+-            let mut edit = Map::new();
+-            edit.insert("file_path".into(), file_path("path"));
+-            if let [single] = edits.as_slice() {
+-                edit.insert("old_string".into(), single["old_string"].clone());
+-                edit.insert("new_string".into(), single["new_string"].clone());
+-            } else {
+-                edit.insert("edits".into(), Value::Array(edits));
+-            }
+-            ("Edit".into(), Value::Object(edit))
+-        }
+-        "write_file" => (
+-            "Write".into(),
+-            json!({"file_path": file_path("path"), "content": text("content")}),
+-        ),
+-        "read_file" => {
+-            let mut read = Map::new();
+-            read.insert("file_path".into(), file_path("path"));
+-            if let Some(start) = input.get("start_line").and_then(Value::as_u64) {
+-                read.insert("offset".into(), start.into());
+-                if let Some(end) = input.get("end_line").and_then(Value::as_u64) {
+-                    read.insert("limit".into(), (end.saturating_sub(start) + 1).into());
+-                }
+-            }
+-            ("Read".into(), Value::Object(read))
+-        }
+-        "grep" => {
+-            let mut grep = Map::new();
+-            grep.insert("pattern".into(), Value::String(text("regex").into()));
+-            if let Some(glob) = input.get("include_pattern").filter(|v| v.is_string()) {
+-                grep.insert("glob".into(), glob.clone());
+-            }
+-            ("Grep".into(), Value::Object(grep))
+-        }
+-        "find_path" => ("Glob".into(), json!({"pattern": text("glob")})),
+-        "fetch" => ("WebFetch".into(), json!({"url": text("url")})),
+-        "search_web" => ("WebSearch".into(), json!({"query": text("query")})),
+-        other => (other.to_string(), input.clone()),
+-    }
+-}
+-
+-/// A Zed tool path made absolute: a path that starts with a root's directory name is under that
+-/// root; an absolute path stays; anything else is taken under the first root.
+-pub fn resolve_zed_path(path: &str, roots: &[PathBuf]) -> PathBuf {
+-    let candidate = Path::new(path);
+-    if candidate.is_absolute() {
+-        return candidate.to_path_buf();
+-    }
+-    let mut components = candidate.components();
+-    if let Some(Component::Normal(first)) = components.next() {
+-        if let Some(root) = roots.iter().find(|root| root.file_name() == Some(first)) {
+-            return root.join(components.as_path());
+-        }
+-    }
+-    roots
+-        .first()
+-        .map(|root| root.join(candidate))
+-        .unwrap_or_else(|| candidate.to_path_buf())
+-}
+-
+ /// What one hook run decided, read from its exit code and output.
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum NativeHookVerdict {
+@@ -408,6 +328,7 @@ pub fn native_tool_hook_payload(
+     tool_response: Option<Value>,
+ ) -> Value {
+     let (tool_name, tool_input) = native_hook_tool_view(zed_name, zed_input, roots);
++    let cwd = native_hook_call_cwd(zed_name, zed_input, roots).unwrap_or_else(|| cwd.into());
+     let mut payload = json!({
+         "session_id": session_id,
+         "transcript_path": "",
+@@ -426,14 +347,14 @@ pub fn native_tool_hook_payload(
+     payload
+ }
+ 
+-/// The stdin of a `Stop` hook.
+-pub fn native_stop_hook_payload(session_id: &str, cwd: &Path) -> Value {
++/// The stdin of a `Stop` or `SubagentStop` hook.
++pub fn native_stop_hook_payload(event: NativeHookEvent, session_id: &str, cwd: &Path) -> Value {
+     json!({
+         "session_id": session_id,
+         "transcript_path": "",
+         "cwd": cwd,
+         "permission_mode": "default",
+-        "hook_event_name": "Stop",
++        "hook_event_name": event.as_str(),
+         "stop_hook_active": false,
+     })
+ }
+diff --git a/crates/agent/src/zeo_native_hooks_run.rs b/crates/agent/src/zeo_native_hooks_run.rs
+index 33cbe26b..ea195c3e 100644
+--- a/crates/agent/src/zeo_native_hooks_run.rs
++++ b/crates/agent/src/zeo_native_hooks_run.rs
+@@ -5,21 +5,23 @@ use crate::zeo_native_hooks::{
+     NativeHookCommand, NativeHookEvent, NativeHookSource, NativeHookVerdict, NativeHooksConfig,
+     native_hook_verdict,
+ };
+-use futures::{AsyncWriteExt as _, FutureExt as _};
++use futures::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, FutureExt as _};
+ use gpui::BackgroundExecutor;
++use parking_lot::Mutex;
+ use serde_json::Value;
+ use std::path::{Path, PathBuf};
++use std::process::Stdio;
++use std::sync::Arc;
+ use std::time::{Duration, Instant};
+-use util::command::{Stdio, new_command};
++use util::command::new_std_command;
+ 
+ /// Where a native thread's hooks come from, captured on the foreground when a tool call or a
+ /// turn's end needs them; the files themselves are read on the background.
+ #[derive(Clone, Debug)]
+ pub struct NativeHookScope {
+-    /// The Claude config dir whose `settings.json` holds the user's hooks: the project's own
+-    /// Claude folder when the project uses one (patch 0237), else the operator's own -- the
+-    /// directory the Hooks view edits for the same project.
+-    pub config_dir: PathBuf,
++    /// Where the user's hooks (`settings.json`) live -- the directory the Hooks view edits for
++    /// the same project.
++    pub user_config: NativeHookUserConfig,
+     /// The first visible worktree: the hooks' `cwd` and `CLAUDE_PROJECT_DIR`.
+     pub project_dir: Option<PathBuf>,
+     /// Every visible worktree root, to make Zed's tool paths absolute.
+@@ -31,13 +33,51 @@ pub struct NativeHookScope {
+     pub session_id: String,
+ }
+ 
++/// The Claude config dir of the user's hooks.
++#[derive(Clone, Debug)]
++pub enum NativeHookUserConfig {
++    /// This directory.
++    Dir(PathBuf),
++    /// The project's own Claude folder (`claude_dir`) when its marker in `marker_dir` says the
++    /// project runs in one (patch 0237), else the operator's (`host_dir`). The marker is a file:
++    /// it is read by [`NativeHookScope::load`], on the background, not on the UI thread for
++    /// every tool call (review of 0343, finding 7).
++    Project {
++        marker_dir: PathBuf,
++        claude_dir: PathBuf,
++        host_dir: PathBuf,
++    },
++}
++
++impl NativeHookUserConfig {
++    /// Blocking: may read the project's marker.
++    pub fn resolve(&self) -> PathBuf {
++        match self {
++            Self::Dir(dir) => dir.clone(),
++            Self::Project {
++                marker_dir,
++                claude_dir,
++                host_dir,
++            } => {
++                let own_folder = claude_home::read_marker(marker_dir)
++                    .is_some_and(|marker| marker.mode == claude_home::Mode::Zeo);
++                if own_folder {
++                    claude_dir.clone()
++                } else {
++                    host_dir.clone()
++                }
++            }
++        }
++    }
++}
++
+ impl NativeHookScope {
+     /// The settings files in Claude Code's precedence order (user, project, local). Blocking file
+     /// reads: call it on the background executor.
+     pub fn load(&self) -> NativeHooksConfig {
+         let mut files = vec![(
+             NativeHookSource::User,
+-            self.config_dir.join("settings.json"),
++            self.user_config.resolve().join("settings.json"),
+         )];
+         if let (true, Some(project)) = (self.project_trusted, self.project_dir.as_ref()) {
+             let claude = project.join(".claude");
+@@ -55,10 +95,12 @@ impl NativeHookScope {
+         NativeHooksConfig::from_settings_texts(&borrowed)
+     }
+ 
++    /// The hooks' `cwd`: the project, or the home directory for a thread with no worktree,
++    /// where Claude Code would start too.
+     fn cwd(&self) -> PathBuf {
+         self.project_dir
+             .clone()
+-            .unwrap_or_else(|| self.config_dir.clone())
++            .unwrap_or_else(|| paths::home_dir().clone())
+     }
+ }
+ 
+@@ -107,39 +149,67 @@ async fn run_native_hook(
+         // Claude Code runs a command hook through a shell; on Windows Zeo uses cmd, which a
+         // POSIX-only hook script will not suit.
+         let mut command = if cfg!(windows) {
+-            let mut command = new_command("cmd");
++            let mut command = new_std_command("cmd");
+             command.arg("/C").arg(&hook.command);
+             command
+         } else {
+-            let mut command = new_command("sh");
++            let mut command = new_std_command("sh");
+             command.arg("-c").arg(&hook.command);
+             command
+         };
+-        command
+-            .current_dir(cwd)
+-            .stdin(Stdio::piped())
+-            .stdout(Stdio::piped())
+-            .stderr(Stdio::piped())
+-            .kill_on_drop(true);
++        command.current_dir(cwd);
+         if let Some(project_dir) = project_dir {
+             command.env("CLAUDE_PROJECT_DIR", project_dir);
+         }
+-        let mut child = command.spawn()?;
+-        if let Some(mut input) = child.stdin.take() {
++        // Its own process group (a job object on Windows), so a timeout or a Stop kills what
++        // the shell started too, not the shell alone (review of 0343, finding 8).
++        let mut guard = NativeHookChild {
++            child: util::process::Child::spawn(
++                command,
++                Stdio::piped(),
++                Stdio::piped(),
++                Stdio::piped(),
++            )?,
++            exited: false,
++        };
++        let stdout = Arc::new(Mutex::new(Vec::new()));
++        let stderr = Arc::new(Mutex::new(Vec::new()));
++        let readers = futures::future::join(
++            executor.spawn(native_hook_read_capped(
++                guard.child.stdout.take(),
++                stdout.clone(),
++            )),
++            executor.spawn(native_hook_read_capped(
++                guard.child.stderr.take(),
++                stderr.clone(),
++            )),
++        );
++        if let Some(mut input) = guard.child.stdin.take() {
+             // A hook that never reads stdin closes it early; that is not its failure.
+             input.write_all(stdin.as_bytes()).await.ok();
+             input.close().await.ok();
+         }
+-        child.output().await
++        // The verdict comes from the shell's exit: a background process it left holding a pipe
++        // must not turn an exit 2 into a timeout, which proceeds. The pipes are read until they
++        // close or for a short grace after the exit, and the hook is judged on what arrived.
++        let status = guard.child.status().await?;
++        guard.exited = true;
++        futures::select_biased! {
++            _ = readers.fuse() => {}
++            _ = executor.timer(NATIVE_HOOK_DRAIN_GRACE).fuse() => {}
++        }
++        let stdout = std::mem::take(&mut *stdout.lock());
++        let stderr = std::mem::take(&mut *stderr.lock());
++        anyhow::Ok((status, stdout, stderr))
+     };
+     let timeout = executor.timer(Duration::from_secs(hook.timeout_secs));
+     let verdict = futures::select_biased! {
+         output = run.fuse() => match output {
+-            Ok(output) => native_hook_verdict(
++            Ok((status, stdout, stderr)) => native_hook_verdict(
+                 event,
+-                output.status.code(),
+-                &String::from_utf8_lossy(&output.stdout),
+-                &String::from_utf8_lossy(&output.stderr),
++                status.code(),
++                &String::from_utf8_lossy(&stdout),
++                &String::from_utf8_lossy(&stderr),
+             ),
+             Err(error) => NativeHookVerdict::Failed {
+                 message: format!("could not start the hook: {error}"),
+@@ -173,6 +243,51 @@ async fn run_native_hook(
+     verdict
+ }
+ 
++/// How much of a hook's stdout or stderr is kept. The rest is read and dropped, so a hook that
++/// writes without end neither blocks on a full pipe nor fills memory.
++pub(crate) const NATIVE_HOOK_OUTPUT_CAP: usize = 1 << 20;
++
++/// How long the pipes are still read after the shell exited.
++pub(crate) const NATIVE_HOOK_DRAIN_GRACE: Duration = Duration::from_secs(1);
++
++/// A running hook. Dropped before its shell exited -- a timeout, or Stop racing the hook (0369)
++/// -- it kills the shell's whole process group. After a normal exit it leaves alone what the
++/// hook chose to leave running in the background.
++struct NativeHookChild {
++    child: util::process::Child,
++    exited: bool,
++}
++
++impl Drop for NativeHookChild {
++    fn drop(&mut self) {
++        if !self.exited {
++            self.child.kill().ok();
++        }
++    }
++}
++
++/// Reads a pipe to its end into `kept`, keeping the first [`NATIVE_HOOK_OUTPUT_CAP`] bytes.
++/// `kept` is shared so what arrived counts even when the read is abandoned before the end.
++pub(crate) async fn native_hook_read_capped(
++    pipe: Option<impl AsyncRead + Unpin>,
++    kept: Arc<Mutex<Vec<u8>>>,
++) {
++    let Some(mut pipe) = pipe else {
++        return;
++    };
++    let mut buffer = [0u8; 8192];
++    loop {
++        match pipe.read(&mut buffer).await {
++            Ok(0) | Err(_) => break,
++            Ok(read) => {
++                let mut kept = kept.lock();
++                let room = NATIVE_HOOK_OUTPUT_CAP.saturating_sub(kept.len());
++                kept.extend_from_slice(&buffer[..read.min(room)]);
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ #[path = "zeo_native_hooks_run_tests.rs"]
+ mod zeo_native_hooks_run_tests;
+diff --git a/crates/agent/src/zeo_native_hooks_run_tests.rs b/crates/agent/src/zeo_native_hooks_run_tests.rs
+index 2f2bb856..6eb83e70 100644
+--- a/crates/agent/src/zeo_native_hooks_run_tests.rs
++++ b/crates/agent/src/zeo_native_hooks_run_tests.rs
+@@ -5,7 +5,7 @@ use serde_json::json;
+ 
+ fn scope(project: &Path, config: &Path, trusted: bool) -> NativeHookScope {
+     NativeHookScope {
+-        config_dir: config.to_path_buf(),
++        user_config: NativeHookUserConfig::Dir(config.to_path_buf()),
+         project_dir: Some(project.to_path_buf()),
+         roots: vec![project.to_path_buf()],
+         project_trusted: trusted,
+@@ -83,3 +83,77 @@ async fn a_hook_reads_its_json_and_exit_2_denies(cx: &mut TestAppContext) {
+     );
+     assert_eq!(results[1].1, NativeHookVerdict::Proceed);
+ }
++
++#[test]
++fn user_hooks_follow_the_project_marker() {
++    let dirs = tempfile::tempdir().unwrap();
++    let marker_dir = dirs.path().join("project");
++    std::fs::create_dir_all(&marker_dir).unwrap();
++    let config = NativeHookUserConfig::Project {
++        marker_dir: marker_dir.clone(),
++        claude_dir: dirs.path().join("own"),
++        host_dir: dirs.path().join("host"),
++    };
++    assert_eq!(config.resolve(), dirs.path().join("host"));
++    let marker = claude_home::Marker::new(
++        Path::new("/work/proj"),
++        claude_home::Mode::Zeo,
++        claude_home::Origin::Fresh,
++    );
++    std::fs::write(
++        marker_dir.join(claude_home::MARKER_FILE),
++        serde_json::to_vec(&marker).unwrap(),
++    )
++    .unwrap();
++    assert_eq!(config.resolve(), dirs.path().join("own"));
++}
++
++#[gpui::test]
++async fn hook_output_is_kept_up_to_the_cap(_cx: &mut TestAppContext) {
++    let kept = Arc::new(Mutex::new(Vec::new()));
++    let endless = futures::io::Cursor::new(vec![b'x'; NATIVE_HOOK_OUTPUT_CAP * 2 + 10]);
++    native_hook_read_capped(Some(endless), kept.clone()).await;
++    assert_eq!(kept.lock().len(), NATIVE_HOOK_OUTPUT_CAP);
++}
++
++#[cfg(unix)]
++#[gpui::test]
++async fn a_deny_holds_while_a_background_process_keeps_the_pipes_open(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let project = tempfile::tempdir().unwrap();
++    let config = tempfile::tempdir().unwrap();
++    let scope = scope(project.path(), config.path(), true);
++    // The background `sleep` inherits stdout and stderr, so neither pipe closes when the shell
++    // exits. Judged on the pipes' end, this exit 2 became a timeout, which proceeds: the loop
++    // below moves the fake clock 1 s per 50 ms, so the 30 s timeout passes long before the
++    // 10 s `sleep` ends.
++    let mut guard = hook(r#"echo "no rm here" >&2; (sleep 10) & exit 2"#);
++    guard.timeout_secs = 30;
++    let executor = cx.background_executor.clone();
++    let mut task = cx.background_executor.spawn(async move {
++        run_native_hooks(
++            vec![guard],
++            NativeHookEvent::PreToolUse,
++            &json!({"tool_name": "Bash"}),
++            &scope,
++            executor,
++        )
++        .await
++    });
++    // Real time for the shell, fake time for the drain grace.
++    let results = loop {
++        std::thread::sleep(std::time::Duration::from_millis(50));
++        cx.background_executor
++            .advance_clock(NATIVE_HOOK_DRAIN_GRACE);
++        cx.run_until_parked();
++        if let Some(results) = futures::FutureExt::now_or_never(&mut task) {
++            break results;
++        }
++    };
++    assert_eq!(
++        results[0].1,
++        NativeHookVerdict::Deny {
++            reason: "no rm here".into()
++        }
++    );
++}
+diff --git a/crates/agent/src/zeo_native_hooks_tests.rs b/crates/agent/src/zeo_native_hooks_tests.rs
+index 399c015e..61fbdd93 100644
+--- a/crates/agent/src/zeo_native_hooks_tests.rs
++++ b/crates/agent/src/zeo_native_hooks_tests.rs
+@@ -206,3 +206,52 @@ fn payload_and_block_stamp_have_claude_code_s_shape() {
+         "PreToolUse"
+     );
+ }
++
++#[test]
++fn a_command_in_two_files_runs_once() {
++    let user = settings("PreToolUse", "Bash", "guard.sh");
++    let project = settings("PreToolUse", "*", "guard.sh");
++    let local = settings("PreToolUse", "Bash", "other.sh");
++    let config = NativeHooksConfig::from_settings_texts(&[
++        (NativeHookSource::User, &user),
++        (NativeHookSource::Project, &project),
++        (NativeHookSource::Local, &local),
++    ]);
++    let commands = config.commands_for(NativeHookEvent::PreToolUse, Some("Bash"));
++    let names: Vec<(&str, NativeHookSource)> = commands
++        .iter()
++        .map(|c| (c.command.as_str(), c.source))
++        .collect();
++    assert_eq!(
++        names,
++        [
++            ("guard.sh", NativeHookSource::User),
++            ("other.sh", NativeHookSource::Local)
++        ]
++    );
++}
++
++#[test]
++fn a_subagent_turn_runs_subagent_stop_hooks_not_stop_hooks() {
++    let stop = settings("Stop", "", "stop.sh");
++    let subagent = settings("SubagentStop", "", "subagent.sh");
++    let config = NativeHooksConfig::from_settings_texts(&[
++        (NativeHookSource::User, &stop),
++        (NativeHookSource::Project, &subagent),
++    ]);
++    let names = |event| -> Vec<String> {
++        config
++            .commands_for(event, None)
++            .into_iter()
++            .map(|c| c.command)
++            .collect()
++    };
++    assert_eq!(names(NativeHookEvent::Stop), ["stop.sh"]);
++    assert_eq!(names(NativeHookEvent::SubagentStop), ["subagent.sh"]);
++    let payload = native_stop_hook_payload(
++        NativeHookEvent::SubagentStop,
++        "s",
++        std::path::Path::new("/p"),
++    );
++    assert_eq!(payload["hook_event_name"], "SubagentStop");
++}
+diff --git a/crates/agent/src/zeo_native_hooks_tool.rs b/crates/agent/src/zeo_native_hooks_tool.rs
+index c6e81fc4..f6a7fe80 100644
+--- a/crates/agent/src/zeo_native_hooks_tool.rs
++++ b/crates/agent/src/zeo_native_hooks_tool.rs
+@@ -5,7 +5,7 @@ use crate::zeo_native_hooks::{
+     NativeHookEvent, NativeHookPermission, NativeHookVerdict, native_hook_block_meta,
+     native_hook_tool_view, native_stop_hook_payload, native_tool_hook_payload,
+ };
+-use crate::zeo_native_hooks_run::{NativeHookScope, run_native_hooks};
++use crate::zeo_native_hooks_run::{NativeHookScope, NativeHookUserConfig, run_native_hooks};
+ use crate::{
+     AgentToolOutput, AnyAgentTool, Thread, ToolCallEventStream, ToolInput, ToolPermissionContext,
+     ToolPermissionDecision, decide_permission_from_settings,
+@@ -45,27 +45,24 @@ pub(crate) fn native_hook_scope(thread: &Thread, cx: &App) -> Option<NativeHookS
+         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+         .collect();
+     let project_dir = roots.first().cloned();
+-    let config_dir = match project_dir.as_ref() {
++    let user_config = match project_dir.as_ref() {
+         // The same choice as the Hooks view's (0337): a project that runs in its own Claude
+-        // folder keeps its user hooks there.
++        // folder keeps its user hooks there. Only paths here; the marker is read on the
++        // background.
+         Some(dir) => {
+-            let state = claude_home::project_state(dir, cx);
+-            let own_folder = state
+-                .marker
+-                .as_ref()
+-                .is_some_and(|marker| marker.mode == claude_home::Mode::Zeo);
+-            if own_folder {
+-                state.paths.claude_dir
+-            } else {
+-                state.paths.host_dir
++            let paths = claude_home::project_paths(dir, cx);
++            NativeHookUserConfig::Project {
++                marker_dir: paths.project_dir,
++                claude_dir: paths.claude_dir,
++                host_dir: paths.host_dir,
+             }
+         }
+-        None => claude_home::host_config_dir(),
++        None => NativeHookUserConfig::Dir(claude_home::host_config_dir()),
+     };
+     let project_trusted =
+         !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx);
+     Some(NativeHookScope {
+-        config_dir,
++        user_config,
+         project_dir,
+         roots,
+         project_trusted,
+@@ -309,24 +306,31 @@ async fn run_tool_on(
+     task.await
+ }
+ 
+-/// `Stop` at the end of a successful turn. Run detached: the turn has already ended for the user,
+-/// and a `block` that asks the agent to go on is not in this first cut (hub
+-/// docs/AGENT-HOOKS-PROPOSAL.md §9) -- it is logged like any other verdict.
+-pub(crate) fn run_native_stop_hooks(scope: NativeHookScope, cx: &mut AsyncApp) {
++/// `Stop` at the end of a successful turn, `SubagentStop` at the end of a subagent's (as Claude
++/// Code fires them). Run detached: the turn has already ended for the user, and a `block` that
++/// asks the agent to go on is not in this first cut (hub docs/AGENT-HOOKS-PROPOSAL.md §9) -- it
++/// is logged like any other verdict.
++pub(crate) fn run_native_stop_hooks(scope: NativeHookScope, subagent: bool, cx: &mut AsyncApp) {
++    let event = if subagent {
++        NativeHookEvent::SubagentStop
++    } else {
++        NativeHookEvent::Stop
++    };
+     let executor = cx.background_executor().clone();
+     executor
+         .clone()
+         .spawn(async move {
+             let config = scope.load();
+-            let stop = config.commands_for(NativeHookEvent::Stop, None);
++            let stop = config.commands_for(event, None);
+             if stop.is_empty() {
+                 return;
+             }
+             let payload = native_stop_hook_payload(
++                event,
+                 &scope.session_id,
+                 &scope.project_dir.clone().unwrap_or_default(),
+             );
+-            run_native_hooks(stop, NativeHookEvent::Stop, &payload, &scope, executor).await;
++            run_native_hooks(stop, event, &payload, &scope, executor).await;
+         })
+         .detach();
+ }
+diff --git a/crates/agent/src/zeo_native_hooks_view.rs b/crates/agent/src/zeo_native_hooks_view.rs
+new file mode 100644
+index 00000000..db5ef0e2
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_view.rs
+@@ -0,0 +1,148 @@
++//! How a Zed tool call looks to a Claude Code hook (zeo#1 step 3): Zed's tool names and inputs
++//! mapped to Claude Code's, and Zed's worktree-relative paths made absolute.
++
++use serde_json::{Map, Value, json};
++use std::path::{Component, Path, PathBuf};
++
++/// A Zed tool as a Claude Code hook sees it: `(tool_name, tool_input)`. `roots` are the
++/// project's worktree roots, absolute: Zed's paths start with a root's directory name, Claude
++/// Code's `file_path` is absolute. A tool with no Claude Code counterpart keeps its Zed name and
++/// input, so a matcher can still name it (`delete_path`, an MCP tool).
++pub fn native_hook_tool_view(zed_name: &str, input: &Value, roots: &[PathBuf]) -> (String, Value) {
++    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
++    let file_path = |key: &str| {
++        Value::String(
++            resolve_zed_path(text(key), roots)
++                .to_string_lossy()
++                .into_owned(),
++        )
++    };
++    match zed_name {
++        "terminal" => {
++            let mut bash = Map::new();
++            bash.insert("command".into(), Value::String(text("command").into()));
++            if let Some(timeout) = input.get("timeout_ms") {
++                bash.insert("timeout".into(), timeout.clone());
++            }
++            ("Bash".into(), Value::Object(bash))
++        }
++        "edit_file" => {
++            // A model may send `edits` as a JSON string, which the tool parses (review of 0343,
++            // finding 5); a hook sees the same list.
++            let parsed = match input.get("edits") {
++                Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
++                other => other.cloned(),
++            };
++            let edits: Vec<Value> = parsed
++                .as_ref()
++                .and_then(Value::as_array)
++                .into_iter()
++                .flatten()
++                .map(|edit| {
++                    json!({
++                        "old_string": edit.get("old_text").cloned().unwrap_or(Value::Null),
++                        "new_string": edit.get("new_text").cloned().unwrap_or(Value::Null),
++                    })
++                })
++                .collect();
++            let mut edit = Map::new();
++            edit.insert("file_path".into(), file_path("path"));
++            if let [single] = edits.as_slice() {
++                edit.insert("old_string".into(), single["old_string"].clone());
++                edit.insert("new_string".into(), single["new_string"].clone());
++            } else {
++                edit.insert("edits".into(), Value::Array(edits));
++            }
++            ("Edit".into(), Value::Object(edit))
++        }
++        "write_file" => (
++            "Write".into(),
++            json!({"file_path": file_path("path"), "content": text("content")}),
++        ),
++        "read_file" => {
++            let mut read = Map::new();
++            read.insert("file_path".into(), file_path("path"));
++            if let Some(start) = input.get("start_line").and_then(Value::as_u64) {
++                read.insert("offset".into(), start.into());
++                if let Some(end) = input.get("end_line").and_then(Value::as_u64) {
++                    read.insert("limit".into(), (end.saturating_sub(start) + 1).into());
++                }
++            }
++            ("Read".into(), Value::Object(read))
++        }
++        "grep" => {
++            let mut grep = Map::new();
++            grep.insert("pattern".into(), Value::String(text("regex").into()));
++            if let Some(glob) = input.get("include_pattern").filter(|v| v.is_string()) {
++                grep.insert("glob".into(), glob.clone());
++            }
++            ("Grep".into(), Value::Object(grep))
++        }
++        "find_path" => ("Glob".into(), json!({"pattern": text("glob")})),
++        "fetch" => ("WebFetch".into(), json!({"url": text("url")})),
++        "search_web" => ("WebSearch".into(), json!({"query": text("query")})),
++        other => (other.to_string(), input.clone()),
++    }
++}
++
++/// A Zed tool path made absolute: a path that starts with a root's directory name is under that
++/// root; `~/...` is under the home directory (the skills Zed reads from `~/.agents/skills`); an
++/// absolute path stays; anything else is taken under the first root. `.` and `..` are resolved
++/// on the text, so a guard hook checking the prefix sees where `proj/../../etc` really points
++/// (review of 0343, finding 5).
++pub fn resolve_zed_path(path: &str, roots: &[PathBuf]) -> PathBuf {
++    resolve_zed_path_with_home(path, roots, paths::home_dir())
++}
++
++pub(crate) fn resolve_zed_path_with_home(path: &str, roots: &[PathBuf], home: &Path) -> PathBuf {
++    let candidate = Path::new(path);
++    let joined = if candidate.is_absolute() {
++        candidate.to_path_buf()
++    } else if let Ok(rest) = candidate.strip_prefix("~") {
++        home.join(rest)
++    } else {
++        let mut components = candidate.components();
++        let named_root = match components.next() {
++            Some(Component::Normal(first)) => {
++                roots.iter().find(|root| root.file_name() == Some(first))
++            }
++            _ => None,
++        };
++        match (named_root, roots.first()) {
++            (Some(root), _) => root.join(components.as_path()),
++            (None, Some(first_root)) => first_root.join(candidate),
++            (None, None) => candidate.to_path_buf(),
++        }
++    };
++    normalize_lexically(&joined)
++}
++
++/// `.` dropped and `..` applied to the text, without touching the disk (a path a tool is about
++/// to create does not exist yet). `..` above the root stays at the root.
++fn normalize_lexically(path: &Path) -> PathBuf {
++    let mut normal = PathBuf::new();
++    for component in path.components() {
++        match component {
++            Component::CurDir => {}
++            Component::ParentDir => {
++                if !normal.pop() {
++                    normal.push(component);
++                }
++            }
++            other => normal.push(other),
++        }
++    }
++    normal
++}
++
++/// The directory a call runs in, when it says one: the terminal's `cd`. Claude Code's `Bash`
++/// input has no such field -- its session `cwd` is where a command runs -- so it becomes the
++/// payload's `cwd` (review of 0343, finding 5).
++pub fn native_hook_call_cwd(zed_name: &str, input: &Value, roots: &[PathBuf]) -> Option<PathBuf> {
++    let cd = input.get("cd").and_then(Value::as_str)?.trim();
++    (zed_name == "terminal" && !cd.is_empty()).then(|| resolve_zed_path(cd, roots))
++}
++
++#[cfg(test)]
++#[path = "zeo_native_hooks_view_tests.rs"]
++mod zeo_native_hooks_view_tests;
+diff --git a/crates/agent/src/zeo_native_hooks_view_tests.rs b/crates/agent/src/zeo_native_hooks_view_tests.rs
+new file mode 100644
+index 00000000..1312df81
+--- /dev/null
++++ b/crates/agent/src/zeo_native_hooks_view_tests.rs
+@@ -0,0 +1,88 @@
++use super::*;
++use crate::zeo_native_hooks::{NativeHookEvent, native_tool_hook_payload};
++
++fn roots() -> Vec<PathBuf> {
++    vec![PathBuf::from("/work/proj"), PathBuf::from("/work/lib")]
++}
++
++#[test]
++fn edits_sent_as_a_json_string_reach_the_hook_as_the_list() {
++    let edits = json!([
++        {"old_text": "a", "new_text": "b"},
++        {"old_text": "c", "new_text": "d"},
++    ])
++    .to_string();
++    let (name, view) = native_hook_tool_view(
++        "edit_file",
++        &json!({"path": "proj/src/main.rs", "edits": edits}),
++        &roots(),
++    );
++    assert_eq!(name, "Edit");
++    assert_eq!(
++        view["edits"],
++        json!([
++            {"old_string": "a", "new_string": "b"},
++            {"old_string": "c", "new_string": "d"},
++        ])
++    );
++}
++
++#[test]
++fn dots_are_resolved_on_the_text() {
++    assert_eq!(
++        resolve_zed_path("proj/../../etc/passwd", &roots()),
++        PathBuf::from("/etc/passwd")
++    );
++    assert_eq!(
++        resolve_zed_path("proj/./src/../Cargo.toml", &roots()),
++        PathBuf::from("/work/proj/Cargo.toml")
++    );
++    assert_eq!(
++        resolve_zed_path("/work/proj/../lib/x", &roots()),
++        PathBuf::from("/work/lib/x")
++    );
++    let (_, view) = native_hook_tool_view(
++        "write_file",
++        &json!({"path": "lib/../outside.txt", "content": ""}),
++        &roots(),
++    );
++    assert_eq!(view["file_path"], "/work/outside.txt");
++}
++
++#[test]
++fn a_tilde_path_is_under_home_not_under_the_first_root() {
++    assert_eq!(
++        resolve_zed_path_with_home(
++            "~/.agents/skills/x/SKILL.md",
++            &roots(),
++            Path::new("/home/someone")
++        ),
++        PathBuf::from("/home/someone/.agents/skills/x/SKILL.md")
++    );
++}
++
++#[test]
++fn the_terminal_cd_becomes_the_payload_cwd() {
++    let payload = |input: Value| {
++        native_tool_hook_payload(
++            NativeHookEvent::PreToolUse,
++            "s",
++            Path::new("/work/proj"),
++            "terminal",
++            &input,
++            &roots(),
++            "call_1",
++            None,
++        )
++    };
++    assert_eq!(
++        payload(json!({"command": "ls", "cd": "lib/sub"}))["cwd"],
++        "/work/lib/sub"
++    );
++    assert_eq!(payload(json!({"command": "ls"}))["cwd"], "/work/proj");
++    // The view keeps Claude Code's Bash shape: the directory is the payload's cwd only.
++    assert_eq!(
++        payload(json!({"command": "ls", "cd": "lib"}))["tool_input"],
++        json!({"command": "ls"})
++    );
++}
