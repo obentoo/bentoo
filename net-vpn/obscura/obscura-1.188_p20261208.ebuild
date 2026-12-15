@@ -602,7 +602,7 @@ inherit cargo desktop linux-info python-any-r1 rust-toolchain systemd xdg
 # PolyForm Noncommercial 1.0.0.  The GPL-3 relicense landed four days later
 # in 3e55fb3f, and this is the first main HEAD carrying it.  tag.json still
 # says 1.180, hence 1.180_p<date>: it sorts before the next tagged release.
-EGIT_COMMIT="a99ff28bc0908d4502fc0005432313aa7e211cc3"
+EGIT_COMMIT="4e7bcc7ef7a154ac2466f3fa7614848a95ebaf55"
 
 # The GUI renders a React/Vite web UI inside WebKitGTK.  Vite runs at build
 # time and upstream gets its dependency tree from `npm ci`, which needs the
