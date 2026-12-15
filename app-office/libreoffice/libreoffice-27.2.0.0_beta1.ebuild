@@ -67,8 +67,8 @@ ADDONS_SRC=(
 	# (configure.ac forces enable_eot=yes), so libeot is always needed: the
 	# system copy under USE=eot, the bundled one otherwise. The bundled build
 	# looks the tarball up in DISTDIR through --with-external-tar, so without
-	# this entry USE=-eot dies on UnpackedTarget/libeot-0.0.3.tar.gz.
-	"!eot? ( ${ADDONS_URI}/libeot-0.0.3.tar.gz )"
+	# this entry USE=-eot dies on UnpackedTarget/libeot-0.0.4.tar.xz.
+	"!eot? ( ${ADDONS_URI}/libeot-0.0.4.tar.xz )"
 
 	"base? (
 		${ADDONS_URI}/ba2930200c9f019c2d93a8c88c651a0f-flow-engine-0.9.4.zip
@@ -167,7 +167,7 @@ COMMON_DEPEND="${PYTHON_DEPS}
 	dev-libs/icu:=
 	dev-libs/libassuan:=
 	dev-libs/libgpg-error
-	>=dev-libs/liborcus-0.21.0:0/0.21
+	>=dev-libs/liborcus-0.22.0:0/0.22
 	dev-libs/librevenge
 	dev-libs/libxml2:=
 	dev-libs/libxslt
@@ -273,9 +273,9 @@ COMMON_DEPEND="${PYTHON_DEPS}
 # system-vs-bundled switch, not a feature switch: LibreOffice bundles libeot,
 # so --without-system-libeot builds the bundled copy and Embedded OpenType
 # keeps working either way -- true only because ADDONS_SRC carries a matching
-# "!eot? ( ... libeot-0.0.3.tar.gz )" entry. The bundled build reads that
+# "!eot? ( ... libeot-0.0.4.tar.xz )" entry. The bundled build reads that
 # tarball out of DISTDIR, so dropping the entry makes USE=-eot die on
-# UnpackedTarget/libeot-0.0.3.tar.gz. It is gated because media-libs/libeot is
+# UnpackedTarget/libeot-0.0.4.tar.xz. It is gated because media-libs/libeot is
 # keyworded only amd64/x86/riscv, and a hard dependency on it made this package
 # unresolvable on the arm, arm64, loong and ppc64 keywords it carries -- an
 # overlay that exists to cover third-party hardware should not lose four
@@ -288,7 +288,7 @@ DEPEND="${COMMON_DEPEND}
 	dev-perl/Archive-Zip
 	>=dev-util/cppunit-1.14.0
 	>=dev-util/gperf-3.1
-	dev-util/mdds:1/3.0
+	dev-util/mdds:1/4.0
 	media-libs/glm
 	x11-base/xorg-proto
 	x11-libs/libXt
