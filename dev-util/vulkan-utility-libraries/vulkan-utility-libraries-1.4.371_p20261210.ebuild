@@ -12,7 +12,7 @@ if [[ ${PV} == *9999* ]]; then
 	EGIT_REPO_URI="https://github.com/KhronosGroup/${MY_PN}.git"
 	inherit git-r3
 else
-	EGIT_COMMIT="aefc25539c2546f67f1ec12c723d339e237e62a1"
+	EGIT_COMMIT="0e444b0ae29a920801d1eb5df1046a4932b96131"
 	SRC_URI="https://github.com/KhronosGroup/${MY_PN}/archive/${EGIT_COMMIT}.tar.gz -> ${PF}.tar.gz"
 	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~x86"
 	S="${WORKDIR}"/${MY_PN}-${EGIT_COMMIT}
@@ -30,7 +30,7 @@ RESTRICT="!test? ( test )"
 # bentoo ships snapshots that bump on independent dates, so an exact pin can
 # never be satisfied. A floor on the companion snapshot keeps the coupling the
 # pin exists to enforce. Raise it on every vulkan-headers bump.
-DEPEND=">=dev-util/vulkan-headers-1.4.369
+DEPEND=">=dev-util/vulkan-headers-1.4.371_p20261210
 	test? (
 		dev-cpp/gtest
 		>=dev-cpp/magic_enum-0.9.7
