@@ -3,13 +3,13 @@
 
 EAPI=9
 
-# Copy of ::gentoo's 0.1.15 built against mdds 3 instead of mdds 2.1: this overlay
-# ships mdds 3.x/4.x, not 2.1. 0.1.15's own sources handle the mdds 3 API.
-# BENTOO-DIVERGENCE: RDEPEND - dev-util/mdds:1/3.0 (::gentoo: >=dev-util/mdds-2.1:1=).
-# The subslot is pinned because --with-mdds=3.0 makes configure look for
-# mdds-3.0.pc, which mdds 4.0 (SLOT 1/4.0, mdds-4.0.pc) no longer installs.
-# BENTOO-DIVERGENCE: ECONF - --with-mdds=3.0 (::gentoo: --with-mdds=2.1).
-inherit autotools
+# Copy of ::gentoo's 0.1.15 built against mdds 3 or 4 instead of mdds 2.1: this
+# overlay ships mdds 3.x/4.x, not 2.1. 0.1.15's own sources handle both APIs.
+# BENTOO-DIVERGENCE: RDEPEND - >=dev-util/mdds-3.0:1= (::gentoo: >=dev-util/mdds-2.1:1=).
+# BENTOO-DIVERGENCE: ECONF - --with-mdds=3.0 or 4.0, whichever mdds-X.Y.pc is
+# installed (::gentoo: --with-mdds=2.1). mdds 4 headers need C++20, so -std=c++20
+# is appended then; it lands after configure's -std=c++11 and wins.
+inherit autotools flag-o-matic toolchain-funcs
 
 if [[ ${PV} == *9999* ]]; then
 	EGIT_REPO_URI="https://git.libreoffice.org/libetonyek.git"
@@ -31,7 +31,7 @@ RDEPEND="
 	app-text/liblangtag
 	dev-libs/librevenge
 	dev-libs/libxml2:=
-	dev-util/mdds:1/3.0
+	>=dev-util/mdds-3.0:1=
 	virtual/zlib:=
 "
 DEPEND="${RDEPEND}
@@ -52,9 +52,15 @@ src_prepare() {
 }
 
 src_configure() {
+	local mdds=3.0
+	if $(tc-getPKG_CONFIG) --exists mdds-4.0; then
+		mdds=4.0
+		append-cxxflags -std=c++20
+	fi
+
 	local myeconfargs=(
 		--disable-werror
-		--with-mdds=3.0
+		--with-mdds=${mdds}
 		$(use_with doc docs)
 		$(use_enable test tests)
 	)
