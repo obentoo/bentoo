@@ -55,6 +55,8 @@ KEYWORDS="-* ~amd64"
 # the flag only installs the program (operator, 2026-12-04).
 # kyomei >= 0.7.0 since 0.50.0: the AI Accounts page adds a setup token through
 # `kyomei add --setup-token` (0292), as app-editors/zeo requires.
+# kyomei >= 0.9.0 since 0.61.0: kyomei holds which account each project uses, the active
+# account and the disabled ones, and Zeo reads them from it (0375), as app-editors/zeo requires.
 IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice gnome kde pdf"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
@@ -89,7 +91,7 @@ RDEPEND="
 		media-fonts/ubuntu-font-family
 	)
 	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
-	kyomei? ( >=app-crypt/kyomei-0.7.0 )
+	kyomei? ( >=app-crypt/kyomei-0.9.0 )
 	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
 	voice? ( app-accessibility/whisper-models[base] )
