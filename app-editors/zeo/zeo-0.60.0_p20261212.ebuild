@@ -2881,6 +2881,9 @@ src_prepare() {
 			"${FILESDIR}/0366-zeo-kyomei-a-team-member-s-accounts-from-kyomei-are-listed-and-picked-by-slot.patch"
 			# 0368 (0.59.0): the kyomei group builds without kekkai, broken since 0.50.0.
 			"${FILESDIR}/0368-settings-ui-the-ai-accounts-page-builds-without-the-jail-use-kyomei-kekkai.patch"
+			# 0372 (0.60.0): the swap warning -- one notice per account and window, named by
+			# project, quiet on a restart, with the account that has room first.
+			"${FILESDIR}/0372-zeo-kyomei-one-swap-notice-per-account-and-window-named-by-project-not-repeated-on-a-restart.patch"
 		)
 	fi
 
