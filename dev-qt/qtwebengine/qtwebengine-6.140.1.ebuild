@@ -3,7 +3,7 @@
 
 EAPI=8
 
-# Copy of ::gentoo's qtwebengine-6.140.0 whose only change is the ICU 79 patch
+# Copy of ::gentoo's qtwebengine-6.140.1 whose only change is the ICU 79 patch
 # tagged below. python3_15 is no longer a reason for it: ::gentoo lists it too.
 # Drop this copy once ::gentoo carries the patch or reaches dev-libs/icu-79.
 PYTHON_COMPAT=( python3_{12..15} )
@@ -115,6 +115,7 @@ PATCHES=( "${WORKDIR}"/patches/${PN} )
 PATCHES+=(
 	# add extras as needed here, may merge in set if carries across versions
 	"${FILESDIR}"/${PN}-6.11.0-gcc17.patch
+	"${FILESDIR}"/${PN}-6.140.0-iwyu.patch
 	# BENTOO-DIVERGENCE: PATCHES - V8's gen-regexp-special-case host tool
 	# traps (CHECK_LE in Canonicalize, SIGTRAP) under USE=system-icu with
 	# bentoo's dev-libs/icu-79: Unicode 18 puts U+1DF95 in the case closure
