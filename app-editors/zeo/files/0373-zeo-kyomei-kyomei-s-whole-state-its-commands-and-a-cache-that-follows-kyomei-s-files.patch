@@ -1,0 +1,923 @@
+From 599ce13759183f5ee187a557bee90fa4a8e74319 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 16 Dec 2026 10:13:54 -0300
+Subject: [PATCH] zeo_kyomei: kyomei's whole state, its commands, and a cache that
+ follows kyomei's files
+
+The operator's report of 2026-12-15: a team member removed their four own kyomei accounts with
+the CLI and added the same four as team accounts (t1-t4). Zeo kept "4" as the default in its
+settings.json, refused every Claude start with "unknown-account", and the AI Accounts page did
+not show which account was active. Two copies of one decision -- which account a folder uses --
+lived in two places, and only kyomei's moved.
+
+The operator's decision (docs/ACCOUNTS-SYNC-PROPOSAL.md in the workspace): kyomei is the source
+of truth; the CLI and the AI Accounts page are two frontends of the same state, and a change made
+in one shows in the other. kyomei 0.9.0 keeps it: which account is active (the one the host's
+Claude Code holds, `kyomei switch`), what each Claude folder is bound to (`kyomei bind`: an
+account, the active one, or its own login), which accounts are held out of the automatic swap
+(`kyomei disable`/`enable`), and `list --json` answers all of it with the bindings whose
+account left and the files whose change means the answer changed (`watchPaths`).
+
+This patch is the contract, nothing on screen yet:
+
+- KyomeiAccount.disabled, and KyomeiState -- the accounts, the active reference (`2`, `t4`),
+  the folders (binding, holds), the orphaned bindings with their candidates, the watch paths.
+  keeps_bindings is set only when the answer has `folders`, which 0.9.0 always writes: an older
+  kyomei leaves Zeo's own settings in charge, as before.
+- AccountBackend gains state, bind, switch, set_disabled and deliver_bound, with defaults that
+  fail, so a backend that does not keep bindings says so instead of pretending. KyomeiCli runs
+  `bind --config-dir DIR REF|--active|--own-login`, `switch REF`, `disable|enable REF` and
+  `deliver --config-dir DIR --json`. Exit 2 means "already so" for switch and disable/enable --
+  success -- and "keeps its own login, nothing delivered" for deliver_bound -- Ok(None).
+- ListedAccounts holds the whole state. reload() lists again whatever the age (after an action
+  Zeo runs); a reload asked for during a listing runs one more after it, since that listing may
+  predate the change. After the first listing that names watch paths, their modification times
+  are looked at every 2 s and a change lists again -- a `kyomei switch` typed in a terminal
+  reaches every surface without a restart. Polled, not watched: the files may not exist yet (no
+  member file before a team is joined) in directories that may not exist either.
+
+The fixtures of the AI Accounts page's tests name the new field here; the jail's, in 0374.
+---
+
+diff --git a/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs b/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
+index cb7a6e97..d81bfd1f 100644
+--- a/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
++++ b/crates/settings_ui/src/pages/kyomei_accounts_page_tests.rs
+@@ -25,6 +25,7 @@ fn account(number: u32, alias: Option<&str>, email: Option<&str>, status: &str)
+         deliveries: vec!["/a/claude".to_string(), "/b/claude".to_string()],
+         long_lived: false,
+         slot: None,
++        disabled: false,
+     }
+ }
+ 
+diff --git a/crates/settings_ui/src/pages/kyomei_setup_token_section_tests.rs b/crates/settings_ui/src/pages/kyomei_setup_token_section_tests.rs
+index 4c819fed..a8a533df 100644
+--- a/crates/settings_ui/src/pages/kyomei_setup_token_section_tests.rs
++++ b/crates/settings_ui/src/pages/kyomei_setup_token_section_tests.rs
+@@ -24,6 +24,7 @@ fn account(number: u32, long_lived: bool) -> KyomeiAccount {
+         deliveries: vec!["/w/claude".to_string()],
+         long_lived,
+         slot: None,
++        disabled: false,
+     }
+ }
+ 
+diff --git a/crates/zeo_kyomei/src/backend.rs b/crates/zeo_kyomei/src/backend.rs
+index 7b517a2c..49301c27 100644
+--- a/crates/zeo_kyomei/src/backend.rs
++++ b/crates/zeo_kyomei/src/backend.rs
+@@ -8,6 +8,8 @@ use futures::future::BoxFuture;
+ use gpui::BackgroundExecutor;
+ use serde::Deserialize;
+ 
++use crate::state::{FolderChoice, KyomeiState};
++
+ /// Why an account could not be listed or handed over. Each names a cause and never a value: the
+ /// backend's own diagnostics stay in its stderr, which is not read.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -78,6 +80,11 @@ pub struct KyomeiAccount {
+     /// it: the slot is the only reference a team account answers to.
+     #[serde(default)]
+     pub slot: Option<String>,
++    /// Held out of the automatic swap (kyomei 0.9.0, `kyomei disable`): it keeps its login, stays
++    /// a valid explicit choice for a folder, and the swap never moves a folder onto it. Absent
++    /// before 0.9.0: not disabled.
++    #[serde(default)]
++    pub disabled: bool,
+ }
+ 
+ impl KyomeiAccount {
+@@ -219,6 +226,64 @@ pub trait AccountBackend: Send + Sync {
+     ) -> BoxFuture<'static, Result<Vec<FolderPolicyState>, AccountProblem>> {
+         Box::pin(async { Ok(Vec::new()) })
+     }
++
++    /// Everything `list` answers (kyomei 0.9.0). A backend that keeps no bindings answers its
++    /// accounts alone, with [`KyomeiState::keeps_bindings`] unset.
++    fn state(
++        &self,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<KyomeiState, AccountProblem>> {
++        let list = self.list(executor);
++        Box::pin(async move {
++            Ok(KyomeiState {
++                accounts: list.await?,
++                ..KyomeiState::default()
++            })
++        })
++    }
++
++    /// Records what `config_dir` is handed, and when it already holds a badge, hands it at once
++    /// (`kyomei bind`, 0.9.0).
++    fn bind(
++        &self,
++        _config_dir: &Path,
++        _choice: &FolderChoice,
++        _executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<(), AccountProblem>> {
++        Box::pin(async { Err(AccountProblem::Failed(None)) })
++    }
++
++    /// Makes `account` the active one: the host's Claude Code is logged in to it, and every
++    /// folder following the active account gets its badge (`kyomei switch`). Already active is
++    /// success.
++    fn switch(
++        &self,
++        _account: &str,
++        _executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<(), AccountProblem>> {
++        Box::pin(async { Err(AccountProblem::Failed(None)) })
++    }
++
++    /// Holds `account` out of the automatic swap, or lets it back (`kyomei disable`/`enable`,
++    /// 0.9.0). Already in that state is success.
++    fn set_disabled(
++        &self,
++        _account: &str,
++        _disabled: bool,
++        _executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<(), AccountProblem>> {
++        Box::pin(async { Err(AccountProblem::Failed(None)) })
++    }
++
++    /// Hands `config_dir` what kyomei has it bound to -- an unbound folder follows the active
++    /// account (`kyomei deliver --config-dir`, 0.9.0). `None` when the folder keeps its own login.
++    fn deliver_bound(
++        &self,
++        _config_dir: &Path,
++        _executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<Option<Delivered>, AccountProblem>> {
++        Box::pin(async { Err(AccountProblem::Failed(None)) })
++    }
+ }
+ 
+ /// A folder's swap policy as `kyomei policy --list --json` reports it (0255): the account the
+diff --git a/crates/zeo_kyomei/src/kyomei.rs b/crates/zeo_kyomei/src/kyomei.rs
+index 0e074c00..23939be0 100644
+--- a/crates/zeo_kyomei/src/kyomei.rs
++++ b/crates/zeo_kyomei/src/kyomei.rs
+@@ -16,6 +16,7 @@ use crate::backend::{
+     AccountBackend, AccountProblem, AccountUsageStats, Delivered, FolderPolicyState, KyomeiAccount,
+ };
+ use crate::settings::SwapPolicy;
++use crate::state::{FolderChoice, KyomeiFolder, KyomeiState, OrphanedBinding};
+ 
+ /// A delivery may renew the account first, which is one HTTPS round trip to Anthropic; kyomei
+ /// bounds that at 30 s, and its lock waits at 9 s each.
+@@ -40,6 +41,18 @@ struct ListAnswer {
+     /// and not inside it (kyomei's TEAM-MEMBER-PROPOSAL §8). Absent before 0.8.0.
+     #[serde(default)]
+     team_accounts: Vec<TeamAccountEntry>,
++    /// kyomei 0.9.0 (accounts sync): the active account as a reference -- `2`, or `t4` for the
++    /// team's -- null when the host holds none of them.
++    #[serde(default)]
++    active_account: Option<String>,
++    /// kyomei 0.9.0. Absent before it, which is how this Zeo tells a kyomei that keeps the
++    /// folder bindings from one that does not: 0.9.0 always writes it, empty or not.
++    #[serde(default)]
++    folders: Option<Vec<KyomeiFolder>>,
++    #[serde(default)]
++    orphaned_bindings: Vec<OrphanedBinding>,
++    #[serde(default)]
++    watch_paths: Vec<PathBuf>,
+ }
+ 
+ /// One entry of `teamAccounts`: kyomei holds no login for it here, only the badges the
+@@ -55,6 +68,8 @@ struct TeamAccountEntry {
+     expires_at: Option<String>,
+     #[serde(default)]
+     folders: Vec<String>,
++    #[serde(default)]
++    disabled: bool,
+ }
+ 
+ /// Whether `slot` is one `deliver` takes for a team account: `t` and the account's number. Read
+@@ -77,6 +92,7 @@ impl TeamAccountEntry {
+             deliveries: self.folders,
+             long_lived: false,
+             slot: Some(self.slot),
++            disabled: self.disabled,
+         })
+     }
+ }
+@@ -145,8 +161,84 @@ impl AccountBackend for KyomeiCli {
+         &self,
+         executor: &BackgroundExecutor,
+     ) -> BoxFuture<'static, Result<Vec<KyomeiAccount>, AccountProblem>> {
++        let state = self.state(executor);
++        async move { Ok(state.await?.accounts) }.boxed()
++    }
++
++    fn state(
++        &self,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<KyomeiState, AccountProblem>> {
+         let run = self.run(vec!["list".into(), "--json".into()], LIST_TIMEOUT, executor);
+-        async move { parse_list(&run.await?) }.boxed()
++        async move { parse_state(&run.await?) }.boxed()
++    }
++
++    fn bind(
++        &self,
++        config_dir: &Path,
++        choice: &FolderChoice,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<(), AccountProblem>> {
++        let mut args: Vec<std::ffi::OsString> = vec![
++            "bind".into(),
++            "--config-dir".into(),
++            config_dir.as_os_str().to_owned(),
++        ];
++        // kyomei's `bind` takes the reference before or after the flags.
++        args.push(match choice {
++            FolderChoice::Account(reference) => reference.into(),
++            FolderChoice::Active => "--active".into(),
++            FolderChoice::OwnLogin => "--own-login".into(),
++        });
++        // Binding a folder that holds a badge delivers the new choice at once, which may renew.
++        let run = self.run(args, DELIVER_TIMEOUT, executor);
++        async move { run.await.map(drop) }.boxed()
++    }
++
++    fn switch(
++        &self,
++        account: &str,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<(), AccountProblem>> {
++        let run = self.run(
++            vec!["switch".into(), account.into()],
++            DELIVER_TIMEOUT,
++            executor,
++        );
++        async move { nothing_is_done(run.await) }.boxed()
++    }
++
++    fn set_disabled(
++        &self,
++        account: &str,
++        disabled: bool,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<(), AccountProblem>> {
++        let command = if disabled { "disable" } else { "enable" };
++        let run = self.run(vec![command.into(), account.into()], LIST_TIMEOUT, executor);
++        async move { nothing_is_done(run.await) }.boxed()
++    }
++
++    fn deliver_bound(
++        &self,
++        config_dir: &Path,
++        executor: &BackgroundExecutor,
++    ) -> BoxFuture<'static, Result<Option<Delivered>, AccountProblem>> {
++        let args = vec![
++            "deliver".into(),
++            "--config-dir".into(),
++            config_dir.as_os_str().to_owned(),
++            "--json".into(),
++        ];
++        let run = self.run(args, DELIVER_TIMEOUT, executor);
++        async move {
++            match run.await {
++                // Exit 2: the folder keeps its own login, so nothing was delivered.
++                Err(AccountProblem::Failed(Some(EXIT_NOTHING))) => Ok(None),
++                answer => parse_deliver(&answer?).map(Some),
++            }
++        }
++        .boxed()
+     }
+ 
+     fn deliver(
+@@ -257,7 +349,21 @@ pub(crate) fn parse_quota(stdout: &[u8]) -> Result<Vec<AccountUsageStats>, Accou
+     Ok(answer.accounts)
+ }
+ 
++/// `switch` and `disable`/`enable` answer exit 2 when the account is already in the state asked
++/// for, which is what the caller wanted.
++fn nothing_is_done(answer: Result<Vec<u8>, AccountProblem>) -> Result<(), AccountProblem> {
++    match answer {
++        Ok(_) | Err(AccountProblem::Failed(Some(EXIT_NOTHING))) => Ok(()),
++        Err(problem) => Err(problem),
++    }
++}
++
++#[cfg(test)]
+ pub(crate) fn parse_list(stdout: &[u8]) -> Result<Vec<KyomeiAccount>, AccountProblem> {
++    parse_state(stdout).map(|state| state.accounts)
++}
++
++pub(crate) fn parse_state(stdout: &[u8]) -> Result<KyomeiState, AccountProblem> {
+     let answer: ListAnswer =
+         serde_json::from_slice(stdout).map_err(|_| AccountProblem::Unreadable)?;
+     if answer.schema_version != SCHEMA_VERSION {
+@@ -273,7 +379,14 @@ pub(crate) fn parse_list(stdout: &[u8]) -> Result<Vec<KyomeiAccount>, AccountPro
+         .team_accounts
+         .into_iter()
+         .filter_map(TeamAccountEntry::into_account);
+-    Ok(own.chain(team).collect())
++    Ok(KyomeiState {
++        accounts: own.chain(team).collect(),
++        active: answer.active_account.filter(|active| !active.is_empty()),
++        keeps_bindings: answer.folders.is_some(),
++        folders: answer.folders.unwrap_or_default(),
++        orphans: answer.orphaned_bindings,
++        watch_paths: answer.watch_paths,
++    })
+ }
+ 
+ pub(crate) fn parse_deliver(stdout: &[u8]) -> Result<Delivered, AccountProblem> {
+diff --git a/crates/zeo_kyomei/src/listed.rs b/crates/zeo_kyomei/src/listed.rs
+index 89497549..ea1b2925 100644
+--- a/crates/zeo_kyomei/src/listed.rs
++++ b/crates/zeo_kyomei/src/listed.rs
+@@ -1,23 +1,41 @@
+-//! kyomei's accounts as last listed (0253), for menus that are built synchronously: the agent
+-//! menu's "Account for This Project" reads them, and refreshes them each time it opens, so the
+-//! submenu -- opened a moment later -- has the list without waiting on kyomei.
++//! kyomei's state as last listed (0253; whole since 0373), for what is built synchronously: the
++//! agent menu, the Accounts page, the jail picker and the quota card all read it, so every surface
++//! shows the same answer.
++//!
++//! 0373: kyomei is the source of truth for which account is active, what each folder is bound to
++//! and which accounts are held out of the swap, and the CLI changes them as well as Zeo. So the
++//! cache also listens: it lists again when one of the files kyomei names in `watchPaths` changes
++//! (a `kyomei switch` in a terminal, a login in Claude Code) and after every action Zeo runs
++//! ([`ListedAccounts::reload`]).
+ 
+-use std::time::{Duration, Instant};
++use std::path::PathBuf;
++use std::time::{Duration, Instant, SystemTime};
+ 
+-use gpui::{App, Global, Task};
++use gpui::{App, AsyncApp, Global, Task};
+ use settings::Settings as _;
+ 
+ use crate::backend::{AccountBackend as _, KyomeiAccount};
+ use crate::settings::ClaudeAccountsSettings;
++use crate::state::KyomeiState;
+ 
+ /// How long a listing is reused before the next refresh runs kyomei again.
+ const FRESH_FOR: Duration = Duration::from_secs(30);
++/// How often the files kyomei names are looked at. Polled, not watched: they are a handful of
++/// files that may not exist yet (no member file before a team is joined, no vault before the
++/// first account), in directories that may not exist either, and one `stat` each is cheaper than
++/// keeping a watch on every parent alive across their creation.
++const LOOK_EVERY: Duration = Duration::from_secs(2);
+ 
+ #[derive(Default)]
+ pub struct ListedAccounts {
+-    accounts: Option<Vec<KyomeiAccount>>,
++    state: Option<KyomeiState>,
+     listed_at: Option<Instant>,
+     listing: bool,
++    /// A reload asked for while a listing ran: that listing may predate the change.
++    again: bool,
++    /// What the watched files looked like at the last listing.
++    seen: Vec<(PathBuf, Option<SystemTime>)>,
++    watching: bool,
+ }
+ 
+ impl Global for ListedAccounts {}
+@@ -25,37 +43,107 @@ impl Global for ListedAccounts {}
+ impl ListedAccounts {
+     /// The accounts of the last successful listing; `None` before the first one.
+     pub fn get(cx: &App) -> Option<Vec<KyomeiAccount>> {
++        Self::state(cx).map(|state| state.accounts)
++    }
++
++    /// The whole state of the last successful listing; `None` before the first one.
++    pub fn state(cx: &App) -> Option<KyomeiState> {
+         cx.try_global::<Self>()
+-            .and_then(|listed| listed.accounts.clone())
++            .and_then(|listed| listed.state.clone())
+     }
+ 
+-    /// Lists kyomei's accounts again unless a listing runs or the last one is fresh. The task
+-    /// ends when the cache holds the answer; callers that do not need to wait detach it.
++    /// Lists kyomei's state again unless a listing runs or the last one is fresh. The task ends
++    /// when the cache holds the answer; callers that do not need to wait detach it.
+     pub fn refresh(cx: &mut App) -> Task<()> {
+         let stale = {
+             let listed = cx.default_global::<Self>();
+             !listed.listing && listed.listed_at.is_none_or(|at| at.elapsed() >= FRESH_FOR)
+         };
+-        let kyomei = ClaudeAccountsSettings::get_global(cx).kyomei();
+-        let (true, Some(kyomei)) = (stale, kyomei) else {
++        if !stale {
++            return Task::ready(());
++        }
++        Self::list(cx)
++    }
++
++    /// Lists kyomei's state again now, whatever its age: kyomei's state changed. A listing
++    /// already running is followed by one more.
++    pub fn reload(cx: &mut App) -> Task<()> {
++        if cx.default_global::<Self>().listing {
++            cx.default_global::<Self>().again = true;
++            return Task::ready(());
++        }
++        Self::list(cx)
++    }
++
++    fn list(cx: &mut App) -> Task<()> {
++        let Some(kyomei) = ClaudeAccountsSettings::get_global(cx).kyomei() else {
+             return Task::ready(());
+         };
+         cx.default_global::<Self>().listing = true;
+         let executor = cx.background_executor().clone();
+         cx.spawn(async move |cx| {
+-            let listed = kyomei.list(&executor).await;
+-            cx.update(|cx| {
+-                let state = cx.default_global::<Self>();
+-                state.listing = false;
+-                state.listed_at = Some(Instant::now());
++            let listed = kyomei.state(&executor).await;
++            let again = cx.update(|cx| {
++                let cache = cx.default_global::<Self>();
++                cache.listing = false;
++                cache.listed_at = Some(Instant::now());
+                 match listed {
+-                    Ok(accounts) => state.accounts = Some(accounts),
++                    Ok(state) => {
++                        cache.seen = looked_at(&state.watch_paths);
++                        cache.state = Some(state);
++                    }
+                     Err(problem) => log::warn!(
+                         "zeo_kyomei event=account_list_failed reason={}",
+                         problem.as_str()
+                     ),
+                 }
++                let again = std::mem::take(&mut cache.again);
++                if !cache.watching && !cache.seen.is_empty() {
++                    cache.watching = true;
++                    start_looking(cx);
++                }
++                again
+             });
++            if again {
++                cx.update(Self::reload).await;
++            }
+         })
+     }
+ }
++
++/// Each watched file's modification time; `None` for one that does not exist.
++fn looked_at(paths: &[PathBuf]) -> Vec<(PathBuf, Option<SystemTime>)> {
++    paths
++        .iter()
++        .map(|path| {
++            let modified = std::fs::metadata(path)
++                .and_then(|meta| meta.modified())
++                .ok();
++            (path.clone(), modified)
++        })
++        .collect()
++}
++
++/// Lists again whenever a file kyomei named changed since the last listing. Started by the first
++/// listing that names any.
++fn start_looking(cx: &mut App) {
++    cx.spawn(async move |cx: &mut AsyncApp| {
++        loop {
++            cx.background_executor().timer(LOOK_EVERY).await;
++            let seen = cx.update(|cx| cx.default_global::<ListedAccounts>().seen.clone());
++            let paths = seen
++                .iter()
++                .map(|(path, _)| path.clone())
++                .collect::<Vec<_>>();
++            let now = cx
++                .background_executor()
++                .spawn(async move { looked_at(&paths) })
++                .await;
++            if now != seen {
++                log::debug!("zeo_kyomei event=kyomei_state_changed");
++                cx.update(ListedAccounts::reload).await;
++            }
++        }
++    })
++    .detach();
++}
+diff --git a/crates/zeo_kyomei/src/state.rs b/crates/zeo_kyomei/src/state.rs
+new file mode 100644
+index 00000000..8732a214
+--- /dev/null
++++ b/crates/zeo_kyomei/src/state.rs
+@@ -0,0 +1,124 @@
++//! kyomei's whole state as one answer (kyomei 0.9.0): which account is active, what each folder
++//! is bound to and holds, and the bindings whose account left. kyomei is the source of truth for
++//! all of it; Zeo reads it from `list --json` and changes it only through kyomei's commands
++//! (docs/ACCOUNTS-SYNC-PROPOSAL.md in the workspace).
++
++use std::path::{Path, PathBuf};
++
++use serde::Deserialize;
++
++use crate::backend::KyomeiAccount;
++
++/// What kyomei hands a folder (kyomei 0.9.0, `kyomei bind`). The choice lives in kyomei, not in
++/// Zeo's settings, so the CLI and the Accounts page read and write the same thing.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum FolderChoice {
++    /// One account, by the reference `deliver` takes: `2`, an alias, `t4`.
++    Account(String),
++    /// Whatever account is active -- the one the host's Claude Code holds (`kyomei switch`).
++    Active,
++    /// The folder's own login: kyomei writes nothing there.
++    OwnLogin,
++}
++
++impl FolderChoice {
++    /// kyomei's word for a binding: `active`, `own-login`, or an account reference; `None` for an
++    /// empty one, a folder kyomei delivered to without a binding.
++    pub fn from_binding(binding: &str) -> Option<Self> {
++        match binding {
++            "" => None,
++            "active" => Some(Self::Active),
++            "own-login" => Some(Self::OwnLogin),
++            reference => Some(Self::Account(reference.to_string())),
++        }
++    }
++}
++
++/// A folder kyomei knows: delivered to, bound, or both (`folders` of `list --json`, 0.9.0).
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "camelCase")]
++pub struct KyomeiFolder {
++    pub config_dir: PathBuf,
++    /// `active`, `own-login`, an account reference, or empty when unbound.
++    #[serde(default)]
++    pub binding: String,
++    /// The account whose badge the folder holds now (`2`, `t4`), empty when none.
++    #[serde(default)]
++    pub holds: String,
++}
++
++impl KyomeiFolder {
++    pub fn choice(&self) -> Option<FolderChoice> {
++        FolderChoice::from_binding(&self.binding)
++    }
++}
++
++/// A folder bound to an account kyomei no longer holds (`orphanedBindings`, 0.9.0): the account
++/// it was bound to, its e-mail, and the accounts with the same identity that could replace it.
++/// kyomei never rebinds one itself -- two accounts may share an e-mail -- so the operator is asked.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "camelCase")]
++pub struct OrphanedBinding {
++    pub config_dir: PathBuf,
++    pub was: String,
++    #[serde(default)]
++    pub email: Option<String>,
++    #[serde(default)]
++    pub candidates: Vec<String>,
++}
++
++/// Everything `kyomei list --json` says, as one answer: the accounts, which one is active, what
++/// each folder is bound to and holds, the bindings whose account left, and the files whose change
++/// means the answer changed.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct KyomeiState {
++    pub accounts: Vec<KyomeiAccount>,
++    /// The active account's reference (`2`, `t4`); `None` when the host holds none of them.
++    pub active: Option<String>,
++    pub folders: Vec<KyomeiFolder>,
++    pub orphans: Vec<OrphanedBinding>,
++    pub watch_paths: Vec<PathBuf>,
++    /// Whether this kyomei keeps the folder bindings (0.9.0). Before it, only `accounts` is
++    /// known, and Zeo's own settings still decide which account a project uses.
++    pub keeps_bindings: bool,
++}
++
++impl KyomeiState {
++    /// The active account, when kyomei holds it.
++    pub fn active_account(&self) -> Option<&KyomeiAccount> {
++        let active = self.active.as_deref()?;
++        self.accounts
++            .iter()
++            .find(|account| account.answers_to(active))
++    }
++
++    /// What kyomei knows of `config_dir`.
++    pub fn folder(&self, config_dir: &Path) -> Option<&KyomeiFolder> {
++        self.folders
++            .iter()
++            .find(|folder| folder.config_dir == config_dir)
++    }
++
++    /// The folders holding `account`'s badge now.
++    pub fn folders_holding<'a>(
++        &'a self,
++        account: &'a KyomeiAccount,
++    ) -> impl Iterator<Item = &'a KyomeiFolder> + 'a {
++        self.folders
++            .iter()
++            .filter(move |folder| !folder.holds.is_empty() && account.answers_to(&folder.holds))
++    }
++
++    /// The account a folder bound to `choice` is handed: `None` for its own login, or for the
++    /// active account when there is none.
++    pub fn account_for(&self, choice: &FolderChoice) -> Option<&KyomeiAccount> {
++        match choice {
++            FolderChoice::Account(reference) => self
++                .accounts
++                .iter()
++                .find(|account| account.answers_to(reference)),
++            FolderChoice::Active => self.active_account(),
++            FolderChoice::OwnLogin => None,
++        }
++    }
++}
+diff --git a/crates/zeo_kyomei/src/state_tests.rs b/crates/zeo_kyomei/src/state_tests.rs
+new file mode 100644
+index 00000000..c2ae0ee0
+--- /dev/null
++++ b/crates/zeo_kyomei/src/state_tests.rs
+@@ -0,0 +1,243 @@
++//! 0373: kyomei's whole state (0.9.0) -- the active account, the folder bindings, the disabled
++//! accounts, the orphaned bindings -- read from `list --json`, the commands that change it, and
++//! the cache that lists again when kyomei's files change.
++
++use std::path::Path;
++use std::time::{Duration, SystemTime};
++
++use gpui::TestAppContext;
++use serde_json::json;
++
++use crate::backend::{AccountBackend as _, AccountProblem};
++use crate::kyomei::{KyomeiCli, parse_state};
++use crate::listed::ListedAccounts;
++use crate::state::FolderChoice;
++use crate::test_support::{fake_kyomei_script, init, set_user_settings};
++
++/// A member's `list --json` from kyomei 0.9.0: own account 1, team account t4 active and bound
++/// to one folder, own account 2 disabled, and a folder bound to an account 4 that left.
++const SYNCED: &str = r#"{"schemaVersion":1,"activeAccountNumber":null,"accounts":[{"number":1,"email":"a@example.invalid","authStatus":"valid","deliveries":[],"disabled":false},{"number":2,"email":"b@example.invalid","authStatus":"valid","deliveries":[],"disabled":true}],"teamAccounts":[{"slot":"t4","number":4,"source":"team","email":"d@example.invalid","expiresAt":"2026-12-16T20:00:00Z","folders":["/p/one/claude"],"disabled":false}],"activeAccount":"t4","folders":[{"configDir":"/p/one/claude","binding":"active","holds":"t4"},{"configDir":"/p/two/claude","binding":"1","holds":"1"},{"configDir":"/p/old/claude","binding":"4","holds":""}],"orphanedBindings":[{"configDir":"/p/old/claude","was":"4","email":"d@example.invalid","candidates":["t4"]}],"watchPaths":["/k/vault","/k/placement.json"]}"#;
++
++#[test]
++fn a_synced_kyomei_answers_the_active_account_bindings_and_orphans() {
++    let state = parse_state(SYNCED.as_bytes()).expect("list");
++    assert!(state.keeps_bindings);
++    assert_eq!(state.active.as_deref(), Some("t4"));
++    let active = state.active_account().expect("t4 is held");
++    assert_eq!(active.slot.as_deref(), Some("t4"));
++    assert_eq!(
++        state
++            .accounts
++            .iter()
++            .filter(|a| a.disabled)
++            .map(|a| a.number)
++            .collect::<Vec<_>>(),
++        vec![2]
++    );
++
++    let one = state.folder(Path::new("/p/one/claude")).expect("bound");
++    assert_eq!(one.choice(), Some(FolderChoice::Active));
++    assert_eq!(
++        state
++            .account_for(&FolderChoice::Active)
++            .map(|a| a.reference()),
++        Some("t4".to_string())
++    );
++    assert_eq!(
++        state
++            .folders_holding(active)
++            .map(|f| f.config_dir.clone())
++            .collect::<Vec<_>>(),
++        vec![Path::new("/p/one/claude").to_path_buf()]
++    );
++    // Own account 1 answers to "1"; team account t4 never does, though its number is 4.
++    assert_eq!(
++        state.account_for(&FolderChoice::Account("4".into())),
++        None,
++        "a team account never answers to its number"
++    );
++    assert_eq!(state.account_for(&FolderChoice::OwnLogin), None);
++
++    assert_eq!(state.orphans.len(), 1);
++    assert_eq!(state.orphans[0].was, "4");
++    assert_eq!(state.orphans[0].candidates, vec!["t4".to_string()]);
++    assert_eq!(state.watch_paths.len(), 2);
++}
++
++#[test]
++fn a_kyomei_before_0_9_keeps_no_bindings() {
++    let state = parse_state(
++        br#"{"schemaVersion":1,"activeAccountNumber":1,"accounts":[{"number":1,"authStatus":"valid","deliveries":[]}]}"#,
++    )
++    .expect("list");
++    assert!(!state.keeps_bindings);
++    assert_eq!(state.active, None, "0.8.0 names no active reference");
++    assert!(!state.accounts[0].disabled);
++    assert!(state.folders.is_empty() && state.watch_paths.is_empty());
++}
++
++fn args(dir: &Path) -> Vec<String> {
++    std::fs::read_to_string(dir.join("args"))
++        .expect("args")
++        .lines()
++        .map(str::to_string)
++        .collect()
++}
++
++#[gpui::test]
++async fn bind_switch_disable_and_enable_name_their_commands(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let kyomei = KyomeiCli::new(fake_kyomei_script(tmp.path(), 0, "{}"));
++    let dir = Path::new("/p/one/claude");
++    let executor = cx.executor();
++
++    for (choice, last) in [
++        (FolderChoice::Account("t4".into()), "t4"),
++        (FolderChoice::Active, "--active"),
++        (FolderChoice::OwnLogin, "--own-login"),
++    ] {
++        kyomei.bind(dir, &choice, &executor).await.expect("bind");
++        assert_eq!(
++            args(tmp.path()),
++            ["bind", "--config-dir", "/p/one/claude", last]
++        );
++    }
++    kyomei.switch("t4", &executor).await.expect("switch");
++    assert_eq!(args(tmp.path()), ["switch", "t4"]);
++    kyomei
++        .set_disabled("2", true, &executor)
++        .await
++        .expect("disable");
++    assert_eq!(args(tmp.path()), ["disable", "2"]);
++    kyomei
++        .set_disabled("2", false, &executor)
++        .await
++        .expect("enable");
++    assert_eq!(args(tmp.path()), ["enable", "2"]);
++}
++
++#[gpui::test]
++async fn already_in_the_state_asked_for_is_success(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let kyomei = KyomeiCli::new(fake_kyomei_script(tmp.path(), 2, ""));
++    let executor = cx.executor();
++    assert_eq!(kyomei.switch("t4", &executor).await, Ok(()));
++    assert_eq!(kyomei.set_disabled("2", true, &executor).await, Ok(()));
++    // bind has no "already": exit 2 there is a failure.
++    assert_eq!(
++        kyomei
++            .bind(Path::new("/p"), &FolderChoice::Active, &executor)
++            .await,
++        Err(AccountProblem::Failed(Some(2)))
++    );
++}
++
++#[gpui::test]
++async fn deliver_bound_names_no_account_and_an_own_login_delivers_nothing(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let executor = cx.executor();
++    let dir = tmp.path().join("claude");
++
++    let delivering = KyomeiCli::new(fake_kyomei_script(
++        tmp.path(),
++        0,
++        r#"{"schemaVersion":1,"delivered":{"account":4,"slot":"t4","configDir":"/c","expiresAt":"t"}}"#,
++    ));
++    let delivered = delivering
++        .deliver_bound(&dir, &executor)
++        .await
++        .expect("deliver")
++        .expect("an account");
++    assert_eq!(delivered.account, 4);
++    assert_eq!(
++        args(tmp.path()),
++        [
++            "deliver",
++            "--config-dir",
++            dir.to_str().expect("utf-8"),
++            "--json"
++        ]
++    );
++
++    let own_login = KyomeiCli::new(fake_kyomei_script(tmp.path(), 2, ""));
++    assert_eq!(own_login.deliver_bound(&dir, &executor).await, Ok(None));
++}
++
++/// A kyomei answering `SYNCED`, with its watch paths pointing at `watched`.
++fn synced_with_watch(dir: &Path, watched: &Path) -> std::path::PathBuf {
++    let answer = SYNCED.replace(
++        r#""watchPaths":["/k/vault","/k/placement.json"]"#,
++        &format!(r#""watchPaths":["{}"]"#, watched.display()),
++    );
++    fake_kyomei_script(dir, 0, &answer)
++}
++
++#[gpui::test]
++async fn a_change_to_a_watched_file_lists_kyomei_again(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let watched = tmp.path().join("placement.json");
++    std::fs::write(&watched, "{}").expect("write");
++    let kyomei = synced_with_watch(tmp.path(), &watched);
++    set_user_settings(
++        json!({ "claude_accounts": { "kyomei_path": kyomei.to_string_lossy() } }),
++        cx,
++    );
++
++    cx.update(ListedAccounts::refresh).await;
++    let state = cx.update(|cx| ListedAccounts::state(cx)).expect("listed");
++    assert_eq!(state.active.as_deref(), Some("t4"));
++
++    // Nothing changed: looking again runs no kyomei.
++    std::fs::remove_file(tmp.path().join("args")).expect("args");
++    cx.executor().advance_clock(Duration::from_secs(3));
++    cx.run_until_parked();
++    assert!(
++        !tmp.path().join("args").exists(),
++        "listed with nothing changed"
++    );
++
++    // `kyomei bind` in a terminal rewrote the placement file.
++    let file = std::fs::File::options()
++        .write(true)
++        .open(&watched)
++        .expect("open");
++    file.set_modified(SystemTime::now() + Duration::from_secs(60))
++        .expect("touch");
++    drop(file);
++    cx.executor().advance_clock(Duration::from_secs(3));
++    // The listing it starts runs a real process, which run_until_parked does not wait for.
++    for _ in 0..100 {
++        cx.run_until_parked();
++        if tmp.path().join("args").exists() {
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(50));
++    }
++    assert_eq!(args(tmp.path()), ["list", "--json"], "not listed again");
++}
++
++#[gpui::test]
++async fn a_reload_lists_again_however_fresh(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    init(cx);
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let kyomei = fake_kyomei_script(tmp.path(), 0, SYNCED);
++    set_user_settings(
++        json!({ "claude_accounts": { "kyomei_path": kyomei.to_string_lossy() } }),
++        cx,
++    );
++    cx.update(ListedAccounts::refresh).await;
++    std::fs::remove_file(tmp.path().join("args")).expect("args");
++    cx.update(ListedAccounts::refresh).await;
++    assert!(
++        !tmp.path().join("args").exists(),
++        "a fresh refresh ran kyomei"
++    );
++    cx.update(ListedAccounts::reload).await;
++    assert_eq!(args(tmp.path()), ["list", "--json"]);
++}
+diff --git a/crates/zeo_kyomei/src/test_support.rs b/crates/zeo_kyomei/src/test_support.rs
+index 77a30962..33007193 100644
+--- a/crates/zeo_kyomei/src/test_support.rs
++++ b/crates/zeo_kyomei/src/test_support.rs
+@@ -126,6 +126,7 @@ pub(crate) fn held_account(number: u32, alias: Option<&str>) -> KyomeiAccount {
+         deliveries: Vec::new(),
+         long_lived: false,
+         slot: None,
++        disabled: false,
+     }
+ }
+ 
+diff --git a/crates/zeo_kyomei/src/zeo_kyomei.rs b/crates/zeo_kyomei/src/zeo_kyomei.rs
+index 3253dcec..a84a8e5a 100644
+--- a/crates/zeo_kyomei/src/zeo_kyomei.rs
++++ b/crates/zeo_kyomei/src/zeo_kyomei.rs
+@@ -24,6 +24,7 @@ mod listed;
+ mod seed;
+ mod settings;
+ mod setup_token;
++mod state;
+ mod swap_notice;
+ mod swap_watch;
+ mod usage_cache;
+@@ -48,6 +49,7 @@ pub use settings::{
+     set_default_account, set_project_account, set_swap, step_threshold,
+ };
+ pub use setup_token::{add_setup_token_in_terminal, set_setup_tokens, setup_token_command};
++pub use state::{FolderChoice, KyomeiFolder, KyomeiState, OrphanedBinding};
+ pub use usage_cache::{FiveHourReading, KyomeiUsageCache};
+ 
+ /// Registers the settings and sets [`launch_env`] as the agents' launch step. Called once at
+@@ -158,10 +160,12 @@ mod settings_tests;
+ #[cfg(test)]
+ mod setup_token_tests;
+ #[cfg(test)]
+-mod swap_tests;
++mod state_tests;
+ #[cfg(test)]
+ mod swap_notice_tests;
+ #[cfg(test)]
++mod swap_tests;
++#[cfg(test)]
+ mod team_accounts_tests;
+ #[cfg(test)]
+ mod test_support;

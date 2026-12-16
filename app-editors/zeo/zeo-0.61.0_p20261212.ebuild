@@ -1860,7 +1860,7 @@ RDEPEND="
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
 	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
-	kyomei? ( >=app-crypt/kyomei-0.7.0 )
+	kyomei? ( >=app-crypt/kyomei-0.9.0 )
 	azukari? ( app-crypt/azukari )
 	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
@@ -2884,6 +2884,15 @@ src_prepare() {
 			# 0372 (0.60.0): the swap warning -- one notice per account and window, named by
 			# project, quiet on a restart, with the account that has room first.
 			"${FILESDIR}/0372-zeo-kyomei-one-swap-notice-per-account-and-window-named-by-project-not-repeated-on-a-restart.patch"
+			# 0373-0378 (0.61.0): kyomei holds which account each folder uses, the active account and
+			# the disabled ones (kyomei >= 0.9.0); Zeo reads that state and changes it only through
+			# kyomei's commands. 0373 the state and a cache that follows kyomei's files; 0375 launch
+			# and a one-time move of the settings into kyomei; 0377 the AI Accounts page (active
+			# account, Disable/Enable, orphaned bindings); 0378 the agent menu and the usage card.
+			"${FILESDIR}/0373-zeo-kyomei-kyomei-s-whole-state-its-commands-and-a-cache-that-follows-kyomei-s-files.patch"
+			"${FILESDIR}/0375-zeo-kyomei-kyomei-decides-a-project-s-account-and-the-settings-move-into-it-once.patch"
+			"${FILESDIR}/0377-settings-ui-the-ai-accounts-page-shows-and-changes-kyomei-s-active-account-disabled-accounts-and-orphans.patch"
+			"${FILESDIR}/0378-zeo-kyomei-agent-ui-the-agent-menu-and-the-usage-limit-card-choose-through-kyomei.patch"
 		)
 	fi
 
@@ -2905,6 +2914,11 @@ src_prepare() {
 			"${FILESDIR}/0293-agent-sandbox-settings-ui-the-jail-s-account-fixtures-name-long-lived.patch"
 			# 0367 (0.59.0): the jail's account picker names a team account by its slot.
 			"${FILESDIR}/0367-agent-sandbox-settings-ui-the-jail-s-account-picker-names-a-team-account-by-its-slot.patch"
+			# 0374/0376/0379 (0.61.0): the jail's side of 0373-0378 -- fixtures name disabled, the
+			# jail's account and its old fields move into kyomei, the picker binds through kyomei.
+			"${FILESDIR}/0374-agent-sandbox-settings-ui-the-jail-s-account-fixtures-name-disabled.patch"
+			"${FILESDIR}/0376-agent-sandbox-a-jail-s-account-is-kyomei-s-and-its-old-fields-move-into-kyomei.patch"
+			"${FILESDIR}/0379-settings-ui-the-jail-s-account-picker-chooses-through-kyomei.patch"
 		)
 	fi
 
