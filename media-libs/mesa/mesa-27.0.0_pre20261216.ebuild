@@ -378,7 +378,8 @@ pkg_setup() {
 
 # BENTOO-DIVERGENCE: PATCHES - astc-spirv1.2, a build fix for glslang
 # enforcing SPIR-V 1.2 on the ASTC decoder shader; python-close-generated-files,
-# a build fix for Python 3.15. Drop each when upstream carries it.
+# a build fix for Python 3.15; anv-bvh-batch-args-align8, a build fix for
+# glslang checking buffer_reference_align. Drop each when upstream carries it.
 # (util-rust-bindgen-wrapper-include left with _pre20261114: upstream now adds
 # the build root to the wrapper's include_directories itself.)
 PATCHES=(
@@ -389,6 +390,10 @@ PATCHES=(
 	# and under Python 3.15 intel_perf_metrics.{c,h} come out truncated
 	# with exit 0.  Drop when upstream closes the files itself.
 	"${FILESDIR}"/${PN}-python-close-generated-files.patch
+	# Build fix: glslang 77380f9e (2026-12-15) rejects a buffer_reference_align
+	# below the block's largest scalar; anv_batch_args holds uint64_t members
+	# but was declared with 4.  Drop when upstream carries it.
+	"${FILESDIR}"/${PN}-anv-bvh-batch-args-align8.patch
 )
 
 src_prepare() {
