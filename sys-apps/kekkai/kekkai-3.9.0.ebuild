@@ -4,22 +4,22 @@
 EAPI=8
 
 CRATES="
-	allocator-api2@0.2.21
+	allocator-api2@0.2.22
 	approx@0.5.1
-	arrayvec@0.7.6
+	arrayvec@0.7.9
 	asn1-rs-derive@0.6.0
 	asn1-rs-impl@0.2.0
 	asn1-rs@0.7.2
-	autocfg@1.5.1
+	autocfg@1.5.2
 	base64@0.23.1
 	bit-vec@0.9.1
 	bitflags@2.13.2
 	block-buffer@0.10.4
 	by_address@1.2.1
 	castaway@0.2.4
-	cc@1.4.7
-	cfg-if@1.0.4
-	cfg_aliases@0.2.1
+	cc@1.14.0
+	cfg-if@1.0.5
+	cfg_aliases@0.2.2
 	compact_str@0.9.1
 	convert_case@0.10.0
 	cpufeatures@0.2.17
@@ -40,36 +40,35 @@ CRATES="
 	either@1.19.0
 	enumflags2@0.7.12
 	enumflags2_derive@0.7.12
-	equivalent@1.0.2
-	errno@0.3.14
-	find-msvc-tools@0.1.13
+	equivalent@1.0.3
+	errno@0.3.15
+	find-msvc-tools@0.1.18
 	foldhash@0.2.0
 	generic-array@0.14.7
 	getrandom@0.2.17
-	hashbrown@0.16.1
-	hashbrown@0.17.1
+	hashbrown@0.17.2
 	heck@0.5.0
 	ident_case@1.0.1
-	indexmap@2.13.0
+	indexmap@2.15.0
 	indoc@2.0.8
 	instability@0.3.14
 	itertools@0.14.0
-	itoa@1.0.17
+	itoa@1.0.19
 	kasuari@0.4.13
-	landlock@0.4.4
+	landlock@0.4.8
 	lazy_static@1.5.1
 	lexopt@0.3.2
 	libc@0.2.191
 	libm@0.2.16
 	line-clipping@0.3.8
 	linux-raw-sys@0.12.1
-	litrs@1.0.1
+	litrs@1.1.0
 	lock_api@0.4.14
 	log@0.4.35
 	lru@0.18.5
-	memchr@2.8.0
+	memchr@2.8.4
 	minimal-lexical@0.2.1
-	mio@1.2.4
+	mio@1.2.6
 	nix@0.29.0
 	nom@7.1.3
 	num-bigint@0.4.8
@@ -87,8 +86,8 @@ CRATES="
 	pem@4.0.0
 	portable-atomic@1.15.0
 	powerfmt@0.2.1
-	proc-macro2@1.0.106
-	quote@1.0.44
+	proc-macro2@1.0.107
+	quote@1.0.47
 	ratatui-core@0.1.2
 	ratatui-crossterm@0.1.2
 	ratatui-widgets@0.3.2
@@ -99,35 +98,35 @@ CRATES="
 	rustc_version@0.4.1
 	rusticata-macros@4.1.0
 	rustix@1.1.6
-	rustls-pki-types@1.15.1
-	rustls-webpki@0.103.16
-	rustls@0.23.46
+	rustls-pki-types@1.16.0
+	rustls-webpki@0.103.17
+	rustls@0.23.48
 	rustversion@1.0.23
 	ryu@1.0.23
 	scopeguard@1.2.0
 	seccompiler@0.5.0
 	semver@1.0.28
-	serde@1.0.228
-	serde_core@1.0.228
-	serde_derive@1.0.228
-	serde_json@1.0.149
+	serde@1.0.230
+	serde_core@1.0.230
+	serde_derive@1.0.230
+	serde_json@1.0.157
 	serde_spanned@0.6.9
 	sha2@0.10.9
 	shlex@2.0.1
 	signal-hook-mio@0.2.5
-	signal-hook-registry@1.4.8
+	signal-hook-registry@1.4.9
 	signal-hook@0.3.18
-	smallvec@1.16.4
+	smallvec@1.16.6
 	static_assertions@1.1.0
 	strsim@0.11.1
 	strum@0.28.0
 	strum_macros@0.28.0
 	subtle@2.6.1
-	syn@2.0.117
-	syn@3.0.9
+	syn@2.0.119
+	syn@3.0.10
 	synstructure@0.13.2
-	thiserror-impl@2.0.18
-	thiserror@2.0.18
+	thiserror-impl@2.0.21
+	thiserror@2.0.21
 	time-core@0.1.9
 	time-macros@0.2.32
 	time@0.3.55
@@ -136,17 +135,16 @@ CRATES="
 	toml_edit@0.22.27
 	toml_write@0.1.2
 	typenum@1.20.1
-	unicode-ident@1.0.24
-	unicode-segmentation@1.13.3
+	unicode-ident@1.0.27
+	unicode-segmentation@1.14.0
 	unicode-truncate@2.0.1
-	unicode-width@0.2.2
+	unicode-width@0.2.3
 	untrusted@0.9.0
 	version_check@0.9.5
 	vt100@0.16.2
 	vte@0.15.0
 	wasi@0.11.1+wasi-snapshot-preview1
-	webpki-roots@0.26.11
-	webpki-roots@1.0.10
+	webpki-roots@1.0.12
 	winapi-i686-pc-windows-gnu@0.4.0
 	winapi-x86_64-pc-windows-gnu@0.4.0
 	winapi@0.3.9
@@ -162,11 +160,11 @@ CRATES="
 	windows_x86_64_gnu@0.52.6
 	windows_x86_64_gnullvm@0.52.6
 	windows_x86_64_msvc@0.52.6
-	winnow@0.7.14
+	winnow@0.7.15
 	x509-parser@0.18.1
 	yasna@0.6.0
-	zeroize@1.9.0
-	zmij@1.0.21
+	zeroize@1.9.2
+	zmij@1.0.23
 "
 
 # Upstream pins channel 1.97.1 in rust-toolchain.toml; the crate is edition 2024.
@@ -239,11 +237,11 @@ PATCHES+=(
 	"${WORKDIR}/${MY_PATCHES}"/ai-jail-hostname.patch
 )
 
-# Egress (§6.9, §6.53, the 2026-11-27 review): explicit ports in --allow-host,
-# --secret into HTTPS through a per-launch CA (adds rcgen to CRATES), SSH
-# through filtered egress, scoped secret substitution.
+# Egress (§6.9, §6.53, the 2026-11-27 review): --secret into HTTPS through a
+# per-launch CA (adds rcgen to CRATES), SSH through filtered egress, scoped
+# secret substitution. Explicit ports in --allow-host are upstream's since
+# v3.8.0 (31b67f2, #278), so ai-jail-host-ports.patch is gone.
 PATCHES+=(
-	"${WORKDIR}/${MY_PATCHES}"/ai-jail-host-ports.patch
 	"${WORKDIR}/${MY_PATCHES}"/ai-jail-secret-https.patch
 	"${WORKDIR}/${MY_PATCHES}"/ai-jail-ssh-proxy.patch
 	"${WORKDIR}/${MY_PATCHES}"/ai-jail-secret-scope.patch
@@ -276,6 +274,11 @@ PATCHES+=(
 # The rename, last: binary and package kekkai, the trusted store and data
 # directory under the new name with the ai-jail ones still read, KEKKAI_QUIET
 # before AI_JAIL_QUIET, the kekkai-chromium launcher.
+# kekkai's own, for macOS (Zeo platforms P2): off Linux, --help omits the
+# options that build refuses or ignores. A no-op on Linux; kept so the series
+# is one list. Before the rename.
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-macos-capabilities.patch )
+
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-rename.patch )
 
 src_prepare() {
