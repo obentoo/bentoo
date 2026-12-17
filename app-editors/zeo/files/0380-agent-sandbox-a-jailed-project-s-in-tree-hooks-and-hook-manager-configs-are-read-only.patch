@@ -1,0 +1,855 @@
+From 43afc111205da6aa8ed4f55f79f5cefe095682c7 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 16 Dec 2026 23:11:18 -0300
+Subject: [PATCH] agent_sandbox: a jailed project's in-tree hooks and
+ hook-manager configs are read-only
+
+A jailed agent could rewrite the hooks a root repository keeps in its own tree, and the
+operator's next `git commit` or `git push` -- on the host, outside any jail -- ran what it
+wrote (parity round 28, item 288; confirmed 2026-12-16 on two projects of this workspace:
+`kyomei` sets `core.hooksPath=.githooks` and runs a `pre-push` from it, `azukari` uses the
+pre-commit framework, whose shim in `.git/hooks` runs what `.pre-commit-config.yaml` names).
+
+What was already closed, and why it did not cover this: 0057 maps `<root>/.git` and
+`<root>/.zed` read-only, so `.git/hooks` and `.git/config` are out of reach; 0190 switches a
+writable repository's filter and diff drivers off and runs nested repositories untrusted
+(`core.hooksPath=/dev/null`) -- but only for the git Zeo itself runs. A hook the operator's own
+git runs reads the tree, and the tree is writable. 0062 deliberately does not screen
+`core.hooksPath`, because `GitBinary::build_command` overrides it for untrusted repositories;
+that again covers Zeo's git, not the operator's. Parity round 27's item 254 had the worry and
+round 28's researcher closed it on the `.git` argument; the verifier reopened it as 288.
+
+The operator's decision (2026-12-16): read-only. At every jailed start, for the project root
+and for every writable folder that is itself a repository (a `.git` at its top), the jail maps
+read-only (`hook_seal`, new):
+
+- the `core.hooksPath` target, read with git itself as 0062/0190 read config
+  (`git config --type=path --get core.hooksPath`: every scope, `~` expanded by git; discovery
+  stopped at the folder with GIT_CEILING_DIRECTORIES, so a repository above never answers for
+  it), joined to the working tree's top when relative, folded lexically, and resolved through
+  symlinks -- when either spelling lands inside one of the jail's writable folders;
+- the hook-manager entries present at the start, by each tool's documented names:
+  pre-commit's `.pre-commit-config.yaml` (pre-commit.com: "Add a file called
+  .pre-commit-config.yaml to the root of your project"; no `.yml` variant is documented);
+  husky's `.husky/` (typicode.github.io/husky; husky 9 points `core.hooksPath` at `.husky/_`);
+  lefthook's configs in every format and both spellings, main and `-local`
+  (`lefthook.{yml,yaml,toml,json,jsonc}`, `.lefthook.*`, `lefthook-local.*`,
+  `.lefthook-local.*`, and the dotless names under `.config/`), plus its script folders
+  `.lefthook/` (`source_dir`'s documented default) and `.lefthook-local/` (`source_dir_local`'s)
+  (lefthook.dev/configuration).
+
+What is mapped is always the writable folder's direct child holding the path. kekkai keeps a
+read-only map inside a writable one only there (`nested_ro_refusal`): a deeper one sits under an
+ordinary folder the agent can rename, taking the sealed subtree with it (measured in kekkai:
+`mv S/a S/a2; mkdir -p S/a/b` made `S/a/b` writable again), and kekkai drops the whole writable
+folder rather than keep it. So `core.hooksPath=tools/git/hooks` seals all of `tools/`, and a
+`.config/lefthook.yml` seals `.config/`.
+
+Not sealed, each logged at WARN as `agent_sandbox event=hooks_unsealed reason=...`:
+- a symlinked entry (`symlink`): a bind follows it and the agent can repoint the link; kekkai
+  would also refuse a writable folder holding one. The link's target is still sealed when it
+  lies in a writable folder;
+- a hooks path that does not exist at the start (`missing`): nothing to bind, and kekkai's own
+  rule is that a missing source is never mounted. The agent can create it;
+- a hooks path that is the writable folder itself (`whole_folder`).
+Nor is a hook-manager config the agent creates during the session: only what is present at the
+start is sealed (the operator's scope). A hooks path outside every writable folder is out of the
+agent's reach and left alone. What was sealed is logged at INFO as
+`agent_sandbox event=hooks_sealed count=N paths=[...]` -- paths only, never content.
+
+A writable folder's own `.git` stays writable, as before 0380: sealing it would take git from
+the agent in a folder the operator made writable. For such a folder this closes the in-tree half
+only; its `.git/hooks` and `.git/config` remain the agent's to write.
+
+A writable folder that is a repository is named at every start instead (the operator's decision
+of 2026-12-17). Its `.git/hooks` and `.git/config` cannot be sealed: they are two levels below
+the writable folder, so kekkai's `nested_ro_refusal` drops the whole folder (run with kekkai
+3.7.1: `--rw-map W --map W/.git/hooks` left `W` not writable at all), and the rule is right --
+under plain bwrap with those binds, `mv W/.git W/x; mkdir W/.git` succeeded and the agent could
+plant hooks the operator's next commit runs. Sealing all of `W/.git` would take git from the
+agent there. So for each extra writable folder whose `.git` is a folder or a file naming a
+`gitdir:` (a linked worktree or a submodule), the start logs one WARN `agent_sandbox
+event=hooks_unsealed reason=git_dir_writable path=<folder>` -- the path only -- and goes on;
+nothing is ever refused for it. The project root needs nothing: 0057 maps all of its `.git`
+read-only.
+
+Tests (`hook_seal`, 16, then 19): every config kind; nothing when absent; hooksPath relative,
+deep (sealed by its top folder), absolute, `..`-folded, through a symlink, into another writable
+folder, in `.git` (already sealed), the folder itself; outside and missing paths not mapped; a
+symlinked config left out; a writable folder that is a repository versus one that is not; git
+reading the value (`~` expanded) and not reading a parent repository's; and the launch argv
+holding each map as `--map`, never `--rw-map`; since 2026-12-17, a writable folder with a `.git`
+folder or `gitdir:` file reported, the root and a folder whose `.git` is neither not, and the
+launch logging the WARN while the folder stays `--rw-map`. Red: 2 of the 3 new failed before the
+check existed; each probe alone (the `gitdir:` file not read, every writable folder reported,
+the report dropped) failed again. The first 16, red first: 12 failed against a stub; the launch
+wiring and the discovery ceiling each failed alone when removed.
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 72f2f96f..c955951b 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -16,6 +16,7 @@ pub mod disk_watch;
+ pub mod egress_watch;
+ pub mod env_masks;
+ pub mod git_reach;
++pub mod hook_seal;
+ pub mod host_view;
+ pub mod jail_hostname;
+ pub mod jail_log;
+@@ -73,6 +74,8 @@ mod egress_watch_tests;
+ #[cfg(test)]
+ mod git_reach_tests;
+ #[cfg(test)]
++mod hook_seal_tests;
++#[cfg(test)]
+ mod host_view_launch_tests;
+ #[cfg(test)]
+ mod host_view_layer_tests;
+diff --git a/crates/agent_sandbox/src/hook_seal.rs b/crates/agent_sandbox/src/hook_seal.rs
+new file mode 100644
+index 00000000..83ef1e5a
+--- /dev/null
++++ b/crates/agent_sandbox/src/hook_seal.rs
+@@ -0,0 +1,294 @@
++//! The hooks a jailed project's repositories run on the host, mapped read-only in the jail
++//! (parity round 28, item 288; the operator's decision of 2026-12-16: read-only).
++//!
++//! 0057 maps `<root>/.git` read-only, so the jailed agent cannot write `.git/hooks` or point
++//! `core.hooksPath` elsewhere from `.git/config`. But a repository can keep its hooks in the
++//! tree: `core.hooksPath` naming a versioned folder (`kyomei`: `.githooks`), or a hook manager
++//! whose shim in `.git/hooks` runs what a versioned config names (`azukari`: pre-commit). Those
++//! files sit in the writable project, so the agent can rewrite them, and the operator's next
++//! `git commit` or `git push` -- on the host, outside any jail -- runs what it wrote.
++//!
++//! This module names what to map read-only, at the start, for the project root and for every
++//! writable folder that is itself a repository:
++//!
++//! - the `core.hooksPath` target, as git itself reads it (`git config --type=path`, which expands
++//!   `~`; a relative value is relative to the working tree's top, where git runs hooks), when it
++//!   resolves -- as written and through symlinks -- inside one of the jail's writable folders;
++//! - the hook-manager files present at the start, by each tool's documented names: pre-commit's
++//!   `.pre-commit-config.yaml` (pre-commit.com, "Add a file called .pre-commit-config.yaml to the
++//!   root of your project"); husky's `.husky/` (typicode.github.io/husky; husky 9 sets
++//!   `core.hooksPath` to `.husky/_`); lefthook's main and `-local` configs in every format it
++//!   reads (`lefthook.{yml,yaml,toml,json,jsonc}`, the same with a leading dot, and under
++//!   `.config/`), and its script folders `.lefthook/` (`source_dir`'s default) and
++//!   `.lefthook-local/` (`source_dir_local`'s) (lefthook.dev/configuration).
++//!
++//! What is mapped is always a direct child of the writable folder: kekkai keeps a read-only map
++//! inside a writable one only there, because a deeper one sits under a folder the agent can
++//! rename, taking the sealed subtree with it (kekkai `nested_ro_refusal`, measured: `mv S/a S/a2;
++//! mkdir -p S/a/b`). So `core.hooksPath = tools/git/hooks` seals all of `tools/`, and a
++//! `.config/lefthook.yml` seals `.config/`.
++//!
++//! Not sealed, and logged as such: a symlinked entry (a bind follows it, and the agent can
++//! repoint the link itself; kekkai would also refuse the writable folder holding one), a hooks
++//! path that does not exist at the start (nothing to bind; the agent may create it), and a hooks
++//! path that is the writable folder itself. Nor what a hook manager would read if it were
++//! created during the session: only what is present at the start is sealed.
++//!
++//! A writable folder's own `.git` stays writable, as before: sealing it would take git from the
++//! agent there. Its `.git/hooks` and `.git/config` are therefore still the agent's to write;
++//! what this closes for such a folder is only the in-tree half. They cannot be sealed alone
++//! either: they are two levels down, so kekkai refuses the writable folder (the rule above), and
++//! under plain bwrap `mv W/.git W/x; mkdir W/.git` rebuilds a `.git` around such binds
++//! (measured 2026-12-17). So each writable folder that is a repository -- a `.git` folder, or a
++//! `.git` file naming a `gitdir:` (a linked worktree or a submodule) -- is reported as
++//! [`Unsealed::GitDirWritable`] and logged at every start; the start goes on (the operator's
++//! decision of 2026-12-17). The root needs nothing: 0057 maps all of its `.git` read-only.
++
++use std::path::{Component, Path, PathBuf};
++
++/// Hook-manager entries named relative to a repository's top, each a direct child of it.
++const HOOK_MANAGER_ENTRIES: &[&str] = &[
++    ".pre-commit-config.yaml",
++    ".husky",
++    ".lefthook",
++    ".lefthook-local",
++    "lefthook.yml",
++    "lefthook.yaml",
++    "lefthook.toml",
++    "lefthook.json",
++    "lefthook.jsonc",
++    ".lefthook.yml",
++    ".lefthook.yaml",
++    ".lefthook.toml",
++    ".lefthook.json",
++    ".lefthook.jsonc",
++    "lefthook-local.yml",
++    "lefthook-local.yaml",
++    "lefthook-local.toml",
++    "lefthook-local.json",
++    "lefthook-local.jsonc",
++    ".lefthook-local.yml",
++    ".lefthook-local.yaml",
++    ".lefthook-local.toml",
++    ".lefthook-local.json",
++    ".lefthook-local.jsonc",
++];
++
++/// lefthook also reads the names without a leading dot from `.config/`, which is then sealed
++/// whole (a direct child, see the module comment).
++const LEFTHOOK_IN_DOT_CONFIG: &[&str] = &[
++    "lefthook.yml",
++    "lefthook.yaml",
++    "lefthook.toml",
++    "lefthook.json",
++    "lefthook.jsonc",
++    "lefthook-local.yml",
++    "lefthook-local.yaml",
++    "lefthook-local.toml",
++    "lefthook-local.json",
++    "lefthook-local.jsonc",
++];
++
++/// Why a hook path that should be sealed was not.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Unsealed {
++    /// The configured `core.hooksPath`, which does not exist at the start.
++    Missing(PathBuf),
++    /// A symlink, which a bind follows and the agent can repoint.
++    Symlink(PathBuf),
++    /// `core.hooksPath` is the writable folder itself, which cannot be read-only in its own jail.
++    WholeFolder(PathBuf),
++    /// A writable folder (not the root) that is a repository: its `.git`, hooks and config
++    /// included, stays the agent's to write. The path is the folder.
++    GitDirWritable(PathBuf),
++}
++
++impl Unsealed {
++    /// The log's word for it.
++    pub fn reason(&self) -> &'static str {
++        match self {
++            Self::Missing(_) => "missing",
++            Self::Symlink(_) => "symlink",
++            Self::WholeFolder(_) => "whole_folder",
++            Self::GitDirWritable(_) => "git_dir_writable",
++        }
++    }
++
++    pub fn path(&self) -> &Path {
++        match self {
++            Self::Missing(path)
++            | Self::Symlink(path)
++            | Self::WholeFolder(path)
++            | Self::GitDirWritable(path) => path,
++        }
++    }
++}
++
++/// What [`seal`] maps read-only, and what it could not.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct HookSeal {
++    pub maps: Vec<PathBuf>,
++    pub unsealed: Vec<Unsealed>,
++}
++
++impl HookSeal {
++    fn map(&mut self, path: PathBuf) {
++        if !self.maps.contains(&path) {
++            self.maps.push(path);
++        }
++    }
++
++    fn refuse(&mut self, why: Unsealed) {
++        if !self.unsealed.contains(&why) {
++            self.unsealed.push(why);
++        }
++    }
++}
++
++/// The jail's writable folders that are repositories, each with a `.git` at its top: the root
++/// first, then the writable folders. Only these are read with git and screened.
++pub fn repositories(root: &Path, rw_maps: &[PathBuf]) -> Vec<PathBuf> {
++    std::iter::once(root)
++        .chain(rw_maps.iter().map(PathBuf::as_path))
++        .filter(|folder| folder.join(".git").symlink_metadata().is_ok())
++        .map(Path::to_path_buf)
++        .collect()
++}
++
++/// The read-only maps for a jail whose writable folders are `root` and `rw_maps` (canonical,
++/// never nested in each other: `check_nesting` refuses that), given the `core.hooksPath` each
++/// repository among them has configured (`hooks_paths`, as git printed it). A `.git` is never
++/// mapped here: the root's is read-only already (0057), a writable folder's stays writable.
++pub fn seal(root: &Path, rw_maps: &[PathBuf], hooks_paths: &[(PathBuf, PathBuf)]) -> HookSeal {
++    let writable: Vec<&Path> = std::iter::once(root)
++        .chain(rw_maps.iter().map(PathBuf::as_path))
++        .collect();
++    let mut seal = HookSeal::default();
++    for folder in rw_maps.iter().filter(|folder| holds_git_dir(folder)) {
++        seal.refuse(Unsealed::GitDirWritable(folder.clone()));
++    }
++    for repo in repositories(root, rw_maps) {
++        for name in HOOK_MANAGER_ENTRIES {
++            seal_entry(&mut seal, repo.join(name));
++        }
++        let dot_config = repo.join(".config");
++        if LEFTHOOK_IN_DOT_CONFIG
++            .iter()
++            .any(|name| dot_config.join(name).symlink_metadata().is_ok())
++        {
++            seal_entry(&mut seal, dot_config);
++        }
++    }
++    for (repo, value) in hooks_paths {
++        let written = normalize(&repo.join(value));
++        let Ok(resolved) = std::fs::canonicalize(&written) else {
++            // Only a path in a writable folder matters: one outside is out of the agent's reach.
++            if inside_any(&written, &writable).is_some() {
++                seal.refuse(Unsealed::Missing(written));
++            }
++            continue;
++        };
++        for target in [written, resolved] {
++            let Some(folder) = inside_any(&target, &writable) else {
++                continue;
++            };
++            let first = target
++                .strip_prefix(folder)
++                .ok()
++                .and_then(|rest| rest.components().next());
++            let Some(first) = first else {
++                seal.refuse(Unsealed::WholeFolder(folder.to_path_buf()));
++                continue;
++            };
++            if first.as_os_str() == ".git" {
++                continue;
++            }
++            seal_entry(&mut seal, folder.join(first));
++        }
++    }
++    seal
++}
++
++/// Whether `folder` is a repository's top as git sees it: `.git` is a folder, or a file whose
++/// content starts with `gitdir:` (gitrepository-layout(5)). A symlinked `.git` is followed.
++fn holds_git_dir(folder: &Path) -> bool {
++    let dot_git = folder.join(".git");
++    match std::fs::metadata(&dot_git) {
++        Ok(metadata) if metadata.is_dir() => true,
++        Ok(metadata) if metadata.is_file() => {
++            std::fs::read(&dot_git).is_ok_and(|content| content.starts_with(b"gitdir:"))
++        }
++        _ => false,
++    }
++}
++
++/// Maps `path` when it exists and is no symlink.
++fn seal_entry(seal: &mut HookSeal, path: PathBuf) {
++    match path.symlink_metadata() {
++        Err(_) => {}
++        Ok(metadata) if metadata.is_symlink() => seal.refuse(Unsealed::Symlink(path)),
++        Ok(_) => seal.map(path),
++    }
++}
++
++/// The writable folder holding `path`, the folder itself included.
++fn inside_any<'a>(path: &Path, writable: &[&'a Path]) -> Option<&'a Path> {
++    writable
++        .iter()
++        .copied()
++        .find(|folder| path.starts_with(folder))
++}
++
++/// `path` with `.` and `..` folded lexically, as git joins a relative `core.hooksPath` to the
++/// working tree's top before the kernel resolves any symlink in it.
++fn normalize(path: &Path) -> PathBuf {
++    let mut out = PathBuf::new();
++    for component in path.components() {
++        match component {
++            Component::CurDir => {}
++            Component::ParentDir => {
++                out.pop();
++            }
++            other => out.push(other),
++        }
++    }
++    out
++}
++
++/// `core.hooksPath` for the repository at `repo`, read by git as it reads it before running a
++/// hook: every config scope, `--type=path` so `~` is expanded. `None` when unset, when git is
++/// missing or fails, or when `repo` is no repository's top: discovery stops at `repo`, so a
++/// repository above it never answers for it.
++pub async fn git_hooks_path(repo: &Path) -> Option<PathBuf> {
++    let mut command = smol::process::Command::new("git");
++    command
++        .arg("-C")
++        .arg(repo)
++        .args(["config", "--type=path", "--get", "core.hooksPath"])
++        .env_remove("GIT_DIR")
++        .env_remove("GIT_WORK_TREE")
++        .env_remove("GIT_COMMON_DIR")
++        .stdin(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null());
++    if let Some(parent) = repo.parent() {
++        command.env("GIT_CEILING_DIRECTORIES", parent);
++    }
++    let output = command.output().await.ok()?;
++    if !output.status.success() {
++        return None;
++    }
++    let text = String::from_utf8(output.stdout).ok()?;
++    let value = text.strip_suffix('\n').unwrap_or(&text);
++    (!value.is_empty()).then(|| PathBuf::from(value))
++}
++
++/// [`seal`] for a jail, reading each repository's `core.hooksPath` with git.
++pub async fn seal_jail(root: &Path, rw_maps: &[PathBuf]) -> HookSeal {
++    let mut hooks_paths = Vec::new();
++    for repo in repositories(root, rw_maps) {
++        if let Some(value) = git_hooks_path(&repo).await {
++            hooks_paths.push((repo, value));
++        }
++    }
++    seal(root, rw_maps, &hooks_paths)
++}
+diff --git a/crates/agent_sandbox/src/hook_seal_tests.rs b/crates/agent_sandbox/src/hook_seal_tests.rs
+new file mode 100644
+index 00000000..81eb2d9d
+--- /dev/null
++++ b/crates/agent_sandbox/src/hook_seal_tests.rs
+@@ -0,0 +1,381 @@
++// Parity round 28, item 288: a jailed project's in-tree hooks and hook-manager configs are mapped
++// read-only, so the agent cannot plant code the operator's next commit or push runs on the host.
++// Filter: `hook_seal`.
++//
++// Hostile halves:
++//   - wrongly OPEN: each config kind present at the start is in the maps; a `core.hooksPath`
++//     inside a writable folder is sealed by its direct child there, relative, deep or through a
++//     symlink; a writable folder that is itself a repository gets the same.
++//   - wrongly SEAL: a hooksPath outside every writable folder, one that does not exist, a
++//     writable folder that is no repository, and a symlinked entry (kekkai would refuse the
++//     writable folder that holds it) are never mapped.
++
++use std::os::unix::fs::symlink;
++use std::path::{Path, PathBuf};
++
++use gpui::TestAppContext;
++use serde_json::json;
++
++use crate::hook_seal::{Unsealed, git_hooks_path, seal};
++use crate::launch_tests::*;
++
++struct Tree {
++    _tmp: tempfile::TempDir,
++    base: PathBuf,
++    root: PathBuf,
++}
++
++fn tree() -> Tree {
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let base = tmp.path().canonicalize().expect("canonical");
++    let root = base.join("app");
++    std::fs::create_dir_all(root.join(".git")).expect("repo");
++    Tree {
++        _tmp: tmp,
++        base,
++        root,
++    }
++}
++
++fn file(path: &Path) {
++    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
++    std::fs::write(path, "x").expect("write");
++}
++
++fn dir(path: &Path) {
++    std::fs::create_dir_all(path).expect("mkdir");
++}
++
++/// `seal` over the root and `rw`, with `hooks` as the configured `core.hooksPath` per folder.
++fn sealed(t: &Tree, rw: &[PathBuf], hooks: &[(&Path, &str)]) -> crate::hook_seal::HookSeal {
++    let hooks: Vec<(PathBuf, PathBuf)> = hooks
++        .iter()
++        .map(|(folder, value)| (folder.to_path_buf(), PathBuf::from(value)))
++        .collect();
++    seal(&t.root, rw, &hooks)
++}
++
++#[test]
++fn hook_seal_maps_every_hook_manager_config_present() {
++    let t = tree();
++    let r = &t.root;
++    file(&r.join(".pre-commit-config.yaml"));
++    dir(&r.join(".husky/_"));
++    file(&r.join("lefthook.yml"));
++    file(&r.join(".lefthook.toml"));
++    file(&r.join("lefthook-local.yml"));
++    file(&r.join(".lefthook-local.json"));
++    dir(&r.join(".lefthook/pre-commit"));
++    dir(&r.join(".lefthook-local"));
++    file(&r.join(".config/lefthook.yaml"));
++    let seal = sealed(&t, &[], &[]);
++    for name in [
++        ".pre-commit-config.yaml",
++        ".husky",
++        "lefthook.yml",
++        ".lefthook.toml",
++        "lefthook-local.yml",
++        ".lefthook-local.json",
++        ".lefthook",
++        ".lefthook-local",
++        // `.config/lefthook.*` is deeper than a direct child: the whole `.config` holds.
++        ".config",
++    ] {
++        assert!(seal.maps.contains(&r.join(name)), "{name}: {:?}", seal.maps);
++    }
++    assert_eq!(seal.maps.len(), 9, "{:?}", seal.maps);
++    assert!(seal.unsealed.is_empty(), "{:?}", seal.unsealed);
++}
++
++#[test]
++fn hook_seal_maps_nothing_absent() {
++    let t = tree();
++    file(&t.root.join("README.md"));
++    dir(&t.root.join(".config/nvim"));
++    let seal = sealed(&t, &[], &[]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++}
++
++#[test]
++fn hook_seal_hooks_path_relative_inside_the_root() {
++    let t = tree();
++    dir(&t.root.join(".githooks"));
++    let seal = sealed(&t, &[], &[(&t.root, ".githooks")]);
++    assert_eq!(seal.maps, vec![t.root.join(".githooks")]);
++}
++
++#[test]
++fn hook_seal_hooks_path_deep_seals_its_top_folder() {
++    let t = tree();
++    dir(&t.root.join("tools/git/hooks"));
++    let seal = sealed(&t, &[], &[(&t.root, "tools/git/../git/hooks")]);
++    assert_eq!(seal.maps, vec![t.root.join("tools")]);
++}
++
++#[test]
++fn hook_seal_hooks_path_absolute_inside_the_root() {
++    let t = tree();
++    dir(&t.root.join("hooks"));
++    let absolute = t.root.join("hooks").display().to_string();
++    let seal = sealed(&t, &[], &[(&t.root, &absolute)]);
++    assert_eq!(seal.maps, vec![t.root.join("hooks")]);
++}
++
++#[test]
++fn hook_seal_hooks_path_outside_is_not_mapped() {
++    let t = tree();
++    dir(&t.base.join("shared-hooks"));
++    let outside = t.base.join("shared-hooks").display().to_string();
++    let seal = sealed(&t, &[], &[(&t.root, &outside)]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++    assert!(seal.unsealed.is_empty(), "{:?}", seal.unsealed);
++    let seal = sealed(&t, &[], &[(&t.root, "../shared-hooks")]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++}
++
++#[test]
++fn hook_seal_hooks_path_missing_is_not_mapped() {
++    let t = tree();
++    let seal = sealed(&t, &[], &[(&t.root, ".githooks")]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++    assert_eq!(
++        seal.unsealed,
++        vec![Unsealed::Missing(t.root.join(".githooks"))]
++    );
++}
++
++#[test]
++fn hook_seal_hooks_path_through_a_symlink() {
++    let t = tree();
++    dir(&t.root.join("hooks-real"));
++    symlink(t.root.join("hooks-real"), t.root.join(".githooks")).expect("symlink");
++    let seal = sealed(&t, &[], &[(&t.root, ".githooks")]);
++    // The target holds; the link itself cannot be bound, and the agent can repoint it.
++    assert_eq!(seal.maps, vec![t.root.join("hooks-real")]);
++    assert_eq!(
++        seal.unsealed,
++        vec![Unsealed::Symlink(t.root.join(".githooks"))]
++    );
++}
++
++#[test]
++fn hook_seal_hooks_path_the_folder_itself_cannot_be_sealed() {
++    let t = tree();
++    let seal = sealed(&t, &[], &[(&t.root, ".")]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++    assert_eq!(seal.unsealed, vec![Unsealed::WholeFolder(t.root)]);
++}
++
++#[test]
++fn hook_seal_hooks_path_in_the_git_dir_is_already_sealed() {
++    let t = tree();
++    dir(&t.root.join(".git/hooks"));
++    let seal = sealed(&t, &[], &[(&t.root, ".git/hooks")]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++}
++
++#[test]
++fn hook_seal_symlinked_config_is_left_out() {
++    let t = tree();
++    file(&t.base.join("elsewhere.yaml"));
++    symlink(
++        t.base.join("elsewhere.yaml"),
++        t.root.join(".pre-commit-config.yaml"),
++    )
++    .expect("symlink");
++    let seal = sealed(&t, &[], &[]);
++    assert!(seal.maps.is_empty(), "{:?}", seal.maps);
++    assert_eq!(
++        seal.unsealed,
++        vec![Unsealed::Symlink(t.root.join(".pre-commit-config.yaml"))]
++    );
++}
++
++#[test]
++fn hook_seal_writable_folder_that_is_a_repository() {
++    let t = tree();
++    let repo = t.base.join("lib");
++    dir(&repo.join(".git"));
++    dir(&repo.join(".husky"));
++    dir(&repo.join("scripts/hooks"));
++    let plain = t.base.join("data");
++    dir(&plain.join(".husky"));
++    let seal = sealed(
++        &t,
++        &[repo.clone(), plain.clone()],
++        &[(&repo, "scripts/hooks")],
++    );
++    assert!(seal.maps.contains(&repo.join(".husky")), "{:?}", seal.maps);
++    assert!(seal.maps.contains(&repo.join("scripts")), "{:?}", seal.maps);
++    assert!(
++        !seal.maps.contains(&plain.join(".husky")),
++        "no repository, no hooks: {:?}",
++        seal.maps
++    );
++}
++
++#[test]
++fn hook_seal_root_hooks_path_into_a_writable_folder() {
++    let t = tree();
++    let shared = t.base.join("shared");
++    dir(&shared.join("hooks"));
++    let into = shared.join("hooks").display().to_string();
++    let seal = sealed(&t, std::slice::from_ref(&shared), &[(&t.root, &into)]);
++    assert_eq!(seal.maps, vec![shared.join("hooks")]);
++}
++
++fn git(dir: &Path, args: &[&str]) {
++    let status = smol::block_on(
++        smol::process::Command::new("git")
++            .arg("-C")
++            .arg(dir)
++            .args(args)
++            .env("GIT_CONFIG_GLOBAL", "/dev/null")
++            .env("GIT_CONFIG_NOSYSTEM", "1")
++            .output(),
++    )
++    .expect("git");
++    assert!(status.status.success(), "git {args:?}: {status:?}");
++}
++
++#[test]
++fn hook_seal_reads_hooks_path_with_git() {
++    let t = tree();
++    std::fs::remove_dir_all(t.root.join(".git")).expect("rm");
++    git(&t.root, &["init", "-q"]);
++    assert_eq!(smol::block_on(git_hooks_path(&t.root)), None, "unset");
++    git(&t.root, &["config", "core.hooksPath", ".githooks"]);
++    assert_eq!(
++        smol::block_on(git_hooks_path(&t.root)),
++        Some(PathBuf::from(".githooks"))
++    );
++    // `--type=path`: git expands `~` itself, as it does when it runs the hook.
++    git(&t.root, &["config", "core.hooksPath", "~/hooks"]);
++    let expanded = smol::block_on(git_hooks_path(&t.root)).expect("set");
++    assert!(expanded.is_absolute(), "{expanded:?}");
++    assert!(expanded.ends_with("hooks"), "{expanded:?}");
++}
++
++#[test]
++fn hook_seal_reads_no_parent_repository() {
++    let t = tree();
++    std::fs::remove_dir_all(t.root.join(".git")).expect("rm");
++    git(&t.root, &["init", "-q"]);
++    git(&t.root, &["config", "core.hooksPath", ".githooks"]);
++    let inner = t.root.join("inner");
++    dir(&inner);
++    assert_eq!(
++        smol::block_on(git_hooks_path(&inner)),
++        None,
++        "a folder that is no repository is not answered for by the one above it"
++    );
++}
++
++#[gpui::test]
++async fn hook_seal_launch_maps_the_hooks_read_only(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    std::fs::remove_dir_all(f.root.join(".git")).expect("rm");
++    git(&f.root, &["init", "-q"]);
++    git(&f.root, &["config", "core.hooksPath", ".githooks"]);
++    dir(&f.root.join(".githooks"));
++    file(&f.root.join(".pre-commit-config.yaml"));
++    dir(&f.root.join(".husky"));
++    file(&f.root.join("lefthook.yml"));
++    set_user_settings(sandbox(&f, true, json!(null), memory_off()), cx);
++    let project = project(&f, cx).await;
++    let (_, cmd) = jailed(run(&project, agent_cmd("/usr/bin/claude-agent-acp"), cx).await);
++    for name in [
++        ".githooks",
++        ".pre-commit-config.yaml",
++        ".husky",
++        "lefthook.yml",
++    ] {
++        let path = f.root.join(name).display().to_string();
++        assert_eq!(
++            count(&cmd.args, "--map", &path),
++            1,
++            "{name}: {:?}",
++            cmd.args
++        );
++        assert_eq!(count(&cmd.args, "--rw-map", &path), 0, "{name}");
++    }
++}
++
++// Operator's decision of 2026-12-17: a writable folder's `.git/hooks` and `.git/config` cannot
++// be sealed (kekkai keeps a read-only map only as a direct child, and `mv .git` would carry a
++// deeper one away), so each writable repository is named in a WARN instead, and the start goes
++// on.
++
++#[test]
++fn hook_seal_writable_repository_is_reported_unsealed() {
++    let t = tree();
++    let repo = t.base.join("lib");
++    dir(&repo.join(".git"));
++    let linked = t.base.join("worktree");
++    dir(&linked);
++    std::fs::write(linked.join(".git"), "gitdir: /elsewhere/.git/worktrees/w\n").expect("write");
++    let seal = sealed(&t, &[repo.clone(), linked.clone()], &[]);
++    assert_eq!(
++        seal.unsealed,
++        vec![
++            Unsealed::GitDirWritable(repo),
++            Unsealed::GitDirWritable(linked)
++        ]
++    );
++    assert_eq!(seal.unsealed[0].reason(), "git_dir_writable");
++}
++
++#[test]
++fn hook_seal_root_and_non_repositories_are_not_reported() {
++    let t = tree();
++    let plain = t.base.join("data");
++    dir(&plain);
++    let not_a_link = t.base.join("notes");
++    file(&not_a_link.join(".git"));
++    let seal = sealed(&t, &[plain, not_a_link], &[]);
++    assert!(
++        seal.unsealed.is_empty(),
++        "the root's .git is read-only (0057); a folder with no git dir is no repository: {:?}",
++        seal.unsealed
++    );
++}
++
++#[gpui::test]
++async fn hook_seal_launch_warns_for_a_writable_repository(cx: &mut TestAppContext) {
++    use crate::test_log_capture::{LogCapture, kv};
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    let repo = f.base.join("data/cache");
++    dir(&repo.join(".git"));
++    set_user_settings(
++        sandbox(
++            &f,
++            true,
++            json!({ "rw_maps": [repo.display().to_string()] }),
++            memory_off(),
++        ),
++        cx,
++    );
++    let project = project(&f, cx).await;
++    let logs = LogCapture::start();
++    let (_, cmd) = jailed(run(&project, agent_cmd("/usr/bin/claude-agent-acp"), cx).await);
++    assert_eq!(
++        count(&cmd.args, "--rw-map", &repo.display().to_string()),
++        1,
++        "the start goes on, the folder stays writable: {:?}",
++        cmd.args
++    );
++    let warned: Vec<_> = logs
++        .matching("event=hooks_unsealed")
++        .into_iter()
++        .filter(|(_, line)| kv(line).get("reason").map(String::as_str) == Some("git_dir_writable"))
++        .collect();
++    assert_eq!(warned.len(), 1, "{:?}", logs.lines());
++    assert_eq!(warned[0].0, log::Level::Warn);
++    assert!(
++        warned[0].1.contains(&repo.display().to_string()),
++        "{}",
++        warned[0].1
++    );
++}
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 9aa06959..6e1f78a6 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -725,6 +725,9 @@ struct Checked {
+     /// own paths; never the host's config dir itself, whose login stays out. `skills` goes with
+     /// the Skills switch, `agents` with `agent_ro_maps`.
+     shared_ro_maps: Vec<PathBuf>,
++    /// The repositories' hooks and hook-manager configs in the writable folders, read-only
++    /// whatever Skills says (`hook_seal`, item 288).
++    hook_ro_maps: Vec<PathBuf>,
+     /// The cores this jail reserves, already in `limit_args` as `--cpus` (§6.63).
+     cpu_reservation: Option<CpuReservation>,
+     rw_maps: Vec<PathBuf>,
+@@ -888,6 +891,7 @@ impl LocalLaunch {
+         if let Some((_, folder)) = &checked.ssh_agent {
+             ro_maps.push(folder.clone());
+         }
++        ro_maps.extend(checked.hook_ro_maps.iter().cloned());
+         if !connectors
+             && !env_names
+                 .iter()
+@@ -1367,6 +1371,28 @@ impl LocalLaunch {
+             }
+         }
+ 
++        // Item 288: what the operator's next commit or push runs on the host, out of the
++        // agent's reach. Read with git (it is the operator's git that will run them).
++        let hook_seal = crate::hook_seal::seal_jail(&canonical_root, &rw_maps).await;
++        if !hook_seal.maps.is_empty() {
++            log::info!(
++                "agent_sandbox event=hooks_sealed count={} paths={:?}",
++                hook_seal.maps.len(),
++                hook_seal
++                    .maps
++                    .iter()
++                    .map(|path| path.display().to_string())
++                    .collect::<Vec<_>>()
++            );
++        }
++        for unsealed in &hook_seal.unsealed {
++            log::warn!(
++                "agent_sandbox event=hooks_unsealed reason={} path={:?}",
++                unsealed.reason(),
++                unsealed.path().display().to_string()
++            );
++        }
++
+         Ok(Checked {
+             root: canonical_root,
+             ai_jail,
+@@ -1393,6 +1419,7 @@ impl LocalLaunch {
+                 .filter(|map| !rw_maps.iter().any(|rw| map.starts_with(rw)))
+                 .collect(),
+             agent_ro_maps,
++            hook_ro_maps: hook_seal.maps,
+             cpu_reservation,
+             rw_maps,
+             allow_hosts,

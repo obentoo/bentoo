@@ -17,9 +17,9 @@ CRATES="
 	adler2@2.0.1
 	adler32@1.2.0
 	aes@0.9.4
-	agent-client-protocol-derive@5.8.0
-	agent-client-protocol-schema@1.24.0
-	agent-client-protocol@5.8.0
+	agent-client-protocol-derive@5.9.0
+	agent-client-protocol-schema@1.25.0
+	agent-client-protocol@5.9.0
 	ahash@0.8.12
 	aho-corasick@1.1.3
 	aliasable@0.1.3
@@ -240,19 +240,19 @@ CRATES="
 	cpubits@0.1.1
 	cpufeatures@0.2.17
 	cpufeatures@0.3.0
-	cranelift-assembler-x64-meta@0.135.9
-	cranelift-assembler-x64@0.135.9
-	cranelift-bforest@0.135.9
-	cranelift-bitset@0.135.9
-	cranelift-codegen-meta@0.135.9
-	cranelift-codegen-shared@0.135.9
-	cranelift-codegen@0.135.9
-	cranelift-control@0.135.9
-	cranelift-entity@0.135.9
-	cranelift-frontend@0.135.9
-	cranelift-isle@0.135.9
-	cranelift-native@0.135.9
-	cranelift-srcgen@0.135.9
+	cranelift-assembler-x64-meta@0.135.11
+	cranelift-assembler-x64@0.135.11
+	cranelift-bforest@0.135.11
+	cranelift-bitset@0.135.11
+	cranelift-codegen-meta@0.135.11
+	cranelift-codegen-shared@0.135.11
+	cranelift-codegen@0.135.11
+	cranelift-control@0.135.11
+	cranelift-entity@0.135.11
+	cranelift-frontend@0.135.11
+	cranelift-isle@0.135.11
+	cranelift-native@0.135.11
+	cranelift-srcgen@0.135.11
 	crash-handler@0.8.1
 	crc-catalog@2.4.0
 	crc-fast@1.9.0
@@ -376,8 +376,13 @@ CRATES="
 	fax_derive@0.2.0
 	fdeflate@0.3.7
 	fearless_simd@0.4.1
+	fearless_simd@1.3.0
 	ff@0.14.0
 	filedescriptor@0.8.3
+	filtra@0.1.1
+	filtra_core@0.1.1
+	filtra_kernels@0.1.1
+	filtra_types@0.1.1
 	find-msvc-tools@0.1.11
 	fixedbitset@0.5.7
 	flatbuffers@25.12.19
@@ -457,7 +462,7 @@ CRATES="
 	half@2.7.1
 	handlebars@4.5.0
 	handlebars@5.1.2
-	harfrust@0.12.0
+	harfrust@0.16.2
 	harfrust@0.5.0
 	hash32@0.3.1
 	hashbrown@0.12.3
@@ -900,8 +905,8 @@ CRATES="
 	pulldown-cmark-escape@0.10.1
 	pulldown-cmark@0.10.3
 	pulldown-cmark@0.13.6
-	pulley-interpreter@48.0.9
-	pulley-macros@48.0.9
+	pulley-interpreter@48.0.11
+	pulley-macros@48.0.11
 	pxfm@0.1.25
 	qoi@0.4.1
 	quick-error@1.2.3
@@ -944,6 +949,7 @@ CRATES="
 	rdrand@0.4.0
 	read-fonts@0.37.0
 	read-fonts@0.41.0
+	read-fonts@0.47.0
 	redox_syscall@0.5.18
 	redox_syscall@0.9.5
 	redox_users@0.5.2
@@ -958,7 +964,7 @@ CRATES="
 	renderdoc-sys@1.1.0
 	reqwest@0.11.27
 	reqwest@0.12.24
-	resvg@0.49.0
+	resvg@0.51.0
 	rfc6979@0.6.0
 	rgb@0.8.52
 	ring@0.17.14
@@ -1069,6 +1075,7 @@ CRATES="
 	siphasher@1.0.1
 	skrifa@0.40.0
 	skrifa@0.44.0
+	skrifa@0.50.0
 	slab@0.4.11
 	slotmap@1.0.7
 	smallvec@1.16.1
@@ -1255,7 +1262,7 @@ CRATES="
 	untrusted@0.9.0
 	url@2.5.9
 	urlencoding@2.1.3
-	usvg@0.49.0
+	usvg@0.51.0
 	utf-8@0.7.6
 	utf8-chars@3.0.6
 	utf8_iter@1.0.4
@@ -1302,22 +1309,22 @@ CRATES="
 	wasmparser@0.244.0
 	wasmparser@0.254.2
 	wasmprinter@0.254.2
-	wasmtime-c-api-impl@48.0.9
-	wasmtime-environ@48.0.9
-	wasmtime-internal-c-api-macros@48.0.9
-	wasmtime-internal-component-macro@48.0.9
-	wasmtime-internal-component-util@48.0.9
-	wasmtime-internal-core@48.0.9
-	wasmtime-internal-cranelift@48.0.9
-	wasmtime-internal-fiber@48.0.9
-	wasmtime-internal-jit-debug@48.0.9
-	wasmtime-internal-jit-icache-coherence@48.0.9
-	wasmtime-internal-unwinder@48.0.9
-	wasmtime-internal-versioned-export-macros@48.0.9
-	wasmtime-internal-wit-bindgen@48.0.9
+	wasmtime-c-api-impl@48.0.10
+	wasmtime-environ@48.0.11
+	wasmtime-internal-c-api-macros@48.0.10
+	wasmtime-internal-component-macro@48.0.11
+	wasmtime-internal-component-util@48.0.11
+	wasmtime-internal-core@48.0.11
+	wasmtime-internal-cranelift@48.0.11
+	wasmtime-internal-fiber@48.0.11
+	wasmtime-internal-jit-debug@48.0.11
+	wasmtime-internal-jit-icache-coherence@48.0.11
+	wasmtime-internal-unwinder@48.0.11
+	wasmtime-internal-versioned-export-macros@48.0.11
+	wasmtime-internal-wit-bindgen@48.0.11
 	wasmtime-wasi-io@48.0.7
 	wasmtime-wasi@48.0.7
-	wasmtime@48.0.9
+	wasmtime@48.0.11
 	wax@0.7.0
 	wayland-backend@0.3.15
 	wayland-client@0.31.11
@@ -1581,10 +1588,10 @@ declare -A GIT_CRATES=(
 	[tree-sitter-go]='https://github.com/zed-industries/tree-sitter-go;6862a49e3c5a7567a6c576420e9a8f944e198a85;tree-sitter-go-%commit%'
 	[tree-sitter-gomod]='https://github.com/camdencheek/tree-sitter-go-mod;2e886870578eeba1927a2dc4bd2e2b3f598c5f9a;tree-sitter-go-mod-%commit%'
 	[tree-sitter-gowork]='https://github.com/zed-industries/tree-sitter-go-work;acb0617bf7f4fda02c6217676cc64acb89536dc7;tree-sitter-go-work-%commit%'
-	[tree-sitter-language]='https://github.com/tree-sitter/tree-sitter;cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0;tree-sitter-%commit%/crates/language'
+	[tree-sitter-language]='https://github.com/tree-sitter/tree-sitter;80e2aa24464f4388d5436f9f13cd02bb46f0ff9c;tree-sitter-%commit%/crates/language'
 	[tree-sitter-md]='https://github.com/zed-industries/tree-sitter-markdown;b596e737286780d7bfa9fcddceaeeb754574b352;tree-sitter-markdown-%commit%'
 	[tree-sitter-typescript]='https://github.com/zed-industries/tree-sitter-typescript;e2c53597d6a5d9cf7bbe8dccde576fe1e46c5899;tree-sitter-typescript-%commit%'
-	[tree-sitter]='https://github.com/tree-sitter/tree-sitter;cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0;tree-sitter-%commit%/lib'
+	[tree-sitter]='https://github.com/tree-sitter/tree-sitter;80e2aa24464f4388d5436f9f13cd02bb46f0ff9c;tree-sitter-%commit%/lib'
 	[webrtc-sys-build]='https://github.com/zed-industries/livekit-rust-sdks;fbda05eb278b4a7c5be8fc9b2a92e9b62e732236;livekit-rust-sdks-%commit%/webrtc-sys/build'
 	[webrtc-sys]='https://github.com/zed-industries/livekit-rust-sdks;fbda05eb278b4a7c5be8fc9b2a92e9b62e732236;livekit-rust-sdks-%commit%/webrtc-sys'
 	[windows-capture]='https://github.com/zed-industries/windows-capture;f0d6c1b6691db75461b732f6d5ff56eed002eeb9;windows-capture-%commit%'
@@ -1604,14 +1611,14 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="3eac46f51dbe8de1931d2d6a617278879551c5fd"
+EGIT_COMMIT="7de85334f17d1260bd7b1ab88657028a2973f9d9"
 # GPUI left the Zed repository at 2b464f8ca (2026-12-09): gpui, its platform
 # crates, http_client, refineable, scheduler and sum_tree are now a git
 # dependency on zed-industries/gpui. Zeo patches six of those crates, so the
 # pinned GPUI is unpacked INSIDE the Zed tree, at gpui/, before the series is
 # applied (src_prepare), and patch 0314 points the workspace at that directory.
 # This must equal the `rev` Zed's own Cargo.toml names; src_prepare checks it.
-GPUI_COMMIT="66c3bc717f3930b216031296cecaadd5b5f78767"
+GPUI_COMMIT="ae352876787d0f3ec39592b7ba8fc6186eb4700e"
 # LLVM 23 only, so it is the default slot: llvm-r2 would always prefer slot 22
 # (its newest stable) whenever 22 is listed. RUST_NEEDS_LLVM ties the Rust slot
 # to it. RUST_MIN_VER is the newest stable Rust, 1.100.0, past upstream's
@@ -1749,7 +1756,7 @@ KEYWORDS="~amd64"
 # neovim only serves the vim tests, so it needs test.
 IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 	+claude-code-ide +devtools-bridge +devtools-panel +epic +extensions-cli inspector
-	+azukari +kekkai +kyomei +mimalloc neovim +remote-server screen-capture +system-node telemetry test tracy
+	+azukari +kekkai +kyomei +mimalloc neovim +remote-server +system-node telemetry test tracy
 	+voice +wayland gnome kde pdf"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
 # from the X and wayland flags this overlay adds (see the IUSE tag). ::gentoo
@@ -1811,12 +1818,6 @@ DEPEND="
 	media-libs/vulkan-loader[X?]
 	sys-apps/xdg-desktop-portal
 	virtual/zlib:=
-	screen-capture? (
-		wayland? (
-			media-video/pipewire
-			sys-apps/dbus
-		)
-	)
 	wayland? (
 		dev-libs/wayland
 		x11-libs/libxkbcommon[wayland]
@@ -2081,14 +2082,14 @@ src_prepare() {
 		# they land (a fourth, zed #67928 file drop after a key press, 0283, is in GPUI 66c3bc71
 		# since Zed 3eac46f5) -- #66837 shortcuts on dead
 		# keys (0284), #67745 an external agent's unsent prompt survives a restart (0285),
-		# #66544 Nautilus drops on X11 (0286); and a local MCP server inherits PATH and the
+		# #66544 Nautilus drops on X11 (was 0286, in GPUI ae352876 since Zed 7de85334); and a
+		# local MCP server inherits PATH and the
 		# toolchain homes, nothing else, from the project's shell (0287, before 0270 on purpose).
 		"${FILESDIR}/0280-theme-the-default-icon-theme-knows-more-of-the-files-zed-itself-opens.patch"
 		"${FILESDIR}/0281-svg-preview-an-svg-file-can-open-straight-in-its-preview.patch"
 		"${FILESDIR}/0282-agent-ui-sidebar-ui-a-thread-s-row-shows-its-primary-tag-and-a.patch"
 		"${FILESDIR}/0284-gpui-linux-a-shortcut-on-a-dead-key-works-on-international-layouts-zed-66837.patch"
 		"${FILESDIR}/0285-agent-ui-an-external-agent-thread-keeps-its-unsent-prompt-across-a-restart-zed-67745.patch"
-		"${FILESDIR}/0286-gpui-linux-a-file-dropped-from-nautilus-lands-on-x11-zed-66544.patch"
 		"${FILESDIR}/0287-project-a-local-mcp-server-learns-where-the-tools-are-and-nothing-else-from-the-shell.patch"
 		# 0289: the catalog follows 0281 and 0282 -- six new strings in sixteen languages.
 		"${FILESDIR}/0289-zeo-i18n-the-catalog-follows-0281-and-0282-6-new-strings-in-sixteen-languages.patch"
@@ -2674,6 +2675,32 @@ src_prepare() {
 			"${FILESDIR}/0364-agent-ui-the-composer-s-accents-and-autocorrection-rank-by-the-learned-history.patch"
 			# 0365: the two descriptions say so, in sixteen languages; last in the group for 0325's reason.
 			"${FILESDIR}/0365-settings-ui-zeo-i18n-the-accents-and-autocorrect-descriptions-say-what-ranks-by-the-history.patch"
+			# 0381: the Zeo badge beside the settings search filters the window to Zeo's settings (settings_ui.zeo_only).
+			"${FILESDIR}/0381-settings-ui-the-zeo-badge-beside-the-search-filters-the-window-to-zeo-s-settings.patch"
+			# 0382: the spell check languages get a sub-page: primary first, Make Primary/Remove, Add Language.
+			"${FILESDIR}/0382-settings-ui-spell-check-the-spell-check-languages-get-a-page-of-their-own.patch"
+			# 0383: the catalog follows 0381 and 0382 in sixteen languages; last in the group for 0325's reason.
+			"${FILESDIR}/0383-zeo-i18n-the-catalog-follows-0381-and-0382-in-sixteen-languages.patch"
+			# 0384: Up opens a Message History card above the composer (search, Enter replaces the
+			# draft, Ctrl+Z restores it); supersedes 0044's overwrite.
+			"${FILESDIR}/0384-agent-ui-up-opens-a-message-history-card-above-the-composer.patch"
+			# 0385: the composer's suggestions move to a card above it and the predicted word to ghost
+			# text (Tab/Right); supersedes 0361's strip in the thread composer.
+			"${FILESDIR}/0385-agent-ui-the-composer-s-suggestions-move-to-a-card-the-predicted-word-to-ghost-text.patch"
+			# 0386: the catalog follows 0384 and 0385 in sixteen languages; last in the group for 0325's reason.
+			"${FILESDIR}/0386-zeo-i18n-the-catalog-follows-0384-and-0385-in-sixteen-languages.patch"
+			# 0387: the /btw card becomes a conversation (follow-ups carry the earlier exchanges); Ask
+			# on the Side from a selection's menu, from the send button's chevron and Alt-Enter while a
+			# turn runs.
+			"${FILESDIR}/0387-agent-ui-the-btw-card-becomes-a-conversation-with-three-ways-in.patch"
+			# 0388: the catalog follows 0387 in sixteen languages; last in the group for 0325's reason.
+			"${FILESDIR}/0388-zeo-i18n-the-catalog-follows-0387-in-sixteen-languages.patch"
+			# 0389: a Sub-threads panel beside the thread (header button, Ctrl-Alt-Shift-T, the hidden
+			# mode's badge) and agent.threads_sidebar.sub_threads: nested (default), hidden or drill-in.
+			"${FILESDIR}/0389-agent-ui-sidebar-a-sub-threads-panel-and-a-setting-for-how-the-sidebar-shows-sub-threads.patch"
+			# 0390: the catalog follows 0389 in sixteen languages, and eight enum labels shown as
+			# written; last in the group for 0325's reason.
+			"${FILESDIR}/0390-zeo-i18n-the-catalog-follows-0389-in-sixteen-languages.patch"
 		)
 	fi
 
@@ -2827,8 +2854,11 @@ src_prepare() {
 			# 0324 (0.57.0, Zed #57402): Start in Bypass per jailed project; outside the jail it is dropped.
 			"${FILESDIR}/0324-agent-servers-settings-ui-a-jailed-project-can-start-its-agent-in-bypass.patch"
 			# 0341 (0.58.1, zeo#1): the Hooks view reads a jailed agent's Claude folder from its
-			# launch record; 0337 builds without kekkai since 0.58.1. Last of the group.
+			# launch record; 0337 builds without kekkai since 0.58.1.
 			"${FILESDIR}/0341-agent-ui-the-hooks-view-reads-a-jailed-agent-s-claude-folder-from-its-launch-record.patch"
+			# 0380 (round 28, item 288): the in-tree hooks and hook-manager configs of the root and of
+			# every writable repository are read-only in the jail. Last of the group.
+			"${FILESDIR}/0380-agent-sandbox-a-jailed-project-s-in-tree-hooks-and-hook-manager-configs-are-read-only.patch"
 		)
 	fi
 
@@ -3108,7 +3138,7 @@ src_prepare() {
 	NOTIFY_GIT+=", rev = \"${NOTIFY_COMMIT}\""
 	local NOTIFY_PATH="notify = \\{ path = \"${WORKDIR}/notify-${NOTIFY_COMMIT}/notify\""
 
-	local TREE_SITTER_COMMIT="cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0"
+	local TREE_SITTER_COMMIT="80e2aa24464f4388d5436f9f13cd02bb46f0ff9c"
 	local TREE_SITTER_GIT="tree-sitter = { git = \"https://github.com/tree-sitter/tree-sitter\""
 	TREE_SITTER_GIT+=", rev = \"${TREE_SITTER_COMMIT}\""
 	local TREE_SITTER_PATH="tree-sitter = \\{ path = \"${WORKDIR}/tree-sitter-${TREE_SITTER_COMMIT}/lib\""
@@ -3156,20 +3186,6 @@ src_prepare() {
 			-e 's/, "x11"//' \
 			-e 's/"x11", //' \
 			-i "${S}/crates/zed/Cargo.toml" || die "Failed to disable x11 feature"
-	fi
-
-	# Toggle screen-capture feature on gpui_platform
-	# The first expression deletes the whole LINE: since ef50ad95 the
-	# gpui_platform features array is multi-line, so removing only the text
-	# would leave an orphan comma ("extra comma in array") that makes the TOML
-	# invalid. The other three keep covering the inline form, in case upstream
-	# collapses the array again.
-	if ! use screen-capture; then
-		sed -e '/^[[:space:]]*"screen-capture",\?[[:space:]]*$/d' \
-			-e 's/"screen-capture", //' \
-			-e 's/, "screen-capture"//' \
-			-e 's/"screen-capture"//' \
-			-i "${S}/crates/zed/Cargo.toml" || die "Failed to disable screen-capture feature"
 	fi
 
 	# Enable neovim integration in vim crate
