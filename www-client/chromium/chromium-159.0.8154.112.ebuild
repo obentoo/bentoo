@@ -47,9 +47,16 @@ ESBUILD_VER="0.28.2"
 # third_party/typescript/README.chromium -- src_prepare checks it -- because
 # the compiler reads the lib.*.d.ts files the tarball ships beside it, which
 # Chromium patches (3pp/patches/typescript_native_preview.patch).
-# BENTOO-DIVERGENCE: BDEPEND - dev-lang/typescript or dev-lang/typescript-bin
-# at TSGO_VER: the system tsgo replaces the prebuilt one the ELF purge removes.
-# ::gentoo's 151 predates tsgo in the build.
+# BENTOO-DIVERGENCE: SRC_URI - TypeScript's source at TSGO_VER plus its
+# `go mod vendor` tree (distfiles.obentoo.org, the same distfiles
+# dev-lang/typescript uses): src_prepare builds tsgo from them to replace the
+# prebuilt one the ELF purge removes. Building it here, not depending on
+# dev-lang/typescript, keeps the system TypeScript free to move past the exact
+# version Chromium pins: a ~dev-lang/typescript-${TSGO_VER} BDEPEND blocked
+# every world update once 7.1.2 landed. On a bump that moves TSGO_VER, the
+# vendor tarball must exist on distfiles.obentoo.org (it does once
+# dev-lang/typescript has been bumped to that version). ::gentoo's 151
+# predates tsgo in the build.
 TSGO_VER="7.0.2"
 VIRTUALX_REQUIRED="pgo"
 
@@ -137,7 +144,10 @@ SRC_URI="https://github.com/chromium-linux-tarballs/chromium-tarballs/releases/d
 	test? (
 		https://chromium-fonts.storage.googleapis.com/${TEST_FONT} -> chromium-testfonts-${TEST_FONT:0:10}.tar.gz
 	)
-	pgo? ( https://github.com/elkablo/chromium-profiler/releases/download/v0.2/chromium-profiler-0.2.tar )"
+	pgo? ( https://github.com/elkablo/chromium-profiler/releases/download/v0.2/chromium-profiler-0.2.tar )
+	https://github.com/microsoft/TypeScript/archive/refs/tags/v${TSGO_VER}.tar.gz
+		-> typescript-${TSGO_VER}.tar.gz
+	https://distfiles.obentoo.org/typescript-${TSGO_VER}-vendor.tar.xz"
 
 # https://gitweb.gentoo.org/proj/chromium-tools.git/tree/get-chromium-licences.py @ 145.0.7632.76
 LICENSE="Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD BSD-2 Base64 Boost-1.0 CC-BY-3.0 CC-BY-4.0 Clear-BSD FFT2D FTL"
@@ -293,10 +303,6 @@ BDEPEND="
 	dev-lang/perl
 	>=dev-util/gperf-3.2
 	dev-util/esbuild:${ESBUILD_VER}
-	|| (
-		~dev-lang/typescript-${TSGO_VER}
-		~dev-lang/typescript-bin-${TSGO_VER}
-	)
 	dev-vcs/git
 	>=net-libs/nodejs-${NODE_VER}[inspector]
 	sys-apps/hwdata
@@ -487,6 +493,10 @@ src_unpack() {
 	unpack chromium-patches-copium-${COPIUM_COMMIT:0:10}.tar.gz
 
 	use pgo && unpack chromium-profiler-0.2.tar
+
+	# bentoo: TypeScript's source and its vendor tree, for the tsgo
+	# src_prepare builds; both land in ${WORKDIR}/TypeScript-${TSGO_VER}.
+	unpack typescript-${TSGO_VER}.tar.gz typescript-${TSGO_VER}-vendor.tar.xz
 
 	if use test; then
 		# This just contains a bunch of font files that need to be unpacked (or moved) to the correct location.
@@ -944,16 +954,22 @@ src_prepare() {
 		fi
 	done
 
-	# bentoo: the system tsgo, from dev-lang/typescript or -bin. Copied, not
-	# symlinked like the tools above: a noembed tsgo loads lib.*.d.ts from the
-	# directory of its resolved path, so a symlink would read the system's
-	# stock libs instead of the tarball's patched ones beside it, and WebUI
-	# code typed against Trusted Types stops compiling.
+	# bentoo: tsgo built from TypeScript ${TSGO_VER}'s source, offline from
+	# its vendor tree, with the flags dev-lang/typescript uses. `noembed`
+	# makes it load lib.*.d.ts from its own directory, which is how it picks
+	# up the patched copies the tarball ships beside it; WebUI code typed
+	# against Trusted Types does not compile with the stock ones.
+	local tsgo_src="${WORKDIR}/TypeScript-${TSGO_VER}/tsc"
 	local tsgo_dst="${S}/third_party/typescript/linux-amd64/src/lib/tsc"
-	cp "$(realpath "${BROOT}/usr/bin/tsgo")" "${tsgo_dst}" ||
-		die "Failed to copy the system tsgo to ${tsgo_dst}"
+	einfo "Building tsgo ${TSGO_VER} ..."
+	pushd "${tsgo_src}" >/dev/null || die
+	CGO_ENABLED=0 GOFLAGS="-mod=vendor" GOTOOLCHAIN=local GOPROXY=off \
+		GOCACHE="${T}/go-cache" GOPATH="${T}/go" GOWORK=off \
+		go build -trimpath -tags noembed -o "${tsgo_dst}" ./cmd/tsgo ||
+		die "Failed to build tsgo ${TSGO_VER}"
+	popd >/dev/null || die
 	[[ $("${tsgo_dst}" -v) == "Version ${TSGO_VER}" ]] ||
-		die "The system tsgo is not ${TSGO_VER}"
+		die "The tsgo built here is not ${TSGO_VER}"
 
 	# adjust python interpreter version
 	sed -i -e "s|\(^script_executable = \).*|\1\"${EPYTHON}\"|g" .gn || die
