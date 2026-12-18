@@ -57,6 +57,9 @@ KEYWORDS="-* ~amd64"
 # `kyomei add --setup-token` (0292), as app-editors/zeo requires.
 # kyomei >= 0.9.0 since 0.61.0: kyomei holds which account each project uses, the active
 # account and the disabled ones, and Zeo reads them from it (0375), as app-editors/zeo requires.
+# kyomei >= 0.10.0 since 0.63.0: a moved project re-keys kyomei's records with `kyomei move-dir`
+# and the host's own login comes back with `kyomei restore --host` (0394, 0395), as
+# app-editors/zeo requires.
 IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice gnome kde pdf"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
@@ -91,7 +94,7 @@ RDEPEND="
 		media-fonts/ubuntu-font-family
 	)
 	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
-	kyomei? ( >=app-crypt/kyomei-0.9.0 )
+	kyomei? ( >=app-crypt/kyomei-0.10.0 )
 	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
 	voice? ( app-accessibility/whisper-models[base] )
