@@ -103,4 +103,7 @@ pkg_postinst() {
 	elog ""
 	elog "It runs the Claude Code from dev-util/claude-code (/opt/bin/claude)."
 	elog "Set CLAUDE_CODE_EXECUTABLE to run another one."
+	elog ""
+	elog "Restart Zeo's agents (or Zeo) after updating: running agent processes"
+	elog "keep the old adapter code."
 }
