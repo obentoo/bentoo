@@ -3019,7 +3019,7 @@ src_prepare() {
 			# 0397: the catalog follows 0395 in sixteen languages; last in the group for 0325's reason.
 			"${FILESDIR}/0397-zeo-i18n-the-catalog-follows-0395-in-sixteen-languages.patch"
 			# 0400 (§6.83 step 4): a kyomei command that fails from a kyomei older than the companions
-			# floor says "kyomei 0.6.0 found, 0.9.0 needed" in the message it already reaches. On 0398.
+			# floor says "kyomei 0.6.0 found, 0.10.0 needed" in the message it already reaches. On 0398.
 			"${FILESDIR}/0400-zeo-kyomei-a-kyomei-older-than-the-series-needs-says-so-when-a-command-fails.patch"
 		)
 	fi
