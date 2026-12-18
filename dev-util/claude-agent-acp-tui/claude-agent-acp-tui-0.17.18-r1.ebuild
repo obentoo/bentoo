@@ -93,4 +93,7 @@ pkg_postinst() {
 	elog "    \"agent_servers\": {"
 	elog "        \"Claude Agent TUI\": { \"command\": \"claude-agent-acp-tui\", \"args\": [] }"
 	elog "    }"
+	elog ""
+	elog "Restart Zeo's agents (or Zeo) after updating: running agent processes"
+	elog "keep the old adapter code."
 }
