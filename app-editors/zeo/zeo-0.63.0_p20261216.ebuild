@@ -1778,7 +1778,13 @@ IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 # and of no other (eleven combinations of the optional groups checked).
 # test? requires the adapter flags the test-only patches (0050, 0051) are
 # generated on top of.
+# claude-agent-acp-plus is required (operator, 2026-12-18): Zeo is built around the
+# Claude Agent (Plus) adapter, and a selection without it was never shipped or tested
+# until 0.63.0's battery, which found two ungrouped patches leaning on the plus group
+# (0049's #[cfg(test)], 0024's v1 SessionId; both fixed in the series). The flag
+# stays in IUSE so the adapter's RDEPEND keeps its USE-conditional shape.
 REQUIRED_USE="
+	claude-agent-acp-plus
 	|| ( X wayland )
 	neovim? ( test )
 	kekkai? ( claude-agent-acp-plus devtools-bridge )
@@ -2143,6 +2149,33 @@ src_prepare() {
 		"${FILESDIR}/0370-agent-native-hooks-tool-input-as-claude-code-sees-it-subagentstop-no-file-read-per-call-background-deny.patch"
 		# 0371 (0.59.2): the en-US catalog follows 0369.
 		"${FILESDIR}/0371-zeo-i18n-the-catalog-follows-0369-the-hook-ask-prompt-and-its-cancel-message.patch"
+		# 0398 (§6.83 step 4): the companions table compiled in (crates/project/companions, held to
+		# zeo-patches' `companions` by check-sync.sh) and read against what Zeo finds; Plus or the TUI
+		# older than it fails to start as upstream's upgrade panel. Ungrouped: the adapters need no flag,
+		# and the kekkai and kyomei hooks (0399, 0400) build on it.
+		"${FILESDIR}/0398-project-agent-ui-the-companions-version-floors-are-compiled-in-and-an-old-plus-or-tui-is-the-upgrade-panel.patch"
+		# 0406: the catalog follows 0398 in sixteen languages -- the shortfall sentence both hooks say.
+		# New files only, ungrouped like 0398, so any USE selection has it.
+		"${FILESDIR}/0406-zeo-i18n-the-catalog-follows-0398-in-sixteen-languages.patch"
+		# 0401 (security audit §6.61, finding 2): a notebook's kernel, and the probe of the project's
+		# interpreters, wait for worktree trust; a `python -m` kernel never runs a module from the project
+		# (its working directory). On 0331, which turned the notebook editor on for everyone.
+		"${FILESDIR}/0401-repl-a-notebook-s-kernel-waits-for-worktree-trust-and-never-runs-a-module-from-the-project.patch"
+		# 0402 (§6.61, finding 1): the native agent's user hooks in a project's own Claude folder -- the
+		# jail's config dir, mapped read-write -- are read only through the link to the host's
+		# settings.json; a file of the folder's own is refused. On 0370. The project half is 0403 (kekkai).
+		"${FILESDIR}/0402-agent-the-native-agent-s-user-hooks-in-a-project-s-claude-folder-come-only-through-the-host-s-link.patch"
+		# 0409 (operator, 2026-12-17): a sub-page's breadcrumb truncates with an ellipsis, earlier
+		# segments first, so the page's name stays clear of "Edit in settings.json" (pt-BR ran it under
+		# it). The header and its overflow are upstream's, in every build, so UNGROUPED. 0410 keeps
+		# 0172's badge in the part that does not shrink.
+		"${FILESDIR}/0409-settings-ui-a-long-breadcrumb-gives-way-before-the-header-s-buttons.patch"
+		# 0411 (§6.61, finding 2, operator 2026-12-18): the SSH and WSL kernels start through 0401's
+		# safe module path too, so a module planted in the (remote) project never runs. On 0401.
+		"${FILESDIR}/0411-repl-a-remote-kernel-never-runs-a-module-from-the-project-either.patch"
+		# 0412 (§6.61, finding 2, operator 2026-12-18): a REPL session's kernel waits for worktree trust,
+		# as 0401's notebook kernel does. On 0401.
+		"${FILESDIR}/0412-repl-a-repl-session-s-kernel-waits-for-worktree-trust.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2701,6 +2734,20 @@ src_prepare() {
 			# 0390: the catalog follows 0389 in sixteen languages, and eight enum labels shown as
 			# written; last in the group for 0325's reason.
 			"${FILESDIR}/0390-zeo-i18n-the-catalog-follows-0389-in-sixteen-languages.patch"
+			# 0391 (§6.82): a moved project keeps its Claude folder, its history keys and its previous
+			# roots; relink_project runs the features registered with add_relink. Here, not ungrouped,
+			# because its first consumer is 0392 and the other two (0393, 0394) need plus anyway.
+			"${FILESDIR}/0391-claude-home-a-moved-project-keeps-its-claude-folder-its-history-keys-and-its-previous-roots.patch"
+			# 0392 (§6.82): a root renamed under an open worktree asks (the existing prompt) and moves Zeo's
+			# own records -- the workspace database except worktree trust, the thread stores, the colour.
+			"${FILESDIR}/0392-agent-ui-a-project-renamed-while-zeo-watches-it-asks-to-bring-its-threads-and-settings-along.patch"
+			# 0396: the catalog follows 0392 in sixteen languages; last in the group for 0325's reason.
+			"${FILESDIR}/0396-zeo-i18n-the-catalog-follows-0392-in-sixteen-languages.patch"
+			# 0410: 0172's Zeo badge is the last child of 0409's tail, beside the page's name, instead of
+			# after it on the row, where the tail's cap pushed it under "Edit in settings.json". The badge
+			# half of the operator's breadcrumb fix (2026-12-17), split from 0409 on 2026-12-18. On 0172,
+			# and 0382 for its test's page.
+			"${FILESDIR}/0410-settings-ui-0172-s-zeo-badge-stays-beside-the-page-s-name-in-a-long-breadcrumb.patch"
 		)
 	fi
 
@@ -2857,8 +2904,45 @@ src_prepare() {
 			# launch record; 0337 builds without kekkai since 0.58.1.
 			"${FILESDIR}/0341-agent-ui-the-hooks-view-reads-a-jailed-agent-s-claude-folder-from-its-launch-record.patch"
 			# 0380 (round 28, item 288): the in-tree hooks and hook-manager configs of the root and of
-			# every writable repository are read-only in the jail. Last of the group.
+			# every writable repository are read-only in the jail. Last of the group until 0.63.0.
 			"${FILESDIR}/0380-agent-sandbox-a-jailed-project-s-in-tree-hooks-and-hook-manager-configs-are-read-only.patch"
+			# 0393 (§6.82): a moved jailed project keeps its jail settings, state folder and kekkai policy.
+			# A relink feature of 0391; after 0380, the group's last before it.
+			"${FILESDIR}/0393-agent-sandbox-a-moved-project-keeps-its-jail-settings-state-folder-and-kekkai-policy.patch"
+			# 0399 (§6.83 step 4): a kekkai older than the companions floor is named in the lock's tooltip and
+			# on the Agent Sandbox page, beside the security floor's warning. On 0398.
+			"${FILESDIR}/0399-agent-sandbox-a-kekkai-older-than-the-series-needs-is-named-with-both-versions.patch"
+			# 0403 (§6.61, finding 1): a jailed project's own `.claude/settings*.json` hooks are held back from
+			# the native agent where 0277's reach says the jail writes them. On 0402 and 0277.
+			"${FILESDIR}/0403-agent-a-jailed-project-s-own-claude-hooks-are-held-back-from-the-native-agent.patch"
+			# 0404 (§6.61, finding 3): in a repository 0190 screens, status and the diff family get
+			# --ignore-submodules=dirty, so no submodule's own driver runs. On 0190.
+			"${FILESDIR}/0404-git-a-screened-repository-s-status-and-diff-leave-its-submodules-working-trees-alone.patch"
+			# 0405 (§6.61, finding 4): a root .git born in a jail that started without one is screened as
+			# writable, from a record beside the project's Claude folder. On 0190 and 0380.
+			"${FILESDIR}/0405-agent-sandbox-a-root-git-the-jailed-agent-created-is-screened-as-writable-not-trusted.patch"
+			# 0407 (r8, operator 2026-12-17): Trust This .git -- the git panel's callout and the settings
+			# page's Project Repository block ask one confirmation (Cancel first, so Enter cancels) and pin
+			# the root .git 0405 screens to a hash of its config, hooks, attributes and includes; Zeo's own
+			# Initialize Repository pins without asking. On 0405 and 0190.
+			"${FILESDIR}/0407-agent-sandbox-git-ui-settings-ui-trust-this-git-pins-a-root-git-the-jail-started-without.patch"
+			# 0408: the catalog follows 0407 in sixteen languages. New files and a test appended to 0407's;
+			# no English for its ids without 0407, so in this group, right after it.
+			"${FILESDIR}/0408-zeo-i18n-the-catalog-follows-0407-in-sixteen-languages.patch"
+			# 0413 (§6.61, finding 1, operator 2026-12-18): every start puts the Claude folder's settings.json
+			# link back when a jail replaced it -- the file moved aside to settings.json.jail-<stamp>, one
+			# toast. In kekkai: only a jail writes the folder, and 0298 last shaped these files. On 0402.
+			"${FILESDIR}/0413-claude-home-a-start-puts-the-folder-s-settings-json-link-back-and-says-so.patch"
+			# 0414 (operator 2026-12-18, overriding 2026-12-16): ai-memory's unauthenticated port is no
+			# longer forwarded into a jail; the Agent Sandbox page says why. On 0057.
+			"${FILESDIR}/0414-agent-sandbox-ai-memory-s-port-is-no-longer-forwarded-into-a-jail.patch"
+			# 0417: the catalog follows 0413 and 0414 in sixteen languages (the settings.json link toast and
+			# the ai-memory note). Translations only, plus a test appended to 0414's; no English for its ids
+			# without 0413 and 0414, so in this group, right after them.
+			"${FILESDIR}/0417-zeo-i18n-the-catalog-follows-0413-and-0414-in-sixteen-languages.patch"
+			# 0415 (§6.61, finding 2, operator 2026-12-18): a jailed project's notebook and REPL kernels and
+			# its interpreter probe run inside kekkai, over IPC sockets in a private folder. On 0401, 0412.
+			"${FILESDIR}/0415-repl-agent-sandbox-a-jailed-project-s-kernels-and-interpreter-probe-run-inside-its-jail.patch"
 		)
 	fi
 
@@ -2923,6 +3007,19 @@ src_prepare() {
 			"${FILESDIR}/0375-zeo-kyomei-kyomei-decides-a-project-s-account-and-the-settings-move-into-it-once.patch"
 			"${FILESDIR}/0377-settings-ui-the-ai-accounts-page-shows-and-changes-kyomei-s-active-account-disabled-accounts-and-orphans.patch"
 			"${FILESDIR}/0378-zeo-kyomei-agent-ui-the-agent-menu-and-the-usage-limit-card-choose-through-kyomei.patch"
+			# 0394 (§6.79, §6.82): kyomei restore --host and move-dir in the backend; a moved project's
+			# kyomei records follow it (a relink feature of 0391). Needs kyomei's feat/restore-move-dir.
+			"${FILESDIR}/0394-zeo-kyomei-restore-the-host-login-and-move-a-project-s-kyomei-records.patch"
+			# 0395 (§6.79): on a project on ~/.claude, the usage-limit card switches kyomei's active
+			# account after asking (the existing prompt), stopping Zeo's own agents on ~/.claude first and
+			# reconnecting them after (waiting up to 5 s for their processes to exit); and, while kyomei holds the
+			# host's saved login, "Give ~/.claude Its Own Login Back" through the same flow. On 0378 and 0394.
+			"${FILESDIR}/0395-agent-ui-the-usage-limit-card-switches-the-host-s-kyomei-account-for-a-project-on-claude.patch"
+			# 0397: the catalog follows 0395 in sixteen languages; last in the group for 0325's reason.
+			"${FILESDIR}/0397-zeo-i18n-the-catalog-follows-0395-in-sixteen-languages.patch"
+			# 0400 (§6.83 step 4): a kyomei command that fails from a kyomei older than the companions
+			# floor says "kyomei 0.6.0 found, 0.9.0 needed" in the message it already reaches. On 0398.
+			"${FILESDIR}/0400-zeo-kyomei-a-kyomei-older-than-the-series-needs-says-so-when-a-command-fails.patch"
 		)
 	fi
 
@@ -2949,6 +3046,9 @@ src_prepare() {
 			"${FILESDIR}/0374-agent-sandbox-settings-ui-the-jail-s-account-fixtures-name-disabled.patch"
 			"${FILESDIR}/0376-agent-sandbox-a-jail-s-account-is-kyomei-s-and-its-old-fields-move-into-kyomei.patch"
 			"${FILESDIR}/0379-settings-ui-the-jail-s-account-picker-chooses-through-kyomei.patch"
+			# 0416: a jailed kernel (0415) is handed no kyomei account and records no refusal -- the code
+			# it guards exists only in this group. Last of the group. Refreshed 0376 onto 0415's plan_with.
+			"${FILESDIR}/0416-agent-sandbox-a-jailed-kernel-is-handed-no-kyomei-account-and-records-no-refusal.patch"
 		)
 	fi
 

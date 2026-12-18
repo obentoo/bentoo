@@ -1,0 +1,398 @@
+From 706b482eb67fa6e9be2a508ad5dbb95db13bf1e9 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 21:18:00 -0300
+Subject: [PATCH] agent_sandbox: a root .git the jailed agent created is
+ screened as writable, not trusted
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`0190` screens every repository a jailed agent can write as untrusted (Zed's own overrides
+of hooks, ssh, credential helpers and external diff), with its filter and diff drivers off
+and commit signing pinned -- all but the project root's own `.git`, which keeps its trust
+because `0057` maps it read-only. `0380`'s header repeats it: "the root needs nothing".
+Both hold only when `.git` existed at the start: kekkai never mounts a source that does not
+exist, so in a project with no `.git` nothing guards the path. The agent can `git init`, write
+`.git/hooks/pre-commit`, `core.sshCommand`, `credential.helper`, or `gpg.program` with
+`commit.gpgsign=true`; Zeo classified that repository `RootGitDir`, ran it trusted with only
+its drivers off, and the operator's next commit, push or fetch from Zeo's git panel ran the
+agent's programs on the host (security audit §6.61, finding 4, Medium-Low).
+
+The rule: a jail start that finds no root `.git` (nothing at that path, not even a link)
+records it -- `jail-root-git-absent.json`, beside the project's Claude folder in Zeo's data
+dir, outside every map of the jail (only `claude/` below it is mapped) -- and logs
+`event=hooks_unsealed reason=git_dir_absent_at_start`. A jailed root with that record has its
+`.git` classified `Writable`, exactly like a repository the agent created anywhere else in
+the project, and the first such classification logs
+`event=hooks_unsealed reason=git_dir_created_in_jail path=<root>/.git`; each later start says
+the same while the `.git` is there. The launch registry refreshes the reach when a start
+registers, so a `.git` created minutes into the first jailed session is screened from its
+first command.
+
+The record is persistent and nothing clears it. It must outlive Zeo, because the hooks the
+agent wrote outlive it; and it must outlive a later start that finds the `.git` present --
+the audit's "until a jail start finds it present" would trust it again at exactly that
+point, since mapping a `.git` read-only keeps what the agent already put in it. Deleting the
+record is how the operator trusts that repository again (the module comment says so).
+What it costs: a project jailed before anyone ran `git init`, and then initialised by the
+operator on the host, also runs untrusted in Zeo's git panel (no hooks, no credential
+helper or ssh command of its own) until the record is deleted. A project whose jail is
+turned off is unscreened, as `0190` has it for every repository.
+
+In the kekkai group, after `0399`; `JailReach` gains `roots_started_without_git`, so the two
+tests building it by hand take the default for it.
+
+Tests: `git_reach_a_root_git_dir_born_in_the_jail_is_writable` (classify, with a linked
+worktree), `git_reach_the_root_git_record_is_made_only_without_a_git_dir` (the record, and
+that it sits outside the Claude folder), and
+`git_reach_an_open_project_reads_the_root_git_record` (settings, an open project and the git
+store's reach check: `RootGitDir` without the record, the control; `Writable` with it).
+---
+ crates/agent_sandbox/src/agent_sandbox.rs     |  1 +
+ .../agent_sandbox/src/config_reach_tests.rs   |  1 +
+ crates/agent_sandbox/src/git_reach.rs         | 33 ++++++-
+ crates/agent_sandbox/src/git_reach_tests.rs   | 90 +++++++++++++++++++
+ crates/agent_sandbox/src/hook_seal.rs         |  4 +-
+ crates/agent_sandbox/src/launch.rs            | 25 ++++++
+ crates/agent_sandbox/src/root_git.rs          | 63 +++++++++++++
+ 7 files changed, 215 insertions(+), 2 deletions(-)
+ create mode 100644 crates/agent_sandbox/src/root_git.rs
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 038e3176..8c5c6233 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -32,6 +32,7 @@ pub mod probe;
+ mod project_keys;
+ mod relink;
+ pub mod restart_request;
++pub mod root_git;
+ mod settings;
+ pub mod skill_maps;
+ pub mod validate;
+diff --git a/crates/agent_sandbox/src/config_reach_tests.rs b/crates/agent_sandbox/src/config_reach_tests.rs
+index 3a0917a4..045b4f85 100644
+--- a/crates/agent_sandbox/src/config_reach_tests.rs
++++ b/crates/agent_sandbox/src/config_reach_tests.rs
+@@ -27,6 +27,7 @@ fn config_reach_writes_config_spares_only_the_roots_read_only_zed() {
+     let jail = JailReach {
+         roots: vec![PathBuf::from("/w/app")],
+         writable_folders: vec![PathBuf::from("/data/shared")],
++        ..JailReach::default()
+     };
+     let writes = |path: &str| jail.writes_config(Path::new(path));
+     assert!(!writes("/w/app/.zed/settings.json"));
+diff --git a/crates/agent_sandbox/src/git_reach.rs b/crates/agent_sandbox/src/git_reach.rs
+index 3648efa7..4e9b29bf 100644
+--- a/crates/agent_sandbox/src/git_reach.rs
++++ b/crates/agent_sandbox/src/git_reach.rs
+@@ -26,6 +26,9 @@ use crate::validate::expand_tilde;
+ pub struct JailReach {
+     pub roots: Vec<PathBuf>,
+     pub writable_folders: Vec<PathBuf>,
++    /// The roots among `roots` whose jail started with no `.git` (`root_git`, audit §6.61
++    /// finding 4): their `.git`, if any, is the agent's, so it is screened as writable.
++    pub roots_started_without_git: Vec<PathBuf>,
+ }
+ 
+ impl JailReach {
+@@ -39,7 +42,10 @@ impl JailReach {
+         let mut reach = AgentReach::None;
+         for root in &self.roots {
+             let own_git_dir = common_dir == root.join(".git");
+-            if own_git_dir {
++            if own_git_dir && self.roots_started_without_git.contains(root) {
++                log_git_dir_created_in_jail_once(common_dir);
++                return AgentReach::Writable;
++            } else if own_git_dir {
+                 reach = reach.max(AgentReach::RootGitDir);
+             } else if under(root) {
+                 return AgentReach::Writable;
+@@ -76,6 +82,22 @@ impl JailReach {
+     }
+ }
+ 
++/// Logs once per git dir: the reach is asked for every git command.
++fn log_git_dir_created_in_jail_once(git_dir: &Path) {
++    static LOGGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
++    let mut logged = LOGGED
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
++    if logged.iter().any(|seen| seen == git_dir) {
++        return;
++    }
++    logged.push(git_dir.to_path_buf());
++    log::warn!(
++        "agent_sandbox event=hooks_unsealed reason=git_dir_created_in_jail path={:?}",
++        git_dir.display().to_string()
++    );
++}
++
+ struct GitReachState {
+     reach: Arc<RwLock<JailReach>>,
+     projects: Vec<WeakEntity<Project>>,
+@@ -137,6 +159,11 @@ pub fn init(cx: &mut App) {
+     .detach();
+ }
+ 
++/// Recomputes the reach now: a jail start may have left a `root_git` record.
++pub(crate) fn refresh_reach(cx: &mut App) {
++    refresh(cx);
++}
++
+ /// Recomputes [`JailReach`] from the settings and every open local project.
+ fn refresh(cx: &mut App) {
+     let Some(state) = cx.try_global::<GitReachState>() else {
+@@ -150,6 +177,7 @@ fn refresh(cx: &mut App) {
+     let reach = state.reach.clone();
+     let settings = AgentSandboxSettings::get_global(cx);
+     let home = paths::home_dir();
++    let data_dir = claude_home::home_dirs(cx).data_dir;
+ 
+     let mut next = JailReach::default();
+     for project in &projects {
+@@ -165,6 +193,9 @@ fn refresh(cx: &mut App) {
+         for folder in settings.project_policy(&root).rw_maps {
+             JailReach::push(&mut next.writable_folders, expand_tilde(&folder, home));
+         }
++        if crate::root_git::started_without_git_dir(&data_dir, &root) {
++            JailReach::push(&mut next.roots_started_without_git, root.clone());
++        }
+         JailReach::push(&mut next.roots, root);
+     }
+ 
+diff --git a/crates/agent_sandbox/src/git_reach_tests.rs b/crates/agent_sandbox/src/git_reach_tests.rs
+index ecfba943..62fc0835 100644
+--- a/crates/agent_sandbox/src/git_reach_tests.rs
++++ b/crates/agent_sandbox/src/git_reach_tests.rs
+@@ -23,6 +23,7 @@ fn reach(roots: &[&str], folders: &[&str]) -> JailReach {
+     JailReach {
+         roots: roots.iter().map(PathBuf::from).collect(),
+         writable_folders: folders.iter().map(PathBuf::from).collect(),
++        ..JailReach::default()
+     }
+ }
+ 
+@@ -190,3 +191,92 @@ async fn git_reach_a_planted_filter_runs_when_the_jail_is_off(cx: &mut TestAppCo
+ async fn git_reach_a_planted_filter_does_not_run_in_a_jailed_project(cx: &mut TestAppContext) {
+     assert!(!planted_filter_runs(true, cx).await);
+ }
++
++/// Security audit §6.61, finding 4: a root whose jail started with no `.git` has its `.git`
++/// screened as writable -- the agent created it -- and a root that had one keeps its trust.
++#[test]
++fn git_reach_a_root_git_dir_born_in_the_jail_is_writable() {
++    let jail = JailReach {
++        roots_started_without_git: vec![PathBuf::from("/w/new")],
++        ..reach(&["/w/app", "/w/new"], &[])
++    };
++    assert_eq!(
++        jail.classify(Path::new("/w/app"), Path::new("/w/app/.git")),
++        AgentReach::RootGitDir
++    );
++    assert_eq!(
++        jail.classify(Path::new("/w/new"), Path::new("/w/new/.git")),
++        AgentReach::Writable
++    );
++    // A linked worktree of that repository shares its common directory, and its fate.
++    assert_eq!(
++        jail.classify(Path::new("/w/new/wt"), Path::new("/w/new/.git")),
++        AgentReach::Writable
++    );
++}
++
++/// The record a jail start leaves: only when the root has no `.git`, kept once made (the
++/// agent's hooks outlive the start that finds its `.git` present), and outside the Claude
++/// folder the jail maps read-write.
++#[test]
++fn git_reach_the_root_git_record_is_made_only_without_a_git_dir() {
++    let dir = tempfile::tempdir().unwrap();
++    let data_dir = std::fs::canonicalize(dir.path()).unwrap().join("data");
++    std::fs::create_dir(&data_dir).unwrap();
++    let with_git = dir.path().join("with-git");
++    std::fs::create_dir_all(with_git.join(".git")).unwrap();
++    let without_git = dir.path().join("without-git");
++    std::fs::create_dir_all(&without_git).unwrap();
++
++    assert!(!crate::root_git::note_jail_start(&data_dir, &with_git).unwrap());
++    assert!(!crate::root_git::started_without_git_dir(
++        &data_dir, &with_git
++    ));
++
++    assert!(crate::root_git::note_jail_start(&data_dir, &without_git).unwrap());
++    assert!(crate::root_git::started_without_git_dir(
++        &data_dir,
++        &without_git
++    ));
++    std::fs::create_dir(without_git.join(".git")).unwrap();
++    assert!(crate::root_git::note_jail_start(&data_dir, &without_git).unwrap());
++
++    let record = crate::root_git::record_path(&data_dir, &without_git);
++    let claude_dir = claude_home::project_claude_dir_in(&data_dir, &without_git);
++    assert!(
++        !record.starts_with(&claude_dir),
++        "{record:?} is in the jail"
++    );
++    assert_eq!(record.parent(), claude_dir.parent());
++}
++
++/// End to end through the settings and an open project: with the record of a start without
++/// `.git`, the git store's reach check screens the root's `.git` -- created here as the agent
++/// would -- as writable; without it, as the root's own (the control).
++#[gpui::test]
++async fn git_reach_an_open_project_reads_the_root_git_record(cx: &mut TestAppContext) {
++    init(cx);
++    cx.executor().allow_parking();
++    let dir = tempfile::tempdir().unwrap();
++    let root = std::fs::canonicalize(dir.path()).unwrap().join("project");
++    std::fs::create_dir(&root).unwrap();
++    std::fs::write(root.join("a.txt"), "a").unwrap();
++    set_jail(&root, true, cx);
++    let data_dir = cx.update(|cx| claude_home::home_dirs(cx).data_dir);
++    let _project = Project::test(fs::RealFs::new(None, cx.executor()), [root.as_path()], cx).await;
++    cx.run_until_parked();
++    git(&root, &["init", "-q", "-b", "main"]);
++    let git_dir = root.join(".git");
++    let classify = |cx: &mut TestAppContext| {
++        cx.update(|cx| (cx.global::<project::git_store::GitAgentReach>().0)(&root, &git_dir))
++    };
++    assert_eq!(classify(cx), AgentReach::RootGitDir);
++
++    std::fs::remove_dir_all(&git_dir).unwrap();
++    assert!(crate::root_git::note_jail_start(&data_dir, &root).unwrap());
++    git(&root, &["init", "-q", "-b", "main"]);
++    cx.update(crate::git_reach::refresh_reach);
++    let reach = classify(cx);
++    std::fs::remove_file(crate::root_git::record_path(&data_dir, &root)).ok();
++    assert_eq!(reach, AgentReach::Writable);
++}
+diff --git a/crates/agent_sandbox/src/hook_seal.rs b/crates/agent_sandbox/src/hook_seal.rs
+index 83ef1e5a..de2215b4 100644
+--- a/crates/agent_sandbox/src/hook_seal.rs
++++ b/crates/agent_sandbox/src/hook_seal.rs
+@@ -42,7 +42,9 @@
+ //! (measured 2026-12-17). So each writable folder that is a repository -- a `.git` folder, or a
+ //! `.git` file naming a `gitdir:` (a linked worktree or a submodule) -- is reported as
+ //! [`Unsealed::GitDirWritable`] and logged at every start; the start goes on (the operator's
+-//! decision of 2026-12-17). The root needs nothing: 0057 maps all of its `.git` read-only.
++//! decision of 2026-12-17). The root needs nothing: 0057 maps all of its `.git` read-only -- when
++//! it exists at the start. One the agent creates in a root that had none is screened as writable
++//! instead (`root_git`, security audit §6.61 finding 4).
+ 
+ use std::path::{Component, Path, PathBuf};
+ 
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 55da791e..b3941a6a 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -1570,6 +1570,29 @@ impl LocalLaunch {
+                 unsealed.path().display().to_string()
+             );
+         }
++        // Audit §6.61 finding 4: a root with no `.git` now has nothing guarding one the agent
++        // creates; the record screens it as writable (`root_git`). A failure is logged, not a
++        // refusal: the jail is no less safe for it, only that repository's trust is.
++        match crate::root_git::note_jail_start(&data_dir, root) {
++            Ok(true) => {
++                let git_dir = canonical_root.join(".git");
++                let reason = if git_dir.symlink_metadata().is_ok() {
++                    "git_dir_created_in_jail"
++                } else {
++                    "git_dir_absent_at_start"
++                };
++                log::warn!(
++                    "agent_sandbox event=hooks_unsealed reason={reason} path={:?}",
++                    git_dir.display().to_string()
++                );
++            }
++            Ok(false) => {}
++            Err(error) => log::error!(
++                "agent_sandbox event=root_git_record_failed root={:?} error={:?}",
++                root.display().to_string(),
++                error.to_string()
++            ),
++        }
+ 
+         Ok(Checked {
+             root: canonical_root,
+@@ -2157,6 +2180,8 @@ impl LaunchRegistry {
+         registry.next_id += 1;
+         let id = LaunchId(registry.next_id);
+         registry.launches.push((id, record));
++        // The start may have left a `root_git` record the git screen must read now.
++        crate::git_reach::refresh_reach(cx);
+         id
+     }
+ 
+diff --git a/crates/agent_sandbox/src/root_git.rs b/crates/agent_sandbox/src/root_git.rs
+new file mode 100644
+index 00000000..d5cc017c
+--- /dev/null
++++ b/crates/agent_sandbox/src/root_git.rs
+@@ -0,0 +1,63 @@
++//! Whether a jailed project's root `.git` was there when its jail started (security audit §6.61,
++//! finding 4).
++//!
++//! 0057 maps `<root>/.git` read-only, which is why 0190 lets the root's own repository keep its
++//! trust: the agent cannot write its hooks or config. But kekkai never mounts a source that does
++//! not exist, so in a project with no `.git` at the start nothing guards the path, and the agent
++//! can `git init` there and write `.git/hooks/pre-commit`, `core.sshCommand`, `credential.helper`
++//! or `gpg.program` with `commit.gpgsign`. Classified as the root's own repository it ran
++//! trusted, and the operator's next commit, push or fetch from Zeo's git panel ran those programs
++//! on the host.
++//!
++//! So a jail start that finds no root `.git` leaves a record beside the project's Claude folder
++//! -- in Zeo's data dir, outside every jail map (only the `claude/` folder below it is mapped) --
++//! and a root `.git` of a project with that record is screened as a writable repository: no
++//! trust (hooks, ssh command, credential helper, external diff), its drivers off and commit
++//! signing pinned, as 0190 does for a repository the agent created anywhere else in the project.
++//! The record outlives Zeo, because the hooks the agent wrote outlive it too, and it outlives a
++//! later start that finds the `.git` present: that start maps it read-only, which keeps what is
++//! already in it. Deleting the record is how the operator trusts that repository again.
++
++use std::io;
++use std::path::{Path, PathBuf};
++
++/// The record's file name, in the project's folder under Zeo's data dir.
++pub const ROOT_GIT_ABSENT_RECORD: &str = "jail-root-git-absent.json";
++
++/// Where the record of `root` lives: beside the project's Claude folder, never inside it.
++pub fn record_path(data_dir: &Path, root: &Path) -> PathBuf {
++    let claude_dir = claude_home::project_claude_dir_in(data_dir, root);
++    claude_dir
++        .parent()
++        .map_or_else(|| claude_dir.clone(), Path::to_path_buf)
++        .join(ROOT_GIT_ABSENT_RECORD)
++}
++
++/// At a jail start in `root`: records that it has no `.git` (nothing at that path, not even a
++/// link). Returns whether `root` has a record now. Blocking.
++pub fn note_jail_start(data_dir: &Path, root: &Path) -> io::Result<bool> {
++    let path = record_path(data_dir, root);
++    if path.is_file() {
++        return Ok(true);
++    }
++    if root.join(".git").symlink_metadata().is_ok() {
++        return Ok(false);
++    }
++    if let Some(parent) = path.parent() {
++        crate::launch::create_private_dir(data_dir, parent)?;
++    }
++    let record = serde_json::json!({
++        "root": root.display().to_string(),
++        "recorded_at": std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|elapsed| elapsed.as_secs())
++            .unwrap_or_default(),
++    });
++    claude_home::write_private_atomic(&path, record.to_string().as_bytes())?;
++    Ok(true)
++}
++
++/// Whether a jail of `root` started while it had no `.git`. Blocking (one `stat`).
++pub fn started_without_git_dir(data_dir: &Path, root: &Path) -> bool {
++    record_path(data_dir, root).is_file()
++}
+-- 
+2.56.1
+

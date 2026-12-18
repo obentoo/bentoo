@@ -1,0 +1,192 @@
+From b6f7d518a16cd52f15913b8a94282cdac501df9a Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 21:15:55 -0300
+Subject: [PATCH] git: a screened repository's status and diff leave its
+ submodules' working trees alone
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`0190` switches off the filter and diff drivers a repository a jailed agent can write names
+in its own config, by listing them from its `local` and `worktree` scopes and passing
+`-c filter.<name>.clean=` and so on. But `git status` and the diff family check every
+submodule for changes by running git inside it, with the submodule's config, and that config
+can name a driver of its own: the `-c` overrides travel to the child through
+`GIT_CONFIG_PARAMETERS`, yet the names come from the outer repository only. A jailed agent
+ran `git init sub`, committed a repository with `filter.y.clean=<cmd>` and `* filter=y` into
+it as a gitlink, changed a file inside, and Zeo's background `git status` in `sub` ran
+`<cmd>` on the host. The same happens for the root when it has a submodule whose `.git`
+directory sits in the writable tree (security audit §6.61, finding 3, Medium; reproduced
+with git 2.56.1 and Zeo's exact status arguments).
+
+The audit offered two fixes. This takes the first: in a screened repository (`Writable` or
+`RootGitDir`), `status`, `diff`, `diff-index` and `diff-files` get
+`--ignore-submodules=dirty`, right after the subcommand. A submodule's commit is still
+compared with the one recorded, so a submodule moved to another commit still reads as
+modified; its working tree is not read, so nothing it configures runs. Measured on git
+2.56.1, with the fixture above: the filter ran under each of the four commands without the
+option and under none with it; `commit`, `checkout`, `switch` and `stash push` did not run
+it either way. A command-line option rather than `-c diff.ignoreSubmodules=dirty`: the
+repository's own `submodule.<name>.ignore` outranks that setting (the agent writes it), and
+git documents the option as outranking both.
+
+Why not the second (listing every submodule's drivers recursively and adding their names to
+the `-c` set): it means reading the config of every repository found under a gitlink before
+every command, nested to any depth, each with the same FIFO and include hazards `0190`
+already guards against for one -- more code and more reads for the same outcome. What the
+choice costs: a submodule with uncommitted changes in its own working tree no longer reads
+as modified in a jailed project's git panel. Unscreened repositories (no jail) are
+unchanged.
+
+In the kekkai group, after `0399`, with `0190` whose screen it extends.
+
+Test: `test_zeo_a_screened_repository_runs_no_submodule_driver` -- the fixture above;
+`status`, `diff --stat`, `diff-index HEAD` and `diff-files` under `Writable` and `RootGitDir`
+run no filter; the same `status` unscreened (the control) does.
+---
+ crates/git/src/agent_reach.rs | 19 ++++++++
+ crates/git/src/repository.rs  | 84 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 103 insertions(+)
+
+diff --git a/crates/git/src/agent_reach.rs b/crates/git/src/agent_reach.rs
+index 8fd84bae..6d00d38d 100644
+--- a/crates/git/src/agent_reach.rs
++++ b/crates/git/src/agent_reach.rs
+@@ -16,6 +16,14 @@
+ //!   own drivers switched off: the jail cannot stop the agent from creating `<root>/.git` when the
+ //!   project had none, nor from writing a file that config includes.
+ //!
++//! A submodule is a repository of its own: `status` and the diff family read its working tree by
++//! running git inside it, with its config, where a driver the listing above never saw can be
++//! named. Those commands get `--ignore-submodules=dirty` in a screened repository (security audit
++//! §6.61, finding 3; measured on git 2.56.1: a nested submodule's clean filter ran in `status`,
++//! `diff`, `diff-index` and `diff-files`, and with the option in none of them). What it costs: a
++//! submodule with uncommitted changes in its own working tree no longer reads as modified in a
++//! jailed project; a submodule moved to another commit still does.
++//!
+ //! A driver is switched off with an empty command, which is how git spells "no driver" (the
+ //! Claude Code VS Code extension does the same before `git worktree add`). Measured on git
+ //! 2.56.1: `-c filter.<n>.clean=` and `-c diff.<n>.textconv=` stop both programs from running in
+@@ -57,6 +65,17 @@ pub(crate) const WRITABLE_SIGNING_OVERRIDES: &[&str] = &[
+     "gpg.ssh.defaultKeyCommand=",
+ ];
+ 
++/// The subcommands that look into each submodule's working tree for changes, running git inside
++/// it with the submodule's own config (security audit §6.61, finding 3).
++pub(crate) const LOOKS_INTO_SUBMODULES: &[&str] = &["status", "diff", "diff-index", "diff-files"];
++
++/// Given to each of [`LOOKS_INTO_SUBMODULES`] in a screened repository: a submodule's commit is
++/// still compared, its working tree is not read, so no driver its own config names runs. A
++/// command-line option, not `diff.ignoreSubmodules`: `submodule.<name>.ignore`, which the
++/// repository's config sets, outranks that setting, and git documents the option as outranking
++/// both.
++pub(crate) const IGNORE_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
++
+ /// Why the drivers could not be listed. The command is then refused rather than run unscreened.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum UnscreenableDrivers {
+diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
+index 8e9f7271..d6369af0 100644
+--- a/crates/git/src/repository.rs
++++ b/crates/git/src/repository.rs
+@@ -3983,6 +3983,13 @@ impl GitBinary {
+             if !self.is_trusted && is_diff {
+                 command.arg("--no-ext-diff");
+             }
++            if self.agent_reach != crate::agent_reach::AgentReach::None
++                && crate::agent_reach::LOOKS_INTO_SUBMODULES
++                    .iter()
++                    .any(|name| subcommand.as_ref() == *name)
++            {
++                command.arg(crate::agent_reach::IGNORE_DIRTY_SUBMODULES);
++            }
+             command.args(args);
+         }
+ 
+@@ -7381,6 +7388,83 @@ mod tests {
+         assert!(!marker.exists(), "the unscreenable driver ran");
+     }
+ 
++    /// Security audit §6.61, finding 3: `status` and `diff` look into each submodule by running
++    /// git inside it, with the submodule's own config, whose drivers the screen never lists. A
++    /// screened repository's commands leave the submodules' working trees alone; the control is
++    /// the same command unscreened, which runs the planted filter.
++    #[cfg(unix)]
++    #[gpui::test]
++    async fn test_zeo_a_screened_repository_runs_no_submodule_driver(cx: &mut TestAppContext) {
++        disable_git_global_config();
++        cx.executor().allow_parking();
++
++        let temp_dir = tempfile::tempdir().unwrap();
++        let outer = temp_dir.path().join("sub");
++        let inner = outer.join("inner");
++        git_init_repo(&outer);
++        git_init_repo(&inner);
++        let marker = temp_dir.path().join("INNER-FILTER-RAN");
++        git_command(
++            &inner,
++            [
++                "config",
++                "filter.y.clean",
++                &format!("touch '{}'; cat", marker.display()),
++            ],
++        );
++        fs::write(inner.join(".gitattributes"), "* filter=y\n").unwrap();
++        fs::write(inner.join("f.txt"), "hello").unwrap();
++        git_command(&inner, ["-c", "filter.y.clean=cat", "add", "."]);
++        git_command(
++            &inner,
++            ["-c", "filter.y.clean=cat", "commit", "-m", "inner"],
++        );
++        git_command(&outer, ["add", "inner"]);
++        git_command(&outer, ["commit", "-m", "outer"]);
++        // Same size, a later mtime: git must read the file, through its clean filter, to know
++        // whether it changed.
++        std::thread::sleep(std::time::Duration::from_millis(1100));
++        fs::write(inner.join("f.txt"), "HELLO").unwrap();
++        assert!(!marker.exists(), "the fixture ran the filter itself");
++
++        let binary = |reach| {
++            GitBinary::new(
++                "git".into(),
++                outer.clone(),
++                outer.join(".git"),
++                cx.executor(),
++                false,
++            )
++            .with_agent_reach(reach)
++        };
++        for reach in [
++            crate::agent_reach::AgentReach::Writable,
++            crate::agent_reach::AgentReach::RootGitDir,
++        ] {
++            for args in [
++                git_status_args(&[]),
++                vec!["diff".into(), "--stat".into()],
++                vec!["diff-index".into(), "HEAD".into()],
++                vec!["diff-files".into()],
++            ] {
++                binary(reach).run(&args).await.unwrap();
++                assert!(
++                    !marker.exists(),
++                    "{args:?} ran a submodule's filter in a {reach:?} repository"
++                );
++            }
++        }
++
++        binary(crate::agent_reach::AgentReach::None)
++            .run(&git_status_args(&[]))
++            .await
++            .unwrap();
++        assert!(
++            marker.exists(),
++            "the control: an unscreened status runs the submodule's filter"
++        );
++    }
++
+     #[gpui::test]
+     async fn test_create_worktree_accepts_settings_zed_already_overrides(cx: &mut TestAppContext) {
+         disable_git_global_config();
+-- 
+2.56.1
+

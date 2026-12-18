@@ -1,0 +1,1273 @@
+From 81c56d141aee49fe80a63b3fa4b0f7d1ebb3e3b4 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Fri, 18 Dec 2026 05:25:06 -0300
+Subject: [PATCH] repl, agent_sandbox: a jailed project's kernels and
+ interpreter probe run inside its jail
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Security audit §6.61, finding 2, for jailed projects (operator, 2026-12-18). 0401 and
+0412 hold a kernel until the worktree is trusted; once it is, the kernel and the
+interpreter probe ran the project's own interpreter (`.venv/bin/python`) on the host. In a
+jailed project that interpreter is a file the jailed agent can write, so trusting the
+worktree ran the agent's code outside its jail with the operator's rights.
+
+A jailed project's notebook kernel, REPL kernel and the probe that lists its interpreters
+now run inside kekkai, with the project's jail settings:
+
+- repl (`kernels/zeo_kernel_jail.rs`): a `KernelJail` hook, installed by Zeo's main, that
+  turns a kernel or probe command into a jailed one. Not installed (a build without kekkai,
+  the tests) means the upstream path. The probe asks the hook per interpreter in the
+  foreground and runs the answer in the background; a refusal never falls back to the
+  host (`event=python_kernelspec_probe_refused`).
+- The kernel cannot use TCP on loopback: kekkai gives the jail its own network namespace.
+  So a jailed kernel talks over Jupyter's IPC transport, unix sockets in a private 0700
+  folder `$XDG_RUNTIME_DIR/zeo/kernels/<uuid>`, mapped read-write into the jail and
+  removed when the kernel goes. Checked by hand with kekkai 3.9.0: a host process
+  connects to a unix socket made inside the jail through `--rw-map`.
+- The jailed request carries only the command's own program, args and env: never the
+  project's shell environment. 0401's safe module path is kept.
+- agent_sandbox (`launch::plan_kernel`): the agent's launch plan with three differences --
+  any program is accepted, not only a Claude adapter; the kernel's folders join the maps;
+  it is logged under the agent id `zeo-kernel`. `None` when the project runs unjailed,
+  `Err` when the jail refuses. A kernel is not registered with the LaunchRegistry, so it
+  has no lock, kill switch or reserved cores of its own.
+
+No new strings or visuals. 0416 (kyomei-kekkai) keeps kyomei's account away from it.
+
+Tests:
+- repl, kernels/zeo_kernel_jail_tests.rs (unix; the fake jail is a shell wrapper that
+  records its argv and runs nothing):
+  test_zeo_a_jailed_projects_interpreter_probe_runs_inside_its_jail,
+  test_zeo_a_refused_probe_never_runs_the_interpreter,
+  test_zeo_a_jailed_kernel_request_keeps_the_safe_path_and_no_shell_env,
+  test_zeo_a_jailed_kernel_connects_over_ipc_in_its_folder,
+  test_zeo_a_jailed_projects_kernel_starts_inside_its_jail (end to end through a Session).
+- agent_sandbox, kernel_jail_tests.rs:
+  zeo_a_jailed_projects_kernel_is_planned_inside_its_jail,
+  zeo_an_unjailed_projects_kernel_runs_as_before,
+  zeo_a_kernel_is_refused_when_its_jail_cannot_start.
+Red, one probe at a time, restored after each: the hook never installed -> the kernel
+end-to-end test failed; the probe ignoring the wrapper -> the probe test failed; the
+Claude-adapter check kept for kernels -> two kernel_jail_tests failed. Green: 20/20 with
+0401's and 0412's.
+
+Not covered: a real ipykernel inside a real jail (ipykernel is not installed on the build
+host), and an interrupt sent to a jailed kernel through kekkai.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/agent_sandbox/src/agent_sandbox.rs     |   2 +
+ crates/agent_sandbox/src/kernel_jail_tests.rs |  93 ++++++
+ crates/agent_sandbox/src/launch.rs            |  88 +++++-
+ crates/repl/src/kernels/mod.rs                |  46 ++-
+ crates/repl/src/kernels/native_kernel.rs      | 191 ++++++++---
+ crates/repl/src/kernels/zeo_kernel_jail.rs    | 223 +++++++++++++
+ .../repl/src/kernels/zeo_kernel_jail_tests.rs | 296 ++++++++++++++++++
+ crates/repl/src/notebook/notebook_ui.rs       |   2 +
+ crates/repl/src/repl.rs                       |   5 +-
+ crates/repl/src/session.rs                    |   8 +-
+ crates/zed/src/main.rs                        |  15 +
+ 11 files changed, 910 insertions(+), 59 deletions(-)
+ create mode 100644 crates/agent_sandbox/src/kernel_jail_tests.rs
+ create mode 100644 crates/repl/src/kernels/zeo_kernel_jail.rs
+ create mode 100644 crates/repl/src/kernels/zeo_kernel_jail_tests.rs
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 773fa222..d4e395aa 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -97,6 +97,8 @@ mod kekkai_path_tests;
+ #[cfg(test)]
+ mod kekkai_tests;
+ #[cfg(test)]
++mod kernel_jail_tests;
++#[cfg(test)]
+ mod launch_tests;
+ #[cfg(test)]
+ mod limits_tests;
+diff --git a/crates/agent_sandbox/src/kernel_jail_tests.rs b/crates/agent_sandbox/src/kernel_jail_tests.rs
+new file mode 100644
+index 00000000..7ba57f3b
+--- /dev/null
++++ b/crates/agent_sandbox/src/kernel_jail_tests.rs
+@@ -0,0 +1,93 @@
++//! Zeo (operator, 2026-12-18): a jailed project's notebook kernel, REPL kernel and interpreter
++//! probe are planned inside its jail, as its agent is (`launch::plan_kernel`, used by crate
++//! `repl`'s `zeo_kernel_jail`).
++
++use std::path::PathBuf;
++
++use gpui::TestAppContext;
++use project::agent_server_store::AgentServerCommand;
++use serde_json::{Value, json};
++
++use crate::launch::plan_kernel;
++use crate::launch_tests::*;
++
++fn kernel_cmd() -> AgentServerCommand {
++    AgentServerCommand {
++        path: PathBuf::from("/usr/bin/python3"),
++        args: vec!["-c".into(), "import ipykernel".into()],
++        env: Some(
++            [("VIRTUAL_ENV".to_string(), "/srv/app/.venv".to_string())]
++                .into_iter()
++                .collect(),
++        ),
++    }
++}
++
++#[gpui::test]
++async fn zeo_a_jailed_projects_kernel_is_planned_inside_its_jail(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    let project = project(&f, cx).await;
++    let sockets = f.base.join("run/zeo/kernels/k1");
++    std::fs::create_dir_all(&sockets).unwrap();
++
++    let (jailed, cwd) = plan_kernel(project, kernel_cmd(), vec![sockets.clone()], cx.to_async())
++        .await
++        .expect("not refused")
++        .expect("a jailed project's kernel runs in its jail");
++
++    assert_eq!(jailed.path, f.ai_jail);
++    assert_eq!(
++        cwd, f.root,
++        "kekkai binds the project root as its working directory"
++    );
++    let args = &jailed.args;
++    assert_eq!(
++        count(args, "--rw-map", &sockets.display().to_string()),
++        1,
++        "{args:?}"
++    );
++    // The kernelspec's own variables, by name only; their values ride in the spawn's env.
++    assert_eq!(count(args, "--env", "VIRTUAL_ENV"), 1, "{args:?}");
++    assert!(
++        !args.iter().any(|arg| arg.contains("/srv/app/.venv")),
++        "{args:?}"
++    );
++    let env = jailed.env.expect("the jail's whole environment");
++    assert_eq!(
++        env.get("VIRTUAL_ENV").map(String::as_str),
++        Some("/srv/app/.venv")
++    );
++    let at = args.iter().position(|arg| arg == "--").expect("a `--`");
++    assert_eq!(
++        &args[at + 1..],
++        &["/usr/bin/python3", "-c", "import ipykernel"],
++        "the kernel's argv, unchanged after `--`"
++    );
++}
++
++#[gpui::test]
++async fn zeo_an_unjailed_projects_kernel_runs_as_before(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    set_user_settings(sandbox(&f, false, Value::Null, memory_off()), cx);
++    let project = project(&f, cx).await;
++    let planned = plan_kernel(project, kernel_cmd(), Vec::new(), cx.to_async())
++        .await
++        .expect("not refused");
++    assert!(planned.is_none());
++}
++
++/// A jail that cannot start refuses the kernel: never a fallback to the host.
++#[gpui::test]
++async fn zeo_a_kernel_is_refused_when_its_jail_cannot_start(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    let mut settings = sandbox(&f, true, Value::Null, memory_off());
++    settings["agent_sandbox"]["ai_jail_path"] = json!(f.base.join("bin/missing"));
++    set_user_settings(settings, cx);
++    let project = project(&f, cx).await;
++    let planned = plan_kernel(project, kernel_cmd(), Vec::new(), cx.to_async()).await;
++    assert!(planned.is_err(), "{planned:?}");
++}
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 8bed9b45..5562a427 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -650,6 +650,79 @@ pub(crate) async fn plan_in(
+     configured_env: &HashSet<String>,
+     env: LaunchEnv,
+     cx: &mut AsyncApp,
++) -> LaunchPlan {
++    plan_with(agent_id, project, cmd, configured_env, env, None, cx).await
++}
++
++/// The agent id a jailed kernel or interpreter probe is planned, logged and journaled under.
++pub const KERNEL_AGENT_ID: &str = "zeo-kernel";
++
++/// Zeo (operator, 2026-12-18): how a jailed project's notebook kernel, REPL kernel or interpreter
++/// probe starts -- inside kekkai, with the project's jail settings, as its agent does (crate
++/// `repl`, `zeo_kernel_jail`). The project's own interpreter is a file the jailed agent writes,
++/// so on the host it ran the agent's code with the operator's rights.
++///
++/// The agent's plan, with three differences: any program is accepted (not only a Claude adapter),
++/// no kyomei account is delivered or recorded, and `rw_maps` (the kernel's socket folder) are
++/// mapped read-write besides the project's own. Only `cmd.env`'s names are forwarded, with their
++/// values. `Ok(None)` when the project runs unjailed (off, remote, no root), `Err` when the jail
++/// refuses: never a fallback to the host. Not registered with [`LaunchRegistry`]: a kernel is no
++/// agent session, so it has no lock, no kill switch and no reserved cores of its own.
++pub async fn plan_kernel(
++    project: Entity<Project>,
++    cmd: AgentServerCommand,
++    rw_maps: Vec<PathBuf>,
++    mut cx: AsyncApp,
++) -> anyhow::Result<Option<(AgentServerCommand, PathBuf)>> {
++    let configured_env: HashSet<String> = cmd
++        .env
++        .iter()
++        .flatten()
++        .map(|(name, _)| name.clone())
++        .collect();
++    let plan = plan_with(
++        AgentId::new(KERNEL_AGENT_ID),
++        &project,
++        cmd,
++        &configured_env,
++        LaunchEnv::from_process(),
++        Some(rw_maps),
++        &mut cx,
++    )
++    .await;
++    match plan.decision {
++        LaunchDecision::Jailed(record, mut jailed) => {
++            let spawn = plan.jail_spawn.ok_or_else(|| {
++                anyhow::anyhow!("agent sandbox: a jailed kernel came without its spawn plan")
++            })?;
++            log::info!(
++                "agent_sandbox event=kernel_launch jailed=true root={} rw_maps={}",
++                record.project_root.display(),
++                record.rw_maps.len()
++            );
++            jailed.env = Some(spawn.env.into_iter().collect());
++            Ok(Some((jailed, spawn.cwd)))
++        }
++        LaunchDecision::Unchanged(record) => {
++            log::debug!(
++                "agent_sandbox event=kernel_launch jailed=false reason={}",
++                record.reason.as_str()
++            );
++            Ok(None)
++        }
++        LaunchDecision::Refused(error) => Err(anyhow::Error::new(error)),
++    }
++}
++
++/// [`plan_in`], or a kernel's plan when `kernel_rw_maps` is `Some` ([`plan_kernel`]).
++async fn plan_with(
++    agent_id: AgentId,
++    project: &Entity<Project>,
++    cmd: AgentServerCommand,
++    configured_env: &HashSet<String>,
++    env: LaunchEnv,
++    kernel_rw_maps: Option<Vec<PathBuf>>,
++    cx: &mut AsyncApp,
+ ) -> LaunchPlan {
+     let (is_local, root, sandbox, memory, reserved_cpus) = cx.update(|cx| {
+         (
+@@ -670,6 +743,7 @@ pub(crate) async fn plan_in(
+         env,
+         executor: cx.background_executor().clone(),
+         reserved_cpus,
++        kernel_rw_maps,
+     };
+     if !is_local {
+         return LaunchPlan::without_spawn(LaunchDecision::Unchanged(
+@@ -703,6 +777,9 @@ struct LocalLaunch {
+     executor: BackgroundExecutor,
+     /// Every live reservation's cores, a core once per jail holding it (§6.63, `cpu_reserve`).
+     reserved_cpus: Vec<u32>,
++    /// `Some` for a kernel's plan ([`plan_kernel`]): the folders it needs writable besides the
++    /// project's own.
++    kernel_rw_maps: Option<Vec<PathBuf>>,
+ }
+ 
+ /// What the checks passed on to the generated command.
+@@ -753,7 +830,10 @@ struct Checked {
+ 
+ impl LocalLaunch {
+     async fn decide(self) -> LaunchPlan {
+-        if !is_claude_adapter(&self.agent_id, &self.cmd) && !resolves_to_adapter(&self.cmd.path) {
++        if self.kernel_rw_maps.is_none()
++            && !is_claude_adapter(&self.agent_id, &self.cmd)
++            && !resolves_to_adapter(&self.cmd.path)
++        {
+             return LaunchPlan::without_spawn(LaunchDecision::Unchanged(
+                 self.unmanaged_record(Reason::NotClaude),
+             ));
+@@ -852,6 +932,12 @@ impl LocalLaunch {
+             }
+         };
+         let mut checked = checked;
++        // A kernel's own folders (its sockets), after the checks: Zeo made them, private, for it.
++        for map in self.kernel_rw_maps.iter().flatten() {
++            if !checked.rw_maps.contains(map) {
++                checked.rw_maps.push(map.clone());
++            }
++        }
+         jail_secrets::allow_secret_hosts(&secrets, &mut checked.allow_hosts);
+         let secret_args = jail_secrets::secret_args(&secrets);
+         let forwarded = matches!(checked.memory_port, MemoryPort::Forwarded(_));
+diff --git a/crates/repl/src/kernels/mod.rs b/crates/repl/src/kernels/mod.rs
+index af70229d..ddb05559 100644
+--- a/crates/repl/src/kernels/mod.rs
++++ b/crates/repl/src/kernels/mod.rs
+@@ -21,6 +21,12 @@ pub use ssh_kernel::*;
+ 
+ mod wsl_kernel;
+ pub use wsl_kernel::*;
++// Zeo (USE kekkai): a jailed project's kernels and probe run inside kekkai.
++pub(crate) mod zeo_kernel_jail;
++pub use zeo_kernel_jail::{JailedProcess, KernelJail};
++#[cfg(test)]
++#[path = "zeo_kernel_jail_tests.rs"]
++mod zeo_kernel_jail_tests;
+ 
+ use std::collections::HashMap;
+ 
+@@ -464,6 +470,10 @@ pub fn python_env_kernel_specifications(
+         .map(|w| w.read(cx).abs_path());
+ 
+     let background_executor = cx.background_executor().clone();
++    // Zeo (operator, 2026-12-18): a jailed project's interpreters are probed inside its jail.
++    let jail_installed = zeo_kernel_jail::installed(cx);
++    let jail_project = project.clone();
++    let async_app = cx.to_async();
+ 
+     async move {
+         if !trusted {
+@@ -483,11 +493,30 @@ pub fn python_env_kernel_specifications(
+             return Ok(Vec::new());
+         };
+ 
+-        let kernelspecs = user_toolchains
++        let toolchains: Vec<_> = user_toolchains
+             .into_values()
+             .flatten()
+             .chain(toolchains.toolchains)
+-            .map(|toolchain| {
++            .collect();
++        // Asked one by one here, in the foreground: the jail's decision reads Zeo's state.
++        let mut jailed_probes = Vec::with_capacity(toolchains.len());
++        for toolchain in &toolchains {
++            jailed_probes.push(if jail_installed && !is_remote {
++                zeo_kernel_jail::jail_process(
++                    Some(&jail_project),
++                    zeo_kernel_jail::ipykernel_probe_command(toolchain.path.as_ref()),
++                    Vec::new(),
++                    &async_app,
++                )
++                .await
++            } else {
++                Ok(None)
++            });
++        }
++        let kernelspecs = toolchains
++            .into_iter()
++            .zip(jailed_probes)
++            .map(|(toolchain, jailed_probe)| {
+                 let wsl_distro = wsl_distro.clone();
+                 background_executor.spawn(async move {
+                     // For remote projects, we assume python is available assuming toolchain is reported.
+@@ -539,15 +568,10 @@ pub fn python_env_kernel_specifications(
+                     let python_path = toolchain.path.to_string();
+                     let environment_kind = extract_environment_kind(&toolchain.as_json);
+ 
+-                    // Zeo (security audit §6.61, finding 2): not from the working directory.
+-                    let probe =
+-                        format!("{}import ipykernel", native_kernel::PYTHON_DROP_CWD_PRELUDE);
+-                    let has_ipykernel = util::command::new_command(&python_path)
+-                        .args(&["-c", probe.as_str()])
+-                        .output()
+-                        .await
+-                        .map(|output| output.status.success())
+-                        .unwrap_or(false);
++                    // Zeo (security audit §6.61, finding 2): not from the working directory, and
++                    // inside the project's jail when it has one.
++                    let has_ipykernel =
++                        zeo_kernel_jail::run_ipykernel_probe(&python_path, jailed_probe).await;
+ 
+                     let mut env = HashMap::new();
+                     if let Some(python_bin_dir) = PathBuf::from(&python_path).parent() {
+diff --git a/crates/repl/src/kernels/native_kernel.rs b/crates/repl/src/kernels/native_kernel.rs
+index c11ac3d4..adaa8b53 100644
+--- a/crates/repl/src/kernels/native_kernel.rs
++++ b/crates/repl/src/kernels/native_kernel.rs
+@@ -11,7 +11,7 @@ use jupyter_protocol::{
+     connection_info::{ConnectionInfo, Transport},
+ };
+ use jupyter_zmq_client::dirs;
+-use project::{Fs, ProjectEnvironment};
++use project::{Fs, Project, ProjectEnvironment};
+ use smol::net::TcpListener;
+ use std::{
+     env,
+@@ -42,7 +42,7 @@ impl Eq for LocalKernelSpecification {}
+ 
+ impl LocalKernelSpecification {
+     #[must_use]
+-    fn command(
++    pub(crate) fn command(
+         &self,
+         connection_path: &PathBuf,
+         project_environment: &HashMap<String, String>,
+@@ -145,6 +145,8 @@ async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
+ pub struct NativeRunningKernel {
+     pub process: util::process::Child,
+     connection_path: PathBuf,
++    /// Zeo: a jailed kernel's folder (its connection file and sockets), removed with it.
++    jail_dir: Option<PathBuf>,
+     _process_status_task: Option<Task<()>>,
+     pub working_directory: PathBuf,
+     pub request_tx: mpsc::Sender<JupyterMessage>,
+@@ -167,57 +169,154 @@ impl NativeRunningKernel {
+         entity_id: EntityId,
+         working_directory: PathBuf,
+         project_environment: Option<Entity<ProjectEnvironment>>,
++        // Zeo: the project whose jail the kernel runs in, when it is jailed.
++        project: Option<Entity<Project>>,
+         fs: Arc<dyn Fs>,
+         // todo: convert to weak view
+         session: Entity<S>,
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Task<Result<Box<dyn RunningKernel>>> {
++        // Zeo (security audit §6.61; operator, 2026-12-18): a jailed project's kernel runs inside
++        // kekkai (`zeo_kernel_jail`), asked only when a sandbox is installed.
++        let jail_candidate = project.is_some() && super::zeo_kernel_jail::installed(cx);
++        let jail_dir_choice =
++            super::zeo_kernel_jail::jailed_kernel_dir(&Uuid::new_v4().to_string(), cx);
++        let async_app = cx.to_async();
+         window.spawn(cx, async move |cx| {
+-            let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+-            let ports = peek_ports(ip).await?;
+-
+-            let connection_info = ConnectionInfo {
+-                transport: Transport::TCP,
+-                ip: ip.to_string(),
+-                stdin_port: ports[0],
+-                control_port: ports[1],
+-                hb_port: ports[2],
+-                shell_port: ports[3],
+-                iopub_port: ports[4],
+-                signature_scheme: "hmac-sha256".to_string(),
+-                key: uuid::Uuid::new_v4().to_string(),
+-                kernel_name: Some(format!("zed-{}", kernel_specification.name)),
+-            };
+-
+-            let runtime_dir = dirs::runtime_dir();
+-            fs.create_dir(&runtime_dir)
++            let key = uuid::Uuid::new_v4().to_string();
++            let kernel_name = Some(format!("zed-{}", kernel_specification.name));
++            let mut jailed_start = None;
++            if jail_candidate {
++                let dir = jail_dir_choice.unwrap_or_else(|| {
++                    dirs::runtime_dir()
++                        .join("zeo-kernels")
++                        .join(Uuid::new_v4().to_string())
++                });
++                super::zeo_kernel_jail::create_private_dir(&dir).with_context(|| {
++                    format!("Failed to create the jailed kernel's folder {dir:?}")
++                })?;
++                let connection_info = super::zeo_kernel_jail::jailed_connection_info(
++                    &dir,
++                    key.clone(),
++                    kernel_name.clone(),
++                );
++                let connection_path = dir.join("connection.json");
++                fs.atomic_write(
++                    connection_path.clone(),
++                    serde_json::to_string(&connection_info)?,
++                )
++                .await?;
++                // The kernelspec's own variables only: the project shell's environment stays out.
++                let request = super::zeo_kernel_jail::jailed_kernel_request(
++                    &kernel_specification.command(&connection_path, &HashMap::default())?,
++                );
++                match super::zeo_kernel_jail::jail_process(
++                    project.as_ref(),
++                    request,
++                    vec![dir.clone()],
++                    &async_app,
++                )
+                 .await
+-                .with_context(|| format!("Failed to create jupyter runtime dir {runtime_dir:?}"))?;
+-            let connection_path = runtime_dir.join(format!("kernel-zed-{entity_id}.json"));
+-            let content = serde_json::to_string(&connection_info)?;
+-            fs.atomic_write(connection_path.clone(), content).await?;
+-
+-            let project_environment = if let Some(project_environment) = project_environment {
+-                project_environment
+-                    .update(cx, |environment, cx| {
+-                        environment.directory_environment(working_directory.clone().into(), cx)
+-                    })
+-                    .await
+-                    .unwrap_or_default()
+-            } else {
+-                HashMap::default()
+-            };
+-
+-            let mut cmd = kernel_specification.command(&connection_path, &project_environment)?;
+-            cmd.current_dir(&working_directory);
++                {
++                    Ok(Some(jailed)) => {
++                        log::info!(
++                            "event=kernel_jailed kernel={} dir={}",
++                            kernel_specification.name,
++                            dir.display()
++                        );
++                        jailed_start = Some((connection_info, connection_path, dir, jailed));
++                    }
++                    Ok(None) => {
++                        std::fs::remove_dir_all(&dir).ok();
++                    }
++                    Err(error) => {
++                        std::fs::remove_dir_all(&dir).ok();
++                        log::warn!(
++                            "event=kernel_jail_refused kernel={} error={error:#}",
++                            kernel_specification.name
++                        );
++                        return Err(error);
++                    }
++                }
++            }
+ 
+-            let mut process = util::process::Child::spawn(
+-                cmd,
+-                std::process::Stdio::piped(),
+-                std::process::Stdio::piped(),
+-                std::process::Stdio::piped(),
+-            )?;
++            let (connection_info, connection_path, mut process, working_directory, jail_dir) =
++                if let Some((connection_info, connection_path, dir, jailed)) = jailed_start {
++                    let mut cmd = util::command::new_std_command(&jailed.command.path);
++                    cmd.args(&jailed.command.args)
++                        .env_clear()
++                        .envs(jailed.command.env.iter().flatten())
++                        .current_dir(&jailed.cwd);
++                    let process = util::process::Child::spawn(
++                        cmd,
++                        std::process::Stdio::piped(),
++                        std::process::Stdio::piped(),
++                        std::process::Stdio::piped(),
++                    )?;
++                    (
++                        connection_info,
++                        connection_path,
++                        process,
++                        jailed.cwd,
++                        Some(dir),
++                    )
++                } else {
++                    let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
++                    let ports = peek_ports(ip).await?;
++
++                    let connection_info = ConnectionInfo {
++                        transport: Transport::TCP,
++                        ip: ip.to_string(),
++                        stdin_port: ports[0],
++                        control_port: ports[1],
++                        hb_port: ports[2],
++                        shell_port: ports[3],
++                        iopub_port: ports[4],
++                        signature_scheme: "hmac-sha256".to_string(),
++                        key,
++                        kernel_name,
++                    };
++
++                    let runtime_dir = dirs::runtime_dir();
++                    fs.create_dir(&runtime_dir).await.with_context(|| {
++                        format!("Failed to create jupyter runtime dir {runtime_dir:?}")
++                    })?;
++                    let connection_path = runtime_dir.join(format!("kernel-zed-{entity_id}.json"));
++                    let content = serde_json::to_string(&connection_info)?;
++                    fs.atomic_write(connection_path.clone(), content).await?;
++
++                    let project_environment = if let Some(project_environment) = project_environment
++                    {
++                        project_environment
++                            .update(cx, |environment, cx| {
++                                environment
++                                    .directory_environment(working_directory.clone().into(), cx)
++                            })
++                            .await
++                            .unwrap_or_default()
++                    } else {
++                        HashMap::default()
++                    };
++
++                    let mut cmd =
++                        kernel_specification.command(&connection_path, &project_environment)?;
++                    cmd.current_dir(&working_directory);
++
++                    let process = util::process::Child::spawn(
++                        cmd,
++                        std::process::Stdio::piped(),
++                        std::process::Stdio::piped(),
++                        std::process::Stdio::piped(),
++                    )?;
++                    (
++                        connection_info,
++                        connection_path,
++                        process,
++                        working_directory,
++                        None,
++                    )
++                };
+ 
+             let session_id = Uuid::new_v4().to_string();
+ 
+@@ -316,6 +415,7 @@ impl NativeRunningKernel {
+                 working_directory,
+                 _process_status_task: Some(process_status_task),
+                 connection_path,
++                jail_dir,
+                 execution_state: ExecutionState::Idle,
+                 kernel_info: None,
+             }) as Box<dyn RunningKernel>)
+@@ -368,6 +468,9 @@ impl RunningKernel for NativeRunningKernel {
+ impl Drop for NativeRunningKernel {
+     fn drop(&mut self) {
+         std::fs::remove_file(&self.connection_path).ok();
++        if let Some(dir) = &self.jail_dir {
++            std::fs::remove_dir_all(dir).ok();
++        }
+         self.kill();
+     }
+ }
+diff --git a/crates/repl/src/kernels/zeo_kernel_jail.rs b/crates/repl/src/kernels/zeo_kernel_jail.rs
+new file mode 100644
+index 00000000..46da52c3
+--- /dev/null
++++ b/crates/repl/src/kernels/zeo_kernel_jail.rs
+@@ -0,0 +1,223 @@
++//! Zeo (security audit §6.61, finding 5's class for kernels; operator, 2026-12-18): a jailed
++//! project's notebook kernel, REPL kernel and interpreter probe run inside kekkai, with the
++//! project's jail settings, as its agent does.
++//!
++//! A jailed agent writes the project, so the project's `.venv/bin/python` -- and every module it
++//! imports -- is the agent's to change; run on the host, it ran the agent's code with the
++//! operator's rights once the operator opened a notebook (0401 closed only the working directory
++//! and untrusted worktrees). The jail decides as for the agent, through the hook the sandbox
++//! installs ([`KernelJail::set`], crate `agent_sandbox`'s `launch::plan_kernel`): an unjailed
++//! project runs as before, a jailed one runs inside kekkai, and a jail that refuses to start
++//! refuses the kernel too -- never a fallback to the host.
++//!
++//! kekkai gives the jail a network namespace of its own, so a kernel's TCP ports inside it are not
++//! reachable from Zeo. A jailed kernel therefore uses Jupyter's IPC transport: its connection file
++//! and its five sockets live in a folder of their own under `$XDG_RUNTIME_DIR/zeo/kernels/`,
++//! mapped read-write into the jail at the same path (measured with kekkai 3.9.0: a socket made
++//! inside the jail is reachable from the host through such a map).
++
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++
++use anyhow::Result;
++use futures::FutureExt as _;
++use futures::future::LocalBoxFuture;
++use gpui::{App, AsyncApp, Entity, Global};
++use jupyter_protocol::connection_info::{ConnectionInfo, Transport};
++use project::Project;
++use project::agent_server_store::AgentServerCommand;
++
++/// A process the jail wraps: `command` is the whole command line (kekkai, its options, `--`, the
++/// kernel's argv), its `env` the jail's whole environment; it must be spawned with only that
++/// environment and in `cwd`, the project root kekkai binds as the writable project.
++#[derive(Clone, Debug)]
++pub struct JailedProcess {
++    pub command: AgentServerCommand,
++    pub cwd: PathBuf,
++}
++
++/// The sandbox's answer for one process of `project`: `Ok(None)` when the project is not jailed,
++/// `Ok(Some(_))` with the wrapped process, `Err` when the jail refuses to start. `rw_maps` are
++/// folders the process needs writable besides the project's own (a jailed kernel's socket folder).
++pub type KernelJailFn = Rc<
++    dyn Fn(
++        Entity<Project>,
++        AgentServerCommand,
++        Vec<PathBuf>,
++        AsyncApp,
++    ) -> LocalBoxFuture<'static, Result<Option<JailedProcess>>>,
++>;
++
++/// Installed once at startup by the sandbox (USE kekkai); unset, every kernel runs as upstream's.
++#[derive(Default)]
++pub struct KernelJail {
++    wrap: Option<KernelJailFn>,
++    /// Where jailed kernels' folders go instead of `$XDG_RUNTIME_DIR/zeo/kernels` (a test's
++    /// scratch folder).
++    dir_root: Option<PathBuf>,
++}
++
++impl Global for KernelJail {}
++
++impl KernelJail {
++    pub fn set(
++        wrap: impl Fn(
++            Entity<Project>,
++            AgentServerCommand,
++            Vec<PathBuf>,
++            AsyncApp,
++        ) -> LocalBoxFuture<'static, Result<Option<JailedProcess>>>
++        + 'static,
++        cx: &mut App,
++    ) {
++        cx.default_global::<Self>().wrap = Some(Rc::new(wrap));
++    }
++
++    /// Puts jailed kernels' folders under `root` (a test's scratch folder).
++    pub fn set_dir_root(root: PathBuf, cx: &mut App) {
++        cx.default_global::<Self>().dir_root = Some(root);
++    }
++
++    fn hook(cx: &App) -> Option<KernelJailFn> {
++        cx.try_global::<Self>().and_then(|jail| jail.wrap.clone())
++    }
++}
++
++/// Whether a sandbox is installed to ask: without one no kernel needs a jail's folder.
++pub(crate) fn installed(cx: &App) -> bool {
++    KernelJail::hook(cx).is_some()
++}
++
++/// What the jail makes of `command` for `project` (see [`KernelJailFn`]); `Ok(None)` without a
++/// sandbox or a project.
++pub(crate) fn jail_process(
++    project: Option<&Entity<Project>>,
++    command: AgentServerCommand,
++    rw_maps: Vec<PathBuf>,
++    cx: &AsyncApp,
++) -> LocalBoxFuture<'static, Result<Option<JailedProcess>>> {
++    let hook = cx.update(|cx| KernelJail::hook(cx));
++    match (hook, project) {
++        (Some(hook), Some(project)) => hook(project.clone(), command, rw_maps, cx.clone()),
++        _ => async { Ok(None) }.boxed_local(),
++    }
++}
++
++/// The interpreter probe of 0401 (`-c "<drop cwd>import ipykernel"`) as the jail must run it.
++pub(crate) fn ipykernel_probe_command(python_path: &str) -> AgentServerCommand {
++    AgentServerCommand {
++        path: PathBuf::from(python_path),
++        args: vec![
++            "-c".to_string(),
++            format!("{}import ipykernel", super::PYTHON_DROP_CWD_PRELUDE),
++        ],
++        env: None,
++    }
++}
++
++/// Runs a probe the jail wrapped (`Some`), or the interpreter itself; `true` when `ipykernel`
++/// imports. A probe the jail refused is never run on the host: the caller passes `Err` and gets
++/// `false`.
++pub(crate) async fn run_ipykernel_probe(
++    python_path: &str,
++    jailed: Result<Option<JailedProcess>>,
++) -> bool {
++    let mut command = match jailed {
++        Ok(Some(jailed)) => {
++            let mut command = util::command::new_command(&jailed.command.path);
++            command
++                .args(&jailed.command.args)
++                .env_clear()
++                .envs(jailed.command.env.iter().flatten())
++                .current_dir(&jailed.cwd);
++            command
++        }
++        Ok(None) => {
++            let probe = ipykernel_probe_command(python_path);
++            let mut command = util::command::new_command(&probe.path);
++            command.args(&probe.args);
++            command
++        }
++        Err(error) => {
++            log::warn!(
++                "event=python_kernelspec_probe_refused python={python_path} error={error:#}"
++            );
++            return false;
++        }
++    };
++    command
++        .output()
++        .await
++        .map(|output| output.status.success())
++        .unwrap_or(false)
++}
++
++/// The folder a jailed kernel's connection file and sockets live in: private, per kernel, under
++/// `$XDG_RUNTIME_DIR/zeo/kernels/` (the runtime dir, so it never outlives the session; the
++/// devtools bridge's socket sits beside it). `None` without a runtime dir.
++pub(crate) fn jailed_kernel_dir(id: &str, cx: &App) -> Option<PathBuf> {
++    if let Some(root) = cx
++        .try_global::<KernelJail>()
++        .and_then(|jail| jail.dir_root.clone())
++    {
++        return Some(root.join(id));
++    }
++    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
++    Some(PathBuf::from(runtime).join("zeo").join("kernels").join(id))
++}
++
++/// A jailed kernel's connection: the IPC transport, its sockets `<dir>/kernel-1` to `-5`
++/// (Jupyter's `{ip}-{port}` naming), so both sides reach them through the folder the jail maps.
++pub(crate) fn jailed_connection_info(
++    dir: &Path,
++    key: String,
++    kernel_name: Option<String>,
++) -> ConnectionInfo {
++    ConnectionInfo {
++        transport: Transport::IPC,
++        ip: dir.join("kernel").to_string_lossy().into_owned(),
++        stdin_port: 1,
++        control_port: 2,
++        hb_port: 3,
++        shell_port: 4,
++        iopub_port: 5,
++        signature_scheme: "hmac-sha256".to_string(),
++        key,
++        kernel_name,
++    }
++}
++
++/// The request for a jailed kernel: `command`'s program and arguments (0401's safe module path
++/// already applied) and only the kernelspec's own variables -- never the project shell's
++/// environment, which carries the operator's tokens.
++pub(crate) fn jailed_kernel_request(command: &std::process::Command) -> AgentServerCommand {
++    AgentServerCommand {
++        path: PathBuf::from(command.get_program()),
++        args: command
++            .get_args()
++            .map(|arg| arg.to_string_lossy().into_owned())
++            .collect(),
++        env: Some(
++            command
++                .get_envs()
++                .filter_map(|(name, value)| {
++                    Some((
++                        name.to_string_lossy().into_owned(),
++                        value?.to_string_lossy().into_owned(),
++                    ))
++                })
++                .collect(),
++        ),
++    }
++}
++
++/// Makes `dir` for one kernel, readable by the operator only.
++pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
++    std::fs::create_dir_all(dir)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt as _;
++        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
++    }
++    Ok(())
++}
+diff --git a/crates/repl/src/kernels/zeo_kernel_jail_tests.rs b/crates/repl/src/kernels/zeo_kernel_jail_tests.rs
+new file mode 100644
+index 00000000..3aa542b9
+--- /dev/null
++++ b/crates/repl/src/kernels/zeo_kernel_jail_tests.rs
+@@ -0,0 +1,296 @@
++//! Zeo (operator, 2026-12-18): a jailed project's kernel and interpreter probe run inside its
++//! jail. The jail is faked by `install_fake_kernel_jail`: a `/bin/sh` wrapper that records the
++//! argv it was handed and exits -- it never runs it, so no interpreter of the machine runs.
++
++#![cfg(unix)]
++
++use std::cell::RefCell;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::time::{Duration, Instant};
++
++use collections::HashMap;
++use editor::Editor;
++use futures::FutureExt as _;
++use gpui::{AppContext as _, TestAppContext};
++use jupyter_protocol::JupyterKernelspec;
++use jupyter_protocol::connection_info::Transport;
++use project::agent_server_store::AgentServerCommand;
++use project::{FakeFs, Project};
++use serde_json::json;
++use settings::SettingsStore;
++use util::path;
++use util::rel_path::rel_path;
++
++use super::native_kernel::PYTHON_DROP_CWD_PRELUDE;
++use super::zeo_kernel_jail::{
++    JailedProcess, KernelJail, ipykernel_probe_command, jail_process, jailed_connection_info,
++    jailed_kernel_request, run_ipykernel_probe,
++};
++use super::{KernelSpecification, LocalKernelSpecification};
++use crate::Session;
++
++/// What the fake jail was asked: the command and the extra writable folders.
++type Asked = Rc<RefCell<Vec<(AgentServerCommand, Vec<PathBuf>)>>>;
++
++/// A scratch folder of the test's own (the crate has no tempfile dev-dependency).
++fn scratch(name: &str) -> PathBuf {
++    let dir = std::env::temp_dir().join(format!(
++        "zeo-repl-{name}-{}-{}",
++        std::process::id(),
++        uuid::Uuid::new_v4()
++    ));
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++/// Installs a jail that wraps every process in `/bin/sh`, which writes its argv, one per line,
++/// to `<marker>` and exits; records every request.
++fn install_fake_kernel_jail(marker: PathBuf, cwd: PathBuf, cx: &mut gpui::App) -> Asked {
++    let asked: Asked = Rc::default();
++    let record = asked.clone();
++    KernelJail::set(
++        move |_project, command, rw_maps, _cx| {
++            record.borrow_mut().push((command.clone(), rw_maps));
++            let mut args = vec![
++                "-c".to_string(),
++                r#"printf '%s\n' "$@" > "$0.tmp" && mv "$0.tmp" "$0""#.to_string(),
++                marker.display().to_string(),
++                command.path.display().to_string(),
++            ];
++            args.extend(command.args);
++            let jailed = JailedProcess {
++                command: AgentServerCommand {
++                    path: PathBuf::from("/bin/sh"),
++                    args,
++                    env: Some(
++                        [(
++                            "PATH".to_string(),
++                            std::env::var("PATH").unwrap_or_default(),
++                        )]
++                        .into_iter()
++                        .chain(command.env.into_iter().flatten())
++                        .collect(),
++                    ),
++                },
++                cwd: cwd.clone(),
++            };
++            async move { Ok(Some(jailed)) }.boxed_local()
++        },
++        cx,
++    );
++    asked
++}
++
++fn wait_for(path: &Path) -> String {
++    let deadline = Instant::now() + Duration::from_secs(20);
++    while Instant::now() < deadline {
++        if let Ok(text) = std::fs::read_to_string(path) {
++            return text;
++        }
++        std::thread::sleep(Duration::from_millis(20));
++    }
++    panic!("{} never appeared", path.display());
++}
++
++fn init(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        theme_settings::init(theme::LoadThemes::JustBase, cx);
++        editor::init(cx);
++    });
++}
++
++/// The probe of a jailed project's interpreter is the jail's to run: it reaches the wrapper, with
++/// 0401's safe module path, and never the interpreter directly.
++#[gpui::test]
++async fn test_zeo_a_jailed_projects_interpreter_probe_runs_inside_its_jail(
++    cx: &mut TestAppContext,
++) {
++    init(cx);
++    let dir = scratch("probe");
++    let marker = dir.join("JAILED");
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/project"), json!({ "main.py": "" }))
++        .await;
++    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
++    let asked = cx.update(|cx| install_fake_kernel_jail(marker.clone(), dir.clone(), cx));
++    cx.executor().allow_parking();
++
++    let async_cx = cx.to_async();
++    let jailed = jail_process(
++        Some(&project),
++        ipykernel_probe_command("python3"),
++        Vec::new(),
++        &async_cx,
++    )
++    .await;
++    run_ipykernel_probe("python3", jailed).await;
++
++    let argv = std::fs::read_to_string(&marker).expect("the probe ran through the jail");
++    let argv: Vec<&str> = argv.lines().collect();
++    assert_eq!(argv[0], "python3", "{argv:?}");
++    assert_eq!(argv[1], "-c", "{argv:?}");
++    assert!(
++        argv[2..]
++            .join("\n")
++            .starts_with(PYTHON_DROP_CWD_PRELUDE.trim_end())
++    );
++    assert_eq!(asked.borrow().len(), 1);
++    std::fs::remove_dir_all(&dir).ok();
++}
++
++/// A probe the jail refused is never run on the host.
++#[test]
++fn test_zeo_a_refused_probe_never_runs_the_interpreter() {
++    let dir = scratch("refused");
++    let marker = dir.join("RAN");
++    let script = dir.join("python3");
++    std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
++    use std::os::unix::fs::PermissionsExt as _;
++    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
++    let ran = futures::executor::block_on(run_ipykernel_probe(
++        &script.display().to_string(),
++        Err(anyhow::anyhow!("the jail refused")),
++    ));
++    assert!(!ran);
++    assert!(!marker.exists(), "a refused probe ran on the host");
++    std::fs::remove_dir_all(&dir).ok();
++}
++
++/// The request keeps 0401's safe module path and carries the kernelspec's variables only -- the
++/// project shell's environment (the operator's tokens) stays out of the jail.
++#[test]
++fn test_zeo_a_jailed_kernel_request_keeps_the_safe_path_and_no_shell_env() {
++    let spec = LocalKernelSpecification {
++        name: "python3".to_string(),
++        path: PathBuf::from("python3"),
++        kernelspec: JupyterKernelspec {
++            argv: [
++                "/p/.venv/bin/python",
++                "-m",
++                "ipykernel_launcher",
++                "-f",
++                "{connection_file}",
++            ]
++            .map(str::to_string)
++            .to_vec(),
++            display_name: "Python 3".to_string(),
++            language: "python".to_string(),
++            interrupt_mode: None,
++            metadata: None,
++            env: Some(
++                [("VIRTUAL_ENV".to_string(), "/p/.venv".to_string())]
++                    .into_iter()
++                    .collect(),
++            ),
++        },
++    };
++    let command = spec
++        .command(
++            &PathBuf::from("/run/k/connection.json"),
++            &HashMap::default(),
++        )
++        .unwrap();
++    let request = jailed_kernel_request(&command);
++    assert_eq!(request.path, PathBuf::from("/p/.venv/bin/python"));
++    assert_eq!(request.args[0], "-c");
++    assert!(request.args[1].contains("runpy.run_module('ipykernel_launcher'"));
++    assert_eq!(&request.args[2..], &["-f", "/run/k/connection.json"]);
++    let env = request.env.unwrap();
++    assert_eq!(env.len(), 1, "{env:?}");
++    assert_eq!(env.get("VIRTUAL_ENV").map(String::as_str), Some("/p/.venv"));
++}
++
++#[test]
++fn test_zeo_a_jailed_kernel_connects_over_ipc_in_its_folder() {
++    let info = jailed_connection_info(Path::new("/run/user/1/zeo/kernels/k"), "key".into(), None);
++    assert!(matches!(info.transport, Transport::IPC));
++    assert_eq!(info.ip, "/run/user/1/zeo/kernels/k/kernel");
++    let mut ports = [
++        info.stdin_port,
++        info.control_port,
++        info.hb_port,
++        info.shell_port,
++        info.iopub_port,
++    ];
++    ports.sort();
++    assert_eq!(ports, [1, 2, 3, 4, 5]);
++    // Under the 108-byte limit of a socket path, even for a long runtime dir.
++    let long = format!("/run/user/1000000/zeo/kernels/{}", uuid::Uuid::new_v4());
++    assert!(format!("{long}/kernel-5").len() < 100);
++}
++
++/// End to end: a REPL session of a jailed project starts its kernel through the jail -- the
++/// wrapper is what runs, with the kernelspec's argv (safe module path kept) and a connection file
++/// in the kernel's own folder, which the jail is asked to map read-write.
++#[gpui::test]
++async fn test_zeo_a_jailed_projects_kernel_starts_inside_its_jail(cx: &mut TestAppContext) {
++    init(cx);
++    let dir = scratch("kernel");
++    let marker = dir.join("JAILED");
++    let kernels = dir.join("kernels");
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/project"), json!({ "main.py": "print(1)\n" }))
++        .await;
++    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
++    let asked = cx.update(|cx| {
++        KernelJail::set_dir_root(kernels.clone(), cx);
++        install_fake_kernel_jail(marker.clone(), dir.clone(), cx)
++    });
++    let worktree_id = project.read_with(cx, |project, cx| {
++        project.worktrees(cx).next().unwrap().read(cx).id()
++    });
++    let buffer = project
++        .update(cx, |project, cx| {
++            project.open_buffer((worktree_id, rel_path("main.py")), cx)
++        })
++        .await
++        .unwrap();
++    let spec = KernelSpecification::Jupyter(LocalKernelSpecification {
++        name: "python3".to_string(),
++        path: PathBuf::from("python3"),
++        kernelspec: JupyterKernelspec {
++            argv: [
++                "python3",
++                "-m",
++                "ipykernel_launcher",
++                "-f",
++                "{connection_file}",
++            ]
++            .map(str::to_string)
++            .to_vec(),
++            display_name: "Python 3".to_string(),
++            language: "python".to_string(),
++            interrupt_mode: None,
++            metadata: None,
++            env: None,
++        },
++    });
++
++    let cx = cx.add_empty_window();
++    cx.executor().allow_parking();
++    let session = cx.update(|window, cx| {
++        let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
++        cx.new(|cx| Session::new(editor.downgrade(), fs.clone(), spec, window, cx))
++    });
++    cx.run_until_parked();
++
++    let argv = wait_for(&marker);
++    let argv: Vec<&str> = argv.lines().collect();
++    assert_eq!(argv[0], "python3", "{argv:?}");
++    assert_eq!(argv[1], "-c", "the safe module path is kept: {argv:?}");
++    let connection = argv[argv.len() - 1];
++    assert_eq!(argv[argv.len() - 2], "-f", "{argv:?}");
++    assert!(
++        Path::new(connection).starts_with(&kernels),
++        "the connection file is in the kernel's own folder: {connection}"
++    );
++    let asked = asked.borrow();
++    assert_eq!(asked.len(), 1);
++    assert_eq!(asked[0].1.len(), 1, "one folder to map: {:?}", asked[0].1);
++    assert!(Path::new(connection).starts_with(&asked[0].1[0]));
++    drop(session);
++    std::fs::remove_dir_all(&dir).ok();
++}
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index 316b2e9d..ab0de154 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -556,6 +556,7 @@ impl NotebookEditor {
+                 entity_id,
+                 working_directory,
+                 Some(project_environment),
++                Some(self.project.clone()),
+                 fs,
+                 view,
+                 window,
+@@ -566,6 +567,7 @@ impl NotebookEditor {
+                 entity_id,
+                 working_directory,
+                 Some(project_environment),
++                Some(self.project.clone()),
+                 fs,
+                 view,
+                 window,
+diff --git a/crates/repl/src/repl.rs b/crates/repl/src/repl.rs
+index 85a27096..a8594655 100644
+--- a/crates/repl/src/repl.rs
++++ b/crates/repl/src/repl.rs
+@@ -17,7 +17,10 @@ pub use jupyter_protocol::ExecutionState;
+ use project::Fs;
+ 
+ pub use crate::jupyter_settings::JupyterSettings;
+-pub use crate::kernels::{Kernel, KernelSpecification, KernelStatus, PythonEnvKernelSpecification};
++pub use crate::kernels::{
++    JailedProcess, Kernel, KernelJail, KernelSpecification, KernelStatus,
++    PythonEnvKernelSpecification,
++};
+ pub use crate::repl_editor::*;
+ pub use crate::repl_sessions_ui::{
+     ClearCurrentOutput, ClearOutputs, Interrupt, ReplSessionsPage, Restart, Run, Sessions, Shutdown,
+diff --git a/crates/repl/src/session.rs b/crates/repl/src/session.rs
+index eafbe6a5..7c2f1203 100644
+--- a/crates/repl/src/session.rs
++++ b/crates/repl/src/session.rs
+@@ -352,10 +352,12 @@ impl Session {
+                 .unwrap_or_else(temp_dir)
+         };
+ 
+-        let project_environment = self
++        let project = self
+             .editor
+             .upgrade()
+-            .and_then(|editor| editor.read(cx).project().cloned())
++            .and_then(|editor| editor.read(cx).project().cloned());
++        let project_environment = project
++            .as_ref()
+             .map(|project| project.read(cx).environment().clone());
+ 
+         telemetry::event!(
+@@ -373,6 +375,7 @@ impl Session {
+                 entity_id,
+                 working_directory,
+                 project_environment,
++                project,
+                 self.fs.clone(),
+                 session_view,
+                 window,
+@@ -383,6 +386,7 @@ impl Session {
+                 entity_id,
+                 working_directory,
+                 project_environment,
++                project,
+                 self.fs.clone(),
+                 session_view,
+                 window,
+diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
+index d3585b63..34ac741f 100644
+--- a/crates/zed/src/main.rs
++++ b/crates/zed/src/main.rs
+@@ -714,6 +714,21 @@ fn main() {
+         web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
+         devtools_bridge::init(app_state.clone(), cx);
+         agent_sandbox::init(cx);
++        // Zeo (operator, 2026-12-18): a jailed project's kernels and interpreter probe run in
++        // its jail, planned as its agent is.
++        repl::KernelJail::set(
++            |project, command, rw_maps, cx| {
++                async move {
++                    Ok(
++                        agent_sandbox::launch::plan_kernel(project, command, rw_maps, cx)
++                            .await?
++                            .map(|(command, cwd)| repl::JailedProcess { command, cwd }),
++                    )
++                }
++                .boxed_local()
++            },
++            cx,
++        );
+         snippet_provider::init(cx);
+         edit_prediction_registry::init(app_state.client.clone(), app_state.user_store.clone(), cx);
+         project::AgentRegistryStore::init_global(
+-- 
+2.56.1
+

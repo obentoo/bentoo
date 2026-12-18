@@ -1,0 +1,664 @@
+From d7b84dd6669aac7291a6b7e00dd39a49d5bd37f9 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 12:44:46 -0300
+Subject: [PATCH] agent_ui: a project renamed while Zeo watches it asks to bring its threads and settings along
+
+Zeo next proposal §6.82, the detection and Zeo's own records. The worktree
+already reports a root renamed under it (worktree::Event::UpdatedRootAbsPath,
+dropped by WorktreeStore), so agent_ui subscribes to each visible local
+worktree of every workspace -- hence the new worktree dependency and its
+Cargo.lock edge (test.sh is not --locked; the release build is).
+
+Only a root Zeo knows as a project (claude_home::is_known_project) is
+offered, through the existing confirmation prompt (window.prompt, Info):
+"Bring Along" or "Not Now". No new visual element. The answer runs
+claude_home::relink_project (0391) and a toast says moved, partly moved
+(naming what failed) or refused.
+
+Zeo's own records, registered as a relink feature:
+- the workspace database: every TEXT or BLOB cell holding the old root as a
+  whole path (the value itself, a newline-joined PathList entry, a JSON
+  string, or a prefix followed by /) is rewritten, in every table EXCEPT
+  trusted_worktrees, trusted_worktrees_2, restricted_worktrees and
+  migrations -- the operator's decision: trust is not carried to a new
+  path, it is granted again ("Sim, menos a confiança"). Virtual tables and
+  their shadow tables are skipped. A row that would collide with one
+  already under the new path is kept as it was (UPDATE OR IGNORE) and
+  counted;
+- then the thread metadata store is reloaded and, after it, the thread
+  organization store (reload_from_disk, new), so the sidebar shows the
+  threads under the new root without a restart;
+- the project colour (project_colors) follows the key.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index d2713074..19d3638f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -594,6 +594,7 @@ dependencies = [
+  "vim",
+  "watch",
+  "workspace",
++ "worktree",
+  "zed_actions",
+  "zeo_hooks",
+  "zeo_i18n",
+diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
+index ea532a6e..131e7659 100644
+--- a/crates/agent_ui/Cargo.toml
++++ b/crates/agent_ui/Cargo.toml
+@@ -110,6 +110,7 @@ util.workspace = true
+ uuid.workspace = true
+ watch.workspace = true
+ workspace.workspace = true
++worktree.workspace = true
+ zeo_hooks.workspace = true
+ zeo_i18n.workspace = true
+ git_ui_core.workspace = true
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 44e29eb9..6675c5ad 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -33,6 +33,8 @@ mod model_search;
+ mod model_selector;
+ mod model_selector_popover;
+ mod profile_selector;
++mod project_move;
++mod project_move_db;
+ mod set_as_default;
+ pub mod sub_thread;
+ mod sub_thread_reporter;
+@@ -760,6 +762,8 @@ pub fn init(
+     agent_panel::init(cx);
+     // Zeo 0.41.0: one Claude folder per project -- the launch step and its questions.
+     claude_home_ui::init(cx);
++    // §6.82: a project folder that moves keeps its history.
++    project_move::init(cx);
+     // Zeo (operator, 2026-11-22): the composer's Markdown look in the editor's Markdown files.
+     markdown_file_look::init(cx);
+     context_server_configuration::init(language_registry, fs.clone(), cx);
+diff --git a/crates/agent_ui/src/project_move.rs b/crates/agent_ui/src/project_move.rs
+new file mode 100644
+index 00000000..9500dd0b
+--- /dev/null
++++ b/crates/agent_ui/src/project_move.rs
+@@ -0,0 +1,228 @@
++//! A project folder that moves keeps its history (Zeo next §6.82; the hub's
++//! `docs/SPIKE-6.79-6.82.md`, Spike B; operator, 2026-12-09 and 2026-12-17).
++//!
++//! **Seeing the move.** Zed's worktree keeps a handle on its root and, when the root's path stops
++//! resolving, follows the handle to where it went and emits `UpdatedRootAbsPath { old }`. That is
++//! the whole watcher: no inotify watch of Zeo's own, nothing read from the projects. A folder
++//! moved while Zeo is closed is not seen here.
++//!
++//! **Asking.** Never silent: the operator is asked in the window's own prompt, and only for a
++//! project Zeo keeps something for (its folder under Zeo's data dir, made before its first agent).
++//! Nothing identifies the folder by its repository's first commit: one clone in five shares it
++//! (the spike's count), and the folder in hand is known to be the same one.
++//!
++//! **Carrying over.** claude_home moves the project's folder and Claude history first, then every
++//! feature its own records ([`claude_home::ClaudeHome::add_relink`]); this crate's part is Zeo's
++//! database ([`crate::project_move_db`]) and the project's colour.
++
++use std::path::{Path, PathBuf};
++
++use anyhow::{Result, anyhow};
++use gpui::{App, Context, Entity, Task, Window};
++use project::Worktree;
++use settings::SettingsStore;
++use workspace::Toast;
++use workspace::Workspace;
++use workspace::notifications::NotificationId;
++use zeo_i18n::t;
++
++use crate::project_move_db::rewrite_paths;
++use crate::thread_metadata_store::ThreadMetadataStore;
++use crate::thread_organization::ThreadOrganizationStore;
++
++struct ProjectMovedToast;
++
++pub(crate) fn init(cx: &mut App) {
++    claude_home::ClaudeHome::add_relink(relink_zeo_records, cx);
++    cx.observe_new(|workspace: &mut Workspace, window, cx| {
++        let Some(window) = window else {
++            return;
++        };
++        let project = workspace.project().clone();
++        for worktree in project.read(cx).worktrees(cx).collect::<Vec<_>>() {
++            watch_root(&worktree, window, cx);
++        }
++        cx.subscribe_in(&project, window, |_, project, event, window, cx| {
++            if let project::Event::WorktreeAdded(id) = event
++                && let Some(worktree) = project.read(cx).worktree_for_id(*id, cx)
++            {
++                watch_root(&worktree, window, cx);
++            }
++        })
++        .detach();
++    })
++    .detach();
++}
++
++fn watch_root(worktree: &Entity<Worktree>, window: &mut Window, cx: &mut Context<Workspace>) {
++    cx.subscribe_in(worktree, window, |_, worktree, event, window, cx| {
++        let worktree::Event::UpdatedRootAbsPath { old } = event else {
++            return;
++        };
++        let tree = worktree.read(cx);
++        if !tree.is_visible() || !tree.is_local() {
++            return;
++        }
++        let new = tree.abs_path().to_path_buf();
++        let old = old.as_path().to_path_buf();
++        if !offer_relink(&old, &new, cx) {
++            log::info!(
++                "{}",
++                serde_json::json!({
++                    "event": "project_moved_not_offered",
++                    "old": old.display().to_string(),
++                    "new": new.display().to_string(),
++                })
++            );
++            return;
++        }
++        ask_and_relink(old, new, window, cx);
++    })
++    .detach();
++}
++
++/// Whether a root seen moving from `old` to `new` is offered a relink: Zeo keeps a folder for the
++/// old root, and the new one is a different folder that is not the old one's parent or child.
++pub(crate) fn offer_relink(old: &Path, new: &Path, cx: &App) -> bool {
++    old != new
++        && !new.starts_with(old)
++        && !old.starts_with(new)
++        && claude_home::is_known_project(old, cx)
++}
++
++fn folder_label(path: &Path) -> String {
++    path.file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_else(|| path.display().to_string())
++}
++
++fn ask_and_relink(old: PathBuf, new: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
++    let answer = window.prompt(
++        gpui::PromptLevel::Info,
++        &t!("project-moved-title", name = folder_label(&new)),
++        Some(&t!(
++            "project-moved-detail",
++            old = old.display().to_string(),
++            new = new.display().to_string()
++        )),
++        &[
++            t!("project-moved-bring").as_str(),
++            t!("project-moved-not-now").as_str(),
++        ],
++        cx,
++    );
++    cx.spawn_in(window, async move |workspace, cx| {
++        if answer.await != Ok(0) {
++            log::info!(
++                "{}",
++                serde_json::json!({
++                    "event": "project_moved_declined",
++                    "old": old.display().to_string(),
++                    "new": new.display().to_string(),
++                })
++            );
++            return;
++        }
++        let relink = cx.update(|_, cx| claude_home::relink_project(old.clone(), new.clone(), cx));
++        let Ok(relink) = relink else {
++            return;
++        };
++        let message = match relink.await {
++            Ok(summary) if summary.failed.is_empty() => {
++                t!("project-moved-done", name = folder_label(&new))
++            }
++            Ok(summary) => t!(
++                "project-moved-partly",
++                name = folder_label(&new),
++                failed = summary.failed.join("; ")
++            ),
++            Err(error) => t!(
++                "project-moved-refused",
++                name = folder_label(&new),
++                reason = format!("{error:#}")
++            ),
++        };
++        workspace
++            .update(cx, |workspace, cx| {
++                workspace.show_toast(
++                    Toast::new(NotificationId::unique::<ProjectMovedToast>(), message),
++                    cx,
++                );
++            })
++            .ok();
++    })
++    .detach();
++}
++
++/// This crate's part of a relink: Zeo's database, then the stores that cache it read again, and
++/// the project's colour in the settings.
++fn relink_zeo_records(old: PathBuf, new: PathBuf, cx: &mut App) -> Task<Result<Vec<String>>> {
++    let (Some(old_text), Some(new_text)) = (old.to_str(), new.to_str()) else {
++        return Task::ready(Err(anyhow!("Zeo's database: a path that is not UTF-8")));
++    };
++    let (old_text, new_text) = (old_text.to_string(), new_text.to_string());
++    let database = db::AppDatabase::global(cx).clone();
++    let colors = recolor_project(&old, &new, cx);
++    cx.spawn(async move |cx| {
++        let report = database
++            .write(move |connection| rewrite_paths(connection, &old_text, &new_text))
++            .await
++            .map_err(|error| anyhow!("Zeo's database: {error:#}"))?;
++        // The organization store refuses threads the metadata store has not loaded, so it reads
++        // again once that one has.
++        let threads = cx.update(|cx| {
++            ThreadMetadataStore::try_global(cx)
++                .map(|store| store.update(cx, |store, cx| store.reload(cx)))
++        });
++        if let Some(threads) = threads {
++            threads.await;
++        }
++        cx.update(|cx| {
++            if let Some(store) = ThreadOrganizationStore::try_global(cx) {
++                store.update(cx, |store, cx| store.reload_from_disk(cx));
++            }
++        });
++        let mut lines = vec![format!(
++            "Zeo's database: {} cells, {} left (already under the new path)",
++            report.cells, report.collisions
++        )];
++        if colors.await.unwrap_or(false) {
++            lines.push("project_colors: 1 entry".to_string());
++        }
++        Ok(lines)
++    })
++}
++
++/// Renames the project's `project_colors` entry (0300) when it has one; `true` when it did.
++fn recolor_project(old: &Path, new: &Path, cx: &mut App) -> Task<Result<bool>> {
++    let has_color = cx
++        .global::<SettingsStore>()
++        .raw_user_settings()
++        .and_then(|settings| settings.content.workspace.project_colors.as_ref())
++        .is_some_and(|colors| {
++            colors
++                .keys()
++                .any(|key| claude_home::rebase_path(Path::new(key), old, new).is_some())
++        });
++    if !has_color {
++        return Task::ready(Ok(false));
++    }
++    let (old, new) = (old.to_path_buf(), new.to_path_buf());
++    let written = settings::update_settings_file_with_completion(
++        <dyn fs::Fs>::global(cx),
++        cx,
++        move |content, _| {
++            if let Some(colors) = content.workspace.project_colors.as_mut() {
++                claude_home::rekey_path_map(colors, &old, &new);
++            }
++        },
++    );
++    cx.background_executor().spawn(async move {
++        written.await??;
++        Ok(true)
++    })
++}
++
++#[cfg(test)]
++#[path = "project_move_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/project_move_db.rs b/crates/agent_ui/src/project_move_db.rs
+new file mode 100644
+index 00000000..fa30a2d9
+--- /dev/null
++++ b/crates/agent_ui/src/project_move_db.rs
+@@ -0,0 +1,144 @@
++//! Zeo's database follows a moved project (Zeo next §6.82; the hub's `docs/SPIKE-6.79-6.82.md`,
++//! B.2). One SQLite file holds every domain's tables (`db::AppDatabase`): the sidebar's threads
++//! (`folder_paths`, `main_worktree_paths`), Zeo's own (thread organization, list scopes, recent
++//! files), the workspace's (recent projects, breakpoints, bookmarks, toolchains, editors,
++//! terminals) and the key-value store. On 2026-11-16 a script rewrote 726 cells of it by hand for
++//! one moved workspace; this does the same from inside Zeo, over every table rather than a list
++//! that goes stale with each upstream migration.
++//!
++//! A cell moves when it holds the old root as a whole path: alone, one line of a path list, or a
++//! quoted JSON string -- never inside prose. Worktree trust is left as it was (operator,
++//! 2026-12-17: "Sim, menos a confiança"): a moved folder is asked to be trusted again. A row
++//! whose new value would collide with one already written for the new path (the workspace's own
++//! serialization may have recorded it first) keeps its old value.
++
++use anyhow::{Context as _, Result};
++use db::sqlez::connection::Connection;
++
++/// Tables never rewritten: trust (the operator's decision) and sqlez's own bookkeeping.
++const KEPT_TABLES: [&str; 4] = [
++    "trusted_worktrees",
++    "trusted_worktrees_2",
++    "restricted_worktrees",
++    "migrations",
++];
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct RewriteReport {
++    /// Cells rewritten.
++    pub cells: usize,
++    /// Cells left because the new value would break a uniqueness rule.
++    pub collisions: usize,
++}
++
++/// `value` with each whole-path occurrence of `old` replaced by `new`, `None` when there is none.
++/// A whole path starts the value, a line or a quoted string, and ends it, or goes on with `/`.
++pub(crate) fn rebase_text(value: &str, old: &str, new: &str) -> Option<String> {
++    let mut out = String::with_capacity(value.len());
++    let mut copied = 0;
++    for (at, _) in value.match_indices(old) {
++        if at < copied {
++            continue;
++        }
++        let before = value[..at].chars().last();
++        let after = value[at + old.len()..].chars().next();
++        let starts = before.is_none_or(|c| matches!(c, '\n' | '"'));
++        let ends = after.is_none_or(|c| matches!(c, '\n' | '"' | '/'));
++        if starts && ends {
++            out.push_str(&value[copied..at]);
++            out.push_str(new);
++            copied = at + old.len();
++        }
++    }
++    (copied > 0).then(|| {
++        out.push_str(&value[copied..]);
++        out
++    })
++}
++
++fn quoted(identifier: &str) -> String {
++    format!("\"{}\"", identifier.replace('"', "\"\""))
++}
++
++/// Rewrites every cell of every table but [`KEPT_TABLES`] (and virtual tables, whose shadow
++/// tables are theirs to keep) that holds `old` as a whole path. Run on the write connection.
++pub(crate) fn rewrite_paths(
++    connection: &Connection,
++    old: &str,
++    new: &str,
++) -> Result<RewriteReport> {
++    let virtual_tables: Vec<String> = connection.select(
++        "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'",
++    )?()?;
++    let all: Vec<String> = connection.select(
++        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
++    )?()?;
++    let tables = all.into_iter().filter(|table| {
++        !KEPT_TABLES.contains(&table.as_str())
++            && !virtual_tables
++                .iter()
++                .any(|vt| table == vt || table.starts_with(&format!("{vt}_")))
++    });
++    let mut report = RewriteReport::default();
++    for table in tables {
++        let columns: Vec<String> = connection
++            .select_bound::<&str, String>("SELECT name FROM pragma_table_info(?)")?(
++            table.as_str(),
++        )?;
++        for column in columns {
++            rewrite_column(connection, &table, &column, old, new, &mut report)
++                .with_context(|| format!("{table}.{column}"))?;
++        }
++    }
++    Ok(report)
++}
++
++fn rewrite_column(
++    connection: &Connection,
++    table: &str,
++    column: &str,
++    old: &str,
++    new: &str,
++    report: &mut RewriteReport,
++) -> Result<()> {
++    let (t, c) = (quoted(table), quoted(column));
++    let values: Vec<(String, Vec<u8>)> =
++        connection.select_bound::<&[u8], (String, Vec<u8>)>(&format!(
++            "SELECT DISTINCT typeof({c}), CAST({c} AS BLOB) FROM {t} \
++             WHERE typeof({c}) IN ('text', 'blob') AND instr(CAST({c} AS BLOB), ?) > 0"
++        ))?(old.as_bytes())?;
++    for (kind, bytes) in values {
++        let Ok(text) = std::str::from_utf8(&bytes) else {
++            continue;
++        };
++        let Some(moved) = rebase_text(text, old, new) else {
++            continue;
++        };
++        let matching = format!("typeof({c}) = ? AND CAST({c} AS BLOB) = ?");
++        let update = format!("UPDATE OR IGNORE {t} SET {c} = ? WHERE {matching}");
++        if kind == "text" {
++            connection.exec_bound::<(&str, &str, &[u8])>(&update)?((
++                moved.as_str(),
++                kind.as_str(),
++                bytes.as_slice(),
++            ))?;
++        } else {
++            connection.exec_bound::<(&[u8], &str, &[u8])>(&update)?((
++                moved.as_bytes(),
++                kind.as_str(),
++                bytes.as_slice(),
++            ))?;
++        }
++        let changed: Option<i64> = connection.select_row("SELECT changes()")?()?;
++        report.cells += changed.unwrap_or_default() as usize;
++        let left: Option<i64> = connection.select_row_bound::<(&str, &[u8]), i64>(&format!(
++            "SELECT count(*) FROM {t} WHERE {matching}"
++        ))?((kind.as_str(), bytes.as_slice()))?;
++        report.collisions += left.unwrap_or_default() as usize;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++#[path = "project_move_db_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/project_move_db_tests.rs b/crates/agent_ui/src/project_move_db_tests.rs
+new file mode 100644
+index 00000000..0227754d
+--- /dev/null
++++ b/crates/agent_ui/src/project_move_db_tests.rs
+@@ -0,0 +1,99 @@
++//! §6.82: Zeo's database follows a moved project -- the sidebar's threads, Zeo's own tables, the
++//! workspace's paths -- except the worktree trust the operator keeps as it was.
++
++use db::sqlez::connection::Connection;
++
++use super::{rebase_text, rewrite_paths};
++
++#[test]
++fn a_path_moves_where_it_is_a_whole_path_and_nowhere_else() {
++    let (old, new) = ("/w/app", "/x/app2");
++    assert_eq!(rebase_text("/w/app", old, new).as_deref(), Some("/x/app2"));
++    assert_eq!(
++        rebase_text("/w/app/src/main.rs", old, new).as_deref(),
++        Some("/x/app2/src/main.rs")
++    );
++    // A path list (`PathList::serialize`, one per line) and JSON (`ProjectKey`).
++    assert_eq!(
++        rebase_text("/a\n/w/app", old, new).as_deref(),
++        Some("/a\n/x/app2")
++    );
++    assert_eq!(
++        rebase_text(r#"[null,["/w/app","/w/apple"]]"#, old, new).as_deref(),
++        Some(r#"[null,["/x/app2","/w/apple"]]"#)
++    );
++    assert_eq!(rebase_text("/w/apple", old, new), None);
++    assert_eq!(rebase_text("/v/w/app", old, new), None);
++    assert_eq!(rebase_text("see /w/app for it", old, new), None);
++}
++
++fn fixture() -> Connection {
++    let connection = Connection::open_memory(Some("project_move_db_fixture"));
++    connection
++        .exec(
++            "CREATE TABLE sidebar_threads(thread_id BLOB PRIMARY KEY, folder_paths TEXT, title TEXT NOT NULL) STRICT;
++             CREATE TABLE workspaces(workspace_id INTEGER PRIMARY KEY, paths TEXT, UNIQUE(paths));
++             CREATE TABLE editors(item_id INTEGER PRIMARY KEY, path BLOB);
++             CREATE TABLE trusted_worktrees_2(absolute_path TEXT PRIMARY KEY);
++             CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;",
++        )
++        .unwrap()()
++    .unwrap();
++    connection
++        .exec(
++            "INSERT INTO sidebar_threads VALUES (x'01', '/w/app', 'fix /w/app/x');
++             INSERT INTO sidebar_threads VALUES (x'02', '/w/apple', 'other');
++             INSERT INTO workspaces VALUES (1, '/w/app'), (2, '/x/app2'), (3, '/a\n/w/app/sub');
++             INSERT INTO editors VALUES (1, CAST('/w/app/src/main.rs' AS BLOB));
++             INSERT INTO trusted_worktrees_2 VALUES ('/w/app');
++             INSERT INTO kv VALUES ('state', '{\"paths\":[\"/w/app\"]}');",
++        )
++        .unwrap()()
++    .unwrap();
++    connection
++}
++
++#[test]
++fn every_table_follows_but_trust_and_a_row_that_would_collide() {
++    let connection = fixture();
++
++    let report = rewrite_paths(&connection, "/w/app", "/x/app2").unwrap();
++
++    let folders: Vec<String> = connection
++        .select("SELECT folder_paths FROM sidebar_threads ORDER BY thread_id")
++        .unwrap()()
++    .unwrap();
++    assert_eq!(folders, ["/x/app2", "/w/apple"]);
++    // A title is the operator's text, but a whole path in it moves like any other.
++    let titles: Vec<String> = connection
++        .select("SELECT title FROM sidebar_threads ORDER BY thread_id")
++        .unwrap()()
++    .unwrap();
++    assert_eq!(titles[0], "fix /w/app/x", "a path inside prose is left");
++    let paths: Vec<String> = connection
++        .select("SELECT paths FROM workspaces ORDER BY workspace_id")
++        .unwrap()()
++    .unwrap();
++    // Workspace 1 would collide with 2, which Zeo wrote for the new path already: left.
++    assert_eq!(paths, ["/w/app", "/x/app2", "/a\n/x/app2/sub"]);
++    let editor: Vec<Vec<u8>> = connection.select("SELECT path FROM editors").unwrap()().unwrap();
++    assert_eq!(
++        editor,
++        [b"/x/app2/src/main.rs".to_vec()],
++        "a BLOB stays a BLOB"
++    );
++    let trusted: Vec<String> = connection
++        .select("SELECT absolute_path FROM trusted_worktrees_2")
++        .unwrap()()
++    .unwrap();
++    assert_eq!(trusted, ["/w/app"], "the operator keeps trust as it was");
++    let kv: Vec<String> = connection.select("SELECT value FROM kv").unwrap()().unwrap();
++    assert_eq!(
++        kv,
++        [r#"{"paths":["/x/app2"]}"#],
++        "a table without rowid too"
++    );
++
++    assert_eq!(report.cells, 4);
++    assert_eq!(report.collisions, 1);
++}
+diff --git a/crates/agent_ui/src/project_move_tests.rs b/crates/agent_ui/src/project_move_tests.rs
+new file mode 100644
+index 00000000..ce2f1745
+--- /dev/null
++++ b/crates/agent_ui/src/project_move_tests.rs
+@@ -0,0 +1,34 @@
++//! §6.82: a root seen moving is offered a relink only when Zeo keeps something for it.
++
++use super::offer_relink;
++
++#[gpui::test]
++fn only_a_known_project_moved_somewhere_else_is_offered(cx: &mut gpui::TestAppContext) {
++    let temp = tempfile::tempdir().unwrap();
++    let data = temp.path().join("data");
++    let home = temp.path().join("home");
++    let (known, unknown) = (temp.path().join("w/app"), temp.path().join("w/notes"));
++    std::fs::create_dir_all(data.join("projects").join(claude_home::folder_name(&known))).unwrap();
++    cx.update(|cx| {
++        claude_home::ClaudeHome::set_dirs(
++            claude_home::HomeDirs {
++                data_dir: data.clone(),
++                host_dir: home.join(".claude"),
++                home: home.clone(),
++            },
++            cx,
++        );
++        let moved = temp.path().join("x/app2");
++        assert!(offer_relink(&known, &moved, cx));
++        assert!(!offer_relink(&unknown, &moved, cx), "nothing to carry");
++        assert!(!offer_relink(&known, &known, cx));
++        assert!(
++            !offer_relink(&known, &known.join("inner"), cx),
++            "moved into itself"
++        );
++        assert!(
++            !offer_relink(&known, temp.path().join("w").as_path(), cx),
++            "onto its parent"
++        );
++    });
++}
+diff --git a/crates/agent_ui/src/thread_metadata_store.rs b/crates/agent_ui/src/thread_metadata_store.rs
+index cb87b7f5..815decd1 100644
+--- a/crates/agent_ui/src/thread_metadata_store.rs
++++ b/crates/agent_ui/src/thread_metadata_store.rs
+@@ -712,7 +712,8 @@ impl ThreadMetadataStore {
+             .filter(move |s| s.matches_remote_connection(remote_connection))
+     }
+ 
+-    fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
++    /// Also after a moved project's paths were rewritten on disk (§6.82).
++    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
+         let db = self.db.clone();
+         self.reload_task.take();
+ 
+diff --git a/crates/agent_ui/src/thread_organization.rs b/crates/agent_ui/src/thread_organization.rs
+index 7425b9e1..af22ebbd 100644
+--- a/crates/agent_ui/src/thread_organization.rs
++++ b/crates/agent_ui/src/thread_organization.rs
+@@ -440,6 +440,16 @@ impl ThreadOrganizationStore {
+         store
+     }
+ 
++    /// Reads every row again (§6.82): a moved project's keys were rewritten on disk under the
++    /// store, which must not write back the ones it held.
++    pub(crate) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
++        match load_with_retries(&ThreadOrganizationDb::global(cx)) {
++            Ok(loaded) => self.apply_loaded(loaded),
++            Err(error) => log::warn!("thread_organization: reload failed: {error:#}"),
++        }
++        cx.notify();
++    }
++
+     fn apply_loaded(&mut self, loaded: Loaded) {
+         self.threads = loaded.threads;
+         self.thread_tags = loaded.thread_tags;
+diff --git a/crates/zeo_i18n/locales/en-US/project-move.ftl b/crates/zeo_i18n/locales/en-US/project-move.ftl
+new file mode 100644
+index 00000000..ff0485b5
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/project-move.ftl
+@@ -0,0 +1,15 @@
++### A project folder that moved keeps its history (agent_ui, project_move.rs; Zeo next §6.82):
++### asked in the window's prompt when Zeo sees an open project's folder move.
++
++# The prompt's title. { $name } is the folder's new name.
++project-moved-title = “{ $name }” moved
++# The prompt's text, under the title.
++project-moved-detail = This project was at { $old } and is now at { $new }. Bring its threads, Claude sessions, account and jail settings along? Its worktree trust is not carried over: Zeo asks again.
++project-moved-bring = Bring Along
++project-moved-not-now = Not Now
++# A toast once everything moved.
++project-moved-done = “{ $name }” keeps its threads, sessions and settings at its new path.
++# A toast when some features could not move their records; { $failed } names them.
++project-moved-partly = “{ $name }” moved, but some records stayed at the old path: { $failed }
++# A toast when nothing moved; { $reason } says why.
++project-moved-refused = “{ $name }”: nothing was carried over. { $reason }
