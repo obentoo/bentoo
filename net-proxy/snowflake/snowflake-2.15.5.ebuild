@@ -12,15 +12,22 @@ HOMEPAGE="
 	https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake
 "
 SRC_URI="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/${PN}/-/archive/v${PV}/${MY_P}.tar.gz"
+# Vendored dependency tree, generated with `go mod vendor` and hosted by the
+# overlay: without ${S}/vendor, go-module_src_unpack runs `go mod verify`,
+# which needs the network and dies in the sandbox. Its top directory is
+# ${MY_P}/vendor, so it lands in ${S} on unpack. Regenerate it on every bump
+# whose go.mod/go.sum moved (scripts/go-vendor.sh --check net-proxy/snowflake).
+SRC_URI+=" https://distfiles.obentoo.org/${P}-vendor.tar.xz"
 S="${WORKDIR}/${MY_P}"
 
-LICENSE="BSD Apache-2.0 BSD-2 CC0-1.0 MIT"
+LICENSE="BSD Apache-2.0 BSD-2 CC0-1.0 ISC MIT"
 SLOT="0"
 KEYWORDS="~amd64"
 IUSE="test"
 RESTRICT="!test? ( test )"
 
-BDEPEND=">=dev-lang/go-1.21"
+# go.mod: go 1.26.10.
+BDEPEND=">=dev-lang/go-1.26"
 
 src_prepare() {
 	sed -i -e "s|./client|/usr/bin/snowflake-client|" \
