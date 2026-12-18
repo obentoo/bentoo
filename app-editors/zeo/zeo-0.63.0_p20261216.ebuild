@@ -1858,6 +1858,7 @@ DEPEND="
 # 0.53.0: the floors of kekkai, kyomei, zeo-browser and the two adapters are the ones
 # zeo-patches' `companions` table names, each with the patch that needs it; check-sync.sh
 # fails when one here is lower. A floor rises only when a patch needs it.
+# kyomei >= 0.10.0 since 0.63.0: 0394/0395 run `kyomei restore --host` and `kyomei move-dir`.
 # pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
 # inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
 # neither -> mupdf.
@@ -1867,7 +1868,7 @@ RDEPEND="
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
 	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
-	kyomei? ( >=app-crypt/kyomei-0.9.0 )
+	kyomei? ( >=app-crypt/kyomei-0.10.0 )
 	azukari? ( app-crypt/azukari )
 	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
