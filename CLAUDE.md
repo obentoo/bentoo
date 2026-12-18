@@ -66,6 +66,25 @@ Practical consequences, binding on every packaging decision:
   would reopen the decision — otherwise the same investigation is redone on
   every sweep.
 
+### Security fixes skip the cooldown
+
+The cooldown block in `profiles/package.mask` holds fresh releases back so a
+broken or compromised one does not reach users at once. For a security fix the
+delay is the larger risk, so **any release that fixes a CVE/GHSA, or that
+upstream flags as critical, is published unmasked** (policy since 2026-12-18,
+first case `dev-libs/glib-2.90.3`).
+
+- Autoupdate: `bentoo overlay autoupdate --apply --urgent <cat/pkg>` promotes
+  that package without a cooldown entry and logs the reason.
+- Already masked: `bentoo overlay cooldown confirm =<cat/pkg>-<ver>` releases it.
+- Hand bump: add no cooldown entry.
+- Either way, name the advisory (CVE/GHSA id or upstream notice) in the commit
+  and PR, so the skip is auditable.
+
+A routine release of a package that once had a security fix still waits; the
+exemption belongs to the release, never to the package (that is
+`cooldown_days`, which needs its own `cooldown_reason`).
+
 ### Every daemon must be startable without systemd
 
 Any package that installs a systemd unit also installs an OpenRC init script of
