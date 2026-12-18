@@ -1,0 +1,900 @@
+From c393184a0c23f6795d28dea8e7c703da462ace78 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 12:44:46 -0300
+Subject: [PATCH] claude_home: a moved project keeps its Claude folder, its history keys and its previous roots
+
+Zeo next proposal §6.82. A project folder that is renamed or moved used to
+lose everything keyed by its path: its folder under
+<data>/projects/<name>-<hash> (the hash is of the root), the Claude Code
+history keys under that folder's claude/projects/ (Claude Code derives the
+key from the cwd), and the projects entry of .claude.json. A session then
+looked gone, though every transcript was still on disk.
+
+relink_folders(old, new) does the folder's side, in this order, and stops
+at the first refusal so nothing is half moved:
+- refuses a root nested in the other one, and a new folder that already
+  exists (two projects must never merge silently);
+- renames the project folder and rewrites the marker's root, keeping the
+  old root in a new previous_roots list (serde default, skipped when empty,
+  so a marker written before stays byte-identical and no schema bump is
+  needed);
+- renames the history keys in the config dir the project uses (its own
+  claude/ in Zeo mode, the host's in native mode), but only a key whose
+  transcripts all name the old root as cwd -- a key shared with another
+  project (the 200-character cut-and-hash, or a sibling with the same
+  sanitised name) is left alone, as is a key already present under the new
+  path;
+- renames the .claude.json projects keys under the same rule.
+
+The history detector (0242) reads previous_roots as cwds of the project
+too, so a transcript written before the move still counts as its own.
+
+relink_project(old, new, cx) runs that, then every feature registered with
+ClaudeHome::add_relink -- the jail (0393), kyomei (0394), Zeo's own records
+(0392) -- and a failing feature does not stop the others: the summary lists
+what moved and what failed, and the events claude_home_relinked and
+claude_home_relink_refused go to the log as JSON.
+
+Identity stays the path. The spike (docs/SPIKE-6.79-6.82.md) found the
+first commit a weak identity (forks, empty repos, rewritten history), so a
+move is detected, not inferred: see 0392.
+---
+
+diff --git a/crates/claude_home/src/claude_home.rs b/crates/claude_home/src/claude_home.rs
+index 2e460034..dc63d82f 100644
+--- a/crates/claude_home/src/claude_home.rs
++++ b/crates/claude_home/src/claude_home.rs
+@@ -33,6 +33,7 @@ mod layout;
+ mod marker;
+ mod mcp;
+ mod migrate;
++mod relink;
+ mod shared;
+ mod state;
+ 
+@@ -48,12 +49,13 @@ pub use layout::{
+ };
+ pub use marker::{MARKER_FILE, Marker, Mode, Origin, read_marker};
+ pub use migrate::{Choice, LegacySource, Outcome, ProjectPaths, apply_choice};
++pub use relink::{RelinkError, RelinkReport, rebase_path, rekey, rekey_path_map, relink_folders};
+ pub use shared::{PLUGIN_CACHE_ENV, SHARED_ENTRIES, shared_env, shared_paths};
+ pub use state::{
+-    Answer, ChoiceRequest, ClaudeHome, HomeDirs, NativeBlock, ProjectState, apply_project_choice,
+-    config_dir_for_launch, default_answer, is_claude_agent, launch_step, legacy_checks,
+-    on_own_thread, project_paths, project_state, resolve_project_conflict, retire_project_legacy,
+-    revert_project,
++    Answer, ChoiceRequest, ClaudeHome, HomeDirs, NativeBlock, ProjectState, RelinkSummary,
++    apply_project_choice, config_dir_for_launch, default_answer, home_dirs, is_claude_agent,
++    is_known_project, launch_step, legacy_checks, on_own_thread, project_paths, project_state,
++    relink_project, resolve_project_conflict, retire_project_legacy, revert_project, run_blocking,
+ };
+ 
+ #[cfg(test)]
+@@ -65,6 +67,8 @@ mod history_tests;
+ #[cfg(test)]
+ mod migrate_tests;
+ #[cfg(test)]
++mod relink_tests;
++#[cfg(test)]
+ mod shared_tests;
+ #[cfg(test)]
+ mod state_tests;
+diff --git a/crates/claude_home/src/marker.rs b/crates/claude_home/src/marker.rs
+index b6a6ca2a..83bec902 100644
+--- a/crates/claude_home/src/marker.rs
++++ b/crates/claude_home/src/marker.rs
+@@ -43,6 +43,12 @@ pub struct Marker {
+     pub mode: Mode,
+     pub origin: Origin,
+     pub decided_at: u64,
++    /// The roots the project had before it moved (Zeo next §6.82): its transcripts keep the
++    /// `cwd` they were written in, so the history detector accepts these too. Absent in a marker
++    /// written before the move, which reads as none -- no schema bump, so an older Zeo still
++    /// reads the marker.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub previous_roots: Vec<PathBuf>,
+ }
+ 
+ impl Marker {
+@@ -53,6 +59,7 @@ impl Marker {
+             mode,
+             origin,
+             decided_at: now_secs(),
++            previous_roots: Vec::new(),
+         }
+     }
+ }
+diff --git a/crates/claude_home/src/migrate.rs b/crates/claude_home/src/migrate.rs
+index d83e17a9..e4a4948e 100644
+--- a/crates/claude_home/src/migrate.rs
++++ b/crates/claude_home/src/migrate.rs
+@@ -66,10 +66,20 @@ impl ProjectPaths {
+     /// The paths under `data_dir` for `root`, with `host_dir` as the operator's own config.
+     pub fn new(data_dir: &Path, home: &Path, host_dir: &Path, root: &Path) -> Self {
+         let project_dir = project_dir_in(data_dir, root);
++        // §6.82: a moved project's transcripts keep the `cwd` they were written in, so the roots
++        // it had before count as its own.
++        let mut cwds = root_spellings(root);
++        if let Some(marker) = crate::marker::read_marker(&project_dir) {
++            for previous in marker.previous_roots {
++                if !cwds.contains(&previous) {
++                    cwds.push(previous);
++                }
++            }
++        }
+         Self {
+             data_dir: data_dir.to_path_buf(),
+             root: root.to_path_buf(),
+-            cwds: root_spellings(root),
++            cwds,
+             claude_dir: project_dir.join(CLAUDE_DIR),
+             project_dir,
+             host_dir: host_dir.to_path_buf(),
+diff --git a/crates/claude_home/src/relink.rs b/crates/claude_home/src/relink.rs
+new file mode 100644
+index 00000000..122a15d3
+--- /dev/null
++++ b/crates/claude_home/src/relink.rs
+@@ -0,0 +1,245 @@
++//! A project folder that moved keeps its history (Zeo next §6.82; the hub's
++//! `docs/SPIKE-6.79-6.82.md`, Spike B).
++//!
++//! Everything Zeo and Claude Code keep for a project is keyed by its absolute root, so a moved
++//! folder used to open as a new project: asked again, no sessions, no jail settings. This module
++//! moves what is this crate's -- the project's folder under Zeo's data dir and the Claude Code
++//! history in the config dir the project runs with -- and [`crate::ClaudeHome::add_relink`] lets
++//! every other feature move its own records in the same step.
++//!
++//! What the spike measured decides the shape:
++//! - Claude Code resumes a session from the new path once its `projects/<key>/` folder carries the
++//!   new key; the transcripts are append-only and keep the old `cwd` in their old lines, so they
++//!   are never rewritten. The marker keeps the old root in `previous_roots` instead, and the
++//!   history detector ([`crate::history`]) accepts a `cwd` under it.
++//! - A key folder's name alone cannot tell the root's subfolders from a sibling of a longer name
++//!   (`/w/app-old` is spelled like `/w/app` plus `-old`), so the transcripts' `cwd` decides which
++//!   folders move -- the same scan a migration uses.
++//! - Nothing is merged: a folder or a key already present under the new path is left as it is
++//!   and reported, since two histories of one name are not something to guess about.
++
++use std::io;
++use std::path::{Path, PathBuf};
++
++use crate::history::project_history;
++use crate::layout::{KEY_MAX, claude_json_for, project_dir_in, project_key, write_private_atomic};
++use crate::marker::{Mode, read_marker, write_marker};
++
++/// Why a relink was refused before anything moved.
++#[derive(Debug)]
++pub enum RelinkError {
++    /// The new root is the old one, or inside it: a rename onto itself.
++    Nested,
++    /// Zeo already has a folder for the new path -- a project opened there before.
++    NewFolderExists(PathBuf),
++    Io(io::Error),
++}
++
++impl std::fmt::Display for RelinkError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Nested => write!(f, "the new path is the old one or inside it"),
++            Self::NewFolderExists(dir) => {
++                write!(
++                    f,
++                    "a project folder for the new path exists: {}",
++                    dir.display()
++                )
++            }
++            Self::Io(error) => write!(f, "{error}"),
++        }
++    }
++}
++
++impl std::error::Error for RelinkError {}
++
++impl From<io::Error> for RelinkError {
++    fn from(error: io::Error) -> Self {
++        Self::Io(error)
++    }
++}
++
++/// What [`relink_folders`] moved.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct RelinkReport {
++    /// Zeo's project folder, from and to; `None` for a project Zeo never asked about.
++    pub folder: Option<(PathBuf, PathBuf)>,
++    /// The config dir whose history moved: the project's own, or the host's for a project on
++    /// `~/.claude`.
++    pub config_dir: PathBuf,
++    /// Each `projects/<key>` folder renamed, from and to.
++    pub keys: Vec<(String, String)>,
++    /// Folders of the project left under their old key: one already present under the new key,
++    /// a name Claude Code cut and hashed, or one shared with another directory's sessions.
++    pub keys_left: Vec<String>,
++    /// Entries of the config's `.claude.json` `projects` map renamed.
++    pub json_keys: usize,
++}
++
++/// The key `key` takes when the root moves from `old` to `new`, `None` when it is not the root's
++/// own spelling or a subfolder's, or was cut by Claude Code (past [`KEY_MAX`], hashed). A key is
++/// the path with every non-alphanumeric code unit made `-`, so a subfolder's key is the root's
++/// plus `-<rest>`; whether a key with that shape is really a subfolder's is for the transcripts
++/// to say ([`relink_folders`]).
++pub fn rekey(key: &str, old: &Path, new: &Path) -> Option<String> {
++    if key.chars().count() >= KEY_MAX {
++        return None;
++    }
++    let old_key = project_key(old);
++    let rest = key.strip_prefix(old_key.as_str())?;
++    if !rest.is_empty() && !rest.starts_with('-') {
++        return None;
++    }
++    let new_key = format!("{}{rest}", project_key(new));
++    (new_key.chars().count() < KEY_MAX).then_some(new_key)
++}
++
++/// `path` with `old` replaced by `new` when it is `old` or below it, compared by whole components.
++pub fn rebase_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
++    let rest = path.strip_prefix(old).ok()?;
++    Some(if rest.as_os_str().is_empty() {
++        new.to_path_buf()
++    } else {
++        new.join(rest)
++    })
++}
++
++/// Renames the entries of a settings map keyed by a project's root (`agent_sandbox.projects`,
++/// `project_colors`, `claude_accounts.projects`) that are `old` or below it. An entry already
++/// present under the new path wins: it is a choice made there, not one to overwrite. Answers how
++/// many moved.
++pub fn rekey_path_map<V>(
++    map: &mut std::collections::BTreeMap<String, V>,
++    old: &Path,
++    new: &Path,
++) -> usize {
++    let moving: Vec<(String, String)> = map
++        .keys()
++        .filter_map(|key| {
++            let to = rebase_path(Path::new(key), old, new)?;
++            Some((key.clone(), to.to_string_lossy().into_owned()))
++        })
++        .collect();
++    let mut moved = 0;
++    for (from, to) in moving {
++        if map.contains_key(&to) {
++            continue;
++        }
++        if let Some(value) = map.remove(&from) {
++            map.insert(to, value);
++            moved += 1;
++        }
++    }
++    moved
++}
++
++/// Moves this crate's records of the project at `old` to `new` -- blocking, off the main thread:
++/// Zeo's project folder (renamed to the new root's hash, its marker given the new root and the
++/// old one in `previous_roots`), the `projects/<key>` folders of the project's history in the
++/// config dir it runs with, and that config's `.claude.json` `projects` entries. Refused, with
++/// nothing moved, when the new root is the old one or inside it, or Zeo already has a folder for
++/// it.
++pub fn relink_folders(
++    data_dir: &Path,
++    home: &Path,
++    host_dir: &Path,
++    old: &Path,
++    new: &Path,
++) -> Result<RelinkReport, RelinkError> {
++    if new.starts_with(old) || old.starts_with(new) {
++        return Err(RelinkError::Nested);
++    }
++    let old_dir = project_dir_in(data_dir, old);
++    let new_dir = project_dir_in(data_dir, new);
++    let marker = read_marker(&old_dir);
++    let mut report = RelinkReport::default();
++    if old_dir.exists() {
++        if new_dir.exists() {
++            return Err(RelinkError::NewFolderExists(new_dir));
++        }
++        std::fs::rename(&old_dir, &new_dir)?;
++        report.folder = Some((old_dir, new_dir.clone()));
++        if let Some(mut marker) = marker.clone() {
++            marker.root = new.to_path_buf();
++            if !marker.previous_roots.iter().any(|root| root == old) {
++                marker.previous_roots.push(old.to_path_buf());
++            }
++            write_marker(&new_dir, &marker)?;
++        }
++    }
++    // A project on its own folder keeps its history there; one on `~/.claude` -- or one Zeo never
++    // asked about, which runs as Claude Code does on its own -- in the host's config.
++    report.config_dir = match marker.map(|marker| marker.mode) {
++        Some(Mode::Zeo) => new_dir.join(crate::layout::CLAUDE_DIR),
++        _ => host_dir.to_path_buf(),
++    };
++    rekey_history(&report.config_dir.clone(), old, new, &mut report)?;
++    report.json_keys = rekey_claude_json(&claude_json_for(&report.config_dir, home), old, new)?;
++    Ok(report)
++}
++
++fn rekey_history(
++    config: &Path,
++    old: &Path,
++    new: &Path,
++    report: &mut RelinkReport,
++) -> Result<(), RelinkError> {
++    let history = project_history(config, &[old.to_path_buf()], &[]);
++    let projects = config.join(crate::layout::PROJECTS_DIR);
++    for key in history.keys {
++        // A folder that also holds another directory's sessions -- a sibling spelled alike -- is
++        // not the project's to move.
++        let target = rekey(&key.key, old, new).filter(|_| key.foreign.is_empty());
++        let Some(target) = target else {
++            report.keys_left.push(key.key);
++            continue;
++        };
++        let to = projects.join(&target);
++        if to.exists() {
++            report.keys_left.push(key.key);
++            continue;
++        }
++        std::fs::rename(projects.join(&key.key), &to)?;
++        report.keys.push((key.key, target));
++    }
++    Ok(())
++}
++
++/// Renames the `projects` entries of a `.claude.json` at or below `old` -- trust, allowed tools,
++/// the MCP servers enabled there. An entry already present under the new path wins. Answers how
++/// many moved; a missing or unreadable file moves none.
++fn rekey_claude_json(path: &Path, old: &Path, new: &Path) -> Result<usize, RelinkError> {
++    let Ok(bytes) = std::fs::read(path) else {
++        return Ok(0);
++    };
++    let Ok(serde_json::Value::Object(mut json)) =
++        serde_json::from_slice::<serde_json::Value>(&bytes)
++    else {
++        return Ok(0);
++    };
++    let Some(serde_json::Value::Object(projects)) = json.get_mut("projects") else {
++        return Ok(0);
++    };
++    let moving: Vec<(String, String)> = projects
++        .keys()
++        .filter_map(|key| {
++            let to = rebase_path(Path::new(key), old, new)?;
++            Some((key.clone(), to.to_string_lossy().into_owned()))
++        })
++        .collect();
++    let mut moved = 0;
++    for (from, to) in moving {
++        if projects.contains_key(&to) {
++            continue;
++        }
++        if let Some(value) = projects.remove(&from) {
++            projects.insert(to, value);
++            moved += 1;
++        }
++    }
++    if moved > 0 {
++        let text = serde_json::to_string_pretty(&json).map_err(io::Error::other)?;
++        write_private_atomic(path, text.as_bytes())?;
++    }
++    Ok(moved)
++}
+diff --git a/crates/claude_home/src/relink_tests.rs b/crates/claude_home/src/relink_tests.rs
+new file mode 100644
+index 00000000..974c5c20
+--- /dev/null
++++ b/crates/claude_home/src/relink_tests.rs
+@@ -0,0 +1,344 @@
++use std::path::{Path, PathBuf};
++
++use crate::history::project_history;
++use crate::layout::{folder_name, project_dir_in, project_key};
++use crate::marker::{Marker, Mode, Origin, read_marker, write_marker};
++use crate::migrate::ProjectPaths;
++use crate::relink::{RelinkError, rekey, relink_folders};
++
++struct Scratch {
++    _temp: tempfile::TempDir,
++    data: PathBuf,
++    home: PathBuf,
++    host: PathBuf,
++    old: PathBuf,
++    new: PathBuf,
++}
++
++fn scratch() -> Scratch {
++    let temp = tempfile::tempdir().unwrap();
++    let home = temp.path().join("home");
++    let old = temp.path().join("work").join("app");
++    let new = temp.path().join("moved").join("app2");
++    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
++    std::fs::create_dir_all(&new).unwrap();
++    Scratch {
++        data: temp.path().join("data"),
++        host: home.join(".claude"),
++        home,
++        old,
++        new,
++        _temp: temp,
++    }
++}
++
++fn write(path: &Path, text: &str) {
++    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++    std::fs::write(path, text).unwrap();
++}
++
++fn transcript(config: &Path, key: &str, id: &str, cwd: &Path) -> PathBuf {
++    let path = config
++        .join("projects")
++        .join(key)
++        .join(format!("{id}.jsonl"));
++    write(
++        &path,
++        &format!(
++            "{{\"type\":\"summary\"}}\n{{\"cwd\":{},\"sessionId\":\"{id}\"}}\n",
++            serde_json::to_string(&cwd.display().to_string()).unwrap()
++        ),
++    );
++    path
++}
++
++fn decided(s: &Scratch, mode: Mode) -> PathBuf {
++    let dir = project_dir_in(&s.data, &s.old);
++    write_marker(&dir, &Marker::new(&s.old, mode, Origin::Fresh)).unwrap();
++    dir
++}
++
++#[test]
++fn rekey_moves_the_root_and_its_subfolders_and_leaves_a_sibling() {
++    let old = Path::new("/w/app");
++    let new = Path::new("/x/app2");
++    assert_eq!(rekey("-w-app", old, new).as_deref(), Some("-x-app2"));
++    assert_eq!(
++        rekey("-w-app-crates-a", old, new).as_deref(),
++        Some("-x-app2-crates-a")
++    );
++    // `/w/app-old` is spelled `-w-app-old` too: only the transcripts can tell, so `rekey` answers
++    // for the name and `relink_folders` asks the transcripts first.
++    assert_eq!(rekey("-w-apple", old, new), None);
++    // A name Claude Code cut and hashed cannot be rebuilt.
++    let long = format!("-w-app-{}", "a".repeat(220));
++    assert_eq!(rekey(&long, old, new), None);
++}
++
++#[test]
++fn a_zeo_folder_moves_with_its_sessions_keys_and_records_the_previous_root() {
++    let s = scratch();
++    let dir = decided(&s, Mode::Zeo);
++    let claude = dir.join("claude");
++    transcript(&claude, &project_key(&s.old), "s1", &s.old);
++    transcript(
++        &claude,
++        &project_key(&s.old.join("sub")),
++        "s2",
++        &s.old.join("sub"),
++    );
++    write(
++        &claude.join(".claude.json"),
++        &serde_json::json!({
++            "userID": "u",
++            "projects": {
++                s.old.display().to_string(): {"allowedTools": ["Bash"]},
++                s.old.join("sub").display().to_string(): {},
++                "/elsewhere": {},
++            }
++        })
++        .to_string(),
++    );
++
++    let report = relink_folders(&s.data, &s.home, &s.host, &s.old, &s.new).unwrap();
++
++    let new_dir = project_dir_in(&s.data, &s.new);
++    assert!(!dir.exists(), "the old folder is gone");
++    assert_eq!(report.folder, Some((dir, new_dir.clone())));
++    let marker = read_marker(&new_dir).expect("marker");
++    assert_eq!(marker.root, s.new);
++    assert_eq!(marker.previous_roots, vec![s.old.clone()]);
++    let claude = new_dir.join("claude");
++    assert!(
++        claude
++            .join("projects")
++            .join(project_key(&s.new))
++            .join("s1.jsonl")
++            .is_file()
++    );
++    assert!(
++        claude
++            .join("projects")
++            .join(project_key(&s.new.join("sub")))
++            .join("s2.jsonl")
++            .is_file()
++    );
++    assert_eq!(report.keys.len(), 2);
++    let json: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(claude.join(".claude.json")).unwrap()).unwrap();
++    let projects = json["projects"].as_object().unwrap();
++    assert!(projects.contains_key(&s.new.display().to_string()));
++    assert!(projects.contains_key(&s.new.join("sub").display().to_string()));
++    assert!(projects.contains_key("/elsewhere"));
++    assert!(!projects.contains_key(&s.old.display().to_string()));
++    assert_eq!(
++        json["projects"][s.new.display().to_string()]["allowedTools"][0],
++        "Bash"
++    );
++    assert_eq!(json["userID"], "u");
++    assert_eq!(report.json_keys, 2);
++}
++
++#[test]
++fn a_native_project_rekeys_the_host_config_and_never_its_sibling() {
++    let s = scratch();
++    decided(&s, Mode::Native);
++    transcript(&s.host, &project_key(&s.old), "mine", &s.old);
++    // `/work/app-old` is a sibling whose key folder shares the prefix: it stays.
++    let sibling = s.old.with_file_name("app-old");
++    transcript(&s.host, &project_key(&sibling), "theirs", &sibling);
++
++    let report = relink_folders(&s.data, &s.home, &s.host, &s.old, &s.new).unwrap();
++
++    assert!(
++        s.host
++            .join("projects")
++            .join(project_key(&s.new))
++            .join("mine.jsonl")
++            .is_file()
++    );
++    assert!(
++        s.host
++            .join("projects")
++            .join(project_key(&sibling))
++            .join("theirs.jsonl")
++            .is_file()
++    );
++    assert_eq!(report.keys.len(), 1);
++    // The host's `.claude.json` is `~/.claude.json`, beside the folder.
++    assert_eq!(report.config_dir, s.host);
++}
++
++#[test]
++fn a_folder_for_the_new_path_is_never_overwritten() {
++    let s = scratch();
++    let dir = decided(&s, Mode::Zeo);
++    let taken = project_dir_in(&s.data, &s.new);
++    write_marker(&taken, &Marker::new(&s.new, Mode::Zeo, Origin::Fresh)).unwrap();
++
++    let error = relink_folders(&s.data, &s.home, &s.host, &s.old, &s.new).unwrap_err();
++
++    assert!(matches!(error, RelinkError::NewFolderExists(path) if path == taken));
++    assert!(dir.join("zeo-project.json").is_file(), "nothing moved");
++}
++
++#[test]
++fn a_root_inside_the_old_one_or_the_same_path_is_refused() {
++    let s = scratch();
++    decided(&s, Mode::Zeo);
++    assert!(matches!(
++        relink_folders(&s.data, &s.home, &s.host, &s.old, &s.old),
++        Err(RelinkError::Nested)
++    ));
++    assert!(matches!(
++        relink_folders(&s.data, &s.home, &s.host, &s.old, &s.old.join("inner")),
++        Err(RelinkError::Nested)
++    ));
++}
++
++#[test]
++fn a_key_already_taken_under_the_new_name_is_left_and_reported() {
++    let s = scratch();
++    let dir = decided(&s, Mode::Zeo);
++    let claude = dir.join("claude");
++    transcript(&claude, &project_key(&s.old), "old", &s.old);
++    transcript(&claude, &project_key(&s.new), "new", &s.new);
++
++    let report = relink_folders(&s.data, &s.home, &s.host, &s.old, &s.new).unwrap();
++
++    assert!(report.keys.is_empty());
++    assert_eq!(report.keys_left, vec![project_key(&s.old)]);
++}
++
++#[test]
++fn the_history_detector_accepts_a_previous_root() {
++    let s = scratch();
++    let dir = decided(&s, Mode::Zeo);
++    transcript(&dir.join("claude"), &project_key(&s.old), "s1", &s.old);
++    relink_folders(&s.data, &s.home, &s.host, &s.old, &s.new).unwrap();
++
++    // The transcript still says the old `cwd` (never rewritten): the project's paths carry the
++    // previous root, so the detector counts it as the project's.
++    let paths = ProjectPaths::new(&s.data, &s.home, &s.host, &s.new);
++    assert!(paths.cwds.contains(&s.old));
++    let history = project_history(&paths.claude_dir, &paths.cwds, &[]);
++    assert_eq!(history.sessions(), 1);
++    assert_eq!(
++        folder_name(&s.new),
++        paths.project_dir.file_name().unwrap().to_str().unwrap()
++    );
++}
++
++#[test]
++fn a_marker_without_previous_roots_still_reads() {
++    let s = scratch();
++    let dir = project_dir_in(&s.data, &s.old);
++    write(
++        &dir.join("zeo-project.json"),
++        &serde_json::json!({
++            "schema": 1, "root": s.old, "mode": "zeo", "origin": "fresh", "decided_at": 1
++        })
++        .to_string(),
++    );
++    let marker = read_marker(&dir).expect("an older marker reads");
++    assert!(marker.previous_roots.is_empty());
++}
++
++#[gpui::test]
++async fn every_feature_moves_its_own_records_and_one_failing_stops_none(
++    cx: &mut gpui::TestAppContext,
++) {
++    use crate::state::{ClaudeHome, HomeDirs, is_known_project, relink_project};
++    let s = scratch();
++    decided(&s, Mode::Zeo);
++    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
++    cx.update(|cx| {
++        ClaudeHome::set_dirs(
++            HomeDirs {
++                data_dir: s.data.clone(),
++                home: s.home.clone(),
++                host_dir: s.host.clone(),
++            },
++            cx,
++        );
++        ClaudeHome::add_relink(
++            |_, _, _| gpui::Task::ready(Err(anyhow::anyhow!("settings: unwritable"))),
++            cx,
++        );
++        let seen = seen.clone();
++        ClaudeHome::add_relink(
++            move |old, new, _| {
++                seen.borrow_mut().push((old, new));
++                gpui::Task::ready(Ok(vec!["jail: state moved".to_string()]))
++            },
++            cx,
++        );
++        assert!(is_known_project(&s.old, cx));
++    });
++
++    let summary = cx
++        .update(|cx| relink_project(s.old.clone(), s.new.clone(), cx))
++        .await
++        .unwrap();
++
++    assert!(summary.report.folder.is_some());
++    assert_eq!(summary.moved, vec!["jail: state moved".to_string()]);
++    assert_eq!(summary.failed, vec!["settings: unwritable".to_string()]);
++    assert_eq!(*seen.borrow(), vec![(s.old.clone(), s.new.clone())]);
++    cx.update(|cx| {
++        assert!(!is_known_project(&s.old, cx));
++        assert!(is_known_project(&s.new, cx));
++    });
++}
++
++#[gpui::test]
++async fn a_refused_folder_runs_no_feature(cx: &mut gpui::TestAppContext) {
++    use crate::state::{ClaudeHome, HomeDirs, relink_project};
++    let s = scratch();
++    decided(&s, Mode::Zeo);
++    let taken = project_dir_in(&s.data, &s.new);
++    write_marker(&taken, &Marker::new(&s.new, Mode::Zeo, Origin::Fresh)).unwrap();
++    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
++    cx.update(|cx| {
++        ClaudeHome::set_dirs(
++            HomeDirs {
++                data_dir: s.data.clone(),
++                home: s.home.clone(),
++                host_dir: s.host.clone(),
++            },
++            cx,
++        );
++        let ran = ran.clone();
++        ClaudeHome::add_relink(
++            move |_, _, _| {
++                ran.set(true);
++                gpui::Task::ready(Ok(Vec::new()))
++            },
++            cx,
++        );
++    });
++    let result = cx
++        .update(|cx| relink_project(s.old.clone(), s.new.clone(), cx))
++        .await;
++    assert!(result.is_err());
++    assert!(!ran.get());
++}
++
++#[test]
++fn a_settings_map_moves_its_root_and_subfolders_and_keeps_a_choice_made_at_the_new_path() {
++    use crate::relink::rekey_path_map;
++    let mut map: std::collections::BTreeMap<String, u32> = [
++        ("/w/app".to_string(), 1),
++        ("/w/app/sub".to_string(), 2),
++        ("/w/apple".to_string(), 3),
++        ("/x/app2/sub".to_string(), 9),
++    ]
++    .into();
++    let moved = rekey_path_map(&mut map, Path::new("/w/app"), Path::new("/x/app2"));
++    assert_eq!(moved, 1);
++    assert_eq!(map.get("/x/app2"), Some(&1));
++    // Already chosen at the new path: kept, and the old entry stays where it was.
++    assert_eq!(map.get("/x/app2/sub"), Some(&9));
++    assert_eq!(map.get("/w/app/sub"), Some(&2));
++    assert_eq!(map.get("/w/apple"), Some(&3));
++}
+diff --git a/crates/claude_home/src/state.rs b/crates/claude_home/src/state.rs
+index 7153ec02..f1e70cee 100644
+--- a/crates/claude_home/src/state.rs
++++ b/crates/claude_home/src/state.rs
+@@ -19,6 +19,7 @@ use crate::layout::{create_private_dirs, host_config_dir};
+ use crate::marker::{Marker, Mode, read_marker};
+ use crate::mcp::{MCP_RECORD_FILE, sync_mcp_servers};
+ use crate::migrate::{Choice, LegacySource, Outcome, ProjectPaths, apply_choice, revert};
++use crate::relink::{RelinkReport, relink_folders};
+ use crate::shared::{link_shared, shared_env};
+ 
+ /// The agents that are Claude Code underneath: the registry's Claude Agent and Zeo's two
+@@ -99,6 +100,9 @@ type ChooseFn = Rc<dyn Fn(ChoiceRequest, AsyncApp) -> LocalBoxFuture<'static, Op
+ type JailNowFn = Rc<dyn Fn(&Path, &App) -> bool>;
+ type JailSaveFn = Rc<dyn Fn(PathBuf, bool, AsyncApp) -> LocalBoxFuture<'static, Result<()>>>;
+ type ConflictsFn = Rc<dyn Fn(PathBuf, usize, &mut App)>;
++/// One feature's part of a moved project's relink (§6.82): from the old root and the new, what it
++/// moved, one line each, for the log.
++type RelinkFn = Rc<dyn Fn(PathBuf, PathBuf, &mut App) -> Task<Result<Vec<String>>>>;
+ type Decision = Shared<LocalBoxFuture<'static, Result<Option<PathBuf>, Rc<anyhow::Error>>>>;
+ 
+ /// The directories a decision reads and writes. Zeo's own by default; a test points them at a
+@@ -120,6 +124,7 @@ pub struct ClaudeHome {
+     on_conflicts: Option<ConflictsFn>,
+     jail_switch: Option<(JailNowFn, JailSaveFn)>,
+     in_flight: HashMap<PathBuf, Decision>,
++    relinks: Vec<RelinkFn>,
+ }
+ 
+ impl Global for ClaudeHome {}
+@@ -159,6 +164,17 @@ impl ClaudeHome {
+         cx.default_global::<Self>().jail_switch = Some((Rc::new(now), Rc::new(save)));
+     }
+ 
++    /// A feature that keys records by a project's root moves them when the project's folder moves
++    /// (§6.82): settings, the jail's state, kyomei's records, Zeo's tables. Each runs after this
++    /// crate moved the project's own folder and history, in the order they were added; one that
++    /// fails does not stop the others.
++    pub fn add_relink(
++        relink: impl Fn(PathBuf, PathBuf, &mut App) -> Task<Result<Vec<String>>> + 'static,
++        cx: &mut App,
++    ) {
++        cx.default_global::<Self>().relinks.push(Rc::new(relink));
++    }
++
+     /// Points every decision at other directories than Zeo's own -- for tests.
+     pub fn set_dirs(dirs: HomeDirs, cx: &mut App) {
+         cx.default_global::<Self>().dirs = Some(dirs);
+@@ -186,27 +202,110 @@ impl ClaudeHome {
+ 
+ /// The paths of `root`'s decision, under Zeo's data dir.
+ pub fn project_paths(root: &Path, cx: &App) -> ProjectPaths {
++    let dirs = home_dirs(cx);
++    ProjectPaths::new(&dirs.data_dir, &dirs.home, &dirs.host_dir, root)
++}
++
++/// The directories decisions read and write: Zeo's own, or a test's.
++pub fn home_dirs(cx: &App) -> HomeDirs {
+     match cx
+         .try_global::<ClaudeHome>()
+         .and_then(|home| home.dirs.as_ref())
+     {
+-        Some(dirs) => ProjectPaths::new(&dirs.data_dir, &dirs.home, &dirs.host_dir, root),
++        Some(dirs) => dirs.clone(),
+         // A test that set no directories never reaches the operator's.
+         None if cx.background_executor().is_test() => {
+             let scratch =
+                 std::env::temp_dir().join(format!("zeo-claude-home-test-{}", std::process::id()));
+             let home = scratch.join("home");
+-            ProjectPaths::new(&scratch.join("data"), &home, &home.join(".claude"), root)
++            HomeDirs {
++                data_dir: scratch.join("data"),
++                host_dir: home.join(".claude"),
++                home,
++            }
+         }
+-        None => ProjectPaths::new(
+-            paths::data_dir(),
+-            paths::home_dir(),
+-            &host_config_dir(),
+-            root,
+-        ),
++        None => HomeDirs {
++            data_dir: paths::data_dir().clone(),
++            home: paths::home_dir().clone(),
++            host_dir: host_config_dir(),
++        },
+     }
+ }
+ 
++/// Whether Zeo keeps a folder for the project at `root` -- the sign that a move of it is worth
++/// carrying over (§6.82): every project is asked before its first agent (0.42.0), so one that ever
++/// ran an agent has one.
++pub fn is_known_project(root: &Path, cx: &App) -> bool {
++    project_paths(root, cx).project_dir.exists()
++}
++
++/// What a moved project's relink did.
++#[derive(Clone, Debug, Default)]
++pub struct RelinkSummary {
++    pub report: RelinkReport,
++    /// Each feature's lines: what it moved.
++    pub moved: Vec<String>,
++    /// Each feature that failed, and why; the rest went on.
++    pub failed: Vec<String>,
++}
++
++/// Carries the project at `old` to `new` (§6.82): this crate's folder and history first
++/// ([`relink_folders`]) -- refused with nothing moved when Zeo already has a folder for `new` --
++/// then every feature's records ([`ClaudeHome::add_relink`]).
++pub fn relink_project(old: PathBuf, new: PathBuf, cx: &mut App) -> Task<Result<RelinkSummary>> {
++    let dirs = home_dirs(cx);
++    let relinks = cx
++        .try_global::<ClaudeHome>()
++        .map(|home| home.relinks.clone())
++        .unwrap_or_default();
++    cx.spawn(async move |cx| {
++        let report = run_blocking(cx, "zeo-claude-home-relink", {
++            let (old, new) = (old.clone(), new.clone());
++            move || relink_folders(&dirs.data_dir, &dirs.home, &dirs.host_dir, &old, &new)
++        })
++        .await?
++        .map_err(|error| {
++            log::warn!(
++                "{}",
++                serde_json::json!({
++                    "event": "claude_home_relink_refused",
++                    "old": old.display().to_string(),
++                    "new": new.display().to_string(),
++                    "reason": error.to_string(),
++                })
++            );
++            anyhow!(error)
++        })?;
++        let mut summary = RelinkSummary {
++            report,
++            ..RelinkSummary::default()
++        };
++        for relink in relinks {
++            let task = cx.update(|cx| relink(old.clone(), new.clone(), cx));
++            match task.await {
++                Ok(lines) => summary.moved.extend(lines),
++                Err(error) => summary.failed.push(format!("{error:#}")),
++            }
++        }
++        log::info!(
++            "{}",
++            serde_json::json!({
++                "event": "claude_home_relinked",
++                "old": old.display().to_string(),
++                "new": new.display().to_string(),
++                "folder_moved": summary.report.folder.is_some(),
++                "config_dir": summary.report.config_dir.display().to_string(),
++                "keys": summary.report.keys.len(),
++                "keys_left": summary.report.keys_left,
++                "json_keys": summary.report.json_keys,
++                "moved": summary.moved,
++                "failed": summary.failed,
++            })
++        );
++        Ok(summary)
++    })
++}
++
+ /// The agents' launch step (project's `zeo_launch_hook`): for a Claude agent of a project using
+ /// its own folder, `CLAUDE_CONFIG_DIR` and the host's plugins folder ([`shared_env`]); nothing
+ /// otherwise.

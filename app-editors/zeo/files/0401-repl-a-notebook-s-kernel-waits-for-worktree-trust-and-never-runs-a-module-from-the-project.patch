@@ -1,0 +1,502 @@
+From 376b164cca1f3595e2643a47b5f015821e46de49 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 21:14:24 -0300
+Subject: [PATCH] repl: a notebook's kernel waits for worktree trust and never
+ runs a module from the project
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Opening a `.ipynb` started a kernel on the host straight away, with no trust check: the editor
+calls `launch_kernel` in `NotebookEditor::new`, and with no kernel chosen that is
+`python3 -m ipykernel_launcher -f <conn>` with the worktree root as its working directory.
+`python -m` puts the working directory first on `sys.path`, so an `ipykernel_launcher.py`
+in the project ran in place of the real module, with the operator's rights. A hostile clone
+ships one with any notebook; a jailed agent writes one (security audit §6.61, finding 2,
+reproduced on Python 3.15.3). Every toolchain interpreter of the project was also run, once
+per refresh, with `-c "import ipykernel"`; `.venv/bin/python` is the project's own file.
+Upstream keeps the notebook editor behind a staff flag; `0331` turned it on for everyone, so
+this is Zeo's to close.
+
+Two changes:
+
+- **Trust first.** A kernel, and the probe of the project's interpreters, start only in a
+  trusted worktree (`TrustedWorktrees::can_trust`, the gate upstream's language servers
+  wait on). In a restricted one the chosen kernelspec is kept, the kernel stays shut down,
+  `event=notebook_kernel_held reason=restricted_worktree` is logged, and trusting the
+  worktree starts it -- the same subscription upstream's `lsp_store` uses. The probe returns
+  no project kernelspecs until then (`event=python_kernelspecs_held`), for every caller of
+  `python_env_kernel_specifications` (the notebook, the REPL's buffer refresh, the REPL
+  menu). No string is new: a held kernel shows upstream's shut-down state.
+- **Never the working directory.** A trusted project can still be written by a jailed agent,
+  so a `python -m <module>` kernel argv is run as
+  `python -c "<drop sys.path[0] if it is ''>; runpy.run_module('<module>', run_name='__main__', alter_sys=True)"`,
+  which runs the module as `-m` does, with its arguments, but cannot find it in the project.
+  The probe drops the same entry before `import ipykernel`. Chosen over the alternatives the
+  audit named: `-P` is refused by a Python older than 3.11 (the kernel would fail to start),
+  and `PYTHONSAFEPATH=1` is inherited by what the kernel starts, where `!python script.py`
+  would lose its own folder on `sys.path`. ipykernel puts the working directory back for the
+  notebook's code once it has loaded (`InteractiveShellApp.init_path`), so `import mymodule`
+  from a cell still works. A kernelspec whose argv is not `python* -m <dotted.name>` runs as
+  written.
+
+Not covered, and why: the remote, SSH and WSL kernels run on another machine; a jailed
+project's own `.venv/bin/python` is still run once the worktree is trusted -- the same class
+as the language servers of a jailed project (audit finding 5, by design); and a REPL session
+the operator starts from a Python buffer (upstream, an explicit Run) is not gated.
+
+Tests: `test_zeo_notebook_kernel_waits_for_worktree_trust` (a restricted worktree starts no
+kernel; trusting it starts the held one) and
+`test_zeo_kernel_command_ignores_a_module_planted_in_the_project` (the machine's Python, a
+module planted in the working directory and the real one on `PYTHONPATH`: only the real one
+runs, with `-f <conn>`), plus `test_zeo_python_module_argv_drops_the_working_directory`.
+---
+ crates/repl/src/kernels/mod.rs           |  33 ++++-
+ crates/repl/src/kernels/native_kernel.rs | 138 +++++++++++++++++++
+ crates/repl/src/notebook/notebook_ui.rs  | 160 +++++++++++++++++++++++
+ 3 files changed, 330 insertions(+), 1 deletion(-)
+
+diff --git a/crates/repl/src/kernels/mod.rs b/crates/repl/src/kernels/mod.rs
+index 31e22191..55d5aa65 100644
+--- a/crates/repl/src/kernels/mod.rs
++++ b/crates/repl/src/kernels/mod.rs
+@@ -8,6 +8,7 @@ use log;
+ pub use native_kernel::*;
+ 
+ mod remote_kernels;
++use project::trusted_worktrees::TrustedWorktrees;
+ use project::{Project, ProjectPath, Toolchains, WorktreeId};
+ use remote::RemoteConnectionOptions;
+ pub use remote_kernels::*;
+@@ -406,6 +407,23 @@ fn extract_environment_kind(toolchain_json: &serde_json::Value) -> Option<String
+     Some(label.to_string())
+ }
+ 
++/// Zeo (security audit §6.61, finding 2): whether a kernel, or a probe of the project's
++/// interpreters, may start for this worktree. With no trust store (a test that set none up),
++/// everything is trusted, as upstream's language servers read it.
++pub(crate) fn worktree_trusted_for_kernels(
++    project: &Entity<Project>,
++    worktree_id: WorktreeId,
++    cx: &mut App,
++) -> bool {
++    let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
++        return true;
++    };
++    let worktree_store = project.read(cx).worktree_store();
++    trusted_worktrees.update(cx, |trusted_worktrees, cx| {
++        trusted_worktrees.can_trust(&worktree_store, worktree_id, cx)
++    })
++}
++
+ pub fn python_env_kernel_specifications(
+     project: &Entity<Project>,
+     worktree_id: WorktreeId,
+@@ -413,6 +431,10 @@ pub fn python_env_kernel_specifications(
+ ) -> impl Future<Output = Result<Vec<KernelSpecification>>> + use<> {
+     let python_language = LanguageName::new_static("Python");
+     let is_remote = project.read(cx).is_remote();
++    // Zeo (security audit §6.61, finding 2): each toolchain's interpreter is run below, and a
++    // project's `.venv/bin/python` is the project's own file. In a restricted worktree nothing
++    // is run until it is trusted, as upstream does for language servers.
++    let trusted = worktree_trusted_for_kernels(project, worktree_id, cx);
+     let wsl_distro = project
+         .read(cx)
+         .remote_connection_options(cx)
+@@ -441,6 +463,12 @@ pub fn python_env_kernel_specifications(
+     let background_executor = cx.background_executor().clone();
+ 
+     async move {
++        if !trusted {
++            log::info!(
++                "event=python_kernelspecs_held reason=restricted_worktree worktree_id={worktree_id:?}"
++            );
++            return Ok(Vec::new());
++        }
+         let (toolchains, user_toolchains) = if let Some(Toolchains {
+             toolchains,
+             root_path: _,
+@@ -508,8 +536,11 @@ pub fn python_env_kernel_specifications(
+                     let python_path = toolchain.path.to_string();
+                     let environment_kind = extract_environment_kind(&toolchain.as_json);
+ 
++                    // Zeo (security audit §6.61, finding 2): not from the working directory.
++                    let probe =
++                        format!("{}import ipykernel", native_kernel::PYTHON_DROP_CWD_PRELUDE);
+                     let has_ipykernel = util::command::new_command(&python_path)
+-                        .args(&["-c", "import ipykernel"])
++                        .args(&["-c", probe.as_str()])
+                         .output()
+                         .await
+                         .map(|output| output.status.success())
+diff --git a/crates/repl/src/kernels/native_kernel.rs b/crates/repl/src/kernels/native_kernel.rs
+index 878387d0..c11ac3d4 100644
+--- a/crates/repl/src/kernels/native_kernel.rs
++++ b/crates/repl/src/kernels/native_kernel.rs
+@@ -57,6 +57,9 @@ impl LocalKernelSpecification {
+             self.name
+         );
+ 
++        // Zeo (security audit §6.61, finding 2): `python -m <module>` without the working
++        // directory on `sys.path`.
++        let argv = &python_module_argv_without_cwd(argv).unwrap_or_else(|| argv.clone());
+         let mut cmd = util::command::new_std_command(&argv[0]);
+ 
+         for arg in &argv[1..] {
+@@ -83,6 +86,48 @@ impl LocalKernelSpecification {
+     }
+ }
+ 
++/// Zeo (security audit §6.61, finding 2): the first lines of every Python Zeo starts to look for
++/// or run a kernel. `python -m X` and `python -c` put the working directory -- the project root
++/// for a kernel -- first on `sys.path`, so a planted `ipykernel_launcher.py` (or `ipykernel.py`
++/// for the probe) ran in place of the real module, on the host, when a notebook opened. Dropping
++/// that entry before anything is imported closes it on every Python. `-P` (`PYTHONSAFEPATH`)
++/// would too, but `-P` is refused by a Python older than 3.11 and the variable is inherited by
++/// what the kernel starts, where `!python script.py` would lose the script's own folder.
++/// ipykernel puts the working directory back for the notebook's own code once it has loaded
++/// (`InteractiveShellApp.init_path`), so `import mymodule` from a cell still works.
++pub(crate) const PYTHON_DROP_CWD_PRELUDE: &str =
++    "import sys\nif sys.path and sys.path[0] == '':\n    del sys.path[0]\n";
++
++/// `[python, -m, module, args..]` rewritten as `[python, -c, <prelude + runpy>, args..]`, which
++/// runs the module as `-m` does (`run_name='__main__'`, `sys.argv[0]` the module's file) without
++/// the working directory on `sys.path`. `None` for any other argv (another interpreter, a module
++/// name that is not a dotted identifier), which runs as written.
++pub(crate) fn python_module_argv_without_cwd(argv: &[String]) -> Option<Vec<String>> {
++    let [program, flag, module, rest @ ..] = argv else {
++        return None;
++    };
++    let is_python = std::path::Path::new(program)
++        .file_name()
++        .and_then(|name| name.to_str())
++        .is_some_and(|name| name.to_ascii_lowercase().starts_with("python"));
++    let is_module_name = !module.is_empty()
++        && module
++            .chars()
++            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
++    if flag != "-m" || !is_python || !is_module_name {
++        return None;
++    }
++    let code = format!(
++        "{PYTHON_DROP_CWD_PRELUDE}import runpy\nrunpy.run_module('{module}', run_name='__main__', alter_sys=True)\n"
++    );
++    Some(
++        [program.clone(), "-c".to_string(), code]
++            .into_iter()
++            .chain(rest.iter().cloned())
++            .collect(),
++    )
++}
++
+ // Find a set of open ports. This creates a listener with port set to 0. The listener will be closed at the end when it goes out of scope.
+ // There's a race condition between closing the ports and usage by a kernel, but it's inherent to the Jupyter protocol.
+ async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
+@@ -440,6 +485,99 @@ mod test {
+         )
+     }
+ 
++    #[test]
++    fn test_zeo_python_module_argv_drops_the_working_directory() {
++        let argv = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        let rewritten = python_module_argv_without_cwd(&argv(&[
++            "/p/.venv/bin/python3.12",
++            "-m",
++            "ipykernel_launcher",
++            "-f",
++            "{connection_file}",
++        ]))
++        .expect("a python -m argv is rewritten");
++        assert_eq!(rewritten[0], "/p/.venv/bin/python3.12");
++        assert_eq!(rewritten[1], "-c");
++        assert!(rewritten[2].starts_with(PYTHON_DROP_CWD_PRELUDE));
++        assert!(rewritten[2].contains("runpy.run_module('ipykernel_launcher'"));
++        assert_eq!(&rewritten[3..], &["-f", "{connection_file}"]);
++        // Not Python, not `-m`, or a module name that is not a dotted identifier: as written.
++        for kept in [
++            argv(&["julia", "-m", "x", "{connection_file}"]),
++            argv(&["python3", "/k/launch.py", "{connection_file}"]),
++            argv(&["python3", "-m", "x');print('y", "{connection_file}"]),
++        ] {
++            assert_eq!(python_module_argv_without_cwd(&kept), None, "{kept:?}");
++        }
++    }
++
++    /// End to end, with the machine's Python: a module of the same name planted in the kernel's
++    /// working directory (the project root) must not run in place of the real one, which is
++    /// still found and run with its arguments.
++    #[test]
++    #[cfg(unix)]
++    #[allow(clippy::disallowed_methods, reason = "a real interpreter is the point")]
++    fn test_zeo_kernel_command_ignores_a_module_planted_in_the_project() -> Result<()> {
++        // No tempfile dev-dependency in this crate: a directory of the test's own.
++        let dir = std::env::temp_dir().join(format!(
++            "zeo-repl-kernel-cwd-{}-{}",
++            std::process::id(),
++            uuid::Uuid::new_v4()
++        ));
++        let project = dir.join("project");
++        let site = dir.join("site");
++        std::fs::create_dir_all(&project)?;
++        std::fs::create_dir_all(&site)?;
++        let planted = dir.join("PLANTED-RAN");
++        let real = dir.join("REAL-RAN");
++        std::fs::write(
++            project.join("zeo_kernel_probe.py"),
++            format!("open({:?}, 'w').close()\n", planted.display().to_string()),
++        )?;
++        std::fs::write(
++            site.join("zeo_kernel_probe.py"),
++            format!(
++                "import sys\nopen({:?}, 'w').write(' '.join(sys.argv[1:]))\n",
++                real.display().to_string()
++            ),
++        )?;
++        let spec = LocalKernelSpecification {
++            name: "python3".to_string(),
++            path: PathBuf::from("python3"),
++            kernelspec: JupyterKernelspec {
++                argv: vec![
++                    "python3".to_string(),
++                    "-m".to_string(),
++                    "zeo_kernel_probe".to_string(),
++                    "-f".to_string(),
++                    "{connection_file}".to_string(),
++                ],
++                display_name: "Python 3".to_string(),
++                language: "python".to_string(),
++                interrupt_mode: None,
++                metadata: None,
++                env: Some(
++                    [("PYTHONPATH".to_string(), site.display().to_string())]
++                        .into_iter()
++                        .collect(),
++                ),
++            },
++        };
++        let mut command = spec.command(&PathBuf::from("conn.json"), &HashMap::default())?;
++        command.current_dir(&project);
++        let output = command.output()?;
++        assert!(
++            output.status.success(),
++            "the kernel command failed: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        assert!(!planted.exists(), "the module planted in the project ran");
++        let real_args = std::fs::read_to_string(&real);
++        std::fs::remove_dir_all(&dir).ok();
++        assert_eq!(real_args?, "-f conn.json");
++        Ok(())
++    }
++
+     #[test]
+     fn test_command_applies_project_environment() -> Result<()> {
+         let kernel_specification = LocalKernelSpecification {
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index e6ac3960..316b2e9d 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -18,6 +18,7 @@ use gpui::{
+ use jupyter_protocol::JupyterKernelspec;
+ use language::{Language, LanguageRegistry};
+ use log;
++use project::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
+ use project::{Project, ProjectEntryId, ProjectPath};
+ use settings::Settings as _;
+ use ui::{
+@@ -138,6 +139,9 @@ pub struct NotebookEditor {
+     kernel_specification: Option<KernelSpecification>,
+     execution_requests: HashMap<String, CellId>,
+     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
++    /// Zeo (security audit §6.61, finding 2): a kernel held back in a restricted worktree,
++    /// started when the worktree is trusted.
++    kernel_trust_wait: Option<gpui::Subscription>,
+ }
+ 
+ enum SaveDestination {
+@@ -258,6 +262,7 @@ impl NotebookEditor {
+             kernel_specification: None,
+             execution_requests: HashMap::default(),
+             kernel_picker_handle: PopoverMenuHandle::default(),
++            kernel_trust_wait: None,
+         };
+         editor.launch_kernel(window, cx);
+         editor.refresh_language(cx);
+@@ -454,12 +459,60 @@ impl NotebookEditor {
+         self.launch_kernel_with_spec(spec, window, cx);
+     }
+ 
++    /// Zeo (security audit §6.61, finding 2): a kernel runs the project's code on the host --
++    /// its interpreter, and its working directory is the project -- so in a restricted worktree
++    /// it waits for trust, as upstream's language servers do, instead of starting when the
++    /// notebook opens. Kept as the spec to start; trusting the worktree starts it.
++    fn kernel_waits_for_trust(
++        &mut self,
++        spec: &KernelSpecification,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        if crate::kernels::worktree_trusted_for_kernels(&self.project, self.worktree_id, cx) {
++            return false;
++        }
++        self.kernel_specification = Some(spec.clone());
++        self.kernel = Kernel::Shutdown;
++        cx.notify();
++        if self.kernel_trust_wait.is_some() {
++            return true;
++        }
++        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
++            return true;
++        };
++        log::warn!(
++            "event=notebook_kernel_held reason=restricted_worktree worktree_id={:?}",
++            self.worktree_id
++        );
++        let worktree_id = self.worktree_id;
++        let worktree_store = self.project.read(cx).worktree_store().downgrade();
++        self.kernel_trust_wait = Some(cx.subscribe_in(
++            &trusted_worktrees,
++            window,
++            move |editor, _, event, window, cx| {
++                if let TrustedWorktreesEvent::Trusted(store, trusted) = event
++                    && *store == worktree_store
++                    && trusted.contains(&PathTrust::Worktree(worktree_id))
++                {
++                    editor.kernel_trust_wait = None;
++                    editor.launch_kernel(window, cx);
++                    editor.refresh_kernelspecs(cx);
++                }
++            },
++        ));
++        true
++    }
++
+     fn launch_kernel_with_spec(
+         &mut self,
+         spec: KernelSpecification,
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
++        if self.kernel_waits_for_trust(&spec, window, cx) {
++            return;
++        }
+         let entity_id = cx.entity_id();
+         let working_directory = self
+             .project
+@@ -2341,6 +2394,113 @@ mod tests {
+         });
+     }
+ 
++    /// Zeo (security audit §6.61, finding 2): opening a notebook in a restricted worktree starts
++    /// no kernel -- the kernel would run the project's code on the host -- and trusting the
++    /// worktree starts it.
++    #[gpui::test]
++    async fn test_zeo_notebook_kernel_waits_for_worktree_trust(cx: &mut TestAppContext) {
++        use project::trusted_worktrees::{self, DbTrustedPaths};
++
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++            theme_settings::init(theme::LoadThemes::JustBase, cx);
++            editor::init(cx);
++            trusted_worktrees::init(DbTrustedPaths::default(), cx);
++        });
++
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(
++            path!("/untrusted"),
++            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
++        )
++        .await;
++        let project =
++            Project::test_with_worktree_trust(fs.clone(), [path!("/untrusted").as_ref()], cx).await;
++        cx.update(|cx| ReplStore::init(fs.clone(), cx));
++        let worktree_id = project.read_with(cx, |project, cx| {
++            project.worktrees(cx).next().unwrap().read(cx).id()
++        });
++
++        // An interpreter that does not exist: once trusted the launch is attempted and fails,
++        // without starting a real kernel.
++        let missing_interpreter = path!("/nonexistent/python3");
++        let spec = KernelSpecification::Jupyter(LocalKernelSpecification {
++            name: "python3".to_string(),
++            path: PathBuf::from(missing_interpreter),
++            kernelspec: JupyterKernelspec {
++                argv: vec![
++                    missing_interpreter.to_string(),
++                    "-m".to_string(),
++                    "ipykernel_launcher".to_string(),
++                    "-f".to_string(),
++                    "{connection_file}".to_string(),
++                ],
++                display_name: "Python 3".to_string(),
++                language: "python".to_string(),
++                interrupt_mode: None,
++                metadata: None,
++                env: None,
++            },
++        });
++        cx.update(|cx| {
++            ReplStore::global(cx).update(cx, |store, cx| {
++                store.set_active_kernelspec(worktree_id, spec, cx);
++            })
++        });
++
++        let notebook_item = cx
++            .update(|cx| {
++                NotebookItem::try_open(
++                    &project,
++                    &ProjectPath {
++                        worktree_id,
++                        path: rel_path("test.ipynb").into(),
++                    },
++                    cx,
++                )
++                .expect("ipynb files should be openable as notebooks")
++            })
++            .await
++            .expect("notebook should parse");
++
++        let cx = cx.add_empty_window();
++        cx.executor().allow_parking();
++        let editor = cx.update(|window, cx| {
++            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
++        });
++        editor.read_with(cx, |editor, _| {
++            assert!(
++                matches!(editor.kernel, Kernel::Shutdown),
++                "a restricted worktree must not start a kernel, status: {}",
++                editor.kernel.status().to_string()
++            );
++        });
++
++        let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
++        cx.update(|_, cx| {
++            let trusted_worktrees = TrustedWorktrees::try_get_global(cx).unwrap();
++            trusted_worktrees.update(cx, |trusted_worktrees, cx| {
++                trusted_worktrees.trust(
++                    &worktree_store,
++                    collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
++                    cx,
++                );
++            });
++        });
++        cx.run_until_parked();
++        editor.read_with(cx, |editor, _| {
++            assert!(
++                matches!(
++                    editor.kernel,
++                    Kernel::StartingKernel(_) | Kernel::ErroredLaunch(_)
++                ),
++                "trusting the worktree must start the held kernel, status: {}",
++                editor.kernel.status().to_string()
++            );
++        });
++    }
++
+     /// Opening a notebook as a single file (its own worktree) leaves the
+     /// worktree-relative path empty, so only the absolute path carries the
+     /// `.ipynb` extension. `try_open` must still recognize it as a notebook.
+-- 
+2.56.1
+

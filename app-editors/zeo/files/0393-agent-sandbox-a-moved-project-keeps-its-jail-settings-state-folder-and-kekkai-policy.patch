@@ -1,0 +1,388 @@
+From d681681503f94a808cd3a2db8f13b0531010abb4 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 12:44:46 -0300
+Subject: [PATCH] agent_sandbox: a moved project keeps its jail settings, state folder and kekkai policy
+
+Zeo next proposal §6.82, the jail's side, registered as a claude_home relink
+feature (0391). A jailed project's settings are keyed by its root, its
+state folder under agent_sandbox.state_root is named for the root (name plus
+an FNV-1a hash), and kekkai's project policy file is named for it too
+($XDG_CONFIG_HOME/ai-jail/projects/<base>-<sha256[..20]>.toml) and carries
+canonical_path and key, which kekkai checks against the root it is given.
+After a move all three pointed at a path that no longer exists, and the
+jail started from nothing.
+
+- the agent_sandbox.projects key is renamed, and every rw_maps/ro_maps entry
+  under the old root is rebased (an entry outside it is a host path and is
+  kept);
+- the state folder is renamed;
+- the policy is written under its new name with canonical_path, key and
+  every quoted path under the old root rebased, mode 0600 and create_new,
+  then the old one is removed. Nothing already under a new name is
+  overwritten: a refusal leaves both projects as they were.
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index c955951b..2c2078f5 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -29,6 +29,7 @@ pub mod memory_watch;
+ pub mod platform_defaults;
+ pub mod probe;
+ mod project_keys;
++mod relink;
+ pub mod restart_request;
+ mod settings;
+ pub mod skill_maps;
+@@ -57,6 +58,8 @@ pub fn init(cx: &mut App) {
+     project_keys::init(cx);
+     git_reach::init(cx);
+     claude_folder::init(cx);
++    // §6.82: a moved project keeps its jail settings, state folder and kekkai policy.
++    relink::init(cx);
+ }
+ 
+ #[cfg(test)]
+@@ -110,6 +113,8 @@ mod platform_defaults_tests;
+ #[cfg(test)]
+ mod probe_tests;
+ #[cfg(test)]
++mod relink_tests;
++#[cfg(test)]
+ mod restart_request_tests;
+ #[cfg(test)]
+ mod roundtrip_tests;
+diff --git a/crates/agent_sandbox/src/relink.rs b/crates/agent_sandbox/src/relink.rs
+new file mode 100644
+index 00000000..62137b8b
+--- /dev/null
++++ b/crates/agent_sandbox/src/relink.rs
+@@ -0,0 +1,213 @@
++//! A moved project keeps its jail (Zeo next §6.82; the hub's `docs/SPIKE-6.79-6.82.md`, B.2).
++//! Three of the jail's records name the project's root: its settings (`agent_sandbox.projects`,
++//! with folders under the root in `rw_maps`/`ro_maps`), its state folder (`project_state_dir`,
++//! FNV of the root: the jail's home, `/tmp` and login) and kekkai's project policy
++//! (`$XDG_CONFIG_HOME/ai-jail/projects/<name>-<sha256[..20]>.toml`, whose `[project]` table must
++//! name the root, or kekkai refuses it with "Project identity mismatch"). claude_home runs this
++//! when the operator agrees to carry a moved project over.
++//!
++//! Nothing under the new root is overwritten: a state folder or policy already there is a jail
++//! that ran there, and the old one is left and reported.
++
++use std::collections::BTreeMap;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use anyhow::{Result, anyhow};
++use gpui::{App, Task};
++use settings::{AgentSandboxProjectSettingsContent, Settings as _};
++use sha2::{Digest as _, Sha256};
++
++use crate::AgentSandboxSettings;
++use crate::launch::project_state_dir;
++use crate::validate::expand_tilde;
++
++pub(crate) fn init(cx: &mut App) {
++    claude_home::ClaudeHome::add_relink(relink_sandbox, cx);
++}
++
++fn relink_sandbox(old: PathBuf, new: PathBuf, cx: &mut App) -> Task<Result<Vec<String>>> {
++    let state_base = expand_tilde(
++        &AgentSandboxSettings::get_global(cx).state_root,
++        paths::home_dir(),
++    );
++    let policies = kekkai_policies_dir();
++    cx.spawn(async move |cx| {
++        let renamed = Arc::new(AtomicUsize::new(0));
++        let written = crate::confirm::save(
++            cx,
++            {
++                let (renamed, old, new) = (renamed.clone(), old.clone(), new.clone());
++                move |content| {
++                    if let Some(projects) = content
++                        .agent_sandbox
++                        .as_mut()
++                        .and_then(|sandbox| sandbox.projects.as_mut())
++                    {
++                        renamed.store(
++                            rekey_sandbox_projects(projects, &old, &new),
++                            Ordering::SeqCst,
++                        );
++                    }
++                    "agent_sandbox.projects".to_string()
++                }
++            },
++            "agent_sandbox.projects".to_string(),
++        )
++        .await;
++        if !written {
++            return Err(anyhow!("agent_sandbox settings: not written"));
++        }
++        let mut lines = Vec::new();
++        let renamed = renamed.load(Ordering::SeqCst);
++        if renamed > 0 {
++            lines.push(format!("agent_sandbox settings: {renamed} entries"));
++        }
++        let files = claude_home::run_blocking(cx, "zeo-sandbox-relink", move || {
++            move_jail_files(&state_base, &policies, &old, &new)
++        })
++        .await??;
++        lines.extend(files);
++        Ok(lines)
++    })
++}
++
++/// kekkai's policy folder: `$XDG_CONFIG_HOME/ai-jail/projects`, else `~/.config/…` (kekkai's
++/// `config_store`; the folder kept ai-jail's name through the rename).
++fn kekkai_policies_dir() -> PathBuf {
++    std::env::var_os("XDG_CONFIG_HOME")
++        .map(PathBuf::from)
++        .filter(|dir| dir.is_absolute())
++        .unwrap_or_else(|| paths::home_dir().join(".config"))
++        .join("ai-jail")
++        .join("projects")
++}
++
++/// The name kekkai gives a project's policy (`config_store::project_identity`): the root's last
++/// component, every character but ASCII letters, digits, `-` and `_` made `-`, then the first 20
++/// hex digits of the SHA-256 of the root.
++pub(crate) fn kekkai_policy_name(root: &Path) -> String {
++    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
++    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
++    let base: String = root
++        .file_name()
++        .and_then(|name| name.to_str())
++        .unwrap_or("project")
++        .chars()
++        .map(|c| {
++            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
++                c
++            } else {
++                '-'
++            }
++        })
++        .collect();
++    format!("{base}-{}", &hex[..20])
++}
++
++/// Renames the project's entry and rewrites every project's `rw_maps`/`ro_maps` folders that lie
++/// under the old root -- the same folders, moved. Answers how many entries were renamed.
++pub(crate) fn rekey_sandbox_projects(
++    projects: &mut BTreeMap<String, AgentSandboxProjectSettingsContent>,
++    old: &Path,
++    new: &Path,
++) -> usize {
++    let renamed = claude_home::rekey_path_map(projects, old, new);
++    for project in projects.values_mut() {
++        for maps in [project.rw_maps.as_mut(), project.ro_maps.as_mut()]
++            .into_iter()
++            .flatten()
++        {
++            for map in maps.iter_mut() {
++                if let Some(moved) = claude_home::rebase_path(Path::new(map.as_str()), old, new) {
++                    *map = moved.to_string_lossy().into_owned();
++                }
++            }
++        }
++    }
++    renamed
++}
++
++/// Moves the jail's state folder and kekkai's policy of `old` to `new` -- blocking. One line per
++/// record, moved or left.
++pub(crate) fn move_jail_files(
++    state_base: &Path,
++    policies: &Path,
++    old: &Path,
++    new: &Path,
++) -> io::Result<Vec<String>> {
++    let mut lines = Vec::new();
++    let (from, to) = (
++        project_state_dir(state_base, old),
++        project_state_dir(state_base, new),
++    );
++    if from.exists() {
++        if to.exists() {
++            lines.push(format!(
++                "jail state: left at {} ({} exists)",
++                from.display(),
++                to.display()
++            ));
++        } else {
++            std::fs::rename(&from, &to)?;
++            lines.push(format!("jail state: {}", to.display()));
++        }
++    }
++    let (old_name, new_name) = (kekkai_policy_name(old), kekkai_policy_name(new));
++    let from = policies.join(format!("{old_name}.toml"));
++    let to = policies.join(format!("{new_name}.toml"));
++    if from.is_file() {
++        if to.exists() {
++            lines.push(format!(
++                "kekkai policy: left at {} ({} exists)",
++                from.display(),
++                to.display()
++            ));
++        } else {
++            let text = std::fs::read_to_string(&from)?;
++            let text = rebase_quoted_paths(&text, old, new).replace(&old_name, &new_name);
++            write_owner_only(&to, &text)?;
++            std::fs::remove_file(&from)?;
++            lines.push(format!("kekkai policy: {}", to.display()));
++        }
++    }
++    Ok(lines)
++}
++
++/// Every quoted string of `text` that is `old` or a path under it, rewritten under `new`. TOML
++/// strings, basic or literal: the root is written as it is, since a path holds no character
++/// either form escapes.
++fn rebase_quoted_paths(text: &str, old: &Path, new: &Path) -> String {
++    let (old, new) = (old.to_string_lossy(), new.to_string_lossy());
++    let mut out = String::with_capacity(text.len());
++    let mut rest = text;
++    while let Some(at) = rest.find(old.as_ref()) {
++        let before = rest[..at].chars().last();
++        let after = rest[at + old.len()..].chars().next();
++        let quoted = matches!(before, Some('"' | '\''));
++        let ends = matches!(after, Some('"' | '\'' | '/'));
++        out.push_str(&rest[..at]);
++        out.push_str(if quoted && ends {
++            new.as_ref()
++        } else {
++            old.as_ref()
++        });
++        rest = &rest[at + old.len()..];
++    }
++    out.push_str(rest);
++    out
++}
++
++fn write_owner_only(path: &Path, text: &str) -> io::Result<()> {
++    use std::io::Write as _;
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt as _;
++        options.mode(0o600);
++    }
++    options.open(path)?.write_all(text.as_bytes())
++}
+diff --git a/crates/agent_sandbox/src/relink_tests.rs b/crates/agent_sandbox/src/relink_tests.rs
+new file mode 100644
+index 00000000..066e37b9
+--- /dev/null
++++ b/crates/agent_sandbox/src/relink_tests.rs
+@@ -0,0 +1,109 @@
++//! §6.82: a moved project keeps its jail -- its settings, its state folder (the jail's home,
++//! `/tmp` and login) and kekkai's project policy, whose file name and contents name the root.
++
++use std::path::{Path, PathBuf};
++
++use crate::launch::project_state_dir;
++use crate::relink::{kekkai_policy_name, move_jail_files, rekey_sandbox_projects};
++
++fn policy(root: &Path) -> String {
++    format!(
++        "schema_version = 1\n\n[project]\ncanonical_path = \"{root}\"\nkey = \"{key}\"\n\n[[directory_grants]]\npath = \"{root}/build\"\nmode = \"rw\"\n\n[[directory_grants]]\npath = \"{root}-cache\"\nmode = \"ro\"\n",
++        root = root.display(),
++        key = kekkai_policy_name(root),
++    )
++}
++
++#[test]
++fn kekkai_names_a_policy_by_the_root_s_name_and_a_hash_of_it() {
++    // kekkai's `project_identity`: non-alphanumerics but `-` and `_` become `-`, then the first
++    // 20 hex digits of the root's SHA-256.
++    let name = kekkai_policy_name(Path::new("/w/my app"));
++    let (base, hash) = name.rsplit_once('-').unwrap();
++    assert_eq!(base, "my-app");
++    assert_eq!(hash.len(), 20);
++    assert_eq!(name, kekkai_policy_name(Path::new("/w/my app")));
++    assert_ne!(name, kekkai_policy_name(Path::new("/x/my app")));
++}
++
++#[test]
++fn the_state_folder_and_the_policy_move_and_the_policy_names_the_new_root() {
++    let temp = tempfile::tempdir().unwrap();
++    let base = temp.path().join("state");
++    let policies = temp.path().join("config/ai-jail/projects");
++    let (old, new) = (PathBuf::from("/w/app"), PathBuf::from("/x/app2"));
++    let state = project_state_dir(&base, &old);
++    std::fs::create_dir_all(state.join("home")).unwrap();
++    std::fs::write(state.join("home/.bashrc"), "x\n").unwrap();
++    std::fs::create_dir_all(&policies).unwrap();
++    let old_policy = policies.join(format!("{}.toml", kekkai_policy_name(&old)));
++    std::fs::write(&old_policy, policy(&old)).unwrap();
++
++    let lines = move_jail_files(&base, &policies, &old, &new).unwrap();
++
++    assert!(!state.exists());
++    assert!(
++        project_state_dir(&base, &new)
++            .join("home/.bashrc")
++            .is_file()
++    );
++    assert!(!old_policy.exists());
++    let new_policy = policies.join(format!("{}.toml", kekkai_policy_name(&new)));
++    assert_eq!(std::fs::read_to_string(&new_policy).unwrap(), {
++        // The root and what is under it follow; a sibling spelled with the root as its prefix
++        // (`/w/app-cache`) does not.
++        policy(&new).replace("/x/app2-cache", "/w/app-cache")
++    });
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt as _;
++        let mode = std::fs::metadata(&new_policy).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode, 0o600, "kekkai refuses a policy others can read");
++    }
++    assert_eq!(lines.len(), 2);
++}
++
++#[test]
++fn nothing_under_the_new_root_is_overwritten() {
++    let temp = tempfile::tempdir().unwrap();
++    let base = temp.path().join("state");
++    let policies = temp.path().join("policies");
++    let (old, new) = (PathBuf::from("/w/app"), PathBuf::from("/x/app2"));
++    std::fs::create_dir_all(project_state_dir(&base, &old)).unwrap();
++    std::fs::create_dir_all(project_state_dir(&base, &new).join("mine")).unwrap();
++
++    let lines = move_jail_files(&base, &policies, &old, &new).unwrap();
++
++    assert!(project_state_dir(&base, &old).exists(), "left where it was");
++    assert!(project_state_dir(&base, &new).join("mine").exists());
++    assert!(lines.iter().any(|line| line.contains("left")));
++}
++
++#[test]
++fn a_project_s_settings_and_its_folders_under_the_root_follow() {
++    let mut projects: std::collections::BTreeMap<
++        String,
++        settings::AgentSandboxProjectSettingsContent,
++    > = serde_json::from_value(serde_json::json!({
++        "/w/app": { "enabled": true, "rw_maps": ["/w/app/build", "/w/apple", "~/cache"],
++                    "ro_maps": ["/w/app"] },
++        "/w/other": { "rw_maps": ["/w/app/shared"] },
++    }))
++    .unwrap();
++
++    let moved = rekey_sandbox_projects(&mut projects, Path::new("/w/app"), Path::new("/x/app2"));
++
++    assert_eq!(moved, 1);
++    let app = &projects["/x/app2"];
++    assert_eq!(app.enabled, Some(true));
++    assert_eq!(
++        app.rw_maps.as_deref().unwrap(),
++        ["/x/app2/build", "/w/apple", "~/cache"]
++    );
++    assert_eq!(app.ro_maps.as_deref().unwrap(), ["/x/app2"]);
++    // Another project's folder inside the moved one moved too: it is the same folder.
++    assert_eq!(
++        projects["/w/other"].rw_maps.as_deref().unwrap(),
++        ["/x/app2/shared"]
++    );
++}

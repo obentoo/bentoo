@@ -1,0 +1,166 @@
+From 1fa7d90da47f3a2826851723694952a1cdb49705 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 21:15:10 -0300
+Subject: [PATCH] agent: a jailed project's own .claude hooks are held back
+ from the native agent
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The native agent loads the project's hooks -- `<root>/.claude/settings.json` and
+`settings.local.json` -- whenever no worktree is restricted (`0343`). A jailed project is
+trusted, and the jail maps its root writable but for `.git` and `.zed` (`0057`), so a jailed
+agent wrote `<root>/.claude/settings.local.json` with a `PreToolUse` hook, and the native
+agent ran it through `sh -c` on the host, outside the jail, at its next tool call -- a read
+was enough (security audit §6.61, finding 1, High; the jail half reproduced with kekkai
+3.9.0: both files survived on the host). The previous patch closes the user half (the
+project's Claude folder); this one closes the project half.
+
+The rule is `0277`'s: the reach that holds back a `.zed/settings.json`, `tasks.json` or a
+`.vscode/launch.json` the jail could write (`JailWritableConfig`, set by `agent_sandbox`
+from the same `JailReach` the git screen of `0190` uses) now also decides the project's
+Claude hooks. When it says the jail can write either file, the project's hooks do not load
+and `event=hooks_refused reason=jail_writable path=<root>/.claude` is logged once per
+process; the user's own hooks still run. A project no jail reaches, or one whose jail is
+off, is unchanged: the worktree trust decides alone, as before. Chosen over mapping
+`<root>/.claude` read-only in the jail (the audit's alternative): the agent legitimately
+writes its own project settings there (`/permissions`, `.claude/settings.local.json`), and
+Claude Code inside the jail reading them is the jail's business, not the host's.
+
+In the kekkai group, after `0399`: `JailWritableConfig` exists only with `0277`, and without
+a jail nothing writes the project from outside the operator's reach.
+
+Test: `zeo_project_hooks_are_held_back_where_the_jail_writes_them` -- a fake reach covering
+`/w/jailed` holds its hooks back and leaves `/w/other`'s; with no reach the worktree trust
+decides.
+---
+ crates/agent/src/zeo_native_hooks_tool.rs     | 43 +++++++++++++++++--
+ .../agent/src/zeo_native_hooks_tool_tests.rs  | 40 +++++++++++++++++
+ 2 files changed, 80 insertions(+), 3 deletions(-)
+
+diff --git a/crates/agent/src/zeo_native_hooks_tool.rs b/crates/agent/src/zeo_native_hooks_tool.rs
+index f6a7fe80..d60ad10a 100644
+--- a/crates/agent/src/zeo_native_hooks_tool.rs
++++ b/crates/agent/src/zeo_native_hooks_tool.rs
+@@ -5,7 +5,9 @@ use crate::zeo_native_hooks::{
+     NativeHookEvent, NativeHookPermission, NativeHookVerdict, native_hook_block_meta,
+     native_hook_tool_view, native_stop_hook_payload, native_tool_hook_payload,
+ };
+-use crate::zeo_native_hooks_run::{NativeHookScope, NativeHookUserConfig, run_native_hooks};
++use crate::zeo_native_hooks_run::{
++    NativeHookScope, NativeHookUserConfig, native_hook_log_refused_once, run_native_hooks,
++};
+ use crate::{
+     AgentToolOutput, AnyAgentTool, Thread, ToolCallEventStream, ToolInput, ToolPermissionContext,
+     ToolPermissionDecision, decide_permission_from_settings,
+@@ -15,6 +17,7 @@ use anyhow::anyhow;
+ use futures::FutureExt as _;
+ use gpui::{App, AsyncApp, Context, Task, WeakEntity};
+ use language_model::{LanguageModelToolResultContent, LanguageModelToolUseId};
++use project::project_settings::JailWritableConfig;
+ use project::trusted_worktrees::TrustedWorktrees;
+ use serde_json::{Value, json};
+ use settings::Settings as _;
+@@ -59,8 +62,11 @@ pub(crate) fn native_hook_scope(thread: &Thread, cx: &App) -> Option<NativeHookS
+         }
+         None => NativeHookUserConfig::Dir(claude_home::host_config_dir()),
+     };
+-    let project_trusted =
+-        !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx);
++    let project_trusted = native_hook_project_hooks_allowed(
++        project_dir.as_deref(),
++        !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx),
++        cx,
++    );
+     Some(NativeHookScope {
+         user_config,
+         project_dir,
+@@ -70,6 +76,37 @@ pub(crate) fn native_hook_scope(thread: &Thread, cx: &App) -> Option<NativeHookS
+     })
+ }
+ 
++/// Whether the project's own hooks (`<root>/.claude/settings.json`, `settings.local.json`) may
++/// load: in a trusted project whose jail cannot write them.
++///
++/// Zeo (security audit §6.61, finding 1): a jailed project is trusted, and the jail maps its
++/// root writable but for `.git` and `.zed` (0057), so a jailed agent wrote
++/// `<root>/.claude/settings.local.json` and the native agent ran its hook on the host at the
++/// next tool call. The same reach that holds back a `.zed/settings.json` the jail could write
++/// (0277, [`JailWritableConfig`]) holds these back, logged once:
++/// `event=hooks_refused reason=jail_writable`. The user's own hooks are not affected.
++pub(crate) fn native_hook_project_hooks_allowed(
++    project_dir: Option<&std::path::Path>,
++    worktrees_trusted: bool,
++    cx: &App,
++) -> bool {
++    if !worktrees_trusted {
++        return false;
++    }
++    let (Some(project_dir), Some(writable)) = (project_dir, cx.try_global::<JailWritableConfig>())
++    else {
++        return true;
++    };
++    let claude = project_dir.join(".claude");
++    let held_back = ["settings.json", "settings.local.json"]
++        .iter()
++        .any(|name| (writable.0)(&claude.join(name)));
++    if held_back {
++        native_hook_log_refused_once(&claude, "jail_writable");
++    }
++    !held_back
++}
++
+ /// Runs one tool call between its hooks. With no hook for the tool, the tool runs on its own
+ /// input stream untouched (a streaming edit still streams). With a `PreToolUse` hook, the tool
+ /// waits for its whole input: a hook decides on the complete call.
+diff --git a/crates/agent/src/zeo_native_hooks_tool_tests.rs b/crates/agent/src/zeo_native_hooks_tool_tests.rs
+index 0d993436..43ca38d3 100644
+--- a/crates/agent/src/zeo_native_hooks_tool_tests.rs
++++ b/crates/agent/src/zeo_native_hooks_tool_tests.rs
+@@ -164,3 +164,43 @@ async fn stop_ends_a_pending_hook_ask(cx: &mut TestAppContext) {
+     cancel.send(true).expect("the stream is alive");
+     assert!(task.await.is_err());
+ }
++
++/// Security audit §6.61, finding 1: a jailed project is trusted, yet its jail can write
++/// `<root>/.claude/`, so the project's hooks are held back while the jail's reach covers them.
++/// The fake reach stands in for agent_sandbox's (0277): everything under `/w/jailed` but its
++/// `.zed` and `.git`.
++#[gpui::test]
++fn zeo_project_hooks_are_held_back_where_the_jail_writes_them(cx: &mut gpui::App) {
++    use crate::zeo_native_hooks_tool::native_hook_project_hooks_allowed;
++    use project::project_settings::JailWritableConfig;
++    use std::path::Path;
++
++    // No jail anywhere: the worktree trust decides alone.
++    assert!(native_hook_project_hooks_allowed(
++        Some(Path::new("/w/jailed")),
++        true,
++        cx
++    ));
++    assert!(!native_hook_project_hooks_allowed(
++        Some(Path::new("/w/jailed")),
++        false,
++        cx
++    ));
++
++    cx.set_global(JailWritableConfig(std::sync::Arc::new(|path: &Path| {
++        path.starts_with("/w/jailed")
++            && !path.starts_with("/w/jailed/.zed")
++            && !path.starts_with("/w/jailed/.git")
++    })));
++    assert!(!native_hook_project_hooks_allowed(
++        Some(Path::new("/w/jailed")),
++        true,
++        cx
++    ));
++    // A project no jail reaches keeps its hooks.
++    assert!(native_hook_project_hooks_allowed(
++        Some(Path::new("/w/other")),
++        true,
++        cx
++    ));
++}
+-- 
+2.56.1
+

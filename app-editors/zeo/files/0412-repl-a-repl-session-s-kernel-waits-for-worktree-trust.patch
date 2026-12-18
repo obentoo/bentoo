@@ -1,0 +1,243 @@
+From 4ae954e12da65490d779536526f1dd3bbd780b40 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Fri, 18 Dec 2026 05:05:33 -0300
+Subject: [PATCH] repl: a REPL session's kernel waits for worktree trust
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Security audit §6.61, finding 2, carried to the REPL (operator, 2026-12-18). 0401 holds a
+notebook's kernel, and the probe of the project's interpreters, until the worktree is
+trusted. A REPL session -- "Run" or "Run Cell" in a Python buffer -- starts the same kind
+of kernel from the same project interpreter, and did not wait: in a restricted worktree,
+the first run of a cell executed the project's `.venv` interpreter, a file a jailed agent
+can write.
+
+`Session::start_kernel` now asks `worktree_trusted_for_kernels` (0401) for the buffer's
+worktree first. Restricted: the kernel stays `Shutdown`, the log says
+`event=repl_kernel_held reason=restricted_worktree`, and the session subscribes to
+`TrustedWorktreesEvent::Trusted`, starting the kernel when that worktree is trusted. The
+state is set directly rather than through `Session::kernel`, whose shutdown event would
+drop the session. The safe module path is already 0401's: a native REPL kernel builds its
+command through the same `command()`.
+
+No new strings: the held session shows the existing shutdown state.
+
+Tests (crates/repl, zeo_session_trust_tests.rs):
+- test_zeo_repl_session_kernel_waits_for_worktree_trust
+Red, before the change: it failed (the kernel started in the restricted worktree).
+Green: it and 0401's notebook trust test pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/repl/src/session.rs                 |  59 ++++++++++++
+ crates/repl/src/zeo_session_trust_tests.rs | 102 +++++++++++++++++++++
+ 2 files changed, 161 insertions(+)
+ create mode 100644 crates/repl/src/zeo_session_trust_tests.rs
+
+diff --git a/crates/repl/src/session.rs b/crates/repl/src/session.rs
+index 27a5f244..eafbe6a5 100644
+--- a/crates/repl/src/session.rs
++++ b/crates/repl/src/session.rs
+@@ -38,6 +38,7 @@ use jupyter_protocol::{
+ };
+ use language::Point;
+ use project::Fs;
++use project::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
+ use settings::Settings as _;
+ use std::{env::temp_dir, ops::Range, sync::Arc, time::Duration};
+ use theme::ActiveTheme;
+@@ -55,6 +56,9 @@ pub struct Session {
+     next_inlay_id: usize,
+ 
+     _subscriptions: Vec<Subscription>,
++    /// Zeo (security audit §6.61, finding 2; operator, 2026-12-18): a kernel held back in a
++    /// restricted worktree, started when the worktree is trusted.
++    kernel_trust_wait: Option<Subscription>,
+ }
+ 
+ struct EditorBlock {
+@@ -259,13 +263,64 @@ impl Session {
+             next_inlay_id: 0,
+             kernel_specification,
+             _subscriptions: vec![subscription],
++            kernel_trust_wait: None,
+         };
+ 
+         session.start_kernel(window, cx);
+         session
+     }
+ 
++    /// Zeo (security audit §6.61, finding 2; operator, 2026-12-18): a kernel runs the project's
++    /// interpreter with the project as its working directory, so a session started from a buffer
++    /// in a restricted worktree waits for trust as 0401's notebook kernel does: the kernel stays
++    /// shut down (upstream's own state, no new text) and trusting the worktree starts it. The
++    /// kernel is set directly rather than through [`Self::kernel`], whose `Shutdown` event would
++    /// have the store drop a session that is only waiting.
++    fn kernel_waits_for_trust(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
++        let Some(project) = self
++            .editor
++            .upgrade()
++            .and_then(|editor| editor.read(cx).project().cloned())
++        else {
++            return false;
++        };
++        let Some(worktree_id) = crate::repl_editor::worktree_id_for_editor(self.editor.clone(), cx)
++        else {
++            return false;
++        };
++        if crate::kernels::worktree_trusted_for_kernels(&project, worktree_id, cx) {
++            return false;
++        }
++        self.kernel = Kernel::Shutdown;
++        cx.notify();
++        if self.kernel_trust_wait.is_some() {
++            return true;
++        }
++        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
++            return true;
++        };
++        log::warn!("event=repl_kernel_held reason=restricted_worktree worktree_id={worktree_id:?}");
++        let worktree_store = project.read(cx).worktree_store().downgrade();
++        self.kernel_trust_wait = Some(cx.subscribe_in(
++            &trusted_worktrees,
++            window,
++            move |session, _, event, window, cx| {
++                if let TrustedWorktreesEvent::Trusted(store, trusted) = event
++                    && *store == worktree_store
++                    && trusted.contains(&PathTrust::Worktree(worktree_id))
++                {
++                    session.kernel_trust_wait = None;
++                    session.start_kernel(window, cx);
++                }
++            },
++        ));
++        true
++    }
++
+     fn start_kernel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.kernel_waits_for_trust(window, cx) {
++            return;
++        }
+         let kernel_language = self.kernel_specification.language();
+         let entity_id = self.editor.entity_id();
+ 
+@@ -1033,3 +1088,7 @@ impl KernelSession for Session {
+         self.kernel_errored(error_message, cx);
+     }
+ }
++
++#[cfg(test)]
++#[path = "zeo_session_trust_tests.rs"]
++mod zeo_session_trust_tests;
+diff --git a/crates/repl/src/zeo_session_trust_tests.rs b/crates/repl/src/zeo_session_trust_tests.rs
+new file mode 100644
+index 00000000..53aeaae8
+--- /dev/null
++++ b/crates/repl/src/zeo_session_trust_tests.rs
+@@ -0,0 +1,102 @@
++//! Zeo (security audit §6.61, finding 2; operator, 2026-12-18): a REPL session started from a
++//! buffer (upstream's explicit Run) waits for worktree trust as 0401's notebook kernel does --
++//! its kernel runs the project's interpreter, with the project as its working directory.
++
++use std::path::PathBuf;
++
++use editor::Editor;
++use gpui::{AppContext as _, TestAppContext};
++use jupyter_protocol::JupyterKernelspec;
++use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
++use project::{FakeFs, Project};
++use serde_json::json;
++use settings::SettingsStore;
++use util::path;
++use util::rel_path::rel_path;
++
++use super::Session;
++use crate::kernels::{Kernel, KernelSpecification, LocalKernelSpecification};
++
++#[gpui::test]
++async fn test_zeo_repl_session_kernel_waits_for_worktree_trust(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        theme_settings::init(theme::LoadThemes::JustBase, cx);
++        editor::init(cx);
++        trusted_worktrees::init(DbTrustedPaths::default(), cx);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/untrusted"), json!({ "main.py": "print(1)\n" }))
++        .await;
++    let project =
++        Project::test_with_worktree_trust(fs.clone(), [path!("/untrusted").as_ref()], cx).await;
++    let worktree_id = project.read_with(cx, |project, cx| {
++        project.worktrees(cx).next().unwrap().read(cx).id()
++    });
++    let buffer = project
++        .update(cx, |project, cx| {
++            project.open_buffer((worktree_id, rel_path("main.py")), cx)
++        })
++        .await
++        .unwrap();
++
++    // An interpreter that does not exist: once trusted the launch is attempted and fails,
++    // without starting a real kernel.
++    let missing_interpreter = path!("/nonexistent/python3");
++    let spec = KernelSpecification::Jupyter(LocalKernelSpecification {
++        name: "python3".to_string(),
++        path: PathBuf::from(missing_interpreter),
++        kernelspec: JupyterKernelspec {
++            argv: vec![
++                missing_interpreter.to_string(),
++                "-m".to_string(),
++                "ipykernel_launcher".to_string(),
++                "-f".to_string(),
++                "{connection_file}".to_string(),
++            ],
++            display_name: "Python 3".to_string(),
++            language: "python".to_string(),
++            interrupt_mode: None,
++            metadata: None,
++            env: None,
++        },
++    });
++
++    let cx = cx.add_empty_window();
++    cx.executor().allow_parking();
++    let session = cx.update(|window, cx| {
++        let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
++        cx.new(|cx| Session::new(editor.downgrade(), fs.clone(), spec, window, cx))
++    });
++    session.read_with(cx, |session, _| {
++        assert!(
++            matches!(session.kernel, Kernel::Shutdown),
++            "a restricted worktree must not start a kernel, status: {}",
++            session.kernel.status().to_string()
++        );
++    });
++
++    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
++    cx.update(|_, cx| {
++        let trusted_worktrees = TrustedWorktrees::try_get_global(cx).unwrap();
++        trusted_worktrees.update(cx, |trusted_worktrees, cx| {
++            trusted_worktrees.trust(
++                &worktree_store,
++                collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
++                cx,
++            );
++        });
++    });
++    cx.run_until_parked();
++    session.read_with(cx, |session, _| {
++        assert!(
++            matches!(
++                session.kernel,
++                Kernel::StartingKernel(_) | Kernel::ErroredLaunch(_)
++            ),
++            "trusting the worktree must start the held kernel, status: {}",
++            session.kernel.status().to_string()
++        );
++    });
++}
+-- 
+2.56.1
+

@@ -1,0 +1,203 @@
+From 52629a83f46676af74f29ae3d6d1fe91970adbbb Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 17 Dec 2026 21:14:35 -0300
+Subject: [PATCH] agent: the native agent's user hooks in a project's Claude
+ folder come only through the host's link
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The native agent ("Zed Agent (Plus)", `0343`) runs Claude Code's hooks on the host, with
+`sh -c`, at every tool call and turn end. Its user hooks come from the project's own Claude
+folder (`~/.local/share/zeo/projects/<name>-<hash>/claude/settings.json`) whenever the
+project's marker says Zeo mode -- and that folder is the jail's `CLAUDE_CONFIG_DIR`, mapped
+read-write. Its `settings.json` is only a link to the host's (`claude_home::link_shared`);
+the host file is read-only in the jail, but the link is not, and `link_shared` keeps a
+regular file it finds there ("kept_own") at every later start. So a jailed agent replaced
+the link with its own file, and the next tool call of the native agent in that project ran
+its `PreToolUse` command on the host, outside the jail, on every call (security audit §6.61,
+finding 1, High; the jail half reproduced with kekkai 3.9.0). `0370` item 9 decided that
+hooks the operator wrote run unjailed for the native agent; hooks the jail wrote are not
+that.
+
+The rule: in a project's own folder the user hooks are read only through the link
+`link_shared` made -- `<folder>/settings.json` a symlink whose target is the host's
+`settings.json` -- and then from the host's file itself, not through the link (a link
+swapped between the check and the read changes nothing). A regular file there, or a link
+pointing anywhere else, is refused: no user hook loads, and
+`event=hooks_refused reason=not_the_host_link path=...` is logged once per process. A
+folder with no `settings.json` has none, as Claude Code would read it. A project on
+`~/.claude` (`Mode::Native`) reads the host file as before.
+
+Not only while the jail is on, and that is the narrowest rule that is correct: what a jail
+wrote stays in the folder after the jail is turned off, and Zeo keeps no record of which
+folders were ever jailed. What it costs: a folder that kept a `settings.json` of its own
+from before 0.42.0 (edited by the operator, so `link_shared` would not replace it) no
+longer gives the native agent its hooks, and the log names the file. Moving its hooks into
+`~/.claude/settings.json`, or deleting it so the next start links it, restores them. The
+Hooks view writes through the link (claude 2.1.332, probe P3 of the 0.42 plan), so hooks
+added there are unaffected. Ungrouped, like `0343`: `claude_home` and the native agent are
+in every build. The project's `.claude/settings*.json` under a jailed root is the next
+patch's, in the kekkai group, where the jail's reach is known.
+
+Test: `zeo_user_hooks_in_a_project_folder_come_only_through_the_host_link` -- the link
+gives the host's hook; a file in its place, or a link elsewhere, gives none.
+---
+ crates/agent/src/zeo_native_hooks_run.rs      | 61 +++++++++++++++--
+ .../agent/src/zeo_native_hooks_run_tests.rs   | 65 +++++++++++++++++++
+ 2 files changed, 122 insertions(+), 4 deletions(-)
+
+diff --git a/crates/agent/src/zeo_native_hooks_run.rs b/crates/agent/src/zeo_native_hooks_run.rs
+index ea195c3e..0b68d143 100644
+--- a/crates/agent/src/zeo_native_hooks_run.rs
++++ b/crates/agent/src/zeo_native_hooks_run.rs
+@@ -69,16 +69,69 @@ impl NativeHookUserConfig {
+             }
+         }
+     }
++
++    /// The user `settings.json` the hooks are read from, `None` when there is none to read or
++    /// it is refused. Blocking: may read the project's marker and its folder's link.
++    ///
++    /// Zeo (security audit §6.61, finding 1): a project's own Claude folder is the jail's
++    /// `CLAUDE_CONFIG_DIR`, mapped read-write, and its `settings.json` is only a link to the
++    /// host's (`claude_home::link_shared`). The host file is read-only in the jail, but the link
++    /// is not: a jailed agent replaced it with its own file, and a `PreToolUse` hook in that
++    /// file then ran through `sh -c` on the host, outside the jail, at the native agent's next
++    /// tool call. So in a project's folder the hooks are read only through the link
++    /// `link_shared` made, and from the host's file itself; a file of the folder's own, or a
++    /// link elsewhere, is refused and logged. Not only while the jail is on: what a jail wrote
++    /// stays in the folder after it is turned off.
++    pub fn settings_file(&self) -> Option<PathBuf> {
++        let Self::Project {
++            claude_dir,
++            host_dir,
++            ..
++        } = self
++        else {
++            return Some(self.resolve().join(NATIVE_HOOK_SETTINGS_FILE));
++        };
++        let dir = self.resolve();
++        let host_file = host_dir.join(NATIVE_HOOK_SETTINGS_FILE);
++        if dir != *claude_dir {
++            return Some(host_file);
++        }
++        let in_folder = claude_dir.join(NATIVE_HOOK_SETTINGS_FILE);
++        match std::fs::read_link(&in_folder) {
++            Ok(target) if target == host_file => Some(host_file),
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
++            _ => {
++                native_hook_log_refused_once(&in_folder, "not_the_host_link");
++                None
++            }
++        }
++    }
++}
++
++/// Claude Code's user and project settings file name.
++const NATIVE_HOOK_SETTINGS_FILE: &str = "settings.json";
++
++/// Logs a refused hooks file once per process: the scope is loaded for every tool call.
++pub(crate) fn native_hook_log_refused_once(path: &Path, reason: &str) {
++    static LOGGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
++    let mut logged = LOGGED.lock();
++    if logged.iter().any(|seen| seen == path) {
++        return;
++    }
++    logged.push(path.to_path_buf());
++    log::warn!("event=hooks_refused reason={reason} path={path:?}");
+ }
+ 
+ impl NativeHookScope {
+     /// The settings files in Claude Code's precedence order (user, project, local). Blocking file
+     /// reads: call it on the background executor.
+     pub fn load(&self) -> NativeHooksConfig {
+-        let mut files = vec![(
+-            NativeHookSource::User,
+-            self.user_config.resolve().join("settings.json"),
+-        )];
++        let mut files: Vec<(NativeHookSource, PathBuf)> = self
++            .user_config
++            .settings_file()
++            .map(|file| (NativeHookSource::User, file))
++            .into_iter()
++            .collect();
+         if let (true, Some(project)) = (self.project_trusted, self.project_dir.as_ref()) {
+             let claude = project.join(".claude");
+             files.push((NativeHookSource::Project, claude.join("settings.json")));
+diff --git a/crates/agent/src/zeo_native_hooks_run_tests.rs b/crates/agent/src/zeo_native_hooks_run_tests.rs
+index 6eb83e70..a8212262 100644
+--- a/crates/agent/src/zeo_native_hooks_run_tests.rs
++++ b/crates/agent/src/zeo_native_hooks_run_tests.rs
+@@ -157,3 +157,68 @@ async fn a_deny_holds_while_a_background_process_keeps_the_pipes_open(cx: &mut T
+         }
+     );
+ }
++
++/// Security audit §6.61, finding 1: in a project's own Claude folder -- the jail's config dir,
++/// mapped read-write -- the user hooks come only through the link `claude_home::link_shared`
++/// made to the host's `settings.json`. A file the jail put in its place, or a link it pointed
++/// elsewhere, loads no hook.
++#[cfg(unix)]
++#[test]
++fn zeo_user_hooks_in_a_project_folder_come_only_through_the_host_link() {
++    let dirs = tempfile::tempdir().unwrap();
++    let marker_dir = dirs.path().join("project");
++    let claude_dir = marker_dir.join("claude");
++    let host_dir = dirs.path().join("host");
++    std::fs::create_dir_all(&claude_dir).unwrap();
++    std::fs::create_dir_all(&host_dir).unwrap();
++    let marker = claude_home::Marker::new(
++        Path::new("/work/proj"),
++        claude_home::Mode::Zeo,
++        claude_home::Origin::Fresh,
++    );
++    std::fs::write(
++        marker_dir.join(claude_home::MARKER_FILE),
++        serde_json::to_vec(&marker).unwrap(),
++    )
++    .unwrap();
++    let stop_hook = |command: &str| {
++        json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}})
++            .to_string()
++    };
++    let host_file = host_dir.join("settings.json");
++    std::fs::write(&host_file, stop_hook("host.sh")).unwrap();
++    let project = tempfile::tempdir().unwrap();
++    let scope = NativeHookScope {
++        user_config: NativeHookUserConfig::Project {
++            marker_dir,
++            claude_dir: claude_dir.clone(),
++            host_dir: host_dir.clone(),
++        },
++        ..scope(project.path(), &host_dir, false)
++    };
++    let stop_commands = |scope: &NativeHookScope| -> Vec<String> {
++        scope
++            .load()
++            .commands_for(NativeHookEvent::Stop, None)
++            .into_iter()
++            .map(|c| c.command)
++            .collect()
++    };
++    let in_folder = claude_dir.join("settings.json");
++
++    // The link link_shared makes: the host's hooks.
++    std::os::unix::fs::symlink(&host_file, &in_folder).unwrap();
++    assert_eq!(stop_commands(&scope), ["host.sh"]);
++
++    // The jail replaced the link with a file of its own.
++    std::fs::remove_file(&in_folder).unwrap();
++    std::fs::write(&in_folder, stop_hook("planted.sh")).unwrap();
++    assert!(stop_commands(&scope).is_empty());
++
++    // Or pointed a link at a file of its own.
++    std::fs::remove_file(&in_folder).unwrap();
++    let elsewhere = claude_dir.join("mine.json");
++    std::fs::write(&elsewhere, stop_hook("planted.sh")).unwrap();
++    std::os::unix::fs::symlink(&elsewhere, &in_folder).unwrap();
++    assert!(stop_commands(&scope).is_empty());
++}
+-- 
+2.56.1
+

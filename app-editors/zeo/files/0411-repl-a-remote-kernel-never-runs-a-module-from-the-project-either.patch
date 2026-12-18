@@ -1,0 +1,411 @@
+From 21e606cecab64ef30c1cdcb56c6497978700323e Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Fri, 18 Dec 2026 02:43:24 -0300
+Subject: [PATCH] repl: a remote kernel never runs a module from the project
+ either
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Security audit §6.61, finding 2, carried to the remote kernels (operator, 2026-12-18).
+0401 made a local `python -m ipykernel_launcher` kernel start through a prelude that drops
+the working directory from `sys.path` (`python_module_argv_without_cwd`), so a file named
+`ipykernel_launcher.py` -- or any module it imports -- planted in the project by a jailed
+agent never runs with the operator's rights. The SSH and WSL kernels built their command
+from the same kernelspec argv and kept the plain `-m` form: over SSH the remote shell
+starts in the remote project, and the WSL script `cd`s into the project before it execs.
+
+Both now pass the argv through the same rewrite before building their command:
+`ssh_kernel_command` (SSH) and `wsl_kernel_shell_command` (WSL, the upstream shell
+assembly moved into a function so it can be tested; behaviour otherwise unchanged).
+0401's trust gate already covers them: the kernel picker starts no kernel for a
+restricted worktree, whatever the transport.
+
+Not changed: the remote server's own fallback when a client sends an empty command
+(`headless_project.rs`, `-m ipykernel_launcher`). Zeo's client always sends one.
+
+Tests (crates/repl, kernels/zeo_remote_kernel_tests.rs):
+- test_zeo_ssh_kernel_never_runs_a_module_from_the_remote_project
+- test_zeo_wsl_kernel_script_never_runs_a_module_from_the_project
+- test_zeo_wsl_kernel_script_ignores_a_module_planted_in_the_project -- end to end with
+  bash and python3: a module planted in the project directory is not imported.
+Red, before the change: all three failed; the end-to-end one showed the planted module
+had run. Green: these three plus 0401's own tests, 6/6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/repl/src/kernels/mod.rs                |   3 +
+ crates/repl/src/kernels/ssh_kernel.rs         |  28 +--
+ crates/repl/src/kernels/wsl_kernel.rs         | 172 ++++++++++--------
+ .../src/kernels/zeo_remote_kernel_tests.rs    | 109 +++++++++++
+ 4 files changed, 222 insertions(+), 90 deletions(-)
+ create mode 100644 crates/repl/src/kernels/zeo_remote_kernel_tests.rs
+
+diff --git a/crates/repl/src/kernels/mod.rs b/crates/repl/src/kernels/mod.rs
+index 55d5aa65..af70229d 100644
+--- a/crates/repl/src/kernels/mod.rs
++++ b/crates/repl/src/kernels/mod.rs
+@@ -8,6 +8,9 @@ use log;
+ pub use native_kernel::*;
+ 
+ mod remote_kernels;
++#[cfg(test)]
++#[path = "zeo_remote_kernel_tests.rs"]
++mod zeo_remote_kernel_tests;
+ use project::trusted_worktrees::TrustedWorktrees;
+ use project::{Project, ProjectPath, Toolchains, WorktreeId};
+ use remote::RemoteConnectionOptions;
+diff --git a/crates/repl/src/kernels/ssh_kernel.rs b/crates/repl/src/kernels/ssh_kernel.rs
+index c82c307c..c922322c 100644
+--- a/crates/repl/src/kernels/ssh_kernel.rs
++++ b/crates/repl/src/kernels/ssh_kernel.rs
+@@ -13,6 +13,20 @@ use project::Project;
+ use std::path::PathBuf;
+ use util::ResultExt;
+ 
++/// The program and arguments a remote kernel is spawned with (`proto::SpawnKernel`): the
++/// kernelspec's argv, split. Upstream's, moved out of [`SshRunningKernel::new`] so it can be
++/// tested.
++///
++/// Zeo (security audit §6.61, finding 2; operator, 2026-12-18): the remote server spawns it with
++/// the remote project as its working directory, so a `python -m <module>` argv gets 0401's safe
++/// module path ([`super::python_module_argv_without_cwd`]) here too.
++pub(crate) fn ssh_kernel_command(argv: &[String]) -> (String, Vec<String>) {
++    let argv = &super::python_module_argv_without_cwd(argv).unwrap_or_else(|| argv.to_vec());
++    let command = argv.first().cloned().unwrap_or_default();
++    let args = argv.iter().skip(1).cloned().collect();
++    (command, args)
++}
++
+ #[derive(Debug)]
+ pub struct SshRunningKernel {
+     request_tx: mpsc::Sender<JupyterMessage>,
+@@ -44,19 +58,7 @@ impl SshRunningKernel {
+             .unwrap_or(proto::REMOTE_SERVER_PROJECT_ID);
+ 
+         window.spawn(cx, async move |cx| {
+-            let command = kernel_spec
+-                .kernelspec
+-                .argv
+-                .first()
+-                .cloned()
+-                .unwrap_or_default();
+-            let args = kernel_spec
+-                .kernelspec
+-                .argv
+-                .iter()
+-                .skip(1)
+-                .cloned()
+-                .collect();
++            let (command, args) = ssh_kernel_command(&kernel_spec.kernelspec.argv);
+ 
+             let request = proto::SpawnKernel {
+                 kernel_name: kernel_spec.name.clone(),
+diff --git a/crates/repl/src/kernels/wsl_kernel.rs b/crates/repl/src/kernels/wsl_kernel.rs
+index f994551c..23c85e1c 100644
+--- a/crates/repl/src/kernels/wsl_kernel.rs
++++ b/crates/repl/src/kernels/wsl_kernel.rs
+@@ -67,6 +67,95 @@ fn quote_posix_shell_arguments(arguments: &[String]) -> Result<String> {
+     Ok(quoted_arguments.join(" "))
+ }
+ 
++/// The `bash -lc` script a WSL kernel runs: `argv` with `{connection_file}` resolved, the
++/// kernelspec's `env` and the working directory. Upstream's, moved out of
++/// [`WslRunningKernel::new`] so it can be tested.
++///
++/// Zeo (security audit §6.61, finding 2; operator, 2026-12-18): the script `cd`s into the project
++/// first, so a `python -m <module>` argv gets 0401's safe module path
++/// ([`super::python_module_argv_without_cwd`]) here too; `build_python_exec_shell_script` keeps
++/// the arguments after the interpreter, `-c` and its code included.
++pub(crate) fn wsl_kernel_shell_command(
++    argv: &[String],
++    wsl_connection_path: &str,
++    env: Option<&std::collections::HashMap<String, String>>,
++    wsl_working_directory: Option<&str>,
++) -> Result<String> {
++    let argv = &super::python_module_argv_without_cwd(argv).unwrap_or_else(|| argv.to_vec());
++    // Build the command to run inside WSL
++    // We use bash -lc to run in a login shell for proper environment setup
++    let mut kernel_args: Vec<String> = Vec::new();
++
++    let resolved_argv: Vec<String> = argv
++        .iter()
++        .map(|arg| {
++            if arg == "{connection_file}" {
++                wsl_connection_path.to_string()
++            } else {
++                arg.clone()
++            }
++        })
++        .collect();
++
++    let executable = resolved_argv.first().map(String::as_str);
++    let needs_python_resolution = executable.map_or(false, |executable| {
++        executable == "python" || executable == "python3" || !executable.starts_with('/')
++    });
++
++    let mut env_assignments: Vec<String> = Vec::new();
++    if let Some(env) = env {
++        env_assignments.reserve(env.len());
++        for (key, value) in env {
++            let assignment = format!("{key}={value}");
++            let assignment = shlex::try_quote(&assignment).map(|quoted| quoted.into_owned())?;
++            env_assignments.push(assignment);
++        }
++
++        if !env_assignments.is_empty() {
++            kernel_args.push("env".to_string());
++            kernel_args.extend(env_assignments.iter().cloned());
++        }
++    }
++
++    kernel_args.extend(resolved_argv.iter().cloned());
++
++    Ok(if needs_python_resolution {
++        let rest_args: Vec<String> = resolved_argv.iter().skip(1).cloned().collect();
++        let arg_string = quote_posix_shell_arguments(&rest_args)?;
++        let set_env_command = if env_assignments.is_empty() {
++            String::new()
++        } else {
++            format!("export {}; ", env_assignments.join(" "))
++        };
++
++        let cd_command = if let Some(wd) = wsl_working_directory {
++            let quoted_wd = shlex::try_quote(wd).map(|quoted| quoted.into_owned())?;
++            format!("cd {quoted_wd} && ")
++        } else {
++            String::new()
++        };
++
++        build_python_exec_shell_script(&arg_string, &cd_command, &set_env_command)
++    } else {
++        let args_string = quote_posix_shell_arguments(&resolved_argv)?;
++
++        let cd_command = if let Some(wd) = wsl_working_directory {
++            let quoted_wd = shlex::try_quote(wd).map(|quoted| quoted.into_owned())?;
++            format!("cd {quoted_wd} && ")
++        } else {
++            String::new()
++        };
++
++        let env_prefix_inline = if !env_assignments.is_empty() {
++            format!("env {} ", env_assignments.join(" "))
++        } else {
++            String::new()
++        };
++
++        format!("{cd_command}exec {env_prefix_inline}{args_string}")
++    })
++}
++
+ impl WslRunningKernel {
+     pub fn new<S: KernelSession + 'static>(
+         kernel_specification: WslKernelSpecification,
+@@ -188,83 +277,12 @@ impl WslRunningKernel {
+                 cmd.arg("--cd").arg(wd);
+             }
+ 
+-            // Build the command to run inside WSL
+-            // We use bash -lc to run in a login shell for proper environment setup
+-            let mut kernel_args: Vec<String> = Vec::new();
+-
+-            let resolved_argv: Vec<String> = kernel_specification
+-                .kernelspec
+-                .argv
+-                .iter()
+-                .map(|arg| {
+-                    if arg == "{connection_file}" {
+-                        wsl_connection_path.clone()
+-                    } else {
+-                        arg.clone()
+-                    }
+-                })
+-                .collect();
+-
+-            let executable = resolved_argv.first().map(String::as_str);
+-            let needs_python_resolution = executable.map_or(false, |executable| {
+-                executable == "python" || executable == "python3" || !executable.starts_with('/')
+-            });
+-
+-            let mut env_assignments: Vec<String> = Vec::new();
+-            if let Some(env) = &kernel_specification.kernelspec.env {
+-                env_assignments.reserve(env.len());
+-                for (key, value) in env {
+-                    let assignment = format!("{key}={value}");
+-                    let assignment = shlex::try_quote(&assignment)
+-                        .map(|quoted| quoted.into_owned())?;
+-                    env_assignments.push(assignment);
+-                }
+-
+-                if !env_assignments.is_empty() {
+-                    kernel_args.push("env".to_string());
+-                    kernel_args.extend(env_assignments.iter().cloned());
+-                }
+-            }
+-
+-            kernel_args.extend(resolved_argv.iter().cloned());
+-
+-            let shell_command = if needs_python_resolution {
+-                let rest_args: Vec<String> = resolved_argv.iter().skip(1).cloned().collect();
+-                let arg_string = quote_posix_shell_arguments(&rest_args)?;
+-                let set_env_command = if env_assignments.is_empty() {
+-                    String::new()
+-                } else {
+-                    format!("export {}; ", env_assignments.join(" "))
+-                };
+-
+-                let cd_command = if let Some(wd) = wsl_working_directory.as_ref() {
+-                    let quoted_wd = shlex::try_quote(wd)
+-                        .map(|quoted| quoted.into_owned())?;
+-                    format!("cd {quoted_wd} && ")
+-                } else {
+-                    String::new()
+-                };
+-
+-                build_python_exec_shell_script(&arg_string, &cd_command, &set_env_command)
+-            } else {
+-                let args_string = quote_posix_shell_arguments(&resolved_argv)?;
+-
+-                let cd_command = if let Some(wd) = wsl_working_directory.as_ref() {
+-                    let quoted_wd = shlex::try_quote(wd)
+-                        .map(|quoted| quoted.into_owned())?;
+-                    format!("cd {quoted_wd} && ")
+-                } else {
+-                    String::new()
+-                };
+-
+-                let env_prefix_inline = if !env_assignments.is_empty() {
+-                    format!("env {} ", env_assignments.join(" "))
+-                } else {
+-                    String::new()
+-                };
+-
+-                format!("{cd_command}exec {env_prefix_inline}{args_string}")
+-            };
++            let shell_command = wsl_kernel_shell_command(
++                &kernel_specification.kernelspec.argv,
++                &wsl_connection_path,
++                kernel_specification.kernelspec.env.as_ref(),
++                wsl_working_directory.as_deref(),
++            )?;
+ 
+             cmd.arg("bash")
+                 .arg("-l")
+diff --git a/crates/repl/src/kernels/zeo_remote_kernel_tests.rs b/crates/repl/src/kernels/zeo_remote_kernel_tests.rs
+new file mode 100644
+index 00000000..125eccb2
+--- /dev/null
++++ b/crates/repl/src/kernels/zeo_remote_kernel_tests.rs
+@@ -0,0 +1,109 @@
++//! Zeo (security audit §6.61, finding 2; operator, 2026-12-18): 0401's safe module path on the
++//! remote kernels too. An SSH kernel's argv is spawned by the remote server with the remote
++//! project as its working directory, and a WSL kernel's by `bash -lc` after a `cd` into the
++//! project, so `python -m ipykernel_launcher` there ran a planted `ipykernel_launcher.py` of the
++//! project as well.
++
++use super::native_kernel::PYTHON_DROP_CWD_PRELUDE;
++use super::ssh_kernel::ssh_kernel_command;
++use super::wsl_kernel::wsl_kernel_shell_command;
++
++fn argv(items: &[&str]) -> Vec<String> {
++    items.iter().map(|s| s.to_string()).collect()
++}
++
++fn kernel_argv(python: &str, module: &str) -> Vec<String> {
++    argv(&[python, "-m", module, "-f", "{connection_file}"])
++}
++
++#[test]
++fn test_zeo_ssh_kernel_never_runs_a_module_from_the_remote_project() {
++    let (command, args) = ssh_kernel_command(&kernel_argv(
++        "/srv/app/.venv/bin/python",
++        "ipykernel_launcher",
++    ));
++    assert_eq!(command, "/srv/app/.venv/bin/python");
++    assert_eq!(args[0], "-c", "{args:?}");
++    assert!(args[1].starts_with(PYTHON_DROP_CWD_PRELUDE), "{args:?}");
++    assert!(args[1].contains("runpy.run_module('ipykernel_launcher'"));
++    // The remote server still resolves the connection file.
++    assert_eq!(&args[2..], &["-f", "{connection_file}"]);
++    // Not `python -m`: as written.
++    let (command, args) = ssh_kernel_command(&argv(&["julia", "-i", "{connection_file}"]));
++    assert_eq!(
++        (command.as_str(), args),
++        ("julia", argv(&["-i", "{connection_file}"]))
++    );
++}
++
++#[test]
++fn test_zeo_wsl_kernel_script_never_runs_a_module_from_the_project() {
++    for python in ["python3", "/home/u/app/.venv/bin/python"] {
++        let script = wsl_kernel_shell_command(
++            &kernel_argv(python, "ipykernel_launcher"),
++            "/run/k.json",
++            None,
++            Some("/home/u/app"),
++        )
++        .unwrap();
++        assert!(!script.contains("-m ipykernel_launcher"), "{script}");
++        assert!(script.contains("runpy.run_module"), "{script}");
++        assert!(script.contains("/run/k.json"), "{script}");
++    }
++}
++
++/// End to end, with the machine's Python and bash: the script a WSL kernel runs, `cd` into a
++/// project holding a planted module of the kernel's name, runs the real one.
++#[test]
++#[cfg(unix)]
++#[allow(
++    clippy::disallowed_methods,
++    reason = "a real shell and interpreter are the point"
++)]
++fn test_zeo_wsl_kernel_script_ignores_a_module_planted_in_the_project() -> anyhow::Result<()> {
++    let dir = std::env::temp_dir().join(format!(
++        "zeo-repl-wsl-cwd-{}-{}",
++        std::process::id(),
++        uuid::Uuid::new_v4()
++    ));
++    let project = dir.join("project");
++    let site = dir.join("site");
++    std::fs::create_dir_all(&project)?;
++    std::fs::create_dir_all(&site)?;
++    let planted = dir.join("PLANTED-RAN");
++    let real = dir.join("REAL-RAN");
++    std::fs::write(
++        project.join("zeo_wsl_probe.py"),
++        format!("open({:?}, 'w').close()\n", planted.display().to_string()),
++    )?;
++    std::fs::write(
++        site.join("zeo_wsl_probe.py"),
++        format!(
++            "import sys\nopen({:?}, 'w').write(' '.join(sys.argv[1:]))\n",
++            real.display().to_string()
++        ),
++    )?;
++    let env = [("PYTHONPATH".to_string(), site.display().to_string())]
++        .into_iter()
++        .collect();
++    let script = wsl_kernel_shell_command(
++        &kernel_argv("python3", "zeo_wsl_probe"),
++        "conn.json",
++        Some(&env),
++        Some(&project.display().to_string()),
++    )?;
++    let output = std::process::Command::new("bash")
++        .arg("-c")
++        .arg(&script)
++        .output()?;
++    assert!(
++        output.status.success(),
++        "the script failed: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    assert!(!planted.exists(), "the module planted in the project ran");
++    let real_args = std::fs::read_to_string(&real);
++    std::fs::remove_dir_all(&dir).ok();
++    assert_eq!(real_args?, "-f conn.json");
++    Ok(())
++}
+-- 
+2.56.1
+
