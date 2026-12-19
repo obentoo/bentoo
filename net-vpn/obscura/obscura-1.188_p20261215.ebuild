@@ -35,17 +35,16 @@ CRATES="
 	async-trait@0.1.89
 	atomic-waker@1.1.2
 	autocfg@1.1.0
-	aws-lc-fips-sys@0.13.7
-	aws-lc-rs@1.15.4
-	aws-lc-sys@0.37.1
+	aws-lc-fips-sys@0.14.4
+	aws-lc-rs@1.19.0
+	aws-lc-sys@0.47.0
 	backtrace@0.3.69
 	base64@0.13.1
 	base64@0.21.7
 	base64@0.22.1
 	base64@0.23.1
 	base64ct@1.8.3
-	bindgen@0.69.5
-	bindgen@0.72.1
+	bindgen@0.73.2
 	bitfield-macros@0.19.4
 	bitfield@0.19.4
 	bitflags@1.3.2
@@ -214,7 +213,6 @@ CRATES="
 	iri-string@0.7.8
 	is-docker@0.2.0
 	is-wsl@0.4.0
-	itertools@0.12.1
 	itertools@0.14.0
 	itoa@1.0.10
 	javascriptcore6-sys@0.4.0
@@ -230,7 +228,6 @@ CRATES="
 	ksni@0.3.6
 	kurbo@0.13.1
 	lazy_static@1.4.0
-	lazycell@1.3.0
 	libadwaita-sys@0.7.2
 	libadwaita@0.7.2
 	libc@0.2.180
@@ -327,10 +324,10 @@ CRATES="
 	rand_pcg@0.10.2
 	redox_syscall@0.4.1
 	regex-automata@0.1.10
-	regex-automata@0.4.6
+	regex-automata@0.4.19
 	regex-syntax@0.6.29
-	regex-syntax@0.8.3
-	regex@1.10.4
+	regex-syntax@0.8.12
+	regex@1.13.2
 	resvg@0.47.0
 	rgb@0.8.53
 	ring@0.17.14
@@ -338,7 +335,6 @@ CRATES="
 	roxmltree@0.21.1
 	rtnetlink@0.18.1
 	rustc-demangle@0.1.23
-	rustc-hash@1.1.0
 	rustc-hash@2.1.1
 	rustc_version@0.4.0
 	rusticata-macros@4.1.0
@@ -348,8 +344,8 @@ CRATES="
 	rustls-pki-types@1.12.0
 	rustls-platform-verifier-android@0.2.0
 	rustls-platform-verifier@0.7.1
-	rustls-webpki@0.103.3
-	rustls@0.23.28
+	rustls-webpki@0.103.17
+	rustls@0.23.48
 	rustversion@1.0.15
 	ryu@1.0.16
 	same-file@1.0.6
@@ -372,6 +368,7 @@ CRATES="
 	serde_with_macros@3.12.0
 	sharded-slab@0.1.7
 	shlex@1.3.0
+	shlex@2.0.1
 	signal-hook-registry@1.4.1
 	simd-adler32@0.3.8
 	simd_cesu8@1.2.0
@@ -484,7 +481,6 @@ CRATES="
 	webkit6@0.4.0
 	webpki-root-certs@1.0.1
 	webpki-roots@1.0.10
-	which@4.4.2
 	widestring@1.2.1
 	winapi-i686-pc-windows-gnu@0.4.0
 	winapi-util@0.1.8

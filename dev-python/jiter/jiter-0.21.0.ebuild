@@ -9,7 +9,7 @@ PYPI_VERIFY_REPO=https://github.com/pydantic/jiter
 PYTHON_COMPAT=( python3_{12..15} )
 
 CRATES="
-	ahash@0.8.12
+	ahash@0.8.17
 	aho-corasick@1.1.5
 	anes@0.1.6
 	anstyle@1.0.14
@@ -19,7 +19,6 @@ CRATES="
 	bit-set@0.8.0
 	bit-vec@0.8.0
 	bitflags@2.13.1
-	bitvec@1.1.1
 	bumpalo@3.20.3
 	cast@0.3.0
 	cc@1.4.4
@@ -47,7 +46,6 @@ CRATES="
 	find-msvc-tools@0.1.11
 	fnv@1.0.7
 	foldhash@0.2.0
-	funty@2.0.0
 	futures-core@0.3.34
 	futures-task@0.3.34
 	futures-util@0.3.34
@@ -93,7 +91,6 @@ CRATES="
 	quote@1.0.47
 	r-efi@5.3.0
 	r-efi@6.0.0
-	radium@0.7.0
 	rand@0.9.5
 	rand_chacha@0.9.0
 	rand_core@0.9.5
@@ -117,7 +114,6 @@ CRATES="
 	statrs@0.18.0
 	syn@2.0.119
 	syn@3.0.3
-	tap@1.0.1
 	target-lexicon@0.13.5
 	tempfile@3.27.0
 	tinytemplate@1.2.1
@@ -136,7 +132,6 @@ CRATES="
 	windows-link@0.2.1
 	windows-sys@0.61.2
 	wit-bindgen@0.57.1
-	wyz@0.5.1
 	zerocopy-derive@0.8.56
 	zerocopy@0.8.56
 	zmij@1.0.23
