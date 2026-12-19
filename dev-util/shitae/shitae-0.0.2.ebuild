@@ -673,11 +673,12 @@ CRATES="
 	zvariant_utils@4.2.0
 "
 
-# GPUI makes no MSRV promise: this is the highest rust-version in the resolved
-# crates (oo7). Re-derive it on every bump.
-RUST_MIN_VER="1.95.0"
+# GPUI declares no MSRV, so the crates' rust-version fields do not show it: 0.3.0
+# uses std::mem::DropGuard, stable since 1.100.0. Build with this version, not only
+# the newest, on every bump.
+RUST_MIN_VER="1.100.0"
 
-inherit cargo
+inherit cargo desktop xdg
 
 DESCRIPTION="Visual designer for GPUI that generates Rust code"
 HOMEPAGE="https://github.com/zeo-workspace/shitae"
@@ -707,12 +708,14 @@ DEPEND="
 	media-libs/freetype:2
 "
 # Opened at run time by the wgpu and wayland crates, so ldd does not show them:
-# vulkan-loader, libglvnd (EGL, the fallback) and wayland. Text needs a font.
+# vulkan-loader, libglvnd (EGL, the fallback) and wayland. Text needs a font;
+# the New and Open dialogs are the desktop portal's.
 RDEPEND="
 	${COMMON_DEPEND}
 	dev-libs/wayland
 	media-libs/libglvnd
 	media-libs/vulkan-loader[wayland,X]
+	sys-apps/xdg-desktop-portal
 	virtual/ttf-fonts
 "
 BDEPEND="virtual/pkgconfig"
@@ -732,6 +735,10 @@ src_test() {
 
 src_install() {
 	dobin "$(cargo_target_dir)"/shitae{,-gen}
+	domenu data/shitae.desktop
+	doicon -s scalable data/shitae.svg
+	insinto /usr/share/mime/packages
+	doins data/shitae.xml
 	einstalldocs
 	# To copy and open as they are.
 	docompress -x /usr/share/doc/${PF}/question_card.{shitae,fixtures.ron}
