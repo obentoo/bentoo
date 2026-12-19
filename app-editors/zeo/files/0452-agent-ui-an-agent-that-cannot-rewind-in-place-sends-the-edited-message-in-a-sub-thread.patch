@@ -1,0 +1,1083 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0300
+Subject: [PATCH] agent_ui: an agent that cannot rewind in place sends the
+ edited message in a sub-thread
+
+An agent that does not announce `session/rewind` (0450) had no edit at all,
+though it may well copy the turns before a message into a new session
+(0113). The operator's decision (2026-12-18): the pencil falls back to
+that path, and the edited text is sent in the new sub-thread.
+
+`edit_target` answers `NewSession` for a message with a prompt before it
+when the agent rewinds into a new session or forks at a turn. The question
+is 0451's, worded for what happens here: the turns before the message open
+as a sub-thread, which starts with the edited message, and this thread
+stays as it is, its message back to what was sent. With an agent that only
+forks there is no files answer. The sub-thread is made by `turn_fork`, so
+it obeys 0432: edited inside a sub-thread, it is a sibling.
+
+The agent copies a conversation only between turns, so the send button
+waits for a running one, like 0113's buttons. A refusal keeps the edit in
+its box. An agent that has marked any cursor for `session/rewind` gets no
+fallback: for a message without one it said there is nothing to go back
+to, and a sub-thread in its place would be a surprise.
+
+Tests (agent_ui; filter `edited_message`): eleven, with the stub
+connection forking and rewinding on request. Red, one probe at a time:
+the fallback kept after an announced rewind; the first prompt editable;
+the message left unsent; not waiting for the turn; the cut one turn late.
+Asking for the sub-thread itself as the parent stays green: 0432's store
+guards that a second time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
+index 83725325..366a58c7 100644
+--- a/crates/acp_thread/src/acp_thread.rs
++++ b/crates/acp_thread/src/acp_thread.rs
+@@ -347,6 +347,9 @@ pub struct UserMessage {
+ pub enum RewindTarget {
+     Native(ClientUserMessageId),
+     Cursor(acp_v2::CursorId),
++    /// Zeo 0452: the agent does not rewind a session in place, but copies the turns before the
++    /// message into a new session, which the edited message goes to.
++    NewSession,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -5226,6 +5229,9 @@ impl AcpThread {
+         if self.can_rewind_to(message.client_id.as_ref(), cx) {
+             return message.client_id.clone().map(RewindTarget::Native);
+         }
++        if self.edits_in_new_session(index) {
++            return Some(RewindTarget::NewSession);
++        }
+         if self.parent_session_id.is_some()
+             // Zeo 0450: v1 has `session/rewind` too. An agent marks a cursor for it only after
+             // the client declared it, so the cursor is the signal in both versions.
+diff --git a/crates/acp_thread/src/connection.rs b/crates/acp_thread/src/connection.rs
+index 4f0ae8be..28e4fbc1 100644
+--- a/crates/acp_thread/src/connection.rs
++++ b/crates/acp_thread/src/connection.rs
+@@ -1287,6 +1287,7 @@ mod test_support {
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+     use action_log::ActionLog;
++    use anyhow::Context as _;
+     use collections::{HashMap, VecDeque};
+     use futures::{channel::oneshot, future::try_join_all};
+     use gpui::{AppContext as _, Entity, WeakEntity};
+@@ -1371,6 +1372,8 @@ mod test_support {
+         supports_close_session: bool,
+         announces_subagents: bool,
+         supports_fork_session: bool,
++        /// Zeo 0452: `Some` once `with_turn_copies` opts in.
++        turn_copies: Option<Arc<Mutex<StubTurnCopies>>>,
+         close_sessions_on_release: bool,
+         supports_set_title: bool,
+         supports_truncate: bool,
+@@ -1381,6 +1384,22 @@ mod test_support {
+         side_questions: Option<Arc<Mutex<Vec<String>>>>,
+     }
+ 
++    /// Zeo 0452: what a stub that copies the turns before a message (0113) was asked.
++    #[derive(Default)]
++    struct StubTurnCopies {
++        rewinds: bool,
++        refusal: Option<String>,
++        asked: Vec<StubTurnCopy>,
++    }
++
++    #[derive(Clone, Debug, PartialEq)]
++    pub struct StubTurnCopy {
++        pub source: acp_v2::SessionId,
++        pub cut: TurnCut,
++        /// `None` for a fork, which never touches the files.
++        pub restore_files: Option<bool>,
++    }
++
+     enum StubPromptUpdate {
+         Legacy(Box<acp_v1::SessionUpdate>),
+         Application(
+@@ -1430,6 +1449,7 @@ mod test_support {
+                 supports_close_session: false,
+                 announces_subagents: false,
+                 supports_fork_session: false,
++                turn_copies: None,
+                 close_sessions_on_release: true,
+                 supports_set_title: true,
+                 supports_truncate: true,
+@@ -1640,6 +1660,38 @@ mod test_support {
+             self.forked_from.lock().clone()
+         }
+ 
++        /// Zeo 0452: forks at a turn and, when `rewinds`, rewinds into a new session (0113).
++        pub fn with_turn_copies(mut self, rewinds: bool) -> Self {
++            self.turn_copies = Some(Arc::new(Mutex::new(StubTurnCopies {
++                rewinds,
++                ..Default::default()
++            })));
++            self
++        }
++
++        pub fn turn_copies(&self) -> Vec<StubTurnCopy> {
++            self.turn_copies
++                .as_ref()
++                .map(|copies| copies.lock().asked.clone())
++                .unwrap_or_default()
++        }
++
++        pub fn refuse_turn_copies(&self, reason: &str) {
++            if let Some(copies) = &self.turn_copies {
++                copies.lock().refusal = Some(reason.to_string());
++            }
++        }
++
++        fn copy_turns(&self, copy: StubTurnCopy) -> Result<()> {
++            let copies = self.turn_copies.as_ref().context("no turn copies")?;
++            let mut copies = copies.lock();
++            copies.asked.push(copy);
++            match &copies.refusal {
++                Some(reason) => Err(anyhow::Error::msg(reason.clone())),
++                None => Ok(()),
++            }
++        }
++
+         pub fn with_prompt_capabilities(
+             mut self,
+             prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
+@@ -1880,6 +1932,58 @@ mod test_support {
+             Task::ready(Ok(thread))
+         }
+ 
++        fn supports_fork_at_turn(&self) -> bool {
++            self.turn_copies.is_some()
++        }
++
++        fn fork_session_at(
++            self: Rc<Self>,
++            session_id: &acp_v2::SessionId,
++            project: Entity<Project>,
++            work_dirs: PathList,
++            cut: TurnCut,
++            cx: &mut App,
++        ) -> Task<Result<Entity<AcpThread>>> {
++            let source = session_id.clone();
++            if let Err(error) = self.copy_turns(StubTurnCopy {
++                source: source.clone(),
++                cut,
++                restore_files: None,
++            }) {
++                return Task::ready(Err(error));
++            }
++            let forked_id = acp_v2::SessionId::new(StubSessionCounter::next(cx).to_string());
++            let thread = self.create_session(forked_id, project, work_dirs, None, cx);
++            thread.update(cx, |thread, _| thread.mark_forked_from(source));
++            Task::ready(Ok(thread))
++        }
++
++        fn supports_rewind_to_new_session(&self) -> bool {
++            self.turn_copies
++                .as_ref()
++                .is_some_and(|copies| copies.lock().rewinds)
++        }
++
++        fn rewind_to_new_session(
++            self: Rc<Self>,
++            session_id: &acp_v2::SessionId,
++            cut: TurnCut,
++            restore_files: bool,
++            cx: &mut App,
++        ) -> Task<Result<RewindOutcome>> {
++            let dropped_turns = cut.later_turns;
++            let copied = self.copy_turns(StubTurnCopy {
++                source: session_id.clone(),
++                cut,
++                restore_files: Some(restore_files),
++            });
++            Task::ready(copied.map(|()| RewindOutcome {
++                session_id: acp_v2::SessionId::new(StubSessionCounter::next(cx).to_string()),
++                dropped_turns,
++                files_restored: restore_files,
++            }))
++        }
++
+         fn load_session(
+             self: Rc<Self>,
+             session_id: acp_v2::SessionId,
+diff --git a/crates/acp_thread/src/cursors.rs b/crates/acp_thread/src/cursors.rs
+index 731c89e5..2417c069 100644
+--- a/crates/acp_thread/src/cursors.rs
++++ b/crates/acp_thread/src/cursors.rs
+@@ -6,6 +6,9 @@ use crate::{AgentThreadEntry, MessageIdentity, MessageKind, MessageLocation};
+ #[derive(Default)]
+ pub(crate) struct SessionCursors {
+     by_id: IndexMap<acp_v2::CursorId, Cursor>,
++    /// Zeo 0452: the agent marked a cursor for `session/rewind` at some point, so it rewinds in
++    /// place, and a message without such a cursor is one it cannot rewind to.
++    announced_rewind: bool,
+ }
+ 
+ // Entries only grow at the end until a rewind. One assistant entry can contain
+@@ -44,6 +47,12 @@ impl SessionCursors {
+         update: acp_v2::CursorUpdate,
+         entries: &[AgentThreadEntry],
+     ) -> Option<usize> {
++        // Before the cursor is located: one next to an entry this thread does not hold still
++        // says the agent rewinds.
++        self.announced_rewind |= matches!(
++            &update.capabilities,
++            MaybeUndefined::Value(capabilities) if capabilities.rewind.is_some()
++        );
+         let cursor = if let Some(cursor) = self.by_id.get_mut(&update.cursor_id) {
+             cursor
+         } else {
+@@ -108,6 +117,10 @@ impl SessionCursors {
+             .map(|(id, _)| id.clone())
+     }
+ 
++    pub(super) fn announced_rewind(&self) -> bool {
++        self.announced_rewind
++    }
++
+     /// The `_meta` of the cursor's `fork` capability (Zeo 0450).
+     pub(super) fn fork_meta(&self, id: &acp_v2::CursorId) -> Option<&acp_v2::Meta> {
+         self.by_id.get(id)?.fork_meta.as_ref()
+diff --git a/crates/acp_thread/src/message_rewind.rs b/crates/acp_thread/src/message_rewind.rs
+index 09f1d66b..fafd7f4f 100644
+--- a/crates/acp_thread/src/message_rewind.rs
++++ b/crates/acp_thread/src/message_rewind.rs
+@@ -13,6 +13,23 @@ use crate::{AcpThread, ThreadStatus};
+ pub const RESTORE_FILES_CAPABILITY: &str = "_claude/restoreFiles";
+ 
+ impl AcpThread {
++    /// Zeo 0452: whether the message at `index` is edited by taking the turns before it into a
++    /// new session, for an agent that never announced an in-place rewind. The first prompt has
++    /// nothing before it to take.
++    pub(crate) fn edits_in_new_session(&self, index: usize) -> bool {
++        let opens_the_copy =
++            self.connection.supports_load_session() || self.connection.supports_resume_session();
++        self.parent_session_id.is_none()
++            && !self.cursors.announced_rewind()
++            && (self.connection.supports_fork_at_turn()
++                || (self.connection.supports_rewind_to_new_session() && opens_the_copy))
++            && self
++                .entries
++                .iter()
++                .take(index)
++                .any(|entry| entry.user_message().is_some())
++    }
++
+     /// Whether the agent can put the files back to their state at `cursor_id`.
+     pub fn restores_files_at(&self, cursor_id: &acp_v2::CursorId) -> bool {
+         self.cursors
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 784a57d1..e4ac6c41 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -3213,6 +3213,10 @@ impl ThreadView {
+                 self.ask_message_rewind(entry_ix, cursor_id, message_editor, window, cx);
+                 return;
+             }
++            Some(RewindTarget::NewSession) => {
++                self.ask_message_copy(entry_ix, message_editor, window, cx);
++                return;
++            }
+             None => return,
+         };
+ 
+@@ -8980,11 +8984,11 @@ impl ThreadView {
+                                                     IconButton::new("regenerate", IconName::Return)
+                                                         .icon_color(Color::Muted)
+                                                         .icon_size(IconSize::XSmall)
+-                                                        .tooltip(Tooltip::text(if matches!(rewind_target, Some(RewindTarget::Cursor(_))) {
+-                                                            t!("message-rewind-tooltip")
+-                                                        } else {
+-                                                            "Editing will restart the thread from this point.".into()
+-                                                        }))
++                                                        .disabled(self.waits_to_send_edited(rewind_target.as_ref(), cx))
++                                                        .tooltip(Tooltip::text(
++                                                            self.send_edited_tooltip(rewind_target.as_ref(), cx)
++                                                                .unwrap_or_else(|| "Editing will restart the thread from this point.".into()),
++                                                        ))
+                                                         .on_click(cx.listener({
+                                                             let editor = editor.clone();
+                                                             move |this, _, window, cx| {
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs b/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs
+index cae809af..b29b48c7 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs
+@@ -5,16 +5,21 @@
+ //! Every time, before anything is sent, a question: "Conversation and Files" or "Conversation
+ //! Only". The first has the focus, so Enter takes it. Cancel leaves the edited text in its box.
+ //! Where the agent has no copy of the files at that message, the files answer is left out.
++//!
++//! An agent that does not rewind in place gets the same question, and the edited message starts a
++//! sub-thread on the turns before it (0452, through `sub_thread::turn_fork`); this thread stays.
+ 
+-use acp_thread::RewindTarget;
++use acp_thread::{RewindTarget, ThreadStatus};
+ use agent_client_protocol::v2::schema as acp_v2;
++use anyhow::{Context as _, anyhow};
+ use gpui::{
+-    Context, Entity, Focusable as _, PromptLevel, SharedString, Task, TaskExt as _, Window,
++    App, Context, Entity, Focusable as _, PromptLevel, SharedString, Task, TaskExt as _, Window,
+ };
+ use zeo_i18n::t;
+ 
+ use super::{AcpThreadViewEvent, ThreadView};
+ use crate::message_editor::MessageEditor;
++use crate::sub_thread::{WAIT_FOR_TURN, send_edited_in_sub_thread};
+ 
+ /// The question's answers in prompt order, the first being the focused one, with what each asks
+ /// for: `Some(restore_files)`, or `None` to do nothing.
+@@ -134,4 +139,125 @@ impl ThreadView {
+         });
+         self.send_content(replacement, false, window, cx);
+     }
++
++    /// The edited message at `entry_ix` starts a sub-thread on the turns before it, for an agent
++    /// that cannot rewind this one (0452).
++    pub(super) fn ask_message_copy(
++        &mut self,
++        entry_ix: usize,
++        message_editor: Entity<MessageEditor>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        // The button is disabled meanwhile; Enter in the box still comes here.
++        if self.waits_to_send_edited(Some(&RewindTarget::NewSession), cx) {
++            self.handle_thread_error(anyhow!(WAIT_FOR_TURN), cx);
++            return;
++        }
++        let offers_files = self
++            .thread
++            .read(cx)
++            .connection()
++            .supports_rewind_to_new_session();
++        let detail = if offers_files {
++            t!("message-rewind-copy-detail")
++        } else {
++            t!("message-rewind-copy-detail-no-files")
++        };
++        let answer = ask(
++            t!("message-rewind-copy-title"),
++            detail,
++            offers_files,
++            window,
++            cx,
++        );
++        cx.spawn_in(window, async move |this, cx| {
++            let Some(restore_files) = answer.await else {
++                this.update_in(cx, |_, window, cx| {
++                    message_editor.focus_handle(cx).focus(window, cx)
++                })?;
++                return anyhow::Ok(());
++            };
++            let contents = this.update(cx, |this, cx| {
++                this.resolve_message_contents(&message_editor, cx)
++            })?;
++            let (contents, _) = contents.await?;
++            if contents.is_empty() {
++                return Ok(());
++            }
++            let view = this.upgrade().context("the thread was closed")?;
++            let unchanged = view.update(cx, |this, cx| {
++                if this.waits_to_send_edited(Some(&RewindTarget::NewSession), cx) {
++                    this.handle_thread_error(anyhow!(WAIT_FOR_TURN), cx);
++                    return false;
++                }
++                this.thread.read(cx).edit_target(entry_ix, cx) == Some(RewindTarget::NewSession)
++            });
++            // The thread may have moved on while the question was open.
++            if !unchanged {
++                return Ok(());
++            }
++            // Outside this view's update: opening the sub-thread reads the view again.
++            let opened = cx
++                .update(|window, cx| {
++                    send_edited_in_sub_thread(&view, entry_ix, restore_files, contents, window, cx)
++                })?
++                .await;
++            if opened {
++                view.update_in(cx, |this, window, cx| {
++                    this.show_sent_text(entry_ix, &message_editor, window, cx)
++                })?;
++            }
++            Ok(())
++        })
++        .detach_and_log_err(cx);
++    }
++
++    /// Whether the edited message has to wait to be sent: the agent copies a conversation only
++    /// while no turn runs in it. A rewind in place ends the turn itself.
++    pub(super) fn waits_to_send_edited(&self, target: Option<&RewindTarget>, cx: &App) -> bool {
++        matches!(target, Some(RewindTarget::NewSession))
++            && self.thread.read(cx).status() != ThreadStatus::Idle
++    }
++
++    /// What the send button of an edited message says it does, where that is not upstream's
++    /// restart of the thread.
++    pub(super) fn send_edited_tooltip(
++        &self,
++        target: Option<&RewindTarget>,
++        cx: &App,
++    ) -> Option<SharedString> {
++        match target {
++            Some(RewindTarget::Cursor(_)) => Some(t!("message-rewind-tooltip").into()),
++            Some(RewindTarget::NewSession) if self.waits_to_send_edited(target, cx) => {
++                Some(WAIT_FOR_TURN.into())
++            }
++            Some(RewindTarget::NewSession) => Some(t!("message-rewind-copy-tooltip").into()),
++            Some(RewindTarget::Native(_)) | None => None,
++        }
++    }
++
++    /// The message as it was sent, back in its box: the edit went to a sub-thread.
++    fn show_sent_text(
++        &mut self,
++        entry_ix: usize,
++        message_editor: &Entity<MessageEditor>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if self.editing_message == Some(entry_ix) {
++            self.editing_message = None;
++        }
++        let sent = self
++            .thread
++            .read(cx)
++            .entries()
++            .get(entry_ix)
++            .and_then(|entry| entry.user_message())
++            .map(|message| message.content.source_blocks().to_vec());
++        if let Some(sent) = sent {
++            message_editor.update(cx, |editor, cx| editor.set_source_message(sent, window, cx));
++        }
++        cx.notify();
++    }
+ }
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs b/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs
+index 8fb395a9..f95b92cb 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view/session_summary.rs
+@@ -270,6 +270,7 @@ impl ThreadView {
+                     excerpt: text.into(),
+                     inherited_messages: None,
+                     inherited_transcript: None,
++                    first_message: None,
+                 };
+                 let opening = panel.update(cx, |panel, cx| {
+                     panel.open_sub_thread(request, true, window, cx)
+diff --git a/crates/agent_ui/src/sub_thread.rs b/crates/agent_ui/src/sub_thread.rs
+index ef97d5e4..46960af0 100644
+--- a/crates/agent_ui/src/sub_thread.rs
++++ b/crates/agent_ui/src/sub_thread.rs
+@@ -11,6 +11,7 @@ pub(crate) use fork_offer::ForkOffer;
+ pub(crate) use inherited_transcript::InheritedTranscriptView;
+ pub use inherited_transcript::{InheritedMessage, InheritedSpeaker, inherited_transcript};
+ pub(crate) use message_menu::{menu_entries, open_from_menu, sub_thread_parent_for};
++pub(crate) use turn_fork::{WAIT_FOR_TURN, send_edited_in_sub_thread};
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+@@ -38,6 +39,9 @@ pub struct SubThreadRequest {
+     /// The messages counted above, as text, for the band to show (0320); `None` where the
+     /// sub-thread's own load replays them (a rewind) or there are none (a clean sub-thread).
+     pub inherited_transcript: Option<Vec<InheritedMessage>>,
++    /// Zeo 0452: the message the sub-thread starts with, sent as it opens, in place of the
++    /// quoted `excerpt`: an edited message its own thread could not be rewound for.
++    pub first_message: Option<Vec<acp_v2::ContentBlock>>,
+ }
+ 
+ /// The selection as a Markdown quote followed by an empty line, so the composer opens with the
+@@ -420,6 +424,9 @@ mod side_card_catalog_tests;
+ #[path = "sub_thread_tests/side_card_menu_tests.rs"]
+ mod side_card_menu_tests;
+ 
++#[cfg(test)]
++#[path = "sub_thread_tests/edited_message_tests.rs"]
++mod edited_message_tests;
+ #[cfg(test)]
+ #[path = "sub_thread_tests/one_level_tests.rs"]
+ mod one_level_tests;
+diff --git a/crates/agent_ui/src/sub_thread/forked_sub_thread.rs b/crates/agent_ui/src/sub_thread/forked_sub_thread.rs
+index 3314ebde..ca135b68 100644
+--- a/crates/agent_ui/src/sub_thread/forked_sub_thread.rs
++++ b/crates/agent_ui/src/sub_thread/forked_sub_thread.rs
+@@ -119,18 +119,21 @@ impl AgentPanel {
+     ) -> Entity<ConversationView> {
+         let inherited_from = inherited_source(&request, cx);
+         let fork_session = thread.read(cx).session_id().clone();
+-        let quote =
+-            acp_v2::ContentBlock::Text(acp_v2::TextContent::new(quote_excerpt(&request.excerpt)));
++        let initial_content = first_message_content(request.first_message).unwrap_or_else(|| {
++            AgentInitialContent::ContentBlock {
++                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
++                    quote_excerpt(&request.excerpt),
++                ))],
++                auto_submit: false,
++            }
++        });
+         let opened = self.create_agent_thread_with_server_for_external_session(
+             request.agent,
+             None,
+             fork_session.clone(),
+             Some(work_dirs),
+             None,
+-            Some(AgentInitialContent::ContentBlock {
+-                blocks: vec![quote],
+-                auto_submit: false,
+-            }),
++            Some(initial_content),
+             AgentThreadSource::AgentPanel,
+             window,
+             cx,
+@@ -187,7 +190,7 @@ impl AgentPanel {
+             outcome.session_id.clone(),
+             Some(work_dirs),
+             None,
+-            None,
++            first_message_content(request.first_message),
+             AgentThreadSource::AgentPanel,
+             window,
+             cx,
+@@ -262,6 +265,17 @@ impl AgentPanel {
+     }
+ }
+ 
++/// An edited message that starts the sub-thread (0452) is sent as it opens: sending it is what
++/// the operator asked for, where a quote only waits in the composer.
++fn first_message_content(
++    first_message: Option<Vec<acp_v2::ContentBlock>>,
++) -> Option<AgentInitialContent> {
++    first_message.map(|blocks| AgentInitialContent::ContentBlock {
++        blocks,
++        auto_submit: true,
++    })
++}
++
+ /// R3.6. `code` is the agent's JSON-RPC error code, `none` when the failure is not the agent's
+ /// (no work dirs, no connection, a released panel). The error text is the agent's or Zeo's,
+ /// never the user's.
+diff --git a/crates/agent_ui/src/sub_thread/message_menu.rs b/crates/agent_ui/src/sub_thread/message_menu.rs
+index 7ba852aa..33784f38 100644
+--- a/crates/agent_ui/src/sub_thread/message_menu.rs
++++ b/crates/agent_ui/src/sub_thread/message_menu.rs
+@@ -131,6 +131,7 @@ pub(crate) fn open_from_menu(
+             ForkKind::WithContext => Some(inherited_transcript(thread.entries(), cx)),
+             ForkKind::Clean => None,
+         },
++        first_message: None,
+     };
+     let Some(panel) = view
+         .workspace
+diff --git a/crates/agent_ui/src/sub_thread/turn_fork.rs b/crates/agent_ui/src/sub_thread/turn_fork.rs
+index 7d2a26be..ccee4fad 100644
+--- a/crates/agent_ui/src/sub_thread/turn_fork.rs
++++ b/crates/agent_ui/src/sub_thread/turn_fork.rs
+@@ -14,9 +14,13 @@
+ //! restored first when asked, and that session opens as a sub-thread of this one, which is kept
+ //! as it was (operator, 2026-11-15). At a session cursor that is `_claude/restoreFiles` then
+ //! `session/fork`; without one, plus's `_claude/rewind` does both.
++//!
++//! An edited message goes the same way where the agent cannot rewind in place (0452): the turns
++//! before it become a sub-thread, which starts by sending it.
+ 
+ use acp_thread::{AcpThread, AgentThreadEntry, ThreadStatus, TurnCut};
+-use gpui::{AnyElement, App, Context, Entity, PromptLevel, Window};
++use agent_client_protocol::v2::schema as acp_v2;
++use gpui::{AnyElement, App, Context, Entity, PromptLevel, Task, Window};
+ use serde_json::json;
+ use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
+ 
+@@ -50,7 +54,7 @@ pub(crate) fn has_later_turn(entries: &[AgentThreadEntry], entry_ix: usize) -> b
+             .any(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+     })
+ }
+-const WAIT_FOR_TURN: &str = "Wait for the turn to end";
++pub(crate) const WAIT_FOR_TURN: &str = "Wait for the turn to end";
+ 
+ /// How the agent is told which turn a fork keeps up to, for the turn that ends at
+ /// `entry_ix`: the last agent message id of that turn, or else the turn's 1-based position
+@@ -127,7 +131,7 @@ impl ThreadView {
+                     let thread_view = cx.entity();
+                     let cut = cut.clone();
+                     window.defer(cx, move |window, cx| {
+-                        open_fork_at_turn(&thread_view, entry_ix, cut, window, cx);
++                        open_fork_at_turn(&thread_view, entry_ix, cut, None, window, cx).detach();
+                     });
+                 }))
+                 .into_any_element(),
+@@ -197,7 +201,7 @@ fn confirm_rewind(
+                 return;
+             };
+             cx.update(|window, cx| {
+-                start_rewind(&thread_view, entry_ix, cut, restore_files, window, cx)
++                start_rewind(&thread_view, entry_ix, cut, restore_files, None, window, cx).detach();
+             })
+             .ok();
+         })
+@@ -209,29 +213,67 @@ fn start_rewind(
+     entry_ix: usize,
+     cut: TurnCut,
+     restore_files: bool,
++    first_message: Option<Vec<acp_v2::ContentBlock>>,
+     window: &mut Window,
+     cx: &mut App,
+-) {
+-    let Some((request, panel)) = sub_thread_request_at(thread_view, entry_ix, "rewind", cx) else {
+-        return;
++) -> Task<bool> {
++    let Some((mut request, panel)) = sub_thread_request_at(thread_view, entry_ix, "rewind", cx)
++    else {
++        return Task::ready(false);
+     };
++    request.first_message = first_message;
+     let parent_session = request.parent_session_id.clone();
+     let connection = thread_view.read(cx).thread.read(cx).connection().clone();
+     let rewinding = connection.rewind_to_new_session(&parent_session, cut, restore_files, cx);
+-    window
+-        .spawn(cx, async move |cx| {
+-            let outcome = rewinding.await;
+-            cx.update(|window, cx| {
+-                panel.update(cx, |panel, cx| match outcome {
+-                    Ok(outcome) => {
+-                        panel.open_rewound_sub_thread(request, outcome, true, window, cx);
+-                    }
+-                    Err(error) => panel.rewind_failed(&parent_session, error, cx),
+-                })
++    window.spawn(cx, async move |cx| {
++        let outcome = rewinding.await;
++        cx.update(|window, cx| {
++            panel.update(cx, |panel, cx| match outcome {
++                Ok(outcome) => panel
++                    .open_rewound_sub_thread(request, outcome, true, window, cx)
++                    .is_some(),
++                Err(error) => {
++                    panel.rewind_failed(&parent_session, error, cx);
++                    false
++                }
+             })
+-            .ok();
+         })
+-        .detach();
++        .unwrap_or(false)
++    })
++}
++
++/// Zeo 0452: the message at `entry_ix`, edited to `message`, starts a sub-thread on the turns
++/// before it -- a rewind into a new session where the agent has one, else a fork at the end of
++/// the turn before. This thread is kept as it is. Resolves to whether the sub-thread opened.
++pub(crate) fn send_edited_in_sub_thread(
++    thread_view: &Entity<ThreadView>,
++    entry_ix: usize,
++    restore_files: bool,
++    message: Vec<acp_v2::ContentBlock>,
++    window: &mut Window,
++    cx: &mut App,
++) -> Task<bool> {
++    let thread = thread_view.read(cx).thread.read(cx);
++    let rewinds = thread.connection().supports_rewind_to_new_session();
++    let Some((kept_ix, cut)) = entry_ix
++        .checked_sub(1)
++        .and_then(|kept_ix| Some((kept_ix, turn_cut_of(thread, kept_ix)?)))
++    else {
++        return Task::ready(false);
++    };
++    if rewinds {
++        start_rewind(
++            thread_view,
++            kept_ix,
++            cut,
++            restore_files,
++            Some(message),
++            window,
++            cx,
++        )
++    } else {
++        open_fork_at_turn(thread_view, kept_ix, cut, Some(message), window, cx)
++    }
+ }
+ 
+ /// The sub-thread request for the turn ending at `entry_ix`, and the panel to open it in.
+@@ -265,6 +307,7 @@ fn sub_thread_request_at(
+         excerpt: "".into(),
+         inherited_messages: Some(inherited_message_count(kept)),
+         inherited_transcript: Some(inherited_transcript(kept, cx)),
++        first_message: None,
+     };
+     let Some(panel) = view
+         .workspace
+@@ -283,24 +326,28 @@ fn open_fork_at_turn(
+     thread_view: &Entity<ThreadView>,
+     entry_ix: usize,
+     cut: TurnCut,
++    first_message: Option<Vec<acp_v2::ContentBlock>>,
+     window: &mut Window,
+     cx: &mut App,
+-) {
+-    let Some((request, panel)) = sub_thread_request_at(thread_view, entry_ix, "turn", cx) else {
+-        return;
++) -> Task<bool> {
++    let Some((mut request, panel)) = sub_thread_request_at(thread_view, entry_ix, "turn", cx)
++    else {
++        return Task::ready(false);
+     };
++    request.first_message = first_message;
+     let parent_session_id = request.parent_session_id.clone();
+     let opening = panel.update(cx, |panel, cx| {
+         panel.open_sub_thread_at(request, cut, true, window, cx)
+     });
+-    cx.spawn(async move |_| {
+-        if let Err(error) = opening.await {
++    cx.spawn(async move |_| match opening.await {
++        Ok(_) => true,
++        Err(error) => {
+             log::warn!(
+                 "zeo_sub_thread event=open_failed parent_session={parent_session_id} kind=with_context source=turn: {error:#}"
+             );
++            false
+         }
+     })
+-    .detach();
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs b/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs
+new file mode 100644
+index 00000000..262eecb0
+--- /dev/null
++++ b/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs
+@@ -0,0 +1,303 @@
++// 0452: an edited message of an agent that cannot rewind a session in place starts a sub-thread
++// on the turns before it; the thread it was sent in stays as it was. The question itself is
++// 0451's (`conversation_view::tests::message_rewind_tests`).
++// Wiring: `crates/agent_ui/src/sub_thread.rs`. Filter: `edited_message`.
++
++use acp_thread::{AcpThread, RewindTarget, StubAgentConnection, ThreadStatus};
++use agent_client_protocol::v2::schema as acp_v2;
++use gpui::{Entity, Focusable as _, TestAppContext, VisualContext as _, VisualTestContext};
++use serde_json::json;
++
++use super::test_support::*;
++use crate::conversation_view::ThreadView;
++use crate::message_editor::MessageEditor;
++use crate::thread_organization::ForkKind;
++
++const FILES: &str = "Conversation and Files";
++const CONVERSATION: &str = "Conversation Only";
++
++fn copying(rewinds: bool) -> StubAgentConnection {
++    StubAgentConnection::new()
++        .with_supports_truncate(false)
++        .with_supports_load_session(true)
++        .with_turn_copies(rewinds)
++}
++
++fn second_turn(h: &Harness, cx: &mut VisualTestContext) {
++    h.connection
++        .set_next_prompt_updates(vec![agent_says("Second answer.")]);
++    send_text(h, "Second prompt.", cx);
++}
++
++/// A parent with two turns, on screen.
++async fn two_turns(
++    connection: StubAgentConnection,
++    cx: &mut TestAppContext,
++) -> (Harness, VisualTestContext, Parent) {
++    let (h, mut cx) = setup(connection, cx).await;
++    let parent = open_parent(&h, vec![agent_says("First answer.")], &mut cx);
++    second_turn(&h, &mut cx);
++    assert_eq!(user_messages(&parent.thread, &cx), 2, "fixture: two turns");
++    (h, cx, parent)
++}
++
++struct SentMessage {
++    view: Entity<ThreadView>,
++    editor: Entity<MessageEditor>,
++    index: usize,
++}
++
++/// The last prompt of the thread on screen.
++fn last_prompt(h: &Harness, cx: &mut VisualTestContext) -> SentMessage {
++    draw(cx);
++    let view = h
++        .panel
++        .read_with(cx, |panel, cx| panel.active_thread_view(cx))
++        .expect("an active thread view");
++    let (index, editor) = view.read_with(cx, |view, cx| {
++        let index = view
++            .thread
++            .read(cx)
++            .entries()
++            .iter()
++            .rposition(|entry| entry.user_message().is_some())
++            .expect("a prompt");
++        let editor = view
++            .entry_view_state
++            .read(cx)
++            .entry(index)
++            .and_then(|entry| entry.message_editor())
++            .cloned()
++            .expect("the prompt's editor");
++        (index, editor)
++    });
++    SentMessage {
++        view,
++        editor,
++        index,
++    }
++}
++
++impl SentMessage {
++    fn edit_and_send(&self, text: &str, cx: &mut VisualTestContext) {
++        cx.focus(&self.editor);
++        self.editor
++            .update_in(cx, |editor, window, cx| editor.set_text(text, window, cx));
++        self.view.update_in(cx, |view, window, cx| {
++            view.regenerate(self.index, self.editor.clone(), window, cx)
++        });
++        cx.run_until_parked();
++    }
++
++    fn text(&self, cx: &VisualTestContext) -> String {
++        self.editor.read_with(cx, |editor, cx| editor.text(cx))
++    }
++}
++
++fn answer(label: &str, cx: &mut VisualTestContext) {
++    cx.simulate_prompt_answer(label);
++    settle(cx);
++}
++
++fn target(
++    thread: &Entity<AcpThread>,
++    index: usize,
++    cx: &VisualTestContext,
++) -> Option<RewindTarget> {
++    thread.read_with(cx, |thread, cx| thread.edit_target(index, cx))
++}
++
++fn prompts(thread: &Entity<AcpThread>, cx: &VisualTestContext) -> Vec<String> {
++    thread.read_with(cx, |thread, cx| {
++        thread
++            .entries()
++            .iter()
++            .filter_map(|entry| entry.user_message())
++            .map(|message| message.content.to_markdown(cx))
++            .collect()
++    })
++}
++
++#[gpui::test]
++async fn edited_message_starts_a_sub_thread_on_the_turns_before_it(cx: &mut TestAppContext) {
++    let (h, mut cx, parent) = two_turns(copying(true), cx).await;
++    let before = entry_count(&parent.thread, &cx);
++    let sent = last_prompt(&h, &mut cx);
++    sent.edit_and_send("Edited prompt.", &mut cx);
++    let (title, detail) = cx.pending_prompt().expect("the question");
++    assert_eq!(title, "Send the edited message in a new sub-thread?");
++    assert!(detail.contains("this thread stays as it is"), "{detail}");
++    assert!(h.connection.turn_copies().is_empty(), "asked first");
++    answer(FILES, &mut cx);
++
++    let copies = h.connection.turn_copies();
++    assert_eq!(copies.len(), 1);
++    assert_eq!(copies[0].source, parent.session);
++    assert_eq!(copies[0].restore_files, Some(true));
++    assert_eq!(
++        copies[0].cut.later_turns, 1,
++        "only the edited turn is left out"
++    );
++    let child = active_id(&h, &cx);
++    assert_ne!(child, parent.id);
++    assert_eq!(
++        prompts(&active_thread(&h, &cx), &cx),
++        ["Edited prompt."],
++        "sent, not left in the composer"
++    );
++    assert_eq!(
++        parent_link(child, &mut cx),
++        Some((parent.id, ForkKind::WithContext))
++    );
++    assert_eq!(entry_count(&parent.thread, &cx), before);
++    assert_eq!(sent.text(&cx), "Second prompt.", "the sent text is back");
++}
++
++#[gpui::test]
++async fn edited_message_leaves_the_files_when_asked(cx: &mut TestAppContext) {
++    let (h, mut cx, _parent) = two_turns(copying(true), cx).await;
++    last_prompt(&h, &mut cx).edit_and_send("Edited prompt.", &mut cx);
++    answer(CONVERSATION, &mut cx);
++    let copies = h.connection.turn_copies();
++    assert_eq!(copies.len(), 1);
++    assert_eq!(copies[0].restore_files, Some(false));
++}
++
++/// Forking at a turn never touches the files, so that answer is not offered.
++#[gpui::test]
++async fn edited_message_forks_where_the_agent_only_forks(cx: &mut TestAppContext) {
++    let (h, mut cx, parent) = two_turns(copying(false), cx).await;
++    last_prompt(&h, &mut cx).edit_and_send("Edited prompt.", &mut cx);
++    let (_, detail) = cx.pending_prompt().expect("the question");
++    assert!(detail.contains("the files stay as they are"), "{detail}");
++    answer(CONVERSATION, &mut cx);
++    let copies = h.connection.turn_copies();
++    assert_eq!(copies.len(), 1);
++    assert_eq!(copies[0].restore_files, None, "a fork");
++    let child = active_id(&h, &cx);
++    assert_eq!(prompts(&active_thread(&h, &cx), &cx), ["Edited prompt."]);
++    assert_eq!(
++        parent_link(child, &mut cx),
++        Some((parent.id, ForkKind::WithContext))
++    );
++}
++
++#[gpui::test]
++async fn edited_message_cancelled_keeps_the_edit(cx: &mut TestAppContext) {
++    let (h, mut cx, parent) = two_turns(copying(true), cx).await;
++    let sent = last_prompt(&h, &mut cx);
++    sent.edit_and_send("Edited prompt.", &mut cx);
++    answer("Cancel", &mut cx);
++    assert!(h.connection.turn_copies().is_empty());
++    assert_eq!(active_id(&h, &cx), parent.id);
++    assert_eq!(sent.text(&cx), "Edited prompt.");
++    let focused = cx.update(|window, cx| sent.editor.focus_handle(cx).contains_focused(window, cx));
++    assert!(focused, "back in the box");
++}
++
++/// The agent's refusal is said, and the edit is not lost.
++#[gpui::test]
++async fn edited_message_refused_keeps_the_edit(cx: &mut TestAppContext) {
++    let (h, mut cx, parent) = two_turns(copying(true), cx).await;
++    h.connection.refuse_turn_copies("the transcript is gone");
++    let sent = last_prompt(&h, &mut cx);
++    sent.edit_and_send("Edited prompt.", &mut cx);
++    let toasts_before = toasts(&h, &cx);
++    answer(CONVERSATION, &mut cx);
++    assert_eq!(active_id(&h, &cx), parent.id);
++    assert_eq!(toasts(&h, &cx), toasts_before + 1);
++    assert_eq!(sent.text(&cx), "Edited prompt.");
++}
++
++/// 0432: sub-threads are one level deep.
++#[gpui::test]
++async fn edited_message_inside_a_sub_thread_opens_a_sibling(cx: &mut TestAppContext) {
++    let (h, mut cx, parent) = two_turns(copying(true), cx).await;
++    last_prompt(&h, &mut cx).edit_and_send("Edited prompt.", &mut cx);
++    h.connection
++        .set_next_prompt_updates(vec![agent_says("Ok.")]);
++    answer(CONVERSATION, &mut cx);
++    let child = active_id(&h, &cx);
++    second_turn(&h, &mut cx);
++    last_prompt(&h, &mut cx).edit_and_send("Edited again.", &mut cx);
++    answer(CONVERSATION, &mut cx);
++    let sibling = active_id(&h, &cx);
++    assert_ne!(sibling, child);
++    assert_eq!(
++        parent_link(sibling, &mut cx),
++        Some((parent.id, ForkKind::WithContext))
++    );
++    assert!(children(child, &mut cx).is_empty(), "no grandchild");
++}
++
++/// There is no turn before the first prompt to copy.
++#[gpui::test]
++async fn edited_message_is_never_the_first_prompt(cx: &mut TestAppContext) {
++    let (_h, cx, parent) = two_turns(copying(true), cx).await;
++    assert_eq!(target(&parent.thread, 0, &cx), None);
++    assert_eq!(
++        target(&parent.thread, 2, &cx),
++        Some(RewindTarget::NewSession)
++    );
++}
++
++/// Where the agent does neither, a sent message stays as uneditable as upstream leaves it.
++#[gpui::test]
++async fn edited_message_needs_an_agent_that_copies_turns(cx: &mut TestAppContext) {
++    let connection = StubAgentConnection::new()
++        .with_supports_truncate(false)
++        .with_supports_load_session(true);
++    let (_h, cx, parent) = two_turns(connection, cx).await;
++    assert_eq!(target(&parent.thread, 2, &cx), None);
++}
++
++/// An agent that rewinds in place said which messages it can go back to: the others are not
++/// quietly edited another way.
++#[gpui::test]
++async fn edited_message_of_an_agent_that_rewinds_has_no_fallback(cx: &mut TestAppContext) {
++    let (_h, mut cx, parent) = two_turns(copying(true), cx).await;
++    let cursor = |capabilities| {
++        acp_v2::CursorUpdate::new("before:second")
++            .anchor(acp_v2::CursorAnchor::AgentMessage(
++                acp_v2::CursorMessageAnchor::new("first", acp_v2::CursorAnchorPosition::After),
++            ))
++            .capabilities(capabilities)
++    };
++    let rewind = acp_v2::CursorCapabilities::new().rewind(acp_v2::CursorRewindCapabilities::new());
++    parent.thread.update(&mut cx, |thread, cx| {
++        thread.apply_cursor_update(cursor(rewind), cx);
++        thread.apply_cursor_update(cursor(acp_v2::CursorCapabilities::new()), cx);
++    });
++    assert_eq!(target(&parent.thread, 2, &cx), None);
++}
++
++/// The agent copies a conversation between turns only.
++#[gpui::test]
++async fn edited_message_waits_for_the_turn_to_end(cx: &mut TestAppContext) {
++    let (h, mut cx, parent) = two_turns(copying(true), cx).await;
++    h.connection.set_next_prompt_updates(vec![]);
++    let sent = last_prompt(&h, &mut cx);
++    let running = parent.thread.update(&mut cx, |thread, cx| {
++        thread.send(vec!["Third prompt.".into()], cx)
++    });
++    cx.run_until_parked();
++    assert_ne!(
++        parent.thread.read_with(&cx, |thread, _| thread.status()),
++        ThreadStatus::Idle,
++        "fixture: a turn runs"
++    );
++    sent.edit_and_send("Edited prompt.", &mut cx);
++    assert!(!cx.has_pending_prompt(), "nothing to answer yet");
++    assert!(h.connection.turn_copies().is_empty());
++    assert_eq!(sent.text(&cx), "Edited prompt.");
++    drop(running);
++}
++
++/// The cut names the turn before the edited message, not the edited one.
++#[gpui::test]
++async fn edited_message_cuts_after_the_turn_before(cx: &mut TestAppContext) {
++    let (h, mut cx, _parent) = two_turns(copying(true), cx).await;
++    last_prompt(&h, &mut cx).edit_and_send("Edited prompt.", &mut cx);
++    answer(CONVERSATION, &mut cx);
++    assert_eq!(h.connection.turn_copies()[0].cut.at, json!({ "turn": 1 }));
++}
+diff --git a/crates/agent_ui/src/sub_thread_tests/support.rs b/crates/agent_ui/src/sub_thread_tests/support.rs
+index 6c07e284..cda0d055 100644
+--- a/crates/agent_ui/src/sub_thread_tests/support.rs
++++ b/crates/agent_ui/src/sub_thread_tests/support.rs
+@@ -232,6 +232,7 @@ pub fn request(
+         excerpt: SharedString::from(excerpt.to_string()),
+         inherited_messages,
+         inherited_transcript: None,
++        first_message: None,
+     }
+ }
+ 
+diff --git a/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl b/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl
+index 204fa63e..e3ca9498 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl
+@@ -10,3 +10,9 @@ message-rewind-conversation = Conversation Only
+ message-rewind-cancel = Cancel
+ # On the edited message's send button.
+ message-rewind-tooltip = Rewind to Here and Send
++# The same question for an agent that cannot rewind a conversation in place: the edited message
++# starts a sub-thread on the turns before it.
++message-rewind-copy-title = Send the edited message in a new sub-thread?
++message-rewind-copy-detail = This agent can't rewind a conversation in place. The conversation before this message opens as a sub-thread, which starts with the edited message; this thread stays as it is. “Conversation and Files” also takes back the edits the agent made since.
++message-rewind-copy-detail-no-files = This agent can't rewind a conversation in place. The conversation before this message opens as a sub-thread, which starts with the edited message; this thread and the files stay as they are.
++message-rewind-copy-tooltip = Send in a New Sub-thread from Here

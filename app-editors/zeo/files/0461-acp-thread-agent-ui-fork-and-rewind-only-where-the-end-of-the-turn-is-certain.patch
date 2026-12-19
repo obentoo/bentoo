@@ -1,0 +1,758 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 20:30:00 -0300
+Subject: [PATCH] acp_thread, agent_ui: Fork and Rewind only where the end
+ of the turn is certain
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+0112's Fork and 0113's Rewind name the turn they keep: by the session cursor
+at its end, else by the id of its last message, else by its number. The agent
+looks that up in the history it can resume, which starts at the newest
+compaction, while a reopened thread shows the turns from before it too. So
+there the number is another turn. Measured with Claude Agent (Plus) 0.45.0's
+own resolver, on a thread of six turns compacted after the third: turn 1 kept
+everything up to turn 4, turn 3 copied the whole conversation, and neither
+said so. A message id is safe: the right cut, or a refusal. The operator's
+decision (2026-12-19): hide the controls in those cases.
+
+`AcpThread::turn_cut` holds the rule, for both buttons and for 0452's edited
+message:
+
+- fork cursors at the end of the turn are the cut, as before;
+- the last turn always has one: nothing is left out after it, so without a
+  cursor or an id the fork asks for the whole conversation (a turn that ended
+  in a tool call, or in "/compact");
+- an agent whose fork cursors start further on does not resume this turn:
+  no cut, not even by id, which it would refuse;
+- otherwise the message id names it, for an agent without cursors; with no
+  id there is no cut. The number is never sent again. Even in a thread that
+  was never compacted the agent's count differs, since it leaves out commands
+  and prompts that are only an image.
+
+The turn right before a compaction keeps its buttons when the agent has a
+cursor there, as Plus does in a reopened thread: the copy is the compacted
+conversation.
+
+The connection refuses a turn nobody named as well, so no other caller can
+bring the wrong cut back. An edited message (0452) follows the rule too:
+before, its pencil would have been enabled and sending would do nothing.
+
+Not changed: after a compaction in a live session the cursors announced
+before it stay in the thread, so those turns keep their buttons; the agent
+refuses the old cursors, with an error on screen.
+
+Tests (agent_ui, filters `turn_fork` and `edited_message`; agent_servers,
+filter `turn_cursor`): ten new, two changed. Red without the change: eight of
+the new ones and one of the changed; the other two new ones pin the buttons
+of a normal thread, with and without cursors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
+index 366a58c7..bcefb75f 100644
+--- a/crates/acp_thread/src/acp_thread.rs
++++ b/crates/acp_thread/src/acp_thread.rs
+@@ -17,6 +17,7 @@ pub mod subagent_rows;
+ pub mod subagents;
+ mod submission;
+ mod terminal;
++mod turn_cut;
+ pub use ::terminal::HeadlessTerminal;
+ use action_log::{ActionLog, ActionLogTelemetry};
+ use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
+diff --git a/crates/acp_thread/src/connection.rs b/crates/acp_thread/src/connection.rs
+index 28e4fbc1..f006648e 100644
+--- a/crates/acp_thread/src/connection.rs
++++ b/crates/acp_thread/src/connection.rs
+@@ -114,8 +114,9 @@ pub enum ExistingSession {
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct TurnCut {
+     /// The turn as Claude Agent (Plus) 0.38.0 reads `_meta["_claude/forkAt"]`: `{"messageId":
+-    /// ..}`, the ACP id of one of the turn's agent messages, or `{"turn": n}`, its 1-based
+-    /// position among the user's prompts. Sent only when no cursor below can be used.
++    /// ..}`, the ACP id of one of the turn's agent messages. Sent only when no cursor below can
++    /// be used. `null` where the agent named neither: the turn cannot be cut at (Zeo 0461),
++    /// unless it is the last one, whose fork is the whole conversation.
+     pub at: serde_json::Value,
+     /// The fork cursors the agent announced at the end of the turn, newest first (ACP session
+     /// cursors); empty when it announced none there.
+@@ -124,6 +125,13 @@ pub struct TurnCut {
+     pub later_turns: usize,
+ }
+ 
++impl TurnCut {
++    /// Whether the agent has neither a cursor nor a message id to find the turn by (Zeo 0461).
++    pub fn is_unnamed(&self) -> bool {
++        self.cursors.is_empty() && self.at.is_null()
++    }
++}
++
+ /// What a rewind into a new session (`AgentConnection::rewind_to_new_session`) produced (Zeo next proposal §6.33).
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct RewindOutcome {
+diff --git a/crates/acp_thread/src/cursors.rs b/crates/acp_thread/src/cursors.rs
+index 240c8904..7db94d05 100644
+--- a/crates/acp_thread/src/cursors.rs
++++ b/crates/acp_thread/src/cursors.rs
+@@ -110,6 +110,13 @@ impl SessionCursors {
+             .collect()
+     }
+ 
++    /// Whether the agent has a fork cursor further on than entry `index` (Zeo 0461).
++    pub(super) fn any_fork_past(&self, index: usize, entries: &[AgentThreadEntry]) -> bool {
++        self.by_id
++            .values()
++            .any(|cursor| cursor.fork && cursor.boundary(entries).0 > index)
++    }
++
+     pub(super) fn rewind_cursor_before(
+         &self,
+         index: usize,
+diff --git a/crates/acp_thread/src/message_rewind.rs b/crates/acp_thread/src/message_rewind.rs
+index 7d81c566..5ad81149 100644
+--- a/crates/acp_thread/src/message_rewind.rs
++++ b/crates/acp_thread/src/message_rewind.rs
+@@ -16,7 +16,7 @@ impl AcpThread {
+     /// Zeo 0452: whether the message at `index` is edited by taking the turns before it into a
+     /// new session: for an agent that never announced an in-place rewind, and (0456) for a
+     /// message that the agent does not rewind to but forks right before. The first prompt has
+-    /// nothing before it to take.
++    /// nothing before it to take. Nor can it where the end of those turns is not certain (0461).
+     pub(crate) fn edits_in_new_session(&self, index: usize) -> bool {
+         let opens_the_copy =
+             self.connection.supports_load_session() || self.connection.supports_resume_session();
+@@ -29,6 +29,9 @@ impl AcpThread {
+                 .iter()
+                 .take(index)
+                 .any(|entry| entry.user_message().is_some())
++            && index
++                .checked_sub(1)
++                .is_some_and(|kept_ix| self.turn_cut(kept_ix).is_some())
+     }
+ 
+     /// Zeo 0456 (operator, 2026-12-19): the agent rewinds in place, but not to the message at
+diff --git a/crates/acp_thread/src/turn_cut.rs b/crates/acp_thread/src/turn_cut.rs
+new file mode 100644
+index 00000000..95ba2cb9
+--- /dev/null
++++ b/crates/acp_thread/src/turn_cut.rs
+@@ -0,0 +1,53 @@
++//! Where a fork from a turn, or a rewind to it, cuts the conversation (Zeo 0461; operator,
++//! 2026-12-19): only at a place that is certain, so the controls under a turn (0112, 0113) and
++//! the edit box of a sent message (0452) are not offered anywhere else.
++//!
++//! The agent looks a cut up in the history it can resume, which starts at the newest compaction,
++//! while the thread shows the turns from before it too. A turn is therefore never named by its
++//! position: the same number is another turn there, and the copy would be cut at the wrong one
++//! with no error.
++
++use serde_json::{Value, json};
++
++use crate::{AcpThread, AgentThreadEntry, TurnCut};
++
++impl AcpThread {
++    /// The cut after the turn that ends at `entry_ix`, or `None` where there is no certain one:
++    ///
++    /// - a fork cursor at the end of the turn is the cut;
++    /// - after the last turn nothing is left out, so any agent can make that copy;
++    /// - an agent that has fork cursors only further on does not resume this turn;
++    /// - otherwise the turn is named by its last agent message, and has no cut without one.
++    pub fn turn_cut(&self, entry_ix: usize) -> Option<TurnCut> {
++        let kept = self.entries.get(..=entry_ix)?;
++        let message_id = kept
++            .iter()
++            .rev()
++            .take_while(|entry| entry.user_message().is_none())
++            .find_map(|entry| match entry {
++                AgentThreadEntry::AssistantMessage(message) => message.last_message_id(),
++                _ => None,
++            });
++        if message_id.is_none() && !kept.iter().any(|entry| entry.user_message().is_some()) {
++            return None;
++        }
++        let cursors = self.fork_cursors_after_turn(entry_ix);
++        let mut later_prompts = self
++            .entries
++            .iter()
++            .enumerate()
++            .skip(kept.len())
++            .filter(|(_, entry)| entry.user_message().is_some())
++            .map(|(index, _)| index)
++            .peekable();
++        let certain = !cursors.is_empty()
++            || later_prompts.peek().is_none_or(|next_prompt| {
++                message_id.is_some() && !self.cursors.any_fork_past(*next_prompt, &self.entries)
++            });
++        certain.then(|| TurnCut {
++            at: message_id.map_or(Value::Null, |id| json!({ "messageId": id })),
++            cursors,
++            later_turns: later_prompts.count(),
++        })
++    }
++}
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index e952e048..4afeb07c 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -167,6 +167,11 @@ async fn send_task_request(
+         .map_err(failed)
+ }
+ 
++/// Why a fork from a turn, or a rewind to it, is refused when nothing names the turn (0461): the
++/// agent would have to be given its number, which is another turn after a compaction.
++const UNNAMED_TURN: &str =
++    "The agent does not say where this turn ends, so the conversation cannot be cut here.";
++
+ /// The cursor a rewind forks at: with the files, one whose `fork` capability offers
+ /// `_claude/restoreFiles` (plus's `before:` cursor, the only one it restores at); without, the
+ /// newest at the end of the turn.
+@@ -2802,6 +2807,9 @@ impl AgentConnection for AcpConnection {
+         if !self.agent_advertises(CLAUDE_REWIND_CAPABILITY) {
+             return Task::ready(Err(anyhow!("Rewinding is not supported by this agent.")));
+         }
++        if cut.at.is_null() {
++            return Task::ready(Err(anyhow!(UNNAMED_TURN)));
++        }
+         log::info!(
+             "zeo_turn_fork event=rewind_request session={session_id} via=rewind restore_files={restore_files} later_turns={}",
+             cut.later_turns
+@@ -3001,16 +3009,23 @@ impl AgentConnection for AcpConnection {
+                 "Forking from a turn is not supported by this agent.".into()
+             ))));
+         }
++        if cut.is_unnamed() && cut.later_turns > 0 {
++            return Task::ready(Err(anyhow!(LoadError::Other(UNNAMED_TURN.into()))));
++        }
+         log::info!(
+             "zeo_turn_fork event=fork_request session={session_id} via={} later_turns={}",
+-            if cut.cursors.is_empty() {
++            if cut.is_unnamed() {
++                "whole"
++            } else if cut.cursors.is_empty() {
+                 "fork_at"
+             } else {
+                 "cursor"
+             },
+             cut.later_turns
+         );
+-        self.fork_session_with(session_id, project, work_dirs, Some(cut), cx)
++        // After the last turn there is nothing to leave out, so no cut to name (0461).
++        let cut = (!cut.is_unnamed()).then_some(cut);
++        self.fork_session_with(session_id, project, work_dirs, cut, cx)
+     }
+ 
+     fn supports_session_additional_directories(&self) -> bool {
+diff --git a/crates/agent_servers/src/acp/v1/turn_cursor_rewind_tests.rs b/crates/agent_servers/src/acp/v1/turn_cursor_rewind_tests.rs
+index 08ab342c..c6051fa0 100644
+--- a/crates/agent_servers/src/acp/v1/turn_cursor_rewind_tests.rs
++++ b/crates/agent_servers/src/acp/v1/turn_cursor_rewind_tests.rs
+@@ -142,6 +142,26 @@ async fn without_a_cursor_that_restores_files_the_rewind_is_plus_rewind(
+     );
+ }
+ 
++/// 0461: `_claude/rewind` is not asked for a turn nobody named.
++#[gpui::test]
++async fn a_turn_nobody_named_is_not_rewound(cx: &mut gpui::TestAppContext) {
++    let agent = CursorAgent::connect(
++        Script {
++            rewind: true,
++            ..Script::default()
++        },
++        cx,
++    )
++    .await;
++    let _parent = agent.open_parent(cx).await;
++    let error = rewind(&agent, unnamed_cut(1), true, cx)
++        .await
++        .unwrap_err()
++        .to_string();
++    assert!(error.contains("where this turn ends"), "{error}");
++    assert!(agent.events().is_empty(), "{:?}", agent.events());
++}
++
+ // A fork the rewind made that Zeo then fails to load: plus holds it live from `session/fork`,
+ // so Zeo closes it there (0113's follow-up to item 274).
+ 
+diff --git a/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs b/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs
+index 74239b01..ffd18d0b 100644
+--- a/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs
++++ b/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs
+@@ -339,6 +339,15 @@ pub(super) fn cut(cursors: Vec<acp_thread::ForkCursor>) -> acp_thread::TurnCut {
+     }
+ }
+ 
++/// What the view has for a turn the agent gave neither a cursor nor a message id (0461).
++pub(super) fn unnamed_cut(later_turns: usize) -> acp_thread::TurnCut {
++    acp_thread::TurnCut {
++        at: json!(null),
++        cursors: Vec::new(),
++        later_turns,
++    }
++}
++
+ // Fork from a turn (`0112`).
+ 
+ /// Plus sends cursors only to a client declaring `session.cursors`; this Zed declares it under
+@@ -424,3 +433,27 @@ async fn a_turn_without_a_cursor_is_forked_by_fork_at(cx: &mut gpui::TestAppCont
+     .expect("a fork by name");
+     assert_eq!(agent.events(), [r#"fork forkAt={"messageId":"msg_1"}"#]);
+ }
++
++/// 0461: a cut that names nothing. With prompts after the turn the fork is refused and nothing is
++/// sent; after the last turn it is the whole conversation.
++#[gpui::test]
++async fn a_turn_nobody_named_is_not_forked(cx: &mut gpui::TestAppContext) {
++    let agent = CursorAgent::connect(Script::default(), cx).await;
++    let _parent = agent.open_parent(cx).await;
++    let fork = |later_turns, cx: &mut gpui::TestAppContext| {
++        cx.update(|cx| {
++            agent.connection.clone().fork_session_at(
++                &acp_v2::SessionId::new(PARENT),
++                agent.project.clone(),
++                CursorAgent::work_dirs(),
++                unnamed_cut(later_turns),
++                cx,
++            )
++        })
++    };
++    let error = fork(1, cx).await.unwrap_err().to_string();
++    assert!(error.contains("where this turn ends"), "{error}");
++    assert!(agent.events().is_empty(), "{:?}", agent.events());
++    fork(0, cx).await.expect("a fork of the whole conversation");
++    assert_eq!(agent.events(), ["fork whole"]);
++}
+diff --git a/crates/agent_ui/src/sub_thread/turn_cut_tests.rs b/crates/agent_ui/src/sub_thread/turn_cut_tests.rs
+new file mode 100644
+index 00000000..e58df655
+--- /dev/null
++++ b/crates/agent_ui/src/sub_thread/turn_cut_tests.rs
+@@ -0,0 +1,202 @@
++// Zeo 0461 (operator, 2026-12-19): Fork and Rewind only where the turn's end is certain.
++// Filter: `turn_fork::cut_tests`.
++
++use acp_thread::{AcpThread, StubAgentConnection};
++use agent_client_protocol::v1::schema as acp_v1;
++use gpui::{Entity, TestAppContext, VisualTestContext};
++use serde_json::json;
++
++use super::tests::{cursor, says, thread_of, tool, user};
++use super::turn_cut_of;
++use crate::sub_thread::test_support as support;
++
++fn prompt(text: &str, id: &str) -> acp_v1::SessionUpdate {
++    acp_v1::SessionUpdate::UserMessageChunk(
++        acp_v1::ContentChunk::new(text.into()).message_id(acp_v1::MessageId::new(id)),
++    )
++}
++
++/// The cursor a replay of Claude Agent (Plus) puts in front of a prompt: the prompt is its anchor.
++fn before_prompt(id: &str) -> acp_v1::SessionUpdate {
++    serde_json::from_value(json!({
++        "sessionUpdate": "cursor_update",
++        "cursorId": format!("before:{id}"),
++        "capabilities": { "fork": {} },
++        "anchor": { "type": "user_message", "messageId": id, "position": "before" },
++    }))
++    .expect("a cursor_update")
++}
++
++/// A reopened thread that was compacted after its third turn. Every turn is shown, and only those
++/// the agent can resume have cursors. Entries: prompt n at 2n - 2, its answer at 2n - 1.
++fn reopened_after_compaction() -> Vec<acp_v1::SessionUpdate> {
++    let mut updates = Vec::new();
++    for turn in 1..=5 {
++        let id = format!("p{turn}");
++        updates.push(prompt("a prompt", &id));
++        if turn > 3 {
++            updates.push(before_prompt(&id));
++        }
++        updates.push(says("an answer", Some(&format!("a{turn}"))));
++    }
++    updates.push(cursor("after:a5", "a5", json!(null)));
++    updates
++}
++
++fn cursors_at(thread: &Entity<AcpThread>, entry_ix: usize, cx: &TestAppContext) -> Vec<String> {
++    thread.read_with(cx, |thread, _| {
++        turn_cut_of(thread, entry_ix)
++            .map(|cut| cut.cursors.iter().map(|c| c.id.0.to_string()).collect())
++            .unwrap_or_default()
++    })
++}
++
++fn offers_cut(thread: &Entity<AcpThread>, entry_ix: usize, cx: &TestAppContext) -> bool {
++    thread.read_with(cx, |thread, _| turn_cut_of(thread, entry_ix).is_some())
++}
++
++/// The agent counts and looks up turns in what it can resume, which starts at the compaction.
++#[gpui::test]
++async fn a_turn_from_before_a_compaction_has_no_cut(cx: &mut TestAppContext) {
++    let thread = thread_of(reopened_after_compaction(), cx).await;
++    assert!(!offers_cut(&thread, 1, cx), "the first turn");
++    assert!(!offers_cut(&thread, 3, cx), "the second turn");
++    assert_eq!(
++        cursors_at(&thread, 5, cx),
++        ["before:p4"],
++        "the agent's own cursor lies where the compacted part ends"
++    );
++    assert_eq!(cursors_at(&thread, 7, cx), ["before:p5"]);
++    assert_eq!(cursors_at(&thread, 9, cx), ["after:a5"]);
++}
++
++/// The number of a turn is never sent: the agent's count leaves out commands, prompts that are
++/// only an image and everything before a compaction.
++#[gpui::test]
++async fn a_turn_the_agent_gave_no_name_has_no_cut(cx: &mut TestAppContext) {
++    let thread = thread_of(
++        vec![
++            user("first"),
++            says("one", None),
++            user("second"),
++            says("two", Some("a2")),
++            user("third"),
++            tool("t3"),
++        ],
++        cx,
++    )
++    .await;
++    assert!(!offers_cut(&thread, 1, cx), "neither an id nor a cursor");
++    assert!(
++        offers_cut(&thread, 3, cx),
++        "an agent without cursors: by id"
++    );
++}
++
++/// Nothing is left out after the last turn, so there the copy is the whole conversation: a turn
++/// that ended in a tool call, or in "/compact", keeps its fork.
++#[gpui::test]
++async fn the_last_turn_needs_no_name(cx: &mut TestAppContext) {
++    let thread = thread_of(vec![user("first"), tool("t1")], cx).await;
++    thread.read_with(cx, |thread, _| {
++        let cut = turn_cut_of(thread, 1).expect("the whole conversation");
++        assert_eq!(cut.at, json!(null));
++        assert!(cut.cursors.is_empty());
++        assert_eq!(cut.later_turns, 0);
++    });
++}
++
++/// A cursor that the agent takes back is no longer a place to cut, nor a sign of a compaction.
++#[gpui::test]
++async fn a_cursor_taken_back_decides_nothing(cx: &mut TestAppContext) {
++    let mut updates = vec![
++        user("first"),
++        says("one", Some("a1")),
++        prompt("second", "p2"),
++        says("two", Some("a2")),
++        prompt("third", "p3"),
++        before_prompt("p3"),
++    ];
++    let thread = thread_of(updates.clone(), cx).await;
++    assert!(!offers_cut(&thread, 1, cx), "cursors start later");
++    updates.push(
++        serde_json::from_value(json!({
++            "sessionUpdate": "cursor_update", "cursorId": "before:p3", "capabilities": null,
++        }))
++        .expect("a cleared cursor"),
++    );
++    let thread = thread_of(updates, cx).await;
++    assert!(offers_cut(&thread, 1, cx));
++}
++
++/// Which of Fork and Rewind the row under the entry `entry_ix` shows, in the thread on screen.
++fn buttons(h: &support::Harness, entry_ix: usize, cx: &mut VisualTestContext) -> (bool, bool) {
++    let view = h
++        .panel
++        .read_with(cx, |panel, cx| panel.active_thread_view(cx))
++        .expect("the thread is shown");
++    view.update(cx, |view, cx| {
++        (
++            view.render_fork_turn_button(entry_ix, cx).is_some(),
++            view.render_rewind_turn_button(entry_ix, cx).is_some(),
++        )
++    })
++}
++
++/// A thread on screen whose entries are those of `updates`, after the turn `open_parent` sends.
++async fn shown(
++    updates: Vec<acp_v1::SessionUpdate>,
++    cx: &mut TestAppContext,
++) -> (support::Harness, VisualTestContext, support::Parent) {
++    let connection = StubAgentConnection::new()
++        .with_supports_truncate(false)
++        .with_supports_load_session(true)
++        .with_turn_copies(true);
++    let (h, mut cx) = support::setup(connection, cx).await;
++    let parent = support::open_parent(&h, vec![says("Planned.", Some("a0"))], &mut cx);
++    for update in updates {
++        cx.update(|_, cx| h.connection.send_update(parent.session.clone(), update, cx));
++    }
++    cx.run_until_parked();
++    (h, cx, parent)
++}
++
++#[gpui::test]
++async fn the_buttons_are_hidden_before_a_compaction(cx: &mut TestAppContext) {
++    let (h, mut cx, _parent) = shown(reopened_after_compaction(), cx).await;
++    // `open_parent`'s turn is in front: prompt n is at 2n, its answer at 2n + 1.
++    assert_eq!(buttons(&h, 1, &mut cx), (false, false));
++    assert_eq!(buttons(&h, 5, &mut cx), (false, false));
++    assert_eq!(buttons(&h, 7, &mut cx), (true, true), "where it ends");
++    assert_eq!(buttons(&h, 9, &mut cx), (true, true));
++    assert_eq!(buttons(&h, 11, &mut cx), (true, false), "the last turn");
++}
++
++#[gpui::test]
++async fn the_buttons_of_a_normal_thread_stay(cx: &mut TestAppContext) {
++    let (h, mut cx, _parent) = shown(
++        vec![
++            cursor("after:a0", "a0", json!(null)),
++            prompt("second", "p2"),
++            cursor("before:p2", "a0", json!(null)),
++            says("two", Some("a2")),
++            cursor("after:a2", "a2", json!(null)),
++            prompt("/context", "p3"),
++            says("three", Some("a3")),
++            cursor("after:a3", "a3", json!(null)),
++        ],
++        cx,
++    )
++    .await;
++    assert_eq!(buttons(&h, 1, &mut cx), (true, true));
++    assert_eq!(buttons(&h, 3, &mut cx), (true, true));
++    assert_eq!(buttons(&h, 5, &mut cx), (true, false));
++}
++
++/// An agent from before session cursors names its turns by message id.
++#[gpui::test]
++async fn the_buttons_of_an_agent_without_cursors_stay(cx: &mut TestAppContext) {
++    let (h, mut cx, _parent) = shown(vec![user("second"), says("two", Some("a2"))], cx).await;
++    assert_eq!(buttons(&h, 1, &mut cx), (true, true));
++    assert_eq!(buttons(&h, 3, &mut cx), (true, false));
++}
+diff --git a/crates/agent_ui/src/sub_thread/turn_fork.rs b/crates/agent_ui/src/sub_thread/turn_fork.rs
+index 2fc4d59c..0980c604 100644
+--- a/crates/agent_ui/src/sub_thread/turn_fork.rs
++++ b/crates/agent_ui/src/sub_thread/turn_fork.rs
+@@ -5,7 +5,8 @@
+ //! turn. The fork is made at the session cursor the agent announced at the end of the turn
+ //! (ACP session cursors, parity item 274). Where it announced none, the turn is named by the
+ //! ACP id of its last agent message, which the plus adapter (0.38.0) translates to its
+-//! transcript, or else by its position among the user's prompts. The button shows only when the agent takes a cut point
++//! transcript. Where neither is certain, as for a turn from before a compaction in a reopened
++//! thread, there is no button (0461). It shows only when the agent takes a cut point
+ //! (`supports_fork_at_turn`), on the root session's view, and waits while a turn runs, as
+ //! `0070`'s menu entry does.
+ //!
+@@ -21,7 +22,6 @@
+ use acp_thread::{AcpThread, AgentThreadEntry, ThreadStatus, TurnCut};
+ use agent_client_protocol::v2::schema as acp_v2;
+ use gpui::{AnyElement, App, Context, Entity, PromptLevel, Task, Window};
+-use serde_json::json;
+ use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
+ 
+ use super::{
+@@ -45,46 +45,10 @@ pub(crate) fn has_later_turn(entries: &[AgentThreadEntry], entry_ix: usize) -> b
+ }
+ pub(crate) const WAIT_FOR_TURN: &str = "Wait for the turn to end";
+ 
+-/// How the agent is told which turn a fork keeps up to, for the turn that ends at
+-/// `entry_ix`: the last agent message id of that turn, or else the turn's 1-based position
+-/// among the user's prompts. `None` before the first prompt.
+-pub(crate) fn turn_cut(entries: &[AgentThreadEntry], entry_ix: usize) -> Option<serde_json::Value> {
+-    let entries = entries.get(..=entry_ix)?;
+-    let message_id = entries
+-        .iter()
+-        .rev()
+-        .take_while(|entry| !matches!(entry, AgentThreadEntry::UserMessage(_)))
+-        .find_map(|entry| match entry {
+-            AgentThreadEntry::AssistantMessage(message) => message.last_message_id(),
+-            _ => None,
+-        });
+-    if let Some(message_id) = message_id {
+-        return Some(json!({ "messageId": message_id }));
+-    }
+-    let turn = entries
+-        .iter()
+-        .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+-        .count();
+-    (turn > 0).then(|| json!({ "turn": turn }))
+-}
+-
+-/// The cut a fork or rewind from the turn ending at `entry_ix` sends (parity item 274): the
+-/// session cursors the agent announced at the end of that turn, which it is forked at, and
+-/// `turn_cut`'s name of the turn for an agent that announced none there.
++/// The cut a fork or rewind from the turn ending at `entry_ix` sends, or `None` where the end of
++/// the turn is not certain, so that neither is offered (0461; the rule is `AcpThread::turn_cut`'s).
+ pub(crate) fn turn_cut_of(thread: &AcpThread, entry_ix: usize) -> Option<TurnCut> {
+-    let entries = thread.entries();
+-    let at = turn_cut(entries, entry_ix)?;
+-    let later_turns = entries.get(entry_ix + 1..).map_or(0, |later| {
+-        later
+-            .iter()
+-            .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+-            .count()
+-    });
+-    Some(TurnCut {
+-        at,
+-        cursors: thread.fork_cursors_after_turn(entry_ix),
+-        later_turns,
+-    })
++    thread.turn_cut(entry_ix)
+ }
+ 
+ impl ThreadView {
+@@ -347,3 +311,7 @@ fn open_fork_at_turn(
+ #[cfg(test)]
+ #[path = "turn_fork_tests.rs"]
+ mod tests;
++
++#[cfg(test)]
++#[path = "turn_cut_tests.rs"]
++mod cut_tests;
+diff --git a/crates/agent_ui/src/sub_thread/turn_fork_tests.rs b/crates/agent_ui/src/sub_thread/turn_fork_tests.rs
+index a932136a..8947990e 100644
+--- a/crates/agent_ui/src/sub_thread/turn_fork_tests.rs
++++ b/crates/agent_ui/src/sub_thread/turn_fork_tests.rs
+@@ -13,16 +13,15 @@ use serde_json::json;
+ use util::path_list::PathList;
+ 
+ use super::{
+-    confirm_rewind, has_later_turn, sub_thread_request_at, turn_cut, turn_cut_of,
+-    turn_rewind_question,
++    confirm_rewind, has_later_turn, sub_thread_request_at, turn_cut_of, turn_rewind_question,
+ };
+ use crate::thread_organization::ForkKind;
+ 
+-fn user(text: &str) -> acp_v1::SessionUpdate {
++pub(super) fn user(text: &str) -> acp_v1::SessionUpdate {
+     acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(text.into()))
+ }
+ 
+-fn says(text: &str, id: Option<&str>) -> acp_v1::SessionUpdate {
++pub(super) fn says(text: &str, id: Option<&str>) -> acp_v1::SessionUpdate {
+     let chunk = acp_v1::ContentChunk::new(text.into());
+     let chunk = match id {
+         Some(id) => chunk.message_id(acp_v1::MessageId::new(id)),
+@@ -31,14 +30,14 @@ fn says(text: &str, id: Option<&str>) -> acp_v1::SessionUpdate {
+     acp_v1::SessionUpdate::AgentMessageChunk(chunk)
+ }
+ 
+-fn tool(id: &str) -> acp_v1::SessionUpdate {
++pub(super) fn tool(id: &str) -> acp_v1::SessionUpdate {
+     acp_v1::SessionUpdate::ToolCall(acp_v1::ToolCall::new(
+         acp_v1::ToolCallId::new(id.to_string()),
+         "Read the changelog",
+     ))
+ }
+ 
+-async fn thread_of(
++pub(super) async fn thread_of(
+     updates: Vec<acp_v1::SessionUpdate>,
+     cx: &mut TestAppContext,
+ ) -> Entity<AcpThread> {
+@@ -66,7 +65,9 @@ fn cut_at(
+     entry_ix: usize,
+     cx: &TestAppContext,
+ ) -> Option<serde_json::Value> {
+-    thread.read_with(cx, |thread, _| turn_cut(thread.entries(), entry_ix))
++    thread.read_with(cx, |thread, _| {
++        turn_cut_of(thread, entry_ix).map(|cut| cut.at)
++    })
+ }
+ 
+ #[gpui::test]
+@@ -104,14 +105,15 @@ async fn an_id_from_an_earlier_turn_is_never_used(cx: &mut TestAppContext) {
+             says("one", Some("msg_1")),
+             user("second"),
+             says("two", None),
++            user("third"),
+         ],
+         cx,
+     )
+     .await;
+     assert_eq!(
+         cut_at(&thread, 3, cx),
+-        Some(json!({ "turn": 2 })),
+-        "no id in this turn: its position, not msg_1"
++        None,
++        "no id in this turn: no name, not msg_1 and not its number (0461)"
+     );
+ }
+ 
+@@ -132,7 +134,7 @@ async fn nothing_to_fork_before_the_first_prompt(cx: &mut TestAppContext) {
+ 
+ /// A `cursor_update` as Claude Agent (Plus) sends it: `fork` capability with the `_meta` given,
+ /// anchored after the agent message `after`.
+-fn cursor(id: &str, after: &str, fork_meta: serde_json::Value) -> acp_v1::SessionUpdate {
++pub(super) fn cursor(id: &str, after: &str, fork_meta: serde_json::Value) -> acp_v1::SessionUpdate {
+     serde_json::from_value(json!({
+         "sessionUpdate": "cursor_update",
+         "cursorId": id,
+diff --git a/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs b/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs
+index 5a7d9228..a131186d 100644
+--- a/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs
++++ b/crates/agent_ui/src/sub_thread_tests/edited_message_tests.rs
+@@ -36,7 +36,7 @@ async fn two_turns(
+     cx: &mut TestAppContext,
+ ) -> (Harness, VisualTestContext, Parent) {
+     let (h, mut cx) = setup(connection, cx).await;
+-    let parent = open_parent(&h, vec![agent_says("First answer.")], &mut cx);
++    let parent = open_parent(&h, vec![first_answer()], &mut cx);
+     second_turn(&h, &mut cx);
+     assert_eq!(user_messages(&parent.thread, &cx), 2, "fixture: two turns");
+     (h, cx, parent)
+@@ -216,7 +216,7 @@ async fn edited_message_inside_a_sub_thread_opens_a_sibling(cx: &mut TestAppCont
+     let (h, mut cx, parent) = two_turns(copying(true), cx).await;
+     last_prompt(&h, &mut cx).edit_and_send("Edited prompt.", &mut cx);
+     h.connection
+-        .set_next_prompt_updates(vec![agent_says("Ok.")]);
++        .set_next_prompt_updates(vec![says_as("Ok.", "ok")]);
+     answer(CONVERSATION, &mut cx);
+     let child = active_id(&h, &cx);
+     second_turn(&h, &mut cx);
+@@ -252,14 +252,18 @@ async fn edited_message_needs_an_agent_that_copies_turns(cx: &mut TestAppContext
+     assert_eq!(target(&parent.thread, 2, &cx), None);
+ }
+ 
+-/// The first turn's answer, with the id that a cursor after it is anchored to.
+-fn first_answer() -> acp_v1::SessionUpdate {
++/// An answer with the id by which the agent names its turn.
++fn says_as(text: &str, id: &str) -> acp_v1::SessionUpdate {
+     acp_v1::SessionUpdate::AgentMessageChunk(
+-        acp_v1::ContentChunk::new("First answer.".into())
+-            .message_id(acp_v1::MessageId::new("first")),
++        acp_v1::ContentChunk::new(text.into()).message_id(acp_v1::MessageId::new(id)),
+     )
+ }
+ 
++/// The first turn's answer, with the id that a cursor after it is anchored to.
++fn first_answer() -> acp_v1::SessionUpdate {
++    says_as("First answer.", "first")
++}
++
+ /// A cursor between the first answer and the second prompt.
+ fn cursor_before_second(capabilities: acp_v2::CursorCapabilities) -> acp_v2::CursorUpdate {
+     acp_v2::CursorUpdate::new("before:second")
+@@ -409,5 +413,18 @@ async fn edited_message_cuts_after_the_turn_before(cx: &mut TestAppContext) {
+     let (h, mut cx, _parent) = two_turns(copying(true), cx).await;
+     last_prompt(&h, &mut cx).edit_and_send("Edited prompt.", &mut cx);
+     answer(CONVERSATION, &mut cx);
+-    assert_eq!(h.connection.turn_copies()[0].cut.at, json!({ "turn": 1 }));
++    assert_eq!(
++        h.connection.turn_copies()[0].cut.at,
++        json!({ "messageId": "first" })
++    );
++}
++
++/// 0461: the agent did not name the turn before the message, so a copy could keep the wrong
++/// turns: no pencil, rather than one whose send does nothing.
++#[gpui::test]
++async fn edited_message_after_an_unnamed_turn_is_not_editable(cx: &mut TestAppContext) {
++    let (h, mut cx) = setup(copying(true), cx).await;
++    let parent = open_parent(&h, vec![agent_says("First answer.")], &mut cx);
++    second_turn(&h, &mut cx);
++    assert_eq!(target(&parent.thread, 2, &cx), None);
+ }

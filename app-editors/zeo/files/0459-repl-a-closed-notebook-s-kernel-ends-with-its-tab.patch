@@ -1,0 +1,916 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 15:00:00 -0300
+Subject: [PATCH] repl: a closed notebook's kernel ends with its tab
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Closing a notebook's tab left its kernel, and the programs its cells had started, running until
+Zeo quit (operator, 2026-12-19). This is upstream code and an upstream defect, jail or no jail;
+nothing in it depends on the rest of the series.
+
+Cause: `start_kernel_tasks` and each kernel's status task held a strong `Entity<S>` of the
+notebook they report to, and those tasks live as long as the kernel's sockets. So the notebook
+owned the kernel, the kernel's tasks owned the notebook, and a closed tab released neither.
+("todo: convert to weak view", the parameter said.) Confirmed with the tests below before
+anything was changed: four of the six failed, "something still holds the closed notebook".
+
+- The tasks hold a `WeakEntity<S>` -- native, SSH, WSL and Jupyter-server kernels. A released
+  notebook drops its kernel, and a native kernel's drop kills its process group.
+- A kernel that is not a process of this machine is not ended by a drop: `NotebookEditor` asks
+  its kernel to shut down when it is released (`on_release_in`), then kills it.
+- `StartingKernel`: a process spawned but not connected yet had no owner that kills it
+  (`util::process::Child` does not, on Unix). Closing the tab while the kernel starts, or a
+  connection that times out, now ends it and removes its connection file.
+- When the kernel's request channel closes, the routing task returns and its sockets close
+  with it, instead of reconnecting to a dead kernel for good.
+
+What does not change:
+- Two tabs of one notebook (a split) are two editors with a kernel each, as upstream; closing
+  one ends its own only. Moving a tab to another pane moves the editor, so its kernel stays.
+- Restart replaces the kernel; the old one's tasks cannot touch the new one.
+- The inline REPL: its sessions belong to the ReplStore, not to the editor, and live on when the
+  editor closes, until shut down, as before.
+
+Not covered: a kernel on a Jupyter server whose tab closes before the server has answered the
+request to start it is left on that server; and a Zeo killed with a signal still leaves its
+kernels.
+
+Tests (Linux; a shell script stands in for the kernel and the test binds the kernel's side of
+the connection: zeo_test_kernel.rs), filter `zeo_notebook_kernel_lifecycle`: closing the
+notebook ends the kernel, removes its connection file and closes its connections; closing one of
+two views; closing while it starts; a restart; a remote kernel is asked to shut down; a REPL
+session outlives its editor. Red: before the fix, 4 of 6; then, one at a time and restored, the
+routing task not returning, `StartingKernel` not killing, no shutdown on release: one test each.
+Compiled and run with the series cut here, before the jail patches: 79 of repl's tests pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/repl/src/kernels/mod.rs b/crates/repl/src/kernels/mod.rs
+index 68c5f36f..3c1ce8f8 100644
+--- a/crates/repl/src/kernels/mod.rs
++++ b/crates/repl/src/kernels/mod.rs
+@@ -2,7 +2,7 @@ mod native_kernel;
+ use std::{fmt::Debug, future::Future, path::PathBuf};
+ 
+ use futures::{channel::mpsc, future::Shared};
+-use gpui::{App, Entity, Task, Window};
++use gpui::{App, Entity, Task, WeakEntity, Window};
+ use language::LanguageName;
+ use log;
+ pub use native_kernel::*;
+@@ -94,8 +94,10 @@ pub(crate) fn build_python_discovery_shell_script() -> String {
+     )
+ }
+ 
++/// Zeo: `session` is weak because the session owns the kernel these tasks serve. Held strongly,
++/// the two kept each other alive, and a closed notebook's kernel ran until Zeo quit.
+ pub fn start_kernel_tasks<S: KernelSession + 'static>(
+-    session: Entity<S>,
++    session: WeakEntity<S>,
+     iopub_socket: ClientIoPubConnection,
+     shell_socket: ClientShellConnection,
+     control_socket: ClientControlConnection,
+@@ -189,17 +191,27 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
+                 (name, task.await)
+             }
+ 
++            const ROUTING_TASK: &str = "routing task";
++
+             let mut tasks = futures::stream::FuturesUnordered::new();
+             tasks.push(with_name("recv task", recv_task));
+-            tasks.push(with_name("routing task", routing_task));
++            tasks.push(with_name(ROUTING_TASK, routing_task));
+             tasks.push(with_name("stdin routing task", stdin_routing_task));
+ 
+             while let Some((name, result)) = tasks.next().await {
+                 if let Err(err) = result {
+-                    session.update(cx, |session, cx| {
+-                        session.kernel_errored(format!("handling failed for {name}: {err}"), cx);
+-                        cx.notify();
+-                    });
++                    session
++                        .update(cx, |session, cx| {
++                            session
++                                .kernel_errored(format!("handling failed for {name}: {err}"), cx);
++                            cx.notify();
++                        })
++                        .ok();
++                } else if name == ROUTING_TASK {
++                    // Zeo: the request channel closes when the kernel is killed or dropped.
++                    // Its sockets go with it: they reconnect on their own, so left open they
++                    // would look for the dead kernel for as long as Zeo runs.
++                    return;
+                 }
+             }
+         }
+diff --git a/crates/repl/src/kernels/native_kernel.rs b/crates/repl/src/kernels/native_kernel.rs
+index 76a6f7c1..085feee9 100644
+--- a/crates/repl/src/kernels/native_kernel.rs
++++ b/crates/repl/src/kernels/native_kernel.rs
+@@ -5,7 +5,7 @@ use futures::{
+     channel::mpsc::{self},
+     io::BufReader,
+ };
+-use gpui::{App, Entity, EntityId, Task, Window};
++use gpui::{App, Entity, EntityId, Task, WeakEntity, Window};
+ use jupyter_protocol::{
+     ExecutionState, JupyterKernelspec, JupyterMessage, KernelInfoReply,
+     connection_info::{ConnectionInfo, Transport},
+@@ -198,6 +198,23 @@ async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
+     Ok(ports)
+ }
+ 
++/// Zeo: a kernel's process until the kernel is running. Its start is given up when the notebook or
++/// session waiting for it goes, or its sockets never answer; the process ends with it, which
++/// `util::process::Child` does not see to on Unix.
++struct StartingKernel {
++    process: Option<util::process::Child>,
++    connection_path: PathBuf,
++}
++
++impl Drop for StartingKernel {
++    fn drop(&mut self) {
++        if let Some(mut process) = self.process.take() {
++            process.kill().ok();
++            std::fs::remove_file(&self.connection_path).ok();
++        }
++    }
++}
++
+ pub struct NativeRunningKernel {
+     pub process: util::process::Child,
+     connection_path: PathBuf,
+@@ -224,8 +241,7 @@ impl NativeRunningKernel {
+         working_directory: PathBuf,
+         project_environment: Option<Entity<ProjectEnvironment>>,
+         fs: Arc<dyn Fs>,
+-        // todo: convert to weak view
+-        session: Entity<S>,
++        session: WeakEntity<S>,
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Task<Result<Box<dyn RunningKernel>>> {
+@@ -274,13 +290,18 @@ impl NativeRunningKernel {
+                 .await?;
+             cmd.current_dir(&working_directory);
+ 
+-            let mut process = util::process::Child::spawn(
++            let process = util::process::Child::spawn(
+                 cmd,
+                 std::process::Stdio::piped(),
+                 std::process::Stdio::piped(),
+                 std::process::Stdio::piped(),
+             )?;
+ 
++            let mut starting = StartingKernel {
++                process: Some(process),
++                connection_path: connection_path.clone(),
++            };
++
+             let session_id = Uuid::new_v4().to_string();
+ 
+             let iopub_socket = jupyter_zmq_client::create_client_iopub_connection(
+@@ -316,6 +337,10 @@ impl NativeRunningKernel {
+                 cx,
+             );
+ 
++            let mut process = starting
++                .process
++                .take()
++                .context("the kernel's process is gone")?;
+             let stderr = process.stderr.take();
+             let stdout = process.stdout.take();
+ 
+@@ -364,11 +389,13 @@ impl NativeRunningKernel {
+ 
+                 log::error!("{}", error_message);
+ 
+-                session.update(cx, |session, cx| {
+-                    session.kernel_errored(error_message, cx);
++                session
++                    .update(cx, |session, cx| {
++                        session.kernel_errored(error_message, cx);
+ 
+-                    cx.notify();
+-                });
++                        cx.notify();
++                    })
++                    .ok();
+             });
+ 
+             anyhow::Ok(Box::new(Self {
+diff --git a/crates/repl/src/kernels/remote_kernels.rs b/crates/repl/src/kernels/remote_kernels.rs
+index 3def0ef3..f2498ae6 100644
+--- a/crates/repl/src/kernels/remote_kernels.rs
++++ b/crates/repl/src/kernels/remote_kernels.rs
+@@ -1,5 +1,5 @@
+ use futures::{SinkExt as _, channel::mpsc};
+-use gpui::{App, AppContext as _, Entity, Task, Window};
++use gpui::{App, AppContext as _, Task, WeakEntity, Window};
+ use http_client::{AsyncBody, HttpClient, Request};
+ use jupyter_protocol::{ExecutionState, JupyterKernelspec, JupyterMessage, KernelInfoReply};
+ 
+@@ -129,7 +129,7 @@ impl RemoteRunningKernel {
+     pub fn new<S: KernelSession + 'static>(
+         kernelspec: RemoteKernelSpecification,
+         working_directory: std::path::PathBuf,
+-        session: Entity<S>,
++        session: WeakEntity<S>,
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Task<Result<Box<dyn RunningKernel>>> {
+diff --git a/crates/repl/src/kernels/ssh_kernel.rs b/crates/repl/src/kernels/ssh_kernel.rs
+index c922322c..ef3a4050 100644
+--- a/crates/repl/src/kernels/ssh_kernel.rs
++++ b/crates/repl/src/kernels/ssh_kernel.rs
+@@ -7,7 +7,7 @@ use futures::{
+     channel::mpsc::{self},
+     io::BufReader,
+ };
+-use gpui::{App, Entity, Task, Window};
++use gpui::{App, Entity, Task, WeakEntity, Window};
+ use jupyter_protocol::{ExecutionState, JupyterMessage, KernelInfoReply};
+ use project::Project;
+ use std::path::PathBuf;
+@@ -46,7 +46,7 @@ impl SshRunningKernel {
+         kernel_spec: SshRemoteKernelSpecification,
+         working_directory: PathBuf,
+         project: Entity<Project>,
+-        session: Entity<S>,
++        session: WeakEntity<S>,
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Task<Result<Box<dyn RunningKernel>>> {
+diff --git a/crates/repl/src/kernels/wsl_kernel.rs b/crates/repl/src/kernels/wsl_kernel.rs
+index 23c85e1c..ad16a9f3 100644
+--- a/crates/repl/src/kernels/wsl_kernel.rs
++++ b/crates/repl/src/kernels/wsl_kernel.rs
+@@ -8,7 +8,7 @@ use futures::{
+     channel::mpsc::{self},
+     io::BufReader,
+ };
+-use gpui::{App, BackgroundExecutor, Entity, EntityId, Task, Window};
++use gpui::{App, BackgroundExecutor, EntityId, Task, WeakEntity, Window};
+ use jupyter_protocol::{
+     ExecutionState, JupyterMessage, KernelInfoReply,
+     connection_info::{ConnectionInfo, Transport},
+@@ -162,7 +162,7 @@ impl WslRunningKernel {
+         entity_id: EntityId,
+         working_directory: PathBuf,
+         fs: Arc<dyn Fs>,
+-        session: Entity<S>,
++        session: WeakEntity<S>,
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Task<Result<Box<dyn RunningKernel>>> {
+@@ -414,11 +414,13 @@ impl WslRunningKernel {
+                     }
+                 };
+ 
+-                session.update(cx, |session, cx| {
+-                    session.kernel_errored(error_message, cx);
++                session
++                    .update(cx, |session, cx| {
++                        session.kernel_errored(error_message, cx);
+ 
+-                    cx.notify();
+-                });
++                        cx.notify();
++                    })
++                    .ok();
+             });
+ 
+             anyhow::Ok(Box::new(Self {
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index 1ef04d4c..2bd8a292 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -274,6 +274,16 @@ impl NotebookEditor {
+         })
+         .detach();
+ 
++        // Zeo: a notebook's kernel is its own and ends with its tab. Dropping a local one kills
++        // its process; one on another machine has to be told, and an SSH one's tunnel killed.
++        cx.on_release_in(window, |this, window, cx| {
++            if let Kernel::RunningKernel(kernel) = &mut this.kernel {
++                kernel.force_shutdown(window, cx).detach_and_log_err(cx);
++                kernel.kill();
++            }
++        })
++        .detach();
++
+         editor
+     }
+ 
+@@ -523,7 +533,7 @@ impl NotebookEditor {
+             .unwrap_or_else(std::env::temp_dir);
+         let fs = self.project.read(cx).fs().clone();
+         let project_environment = self.project.read(cx).environment().clone();
+-        let view = cx.entity();
++        let view = cx.weak_entity();
+ 
+         self.kernel_specification = Some(spec.clone());
+ 
+@@ -2154,6 +2164,10 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
+     }
+ }
+ 
++#[cfg(test)]
++#[path = "zeo_notebook_kernel_lifecycle_tests.rs"]
++mod zeo_notebook_kernel_lifecycle_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/repl/src/notebook/zeo_notebook_kernel_lifecycle_tests.rs b/crates/repl/src/notebook/zeo_notebook_kernel_lifecycle_tests.rs
+new file mode 100644
+index 00000000..368a979c
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_kernel_lifecycle_tests.rs
+@@ -0,0 +1,324 @@
++//! Zeo: a notebook's kernel lives as long as its tab. Real processes, see `zeo_test_kernel`.
++//! Filter: `zeo_notebook_kernel_lifecycle`.
++
++#![cfg(target_os = "linux")]
++
++use std::cell::RefCell;
++use std::path::PathBuf;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use futures::channel::mpsc;
++use gpui::{App, AppContext as _, Entity, Task, TestAppContext, VisualTestContext, Window};
++use jupyter_protocol::{ExecutionState, JupyterMessage, KernelInfoReply};
++use project::{FakeFs, Project, ProjectItem as _, ProjectPath};
++use serde_json::json;
++use util::rel_path::rel_path;
++use zed_actions::notebook::RestartKernel;
++
++use super::{Item as _, NotebookEditor, NotebookItem};
++use crate::Session;
++use crate::kernels::{Kernel, RunningKernel};
++use crate::repl_store::ReplStore;
++use crate::zeo_test_kernel::{StartedKernel, TestKernels, connected_to, init, wait_until};
++
++const KEEP_RUNNING: &str = "exec sleep 600";
++
++struct Notebook {
++    project: Entity<Project>,
++    item: Entity<NotebookItem>,
++    fs: Arc<FakeFs>,
++}
++
++async fn open_notebook(kernels: &TestKernels, cx: &mut TestAppContext) -> Notebook {
++    init(cx);
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(
++        kernels.project_root(),
++        json!({
++            "main.py": "print(1)\n",
++            "test.ipynb": json!({
++                "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
++                "cells": [{
++                    "cell_type": "code", "id": "one", "metadata": {},
++                    "execution_count": null, "outputs": [], "source": ["1"]
++                }]
++            })
++            .to_string(),
++        }),
++    )
++    .await;
++    let project = Project::test(fs.clone(), [kernels.project_root().as_ref()], cx).await;
++    cx.update(|cx| ReplStore::init(fs.clone(), cx));
++    let worktree_id = project.read_with(cx, |project, cx| {
++        project.worktrees(cx).next().unwrap().read(cx).id()
++    });
++    let specification = kernels.specification(KEEP_RUNNING);
++    cx.update(|cx| {
++        ReplStore::global(cx).update(cx, |store, cx| {
++            store.set_active_kernelspec(worktree_id, specification, cx)
++        })
++    });
++    let path = ProjectPath {
++        worktree_id,
++        path: rel_path("test.ipynb").into(),
++    };
++    let item = cx
++        .update(|cx| NotebookItem::try_open(&project, &path, cx).unwrap())
++        .await
++        .unwrap();
++    Notebook { project, item, fs }
++}
++
++impl Notebook {
++    /// Not rendered: the status icon's animation would keep `run_until_parked` running.
++    fn view(&self, cx: &mut VisualTestContext) -> Entity<NotebookEditor> {
++        cx.update(|window, cx| {
++            cx.new(|cx| NotebookEditor::new(self.project.clone(), self.item.clone(), window, cx))
++        })
++    }
++}
++
++/// Waits for the `count`th kernel and for `view` to be connected to it.
++async fn running(
++    count: usize,
++    view: &Entity<NotebookEditor>,
++    kernels: &mut TestKernels,
++    fs: &Arc<FakeFs>,
++    cx: &mut VisualTestContext,
++) -> StartedKernel {
++    let kernel = kernels.wait_started(count, cx);
++    kernels.serve(&kernel, fs).await;
++    wait_until(cx, "the notebook is connected to its kernel", |cx| {
++        view.read_with(cx, |view, _| match &view.kernel {
++            Kernel::RunningKernel(_) => true,
++            Kernel::ErroredLaunch(error) => panic!("the kernel failed to start: {error}"),
++            _ => false,
++        })
++    });
++    kernel
++}
++
++/// What closing a tab does: its pane's handle, the last one, goes.
++fn close(view: Entity<NotebookEditor>, cx: &mut VisualTestContext) {
++    let released = view.downgrade();
++    cx.update(|_, _| drop(view));
++    cx.run_until_parked();
++    assert!(
++        released.upgrade().is_none(),
++        "something still holds the closed notebook"
++    );
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_kernel_lifecycle_closing_the_notebook_ends_it(cx: &mut TestAppContext) {
++    let mut kernels = TestKernels::new("close");
++    let notebook = open_notebook(&kernels, cx).await;
++    let cx = cx.add_empty_window();
++    let view = notebook.view(cx);
++    let kernel = kernels.wait_started(1, cx);
++    let port = kernels.serve(&kernel, &notebook.fs).await;
++    wait_until(cx, "the notebook is connected to its kernel", |cx| {
++        view.read_with(cx, |view, _| {
++            matches!(view.kernel, Kernel::RunningKernel(_))
++        })
++    });
++    assert!(kernel.is_running());
++    assert!(connected_to(port));
++
++    close(view, cx);
++    wait_until(cx, "the closed notebook's kernel ends", |_| {
++        !kernel.is_running()
++    });
++    wait_until(cx, "its connection is closed", |_| !connected_to(port));
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_kernel_lifecycle_closing_it_while_it_starts_ends_it(
++    cx: &mut TestAppContext,
++) {
++    let kernels = TestKernels::new("close-starting");
++    let notebook = open_notebook(&kernels, cx).await;
++    let cx = cx.add_empty_window();
++    let view = notebook.view(cx);
++    // Its sockets are never bound: the notebook is still connecting.
++    let kernel = kernels.wait_started(1, cx);
++    assert!(kernel.is_running());
++
++    close(view, cx);
++    wait_until(cx, "the closed notebook's starting kernel ends", |_| {
++        !kernel.is_running()
++    });
++}
++
++/// A split opens a second view of the notebook, with a kernel of its own.
++#[gpui::test]
++async fn test_zeo_notebook_kernel_lifecycle_closing_one_of_two_views_ends_only_its_own(
++    cx: &mut TestAppContext,
++) {
++    let mut kernels = TestKernels::new("two-views");
++    let notebook = open_notebook(&kernels, cx).await;
++    let cx = cx.add_empty_window();
++    let first = notebook.view(cx);
++    let first_kernel = running(1, &first, &mut kernels, &notebook.fs, cx).await;
++    let second = cx
++        .update(|window, cx| first.update(cx, |view, cx| view.clone_on_split(None, window, cx)))
++        .await
++        .unwrap();
++    let second_kernel = running(2, &second, &mut kernels, &notebook.fs, cx).await;
++
++    close(first, cx);
++    wait_until(cx, "the closed view's kernel ends", |_| {
++        !first_kernel.is_running()
++    });
++    assert!(second_kernel.is_running(), "the other view's kernel ended");
++    second.read_with(cx, |view, _| {
++        assert!(matches!(view.kernel, Kernel::RunningKernel(_)))
++    });
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_kernel_lifecycle_a_restart_keeps_the_new_kernel(
++    cx: &mut TestAppContext,
++) {
++    let mut kernels = TestKernels::new("restart");
++    let notebook = open_notebook(&kernels, cx).await;
++    let cx = cx.add_empty_window();
++    let view = notebook.view(cx);
++    let old = running(1, &view, &mut kernels, &notebook.fs, cx).await;
++    view.update_in(cx, |view, window, cx| {
++        view.restart_kernel(&RestartKernel, window, cx)
++    });
++    let new = running(2, &view, &mut kernels, &notebook.fs, cx).await;
++    wait_until(cx, "the old kernel ends", |_| !old.is_running());
++
++    // Long enough for what the old kernel left behind to reach the notebook.
++    for _ in 0..25 {
++        cx.run_until_parked();
++        std::thread::sleep(std::time::Duration::from_millis(20));
++    }
++    assert!(new.is_running(), "the restarted kernel ended");
++    view.read_with(cx, |view, _| {
++        assert!(matches!(view.kernel, Kernel::RunningKernel(_)))
++    });
++}
++
++/// Stands in for a kernel that is not a process of this machine (SSH, a Jupyter server).
++#[derive(Debug)]
++struct FakeRemoteKernel {
++    requests: mpsc::Sender<JupyterMessage>,
++    working_directory: PathBuf,
++    state: ExecutionState,
++    shutdowns: Arc<AtomicUsize>,
++}
++
++impl RunningKernel for FakeRemoteKernel {
++    fn request_tx(&self) -> mpsc::Sender<JupyterMessage> {
++        self.requests.clone()
++    }
++    fn stdin_tx(&self) -> mpsc::Sender<JupyterMessage> {
++        self.requests.clone()
++    }
++    fn working_directory(&self) -> &PathBuf {
++        &self.working_directory
++    }
++    fn execution_state(&self) -> &ExecutionState {
++        &self.state
++    }
++    fn set_execution_state(&mut self, state: ExecutionState) {
++        self.state = state;
++    }
++    fn kernel_info(&self) -> Option<&KernelInfoReply> {
++        None
++    }
++    fn set_kernel_info(&mut self, _: KernelInfoReply) {}
++    fn force_shutdown(&mut self, _: &mut Window, _: &mut App) -> Task<anyhow::Result<()>> {
++        self.shutdowns.fetch_add(1, Ordering::SeqCst);
++        Task::ready(Ok(()))
++    }
++    fn kill(&mut self) {}
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_kernel_lifecycle_closing_it_shuts_a_remote_kernel_down(
++    cx: &mut TestAppContext,
++) {
++    let kernels = TestKernels::new("remote");
++    let notebook = open_notebook(&kernels, cx).await;
++    let cx = cx.add_empty_window();
++    let view = notebook.view(cx);
++    let shutdowns = Arc::new(AtomicUsize::new(0));
++    view.update(cx, |view, _| {
++        view.kernel = Kernel::RunningKernel(Box::new(FakeRemoteKernel {
++            requests: mpsc::channel(1).0,
++            working_directory: PathBuf::new(),
++            state: ExecutionState::Idle,
++            shutdowns: shutdowns.clone(),
++        }));
++    });
++    close(view, cx);
++    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
++}
++
++/// The inline REPL is the other way round: the store holds a session until it is shut down, so
++/// closing its editor leaves the kernel to the Sessions page.
++#[gpui::test]
++async fn test_zeo_notebook_kernel_lifecycle_a_repl_session_outlives_its_editor(
++    cx: &mut TestAppContext,
++) {
++    let mut kernels = TestKernels::new("session");
++    let notebook = open_notebook(&kernels, cx).await;
++    let worktree_id = notebook
++        .item
++        .read_with(cx, |item, _| item.project_path.worktree_id);
++    let buffer = notebook
++        .project
++        .update(cx, |project, cx| {
++            project.open_buffer((worktree_id, rel_path("main.py")), cx)
++        })
++        .await
++        .unwrap();
++    let cx = cx.add_empty_window();
++    let project = notebook.project.clone();
++    let editor = cx.update(|window, cx| {
++        cx.new(|cx| editor::Editor::for_buffer(buffer, Some(project), window, cx))
++    });
++    cx.update(|window, cx| {
++        crate::repl_editor::assign_kernelspec(
++            kernels.specification(KEEP_RUNNING),
++            editor.downgrade(),
++            window,
++            cx,
++        )
++        .unwrap()
++    });
++    let editor_id = editor.entity_id();
++    let kernel = kernels.wait_started(1, cx);
++    kernels.serve(&kernel, &notebook.fs).await;
++    let session: Rc<RefCell<Option<gpui::WeakEntity<Session>>>> = Rc::default();
++    wait_until(cx, "the session is connected to its kernel", |cx| {
++        cx.update(|_, cx| {
++            let stored = ReplStore::global(cx)
++                .read(cx)
++                .get_session(editor_id)
++                .cloned();
++            let stored = stored.expect("the store holds the session");
++            *session.borrow_mut() = Some(stored.downgrade());
++            matches!(stored.read(cx).kernel, Kernel::RunningKernel(_))
++        })
++    });
++
++    cx.update(|_, _| drop(editor));
++    for _ in 0..25 {
++        cx.run_until_parked();
++        std::thread::sleep(std::time::Duration::from_millis(20));
++    }
++    assert!(kernel.is_running(), "closing the editor ended its kernel");
++
++    let session = session.borrow_mut().take().unwrap().upgrade().unwrap();
++    session.update_in(cx, |session, window, cx| session.shutdown(window, cx));
++    wait_until(cx, "the session's kernel ends when shut down", |_| {
++        !kernel.is_running()
++    });
++}
+diff --git a/crates/repl/src/repl.rs b/crates/repl/src/repl.rs
+index 85a27096..cb4ff4c4 100644
+--- a/crates/repl/src/repl.rs
++++ b/crates/repl/src/repl.rs
+@@ -8,6 +8,8 @@ mod repl_sessions_ui;
+ mod repl_settings;
+ mod repl_store;
+ mod session;
++#[cfg(test)]
++mod zeo_test_kernel;
+ 
+ use std::{sync::Arc, time::Duration};
+ 
+diff --git a/crates/repl/src/session.rs b/crates/repl/src/session.rs
+index 8a8bbaa5..833ebc7f 100644
+--- a/crates/repl/src/session.rs
++++ b/crates/repl/src/session.rs
+@@ -365,7 +365,7 @@ impl Session {
+             repl_session_id = cx.entity_id().to_string(),
+         );
+ 
+-        let session_view = cx.entity();
++        let session_view = cx.weak_entity();
+ 
+         let kernel = match self.kernel_specification.clone() {
+             KernelSpecification::Jupyter(kernel_specification) => NativeRunningKernel::new(
+diff --git a/crates/repl/src/zeo_test_kernel.rs b/crates/repl/src/zeo_test_kernel.rs
+new file mode 100644
+index 00000000..b5417104
+--- /dev/null
++++ b/crates/repl/src/zeo_test_kernel.rs
+@@ -0,0 +1,227 @@
++//! Zeo: a kernel for tests that start a real process and connect to it. The process is a shell
++//! that writes `<its pid> <connection file>` to a list and sleeps; the kernel's side of the
++//! connection is bound by the test itself, so no Python and no ipykernel is needed.
++
++#![cfg(target_os = "linux")]
++
++use std::path::PathBuf;
++use std::sync::{Arc, Once, mpsc};
++use std::time::{Duration, Instant};
++
++use async_dispatcher::{Dispatcher, Runnable, set_dispatcher};
++use gpui::{TestAppContext, VisualTestContext};
++use jupyter_protocol::JupyterKernelspec;
++use jupyter_protocol::connection_info::ConnectionInfo;
++use project::{FakeFs, Fs as _};
++
++use crate::kernels::{KernelSpecification, LocalKernelSpecification};
++
++/// Runs what the connections spawn on threads: the test scheduler cannot drive real sockets.
++struct ThreadDispatcher;
++
++impl Dispatcher for ThreadDispatcher {
++    fn dispatch(&self, runnable: Runnable) {
++        std::thread::spawn(move || runnable.run());
++    }
++
++    fn dispatch_after(&self, duration: Duration, runnable: Runnable) {
++        std::thread::spawn(move || {
++            std::thread::sleep(duration);
++            runnable.run()
++        });
++    }
++}
++
++/// The kernels one test starts, in a scratch folder removed with it.
++pub(crate) struct TestKernels {
++    dir: PathBuf,
++    /// Dropping it closes the kernel side of every connection served.
++    serving: Vec<mpsc::Sender<()>>,
++}
++
++pub(crate) struct StartedKernel {
++    pub pid: i32,
++    pub connection_file: PathBuf,
++}
++
++impl StartedKernel {
++    pub fn is_running(&self) -> bool {
++        // A killed child nobody has waited for yet is a zombie: gone, for this purpose.
++        std::fs::read_to_string(format!("/proc/{}/stat", self.pid))
++            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
++    }
++}
++
++impl TestKernels {
++    pub fn new(name: &str) -> Self {
++        static DISPATCHER: Once = Once::new();
++        DISPATCHER.call_once(|| set_dispatcher(ThreadDispatcher));
++        // Short: a Unix socket's path, which a jailed kernel has in here, ends at 107 bytes.
++        let dir = std::env::temp_dir().join(format!(
++            "zeo-{name}-{:08x}",
++            uuid::Uuid::new_v4().as_fields().0
++        ));
++        std::fs::create_dir_all(dir.join("project")).unwrap();
++        Self {
++            dir,
++            serving: Vec::new(),
++        }
++    }
++
++    /// The project's root: a kernel starts in it, so it has to exist on the real disk too.
++    pub fn project_root(&self) -> PathBuf {
++        self.dir.join("project")
++    }
++
++    /// A kernelspec whose kernel runs `then` after reporting itself.
++    pub fn specification(&self, then: &str) -> KernelSpecification {
++        KernelSpecification::Jupyter(LocalKernelSpecification {
++            name: "test-kernel".to_string(),
++            path: PathBuf::from("/bin/sh"),
++            kernelspec: JupyterKernelspec {
++                argv: vec![
++                    "/bin/sh".to_string(),
++                    "-c".to_string(),
++                    format!(
++                        "echo \"$$ $1\" >> '{}'; {then}",
++                        self.dir.join("started").display()
++                    ),
++                    "sh".to_string(),
++                    "{connection_file}".to_string(),
++                ],
++                display_name: "Test Kernel".to_string(),
++                language: "python".to_string(),
++                interrupt_mode: None,
++                metadata: None,
++                env: None,
++            },
++        })
++    }
++
++    pub fn started(&self) -> Vec<StartedKernel> {
++        std::fs::read_to_string(self.dir.join("started"))
++            .unwrap_or_default()
++            .lines()
++            .filter_map(|line| {
++                let (pid, connection_file) = line.split_once(' ')?;
++                Some(StartedKernel {
++                    pid: pid.parse().ok()?,
++                    connection_file: PathBuf::from(connection_file),
++                })
++            })
++            .collect()
++    }
++
++    /// Waits for the `count`th kernel to start and returns it.
++    pub fn wait_started(&self, count: usize, cx: &mut VisualTestContext) -> StartedKernel {
++        wait_until(cx, &format!("kernel {count} starts"), |_| {
++            self.started().len() >= count
++        });
++        self.started().swap_remove(count - 1)
++    }
++
++    /// Binds the kernel's side of `kernel`'s connection, so its start completes; returns its
++    /// request port.
++    pub async fn serve(&mut self, kernel: &StartedKernel, fs: &Arc<FakeFs>) -> u16 {
++        let info = match fs.load(&kernel.connection_file).await {
++            Ok(text) => text,
++            Err(_) => std::fs::read_to_string(&kernel.connection_file).unwrap(),
++        };
++        let info: ConnectionInfo = serde_json::from_str(&info).unwrap();
++        let shell_port = info.shell_port;
++        let (bound_tx, bound_rx) = mpsc::channel();
++        let (stop_tx, stop_rx) = mpsc::channel::<()>();
++        std::thread::spawn(move || {
++            let _sockets = smol::block_on(async {
++                let id = "test-kernel";
++                (
++                    bound(|| jupyter_zmq_client::create_kernel_iopub_connection(&info, id)).await,
++                    bound(|| jupyter_zmq_client::create_kernel_shell_connection(&info, id)).await,
++                    bound(|| jupyter_zmq_client::create_kernel_control_connection(&info, id)).await,
++                    bound(|| jupyter_zmq_client::create_kernel_stdin_connection(&info, id)).await,
++                )
++            });
++            bound_tx.send(()).ok();
++            // Until the test ends: the sender is dropped with `TestKernels`.
++            stop_rx.recv().ok();
++        });
++        bound_rx
++            .recv_timeout(Duration::from_secs(20))
++            .expect("the kernel's sockets are bound");
++        self.serving.push(stop_tx);
++        shell_port
++    }
++}
++
++/// What `bind` binds. Zeo picks a kernel's ports by binding and releasing them, so another process
++/// can hold one for a moment: the test waits for it.
++async fn bound<T, E: std::fmt::Debug, F: Future<Output = Result<T, E>>>(
++    mut bind: impl FnMut() -> F,
++) -> T {
++    let deadline = Instant::now() + Duration::from_secs(10);
++    loop {
++        match bind().await {
++            Ok(socket) => return socket,
++            Err(error) => assert!(Instant::now() < deadline, "not bound: {error:?}"),
++        }
++        // Nothing else runs on this thread.
++        std::thread::sleep(Duration::from_millis(50));
++    }
++}
++
++/// Whether a TCP connection of this machine to `port` is established.
++pub(crate) fn connected_to(port: u16) -> bool {
++    let remote = format!(":{port:04X}");
++    std::fs::read_to_string("/proc/net/tcp")
++        .unwrap()
++        .lines()
++        .any(|line| {
++            let mut fields = line.split_whitespace().skip(2);
++            fields
++                .next()
++                .is_some_and(|address| address.ends_with(&remote))
++                && fields.next() == Some("01")
++        })
++}
++
++impl Drop for TestKernels {
++    fn drop(&mut self) {
++        for kernel in self.started() {
++            if kernel.is_running() {
++                // The process group this test's own kernel leads.
++                let mut kill = util::command::new_command("kill");
++                kill.args(["-KILL", "--", &format!("-{}", kernel.pid)]);
++                smol::block_on(kill.status()).ok();
++            }
++        }
++        std::fs::remove_dir_all(&self.dir).ok();
++    }
++}
++
++/// Runs the app until `done`, letting real processes and sockets move in between.
++pub(crate) fn wait_until(
++    cx: &mut VisualTestContext,
++    what: &str,
++    mut done: impl FnMut(&mut VisualTestContext) -> bool,
++) {
++    let deadline = Instant::now() + Duration::from_secs(20);
++    loop {
++        cx.run_until_parked();
++        if done(cx) {
++            return;
++        }
++        assert!(Instant::now() < deadline, "timed out waiting until {what}");
++        std::thread::sleep(Duration::from_millis(20));
++    }
++}
++
++pub(crate) fn init(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let settings_store = settings::SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        theme_settings::init(theme::LoadThemes::JustBase, cx);
++        editor::init(cx);
++    });
++    // Real processes and sockets wake the app from outside the test scheduler.
++    cx.executor().allow_parking();
++}

@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Fri, 18 Dec 2026 12:00:00 -0300
+Subject: [PATCH] spell_check: the word being typed is completed from the
+ history, then from the dictionaries by prefix
+
+The lookup behind the composer's word completion (the patch that follows),
+kept in `spell_check` so it can be tested without a window.
+
+`complete_word(prefix, history, checker)` answers the completion of the word
+being typed, from two letters on (`COMPLETION_MIN_PREFIX`): first the
+operator's own most sent word that starts with it (`WordHistory`, ties
+alphabetical), else a dictionary word (`SpellChecker::complete_prefix`). It
+returns the whole word spelled with the prefix as typed, the suffix alone,
+and where it came from. The word as typed is never its own completion.
+
+The dictionary side is new. Each loaded dictionary keeps a `StemIndex`: the
+letter-only stems of its .dic, lower-cased, sorted and deduplicated, built
+once when the dictionary is parsed. A lookup is a binary search for the
+prefix's run, bounded (at most 20,000 stems scanned, 32 candidates
+checked). The rank is deterministic: the shortest word first, then
+alphabetical. A .dic has no frequencies, so "the most likely word" is not
+something it can answer; the shortest is the least presumptuous. Each
+candidate must pass that dictionary's own `check`, so a stem that is only
+valid with an affix is not offered. Dictionaries are asked in the order of
+`agent.spell_check_languages`, and the first that has a word wins.
+
+The index costs memory in proportion to the .dic (one boxed string per
+stem). The callers run the lookup off the UI thread.
+
+Tests (spell_check; filter `completion`, 10): ranking (shortest, then
+alphabetical), language order, only valid words, never the typed word,
+history before dictionaries, ties, the typed case kept, no stems. Red with
+the history skipped (3 fail) and with the equal-length filter loosened (3
+fail).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+
+diff --git a/crates/spell_check/src/completion.rs b/crates/spell_check/src/completion.rs
+new file mode 100644
+index 00000000..74a0c9e3
+--- /dev/null
++++ b/crates/spell_check/src/completion.rs
+@@ -0,0 +1,178 @@
++//! Finishing the word being typed (0422): the rest of the word the operator most likely
++//! means, for the composer to draw as ghost text after the caret.
++//!
++//! Two sources, in this order. The operator's own [`WordHistory`] first: the word starting
++//! with what was typed that they sent most. When the history has none, the dictionaries of
++//! the configured languages, by prefix: Hunspell files carry no word frequencies, so the
++//! choice there is by a fixed rule -- the shortest word, then alphabetical order, from the
++//! first language (in the order of `agent.spell_check_languages`) that has one.
++//!
++//! A dictionary's `.dic` lists stems, not words: a stem may need an affix or be forbidden,
++//! and a proper noun is listed capitalised. So a stem is only a candidate; what is returned
++//! is what was typed followed by the stem's remaining letters, and only if the dictionary
++//! accepts that exact spelling. `pa` never completes to `paris`; `Pa` completes to `Paris`.
++
++use super::{SpellChecker, WordHistory};
++
++/// One letter completes to too much: nothing is offered before two.
++pub const COMPLETION_MIN_PREFIX: usize = 2;
++
++/// How many stems of a prefix's range are looked at. The range of two letters in a large
++/// dictionary is a few thousand stems; the bound only keeps a pathological file from costing
++/// more than a sort of this many short strings.
++const COMPLETION_SCAN_LIMIT: usize = 20_000;
++
++/// How many of the best-ranked stems are checked against the dictionary before giving up:
++/// most stems are words as they stand, so the first few settle it.
++const COMPLETION_CHECK_LIMIT: usize = 32;
++
++/// Where a completion comes from.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CompletionSource {
++    /// The operator's own sent messages.
++    History,
++    /// A dictionary of the configured languages.
++    Dictionary,
++}
++
++/// The word that finishes what was typed.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct WordCompletion {
++    /// The whole word: what was typed, then [`Self::suffix`].
++    pub word: String,
++    /// What is still to type; never empty.
++    pub suffix: String,
++    pub source: CompletionSource,
++}
++
++/// The stems of one dictionary, lower case, sorted and without repeats, so the stems that
++/// start with a prefix are one contiguous run found by binary search.
++#[derive(Default)]
++pub(crate) struct StemIndex {
++    stems: Vec<Box<str>>,
++}
++
++impl StemIndex {
++    /// Reads the stems of a `.dic` file's text (already decoded): one per line, up to the
++    /// first unescaped `/` (its flags) or white space (its morphological fields). Only stems
++    /// made of letters alone and long enough to finish a prefix are kept: an entry with a
++    /// digit, a hyphen, an apostrophe or a space is never what a prose word completes to.
++    pub(crate) fn from_dic(dic: &str) -> Self {
++        let mut stems: Vec<Box<str>> = dic
++            .lines()
++            .filter_map(|line| {
++                let stem = dic_line_stem(line);
++                (stem.chars().count() > COMPLETION_MIN_PREFIX
++                    && stem.chars().all(char::is_alphabetic))
++                .then(|| stem.to_lowercase().into_boxed_str())
++            })
++            .collect();
++        stems.sort_unstable();
++        stems.dedup();
++        Self { stems }
++    }
++
++    /// The stems that start with `lower_prefix`, in order.
++    fn starting_with(&self, lower_prefix: &str) -> &[Box<str>] {
++        let start = self
++            .stems
++            .partition_point(|stem| stem.as_ref() < lower_prefix);
++        let len = self.stems[start..]
++            .iter()
++            .take_while(|stem| stem.starts_with(lower_prefix))
++            .count();
++        &self.stems[start..start + len]
++    }
++}
++
++/// The stem of one `.dic` line: `casa/AB po:noun` → `casa`. A `\/` is a literal slash, which
++/// then fails the letters-only rule, so it needs no unescaping here.
++fn dic_line_stem(line: &str) -> &str {
++    let mut previous = '\0';
++    for (index, c) in line.char_indices() {
++        if (c == '/' && previous != '\\') || c.is_whitespace() {
++            return &line[..index];
++        }
++        previous = c;
++    }
++    line
++}
++
++impl SpellChecker {
++    /// The dictionary word that finishes `prefix`, spelled with `prefix` as typed: the shortest
++    /// one, then the first in alphabetical order, from the first dictionary that has any.
++    /// `None` for a prefix under [`COMPLETION_MIN_PREFIX`] letters, one that is not letters
++    /// alone, or one no dictionary word starts with. Never `prefix` itself.
++    ///
++    /// A binary search and a sort of the prefix's run: well under a millisecond for a common
++    /// two-letter prefix of pt_BR, but run it off the UI thread all the same.
++    pub fn complete_prefix(&self, prefix: &str) -> Option<String> {
++        let typed_letters = prefix.chars().count();
++        if typed_letters < COMPLETION_MIN_PREFIX || !prefix.chars().all(char::is_alphabetic) {
++            return None;
++        }
++        let lower = prefix.to_lowercase();
++        // A letter whose lower case is two characters would shift where the suffix starts.
++        if lower.chars().count() != typed_letters {
++            return None;
++        }
++        self.dictionaries.iter().find_map(|loaded| {
++            let mut candidates: Vec<&str> = loaded
++                .stems
++                .starting_with(&lower)
++                .iter()
++                .take(COMPLETION_SCAN_LIMIT)
++                .map(|stem| stem.as_ref())
++                .filter(|stem| stem.len() > lower.len())
++                .collect();
++            candidates
++                .sort_unstable_by(|a, b| a.chars().count().cmp(&b.chars().count()).then(a.cmp(b)));
++            candidates
++                .into_iter()
++                .take(COMPLETION_CHECK_LIMIT)
++                .map(|stem| {
++                    let rest: String = stem.chars().skip(typed_letters).collect();
++                    format!("{prefix}{rest}")
++                })
++                .find(|word| loaded.dictionary.check(word))
++        })
++    }
++}
++
++/// The completion of `prefix`, the word being typed: the operator's most sent word that starts
++/// with it, else a dictionary's ([`SpellChecker::complete_prefix`]). `None` when neither has
++/// one, and for a prefix under [`COMPLETION_MIN_PREFIX`] letters. The word as typed is never
++/// its own completion: the suffix is never empty.
++pub fn complete_word(
++    prefix: &str,
++    history: &WordHistory,
++    checker: &SpellChecker,
++) -> Option<WordCompletion> {
++    let typed_letters = prefix.chars().count();
++    if typed_letters < COMPLETION_MIN_PREFIX {
++        return None;
++    }
++    let completion = |word: String, source| {
++        let suffix: String = word.chars().skip(typed_letters).collect();
++        (!suffix.is_empty()).then(|| WordCompletion {
++            // What was typed stays as typed; only the rest is the candidate's.
++            word: format!("{prefix}{suffix}"),
++            suffix,
++            source,
++        })
++    };
++    history
++        .completions(prefix, 1)
++        .into_iter()
++        .next()
++        .and_then(|word| completion(word, CompletionSource::History))
++        .or_else(|| {
++            checker
++                .complete_prefix(prefix)
++                .and_then(|word| completion(word, CompletionSource::Dictionary))
++        })
++}
++
++#[cfg(test)]
++#[path = "completion_tests.rs"]
++mod tests;
+diff --git a/crates/spell_check/src/completion_tests.rs b/crates/spell_check/src/completion_tests.rs
+new file mode 100644
+index 00000000..9cb7b799
+--- /dev/null
++++ b/crates/spell_check/src/completion_tests.rs
+@@ -0,0 +1,230 @@
++use std::collections::HashSet;
++use std::path::Path;
++
++use super::{CompletionSource, StemIndex, WordCompletion, complete_word, dic_line_stem};
++use crate::{SpellChecker, WordHistory};
++
++const AFF: &str =
++    "SET UTF-8\nTRY esianrtolcdugmphbyfvkwzãáéíóúç\nNEEDAFFIX X\nSFX S Y 1\nSFX S 0 s .\n";
++
++fn write_dictionary(dir: &Path, name: &str, dic: &str) {
++    std::fs::write(dir.join(format!("{name}.aff")), AFF).unwrap();
++    std::fs::write(dir.join(format!("{name}.dic")), dic).unwrap();
++}
++
++/// Portuguese first, English second, loaded from files as the composer loads them.
++fn checker(dir: &Path) -> SpellChecker {
++    write_dictionary(
++        dir,
++        "pt_BR",
++        "9\ncasa/S\ncasaco\ncasamento po:noun\ncaso\ncasual\nParis\nprefixo/X\nfunção\nguarda-chuva\n",
++    );
++    write_dictionary(
++        dir,
++        "en_US",
++        "6\ncase\ncastle\nhello\nhelp\nhelpful\nworld\n",
++    );
++    let (checker, report) = SpellChecker::load(
++        &["pt_BR".to_string(), "en_US".to_string()],
++        &[dir.to_path_buf()],
++        None,
++    );
++    assert_eq!(report.loaded.len(), 2, "{report:?}");
++    checker
++}
++
++fn history(checker: &SpellChecker, sent: &[&str]) -> WordHistory {
++    let mut history = WordHistory::default();
++    for message in sent {
++        history.learn(message, checker);
++    }
++    history
++}
++
++#[test]
++fn completion_stem_of_a_dic_line_stops_at_flags_and_fields() {
++    assert_eq!(dic_line_stem("casa/AB"), "casa");
++    assert_eq!(dic_line_stem("casamento po:noun"), "casamento");
++    assert_eq!(dic_line_stem("casa\tpo:noun"), "casa");
++    assert_eq!(dic_line_stem("função"), "função");
++    assert_eq!(dic_line_stem(""), "");
++}
++
++#[test]
++fn completion_index_keeps_letter_only_stems_lower_case_sorted_once() {
++    let index = StemIndex::from_dic("5\nParis\ncasa/S\ncasa/T\nguarda-chuva\nab\nköln\n");
++    let all: Vec<&str> = index.starting_with("").iter().map(AsRef::as_ref).collect();
++    // The count line, the two-letter stem and the hyphenated one are left out.
++    assert_eq!(all, ["casa", "köln", "paris"]);
++    let run: Vec<&str> = index
++        .starting_with("ca")
++        .iter()
++        .map(AsRef::as_ref)
++        .collect();
++    assert_eq!(run, ["casa"]);
++    assert!(index.starting_with("zz").is_empty());
++}
++
++/// No frequencies in a dictionary: the shortest word, then alphabetical order.
++#[test]
++fn completion_from_a_dictionary_ranks_shortest_then_alphabetical() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    // casa and caso are both four letters: alphabetical.
++    assert_eq!(checker.complete_prefix("ca"), Some("casa".to_string()));
++    assert_eq!(checker.complete_prefix("cas"), Some("casa".to_string()));
++    // Past `casa`, the next shortest: casaco (6) before casamento (9).
++    assert_eq!(checker.complete_prefix("casa"), Some("casaco".to_string()));
++    assert_eq!(
++        checker.complete_prefix("casam"),
++        Some("casamento".to_string())
++    );
++    // Deterministic: the same answer every time.
++    for _ in 0..3 {
++        assert_eq!(checker.complete_prefix("ca"), Some("casa".to_string()));
++    }
++}
++
++/// The languages in their configured order: the first dictionary with a word wins, and the
++/// next one answers only when the first has none.
++#[test]
++fn completion_from_a_dictionary_follows_the_language_order() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    // pt_BR has casa; en_US's case is not reached.
++    assert_eq!(checker.complete_prefix("cas"), Some("casa".to_string()));
++    // Only en_US has these.
++    assert_eq!(checker.complete_prefix("he"), Some("help".to_string()));
++    assert_eq!(checker.complete_prefix("cast"), Some("castle".to_string()));
++}
++
++/// What is typed stays as typed, and the result must be a word the dictionary accepts in
++/// that spelling: a capitalised stem never finishes a lower-case prefix, a stem that needs an
++/// affix is not a word, and nothing is offered for a whole word or a non-word.
++#[test]
++fn completion_from_a_dictionary_offers_only_valid_words_and_never_the_typed_one() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    assert_eq!(checker.complete_prefix("par"), None, "Paris is a name");
++    assert_eq!(checker.complete_prefix("Par"), Some("Paris".to_string()));
++    assert_eq!(checker.complete_prefix("Cas"), Some("Casa".to_string()));
++    assert_eq!(
++        checker.complete_prefix("pre"),
++        None,
++        "prefixo needs an affix"
++    );
++    assert_eq!(checker.complete_prefix("world"), None, "nothing longer");
++    assert_eq!(
++        checker.complete_prefix("casual"),
++        None,
++        "never the word itself"
++    );
++    assert_eq!(checker.complete_prefix("c"), None, "one letter");
++    assert_eq!(checker.complete_prefix("xy"), None);
++    assert_eq!(checker.complete_prefix("ca1"), None, "not letters alone");
++    assert_eq!(
++        checker.complete_prefix("guarda"),
++        None,
++        "a hyphenated entry is not a prose word's completion"
++    );
++}
++
++/// The operator's own words come first, the one sent most; the dictionary answers only when
++/// the history has nothing for the prefix.
++#[test]
++fn completion_prefers_the_history_and_falls_back_to_the_dictionaries() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    let history = history(
++        &checker,
++        &["casual casual casamento", "casamento casual caso"],
++    );
++
++    assert_eq!(
++        complete_word("cas", &history, &checker),
++        Some(WordCompletion {
++            word: "casual".to_string(),
++            suffix: "ual".to_string(),
++            source: CompletionSource::History,
++        }),
++        "sent three times, against the dictionary's shortest (casa)"
++    );
++    assert_eq!(
++        complete_word("casam", &history, &checker).map(|c| (c.suffix, c.source)),
++        Some(("ento".to_string(), CompletionSource::History))
++    );
++    // Nothing sent starts with `he`: the dictionary.
++    assert_eq!(
++        complete_word("he", &history, &checker),
++        Some(WordCompletion {
++            word: "help".to_string(),
++            suffix: "lp".to_string(),
++            source: CompletionSource::Dictionary,
++        })
++    );
++    // With an empty history every answer is the dictionary's.
++    assert_eq!(
++        complete_word("cas", &WordHistory::default(), &checker).map(|c| (c.word, c.source)),
++        Some(("casa".to_string(), CompletionSource::Dictionary))
++    );
++}
++
++/// Equal counts in the history: alphabetical, so the answer does not depend on a hash map's
++/// order.
++#[test]
++fn completion_from_the_history_breaks_ties_alphabetically() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    let history = history(&checker, &["caso casaco casual"]);
++    for _ in 0..5 {
++        assert_eq!(
++            complete_word("ca", &history, &checker).map(|c| c.word),
++            Some("casaco".to_string())
++        );
++    }
++}
++
++/// The word as typed is never offered as its own completion, from either source, and a
++/// prefix of one letter gets nothing.
++#[test]
++fn completion_never_offers_the_word_as_typed() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    let history = history(&checker, &["world world world hello"]);
++    assert_eq!(complete_word("world", &history, &checker), None);
++    assert_eq!(complete_word("hello", &history, &checker), None);
++    assert_eq!(complete_word("h", &history, &checker), None);
++    for prefix in [
++        "wo", "wor", "worl", "he", "hel", "hell", "ca", "cas", "casa",
++    ] {
++        let completion = complete_word(prefix, &history, &checker).expect(prefix);
++        assert!(!completion.suffix.is_empty(), "{prefix}: {completion:?}");
++        assert_ne!(completion.word, prefix);
++        assert_eq!(completion.word, format!("{prefix}{}", completion.suffix));
++    }
++}
++
++/// The case typed carries over: the history's words are kept lower case.
++#[test]
++fn completion_keeps_what_was_typed_as_typed() {
++    let dir = tempfile::tempdir().unwrap();
++    let checker = checker(dir.path());
++    let history = history(&checker, &["casual"]);
++    assert_eq!(
++        complete_word("Cas", &history, &checker).map(|c| (c.word, c.suffix)),
++        Some(("Casual".to_string(), "ual".to_string()))
++    );
++}
++
++/// A dictionary handed over already parsed has no stems to complete from: no completion,
++/// no panic.
++#[test]
++fn completion_without_stems_offers_nothing() {
++    let dictionary = spellbook::Dictionary::new(AFF, "1\nhello\n").unwrap();
++    let checker = SpellChecker::from_dictionaries(
++        vec![("en_US".to_string(), dictionary)],
++        HashSet::new(),
++        None,
++    );
++    assert_eq!(checker.complete_prefix("he"), None);
++}
+diff --git a/crates/spell_check/src/spell_check.rs b/crates/spell_check/src/spell_check.rs
+index 18a8b688..d634d0e4 100644
+--- a/crates/spell_check/src/spell_check.rs
++++ b/crates/spell_check/src/spell_check.rs
+@@ -8,6 +8,7 @@
+ 
+ mod accents;
+ mod autocorrect;
++mod completion;
+ mod dictionaries;
+ mod history;
+ mod language_names;
+@@ -26,6 +27,7 @@ use spellbook::Dictionary;
+ 
+ pub use accents::fold_accents;
+ pub use autocorrect::{AUTOCORRECT_MIN_LETTERS, edit_distance};
++pub use completion::{COMPLETION_MIN_PREFIX, CompletionSource, WordCompletion, complete_word};
+ pub use dictionaries::{
+     DictionaryFiles, default_languages, dictionary_search_dirs, find_dictionary, hunspell_name,
+     installed_dictionaries, system_dictionary_dirs,
+@@ -51,6 +53,9 @@ pub struct SpellCheckLoadReport {
+ struct LoadedDictionary {
+     name: String,
+     dictionary: Dictionary,
++    /// The dictionary's stems by prefix, for [`SpellChecker::complete_prefix`]. Empty for a
++    /// dictionary handed over already parsed ([`SpellChecker::from_dictionaries`]).
++    stems: completion::StemIndex,
+ }
+ 
+ /// The dictionaries of the configured languages plus the personal dictionary.
+@@ -82,13 +87,14 @@ impl SpellChecker {
+             }
+             let started = Instant::now();
+             match parse_dictionary(&files) {
+-                Ok(dictionary) => {
++                Ok((dictionary, stems)) => {
+                     report
+                         .loaded
+                         .push((files.name.clone(), files.dic.clone(), started.elapsed()));
+                     dictionaries.push(LoadedDictionary {
+                         name: files.name,
+                         dictionary,
++                        stems,
+                     });
+                 }
+                 Err(error) => report.failed.push((files.name, format!("{error:#}"))),
+@@ -121,7 +127,11 @@ impl SpellChecker {
+         Self {
+             dictionaries: dictionaries
+                 .into_iter()
+-                .map(|(name, dictionary)| LoadedDictionary { name, dictionary })
++                .map(|(name, dictionary)| LoadedDictionary {
++                    name,
++                    dictionary,
++                    stems: completion::StemIndex::default(),
++                })
+                 .collect(),
+             personal: RwLock::new(personal),
+             personal_path,
+@@ -226,7 +236,9 @@ fn normalize_apostrophes(word: &str) -> String {
+     word.replace('\u{2019}', "'")
+ }
+ 
+-fn parse_dictionary(files: &DictionaryFiles) -> anyhow::Result<Dictionary> {
++fn parse_dictionary(
++    files: &DictionaryFiles,
++) -> anyhow::Result<(Dictionary, completion::StemIndex)> {
+     let aff =
+         std::fs::read(&files.aff).with_context(|| format!("reading {}", files.aff.display()))?;
+     let dic =
+@@ -246,8 +258,9 @@ fn parse_dictionary(files: &DictionaryFiles) -> anyhow::Result<Dictionary> {
+     if encoding != encoding_rs::UTF_8 && !aff.lines().any(|line| line.starts_with("FLAG ")) {
+         aff.insert_str(0, "FLAG UTF-8\n");
+     }
+-    Dictionary::new(&aff, &dic)
+-        .map_err(|error| anyhow::anyhow!("parsing {}: {error}", files.dic.display()))
++    let dictionary = Dictionary::new(&aff, &dic)
++        .map_err(|error| anyhow::anyhow!("parsing {}: {error}", files.dic.display()))?;
++    Ok((dictionary, completion::StemIndex::from_dic(&dic)))
+ }
+ 
+ /// The encoding an `.aff` file's `SET` line declares; UTF-8 without one. spellbook reads only

@@ -1,0 +1,643 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0300
+Subject: [PATCH] agent_servers, acp_thread: session/rewind over ACP v1, with
+ the files taken back first
+
+Editing a sent message is upstream's, but only for its own agent and for
+ACP v2: a v1 agent's messages show a crossed-out pencil. ACP v1 has
+`session/rewind` and session cursors too, and Claude Agent (Plus) answers
+it since its stage 7 (docs/session-rewind.md of its branch
+feat/session-rewind-v1) for a client that declares both.
+
+- Zeo declares `session.rewind` next to `session.cursors`, under the same
+  ACP flag. Plus marks a cursor with `rewind` only for such a client.
+- A v1 message with such a cursor just before it can be edited. The first
+  prompt of a session has none, and neither has one sent after a resume
+  without a replay: those stay as they are.
+- `rewind_session` is sent over v1. The cut is made by `session_rewound`,
+  which the agent sends before it answers; the foreground queue is drained
+  before the answer is believed, so the new prompt never goes after the
+  removed turns. v1's reader dropped that update; it now applies it.
+- A cursor that changes over v1 redraws its message, as over v2: one taken
+  back would leave an edit box that can no longer be sent.
+- `rewind_message` takes the files back first when asked, through
+  `_claude/restoreFiles` at the same cursor: the rewind removes the cursor
+  that names their state. If the files cannot be restored nothing is cut;
+  if the conversation then cannot be, the error says that the files did
+  go back. A running turn is cancelled first, since the agent does not
+  restore files under one.
+
+Tests (agent_servers; filter `session_rewind`): nine, over the real v1
+connection with 0112's scripted agent. Red, one probe at a time:
+`session_rewound` ignored; the cursor applied without a redraw; the
+capability left out; the files never asked for.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
+index 18cd90bd..83725325 100644
+--- a/crates/acp_thread/src/acp_thread.rs
++++ b/crates/acp_thread/src/acp_thread.rs
+@@ -5,11 +5,12 @@ pub mod config_options;
+ mod connection;
+ pub mod content;
+ pub mod context_usage;
+-pub mod hooks_listing;
+ mod cursors;
+ mod diff;
+ pub mod elicitation;
++pub mod hooks_listing;
+ mod mention;
++mod message_rewind;
+ pub mod notices;
+ pub mod prompt_capabilities;
+ pub mod subagent_rows;
+@@ -18,11 +19,7 @@ mod submission;
+ mod terminal;
+ pub use ::terminal::HeadlessTerminal;
+ use action_log::{ActionLog, ActionLogTelemetry};
+-use agent_client_protocol::{
+-    schema::{MaybeUndefined, ProtocolVersion},
+-    v1::schema as acp_v1,
+-    v2::schema as acp_v2,
+-};
++use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
+ use agent_settings::AgentSettings;
+ use anyhow::{Context as _, Result, anyhow};
+ use collections::{HashSet, IndexMap};
+@@ -44,6 +41,7 @@ use language::{
+ };
+ use markdown::{Markdown, MarkdownOptions};
+ pub use mention::*;
++pub use message_rewind::RESTORE_FILES_CAPABILITY;
+ use project::lsp_store::{FormatTrigger, LspFormatTarget};
+ use project::{AgentLocation, Project};
+ use serde::{Deserialize, Serialize};
+@@ -5229,7 +5227,9 @@ impl AcpThread {
+             return message.client_id.clone().map(RewindTarget::Native);
+         }
+         if self.parent_session_id.is_some()
+-            || self.connection.protocol_version() != Some(ProtocolVersion::V2)
++            // Zeo 0450: v1 has `session/rewind` too. An agent marks a cursor for it only after
++            // the client declared it, so the cursor is the signal in both versions.
++            || self.connection.protocol_version().is_none()
+             || !cx.has_flag::<AcpBetaFeatureFlag>()
+         {
+             return None;
+@@ -6464,11 +6464,17 @@ impl AcpThread {
+             }
+             acp_v1::SessionUpdate::CursorUpdate(update) => {
+                 // The session cursors RFD gives `cursor_update` the same wire shape in v1 and v2.
+-                self.cursors.apply(
++                // Through the method (Zeo 0450): a message that becomes editable, or no longer is,
++                // has to be redrawn.
++                self.apply_cursor_update(
+                     serde_json::from_value(serde_json::to_value(update)?)?,
+-                    &self.entries,
++                    cx,
+                 );
+             }
++            acp_v1::SessionUpdate::SessionRewound(update) => {
++                self.apply_session_rewound(acp_v2::CursorId::new(update.cursor_id.0), cx)
++                    .map_err(acp_v1::Error::from)?;
++            }
+             _ => {}
+         }
+         Ok(())
+diff --git a/crates/acp_thread/src/connection.rs b/crates/acp_thread/src/connection.rs
+index 2c9b9530..0510dc69 100644
+--- a/crates/acp_thread/src/connection.rs
++++ b/crates/acp_thread/src/connection.rs
+@@ -609,6 +609,18 @@ pub trait AgentConnection {
+         Task::ready(Err(anyhow::anyhow!("Rewinding sessions is not supported")))
+     }
+ 
++    /// Puts the files back to their state at a session cursor whose `fork` capability carries
++    /// [`crate::RESTORE_FILES_CAPABILITY`]; the conversation is untouched (Zeo 0450). Asked for
++    /// before [`Self::rewind_session`], which takes the cursor away.
++    fn restore_files_at(
++        &self,
++        _session_id: &acp_v2::SessionId,
++        _cursor_id: acp_v2::CursorId,
++        _cx: &mut App,
++    ) -> Task<Result<()>> {
++        Task::ready(Err(anyhow::anyhow!("Restoring files is not supported")))
++    }
++
+     /// Returns the title the agent persisted, since it may normalize the supplied title.
+     fn set_title(
+         &self,
+diff --git a/crates/acp_thread/src/cursors.rs b/crates/acp_thread/src/cursors.rs
+index c73e6c6e..731c89e5 100644
+--- a/crates/acp_thread/src/cursors.rs
++++ b/crates/acp_thread/src/cursors.rs
+@@ -108,6 +108,11 @@ impl SessionCursors {
+             .map(|(id, _)| id.clone())
+     }
+ 
++    /// The `_meta` of the cursor's `fork` capability (Zeo 0450).
++    pub(super) fn fork_meta(&self, id: &acp_v2::CursorId) -> Option<&acp_v2::Meta> {
++        self.by_id.get(id)?.fork_meta.as_ref()
++    }
++
+     pub(super) fn take_rewind(
+         &mut self,
+         id: &acp_v2::CursorId,
+diff --git a/crates/acp_thread/src/message_rewind.rs b/crates/acp_thread/src/message_rewind.rs
+new file mode 100644
+index 00000000..09f1d66b
+--- /dev/null
++++ b/crates/acp_thread/src/message_rewind.rs
+@@ -0,0 +1,57 @@
++//! Editing a sent message where the agent rewinds its session in place (Zeo 0450, the operator's
++//! stage 7 of 2026-12-18). Upstream's `edit_target` and `rewind_to_cursor` name the cursor before
++//! the message and cut there; this adds the files, which the agent puts back in a step of its own.
++
++use agent_client_protocol::v2::schema as acp_v2;
++use anyhow::{Result, anyhow};
++use gpui::{Context, Task};
++
++use crate::{AcpThread, ThreadStatus};
++
++/// On the `_meta` of a cursor's `fork` capability: the agent can put the files back to their
++/// state at that cursor. Also the method that does it (Claude Agent (Plus)).
++pub const RESTORE_FILES_CAPABILITY: &str = "_claude/restoreFiles";
++
++impl AcpThread {
++    /// Whether the agent can put the files back to their state at `cursor_id`.
++    pub fn restores_files_at(&self, cursor_id: &acp_v2::CursorId) -> bool {
++        self.cursors
++            .fork_meta(cursor_id)
++            .is_some_and(|meta| meta.contains_key(RESTORE_FILES_CAPABILITY))
++    }
++
++    /// [`Self::rewind_to_cursor`], with the files taken back first when `restore_files`: the
++    /// rewind removes the cursor that names their state. If they cannot be, nothing is cut.
++    pub fn rewind_message(
++        &mut self,
++        index: usize,
++        cursor_id: acp_v2::CursorId,
++        restore_files: bool,
++        cx: &mut Context<Self>,
++    ) -> Task<Result<()>> {
++        if !restore_files {
++            return self.rewind_to_cursor(index, cursor_id, cx);
++        }
++        // The agent never restores files under a running edit, and the rewind is about to end
++        // the turn anyway.
++        let stopping = (self.status() != ThreadStatus::Idle).then(|| self.cancel(cx));
++        cx.spawn(async move |this, cx| {
++            if let Some(stopping) = stopping {
++                stopping.await?;
++            }
++            this.update(cx, |this, cx| {
++                this.connection
++                    .restore_files_at(this.session_id(), cursor_id.clone(), cx)
++            })?
++            .await?;
++            this.update(cx, |this, cx| this.rewind_to_cursor(index, cursor_id, cx))?
++                .await
++                // The cause is in the text: a thread error shows an agent error's own message.
++                .map_err(|error| {
++                    anyhow!(
++                        "The files were restored, but the conversation could not be rewound: {error:#}"
++                    )
++                })
++        })
++    }
++}
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 89dd01c8..e952e048 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -96,7 +96,7 @@ const CLAUDE_FORK_AT_META_KEY: &str = "_claude/forkAt";
+ /// Advertised (`agentCapabilities._meta`) by a plus adapter that sends session cursors to a client
+ /// declaring them, and set on a `before:` cursor's `fork` capability `_meta`; also the method
+ /// that puts the files back to their state at such a cursor (Zeo next §6.33, parity item 274).
+-const CLAUDE_RESTORE_FILES_CAPABILITY: &str = "_claude/restoreFiles";
++const CLAUDE_RESTORE_FILES_CAPABILITY: &str = acp_thread::RESTORE_FILES_CAPABILITY;
+ /// The most `_claude/tasks/output` serves; the adapter clamps to the same value.
+ const CLAUDE_TASKS_OUTPUT_MAX_BYTES: u64 = 1_048_576;
+ async fn close_session_and_drain(
+@@ -924,7 +924,9 @@ fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::Cli
+         )
+         .compaction(acp::CompactionCapabilities::new())
+         .notices(acp::NoticeCapabilities::new())
+-        .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new));
++        .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new))
++        // Zeo 0450: the agent then marks the cursors `session/rewind` takes.
++        .rewind(acp_beta.then(acp::SessionRewindCapabilities::new));
+ 
+     acp::ClientCapabilities::new()
+         .fs(acp::FileSystemCapabilities::new()
+@@ -2464,6 +2466,9 @@ mod turn_cursor_tests;
+ #[cfg(test)]
+ mod turn_cursor_rewind_tests;
+ 
++#[cfg(test)]
++mod session_rewind_tests;
++
+ #[cfg(test)]
+ mod rewind_tests;
+ 
+@@ -2816,6 +2821,63 @@ impl AgentConnection for AcpConnection {
+             .spawn(async move { parse_rewind_answer(&request.await?) })
+     }
+ 
++    /// Zeo 0450: `session/rewind` over v1. `session_rewound`, which changes the thread, is sent
++    /// before the response but applied from the foreground queue: the queue is drained, so the
++    /// caller finds the thread already rewound, as v2's `scoped_request` leaves it.
++    fn rewind_session(
++        &self,
++        session_id: &acp_v2::SessionId,
++        cursor_id: acp_v2::CursorId,
++        cx: &mut App,
++    ) -> Task<Result<()>> {
++        log::info!("zeo_session_rewind event=request session={session_id}");
++        let request = acp::RewindSessionRequest::new(
++            acp::SessionId::new(session_id.0.clone()),
++            acp::CursorId::new(cursor_id.0),
++        );
++        let connection = self.connection.clone();
++        let dispatch_tx = self.dispatch_tx.clone();
++        let session_id = session_id.clone();
++        cx.foreground_executor().spawn(async move {
++            let response = connection.send_request(request).block_task().await;
++            drain_foreground_queue(&dispatch_tx).await?;
++            match response {
++                Ok(_) => {
++                    log::info!("zeo_session_rewind event=rewound session={session_id}");
++                    Ok(())
++                }
++                Err(error) => {
++                    log::warn!(
++                        "zeo_session_rewind event=failed session={session_id} code={}",
++                        error.code
++                    );
++                    Err(map_acp_error(error))
++                }
++            }
++        })
++    }
++
++    fn restore_files_at(
++        &self,
++        session_id: &acp_v2::SessionId,
++        cursor_id: acp_v2::CursorId,
++        cx: &mut App,
++    ) -> Task<Result<()>> {
++        log::info!("zeo_session_rewind event=restore_files session={session_id}");
++        let restoring = send_task_request(
++            self.connection.clone(),
++            CLAUDE_RESTORE_FILES_CAPABILITY,
++            serde_json::json!({ "sessionId": session_id, "cursorId": cursor_id }),
++            session_id.to_string(),
++        );
++        cx.foreground_executor().spawn(async move {
++            let answer = restoring.await.map_err(|error| {
++                anyhow!("The files could not be restored, so nothing was changed: {error:#}")
++            })?;
++            parse_restore_files_answer(&answer)
++        })
++    }
++
+     fn supports_context_usage(&self) -> bool {
+         self.agent_advertises(CLAUDE_CONTEXT_CAPABILITY)
+     }
+diff --git a/crates/agent_servers/src/acp/v1/session_rewind_tests.rs b/crates/agent_servers/src/acp/v1/session_rewind_tests.rs
+new file mode 100644
+index 00000000..c22a4044
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v1/session_rewind_tests.rs
+@@ -0,0 +1,253 @@
++//! Zeo 0450: `session/rewind` over ACP v1, the in-place rewind Claude Agent (Plus) offers a client
++//! that declares it, with `turn_cursor_tests`'s scripted agent and over the real connection.
++//! Filter: `v1::session_rewind_tests`.
++
++use super::turn_cursor_tests::*;
++use super::*;
++use acp_thread::RewindTarget;
++use agent_client_protocol::{Client, Responder};
++use serde_json::json;
++
++const BEFORE_SECOND: &str = "before:p2";
++
++fn notify(
++    session_id: &acp::SessionId,
++    cx: &ConnectionTo<Client>,
++    update: serde_json::Value,
++) -> std::result::Result<(), agent_client_protocol::Error> {
++    cx.send_notification(
++        serde_json::from_value::<acp::SessionNotification>(
++            json!({ "sessionId": session_id, "update": update }),
++        )
++        .expect("a session update"),
++    )
++}
++
++fn message(kind: &str, id: &str, text: &str) -> serde_json::Value {
++    json!({
++        "sessionUpdate": kind,
++        "messageId": id,
++        "content": { "type": "text", "text": text },
++    })
++}
++
++/// Two turns; the first prompt has no cursor, as plus's first never has.
++pub(super) fn replay_two_turns(
++    session_id: &acp::SessionId,
++    cx: &ConnectionTo<Client>,
++) -> std::result::Result<(), agent_client_protocol::Error> {
++    for update in [
++        message("user_message_chunk", "u1", "first"),
++        message("agent_message_chunk", "m1", "one"),
++        json!({
++            "sessionUpdate": "cursor_update",
++            "cursorId": BEFORE_SECOND,
++            "anchor": { "type": "agent_message", "messageId": "m1", "position": "after" },
++            "capabilities": {
++                "fork": { "_meta": { "_claude/restoreFiles": { "version": 1 } } },
++                "rewind": {},
++            },
++        }),
++        message("user_message_chunk", "u2", "second"),
++        message("agent_message_chunk", "m2", "two"),
++    ] {
++        notify(session_id, cx, update)?;
++    }
++    Ok(())
++}
++
++pub(super) fn answer_rewind(
++    answer: Option<RewindAnswer>,
++    request: acp::RewindSessionRequest,
++    responder: Responder<acp::RewindSessionResponse, agent_client_protocol::V1>,
++    cx: &ConnectionTo<Client>,
++) -> std::result::Result<(), agent_client_protocol::Error> {
++    match answer {
++        Some(RewindAnswer::Rewound) => {
++            notify(
++                &request.session_id,
++                cx,
++                json!({ "sessionUpdate": "session_rewound", "cursorId": request.cursor_id }),
++            )?;
++            responder.respond(acp::RewindSessionResponse::new())
++        }
++        Some(RewindAnswer::Unconfirmed) => responder.respond(acp::RewindSessionResponse::new()),
++        Some(RewindAnswer::StaleCursor) => {
++            responder.respond_with_error(agent_client_protocol::Error::invalid_params())
++        }
++        Some(RewindAnswer::Failed) => {
++            responder.respond_with_error(agent_client_protocol::Error::internal_error())
++        }
++        None => responder.respond_with_error(agent_client_protocol::Error::method_not_found()),
++    }
++}
++
++async fn two_turns(
++    script: Script,
++    cx: &mut gpui::TestAppContext,
++) -> (CursorAgent, Entity<AcpThread>) {
++    let agent = CursorAgent::connect(script, cx).await;
++    let thread = agent.open_parent(cx).await;
++    thread.read_with(cx, |thread, _| {
++        assert_eq!(thread.entries().len(), 4, "two replayed turns")
++    });
++    (agent, thread)
++}
++
++fn answering(answer: RewindAnswer) -> Script {
++    Script {
++        session_rewind: Some(answer),
++        ..Script::default()
++    }
++}
++
++async fn rewind(
++    thread: &Entity<AcpThread>,
++    restore_files: bool,
++    cx: &mut gpui::TestAppContext,
++) -> Result<()> {
++    let result = thread
++        .update(cx, |thread, cx| {
++            thread.rewind_message(2, acp_v2::CursorId::new(BEFORE_SECOND), restore_files, cx)
++        })
++        .await;
++    cx.run_until_parked();
++    result
++}
++
++fn second_is_editable(thread: &Entity<AcpThread>, cx: &mut gpui::TestAppContext) -> bool {
++    thread.read_with(cx, |thread, cx| thread.edit_target(2, cx).is_some())
++}
++
++/// Plus marks cursors for `session/rewind` only for a client that declares it with the cursors.
++#[test]
++fn zeo_declares_session_rewind_with_the_cursors() {
++    let session = |acp_beta| {
++        serde_json::to_value(client_capabilities_for_agent(
++            &AgentId::new("claude-acp"),
++            acp_beta,
++        ))
++        .expect("capabilities serialize")["session"]
++            .clone()
++    };
++    assert_eq!(session(true)["rewind"], json!({}));
++    assert_eq!(session(true)["cursors"], json!({}));
++    assert_eq!(session(false).get("rewind"), None);
++}
++
++#[gpui::test]
++async fn a_message_after_a_rewind_cursor_is_editable(cx: &mut gpui::TestAppContext) {
++    let (_agent, thread) = two_turns(answering(RewindAnswer::Rewound), cx).await;
++    thread.read_with(cx, |thread, cx| {
++        assert_eq!(thread.edit_target(0, cx), None, "the first has no cursor");
++        let cursor = acp_v2::CursorId::new(BEFORE_SECOND);
++        assert_eq!(
++            thread.edit_target(2, cx),
++            Some(RewindTarget::Cursor(cursor.clone()))
++        );
++        assert!(thread.restores_files_at(&cursor));
++        assert!(!thread.restores_files_at(&acp_v2::CursorId::new("after:m2")));
++    });
++}
++
++/// The thread is already cut when the rewind answers, so the new prompt goes after the cut.
++#[gpui::test]
++async fn a_rewind_cuts_the_thread_before_it_answers(cx: &mut gpui::TestAppContext) {
++    let (agent, thread) = two_turns(answering(RewindAnswer::Rewound), cx).await;
++    let rewinding = thread.update(cx, |thread, cx| {
++        thread.rewind_message(2, acp_v2::CursorId::new(BEFORE_SECOND), false, cx)
++    });
++    rewinding.await.expect("rewound");
++    thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 2));
++    assert_eq!(agent.events(), ["session/rewind before:p2"]);
++}
++
++#[gpui::test]
++async fn a_rewind_with_the_files_restores_them_first(cx: &mut gpui::TestAppContext) {
++    let (agent, thread) = two_turns(answering(RewindAnswer::Rewound), cx).await;
++    rewind(&thread, true, cx).await.expect("rewound");
++    assert_eq!(
++        agent.events(),
++        [
++            r#"_claude/restoreFiles {"sessionId":"parent-1","cursorId":"before:p2"}"#,
++            "session/rewind before:p2",
++        ],
++        "the rewind takes the cursor away, so the files come first"
++    );
++    thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 2));
++}
++
++/// Hostile: files that could not be restored leave the conversation whole.
++#[gpui::test]
++async fn files_that_stay_stop_the_rewind(cx: &mut gpui::TestAppContext) {
++    let (agent, thread) = two_turns(
++        Script {
++            restore_answer: json!({ "status": "failed", "message": "no checkpoint" }),
++            ..answering(RewindAnswer::Rewound)
++        },
++        cx,
++    )
++    .await;
++    let error = rewind(&thread, true, cx).await.unwrap_err().to_string();
++    assert!(error.contains("nothing was changed"), "{error}");
++    assert_eq!(agent.events().len(), 1, "{:?}", agent.events());
++    thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 4));
++    assert!(second_is_editable(&thread, cx));
++}
++
++/// Hostile: the files went back and the conversation did not -- the error must say both.
++#[gpui::test]
++async fn a_rewind_that_fails_after_the_files_says_so(cx: &mut gpui::TestAppContext) {
++    let (_agent, thread) = two_turns(answering(RewindAnswer::Failed), cx).await;
++    let error = rewind(&thread, true, cx).await.unwrap_err().to_string();
++    assert!(error.contains("files were restored"), "{error}");
++    assert!(
++        second_is_editable(&thread, cx),
++        "an internal error can be retried"
++    );
++}
++
++/// A compaction moves older cursors out of reach: the agent refuses one the thread still holds.
++#[gpui::test]
++async fn a_refused_cursor_is_no_longer_offered(cx: &mut gpui::TestAppContext) {
++    let (_agent, thread) = two_turns(answering(RewindAnswer::StaleCursor), cx).await;
++    assert!(rewind(&thread, false, cx).await.is_err());
++    thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 4));
++    assert!(!second_is_editable(&thread, cx));
++}
++
++/// Hostile: a response without `session_rewound` is not a rewind, so nothing is sent after it.
++#[gpui::test]
++async fn an_unconfirmed_rewind_is_an_error(cx: &mut gpui::TestAppContext) {
++    let (_agent, thread) = two_turns(answering(RewindAnswer::Unconfirmed), cx).await;
++    let error = rewind(&thread, false, cx).await.unwrap_err().to_string();
++    assert!(error.contains("did not confirm"), "{error}");
++    thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 4));
++}
++
++/// A cursor taken back while its message is on screen: the row has to be drawn again, or it
++/// keeps an edit box that can no longer be sent.
++#[gpui::test]
++async fn a_cursor_taken_back_redraws_its_message(cx: &mut gpui::TestAppContext) {
++    let (_agent, thread) = two_turns(answering(RewindAnswer::Rewound), cx).await;
++    let redrawn = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
++    let _subscription = cx.update(|cx| {
++        let redrawn = redrawn.clone();
++        cx.subscribe(&thread, move |_, event, _| {
++            if let acp_thread::AcpThreadEvent::EntryUpdated(index) = event {
++                redrawn.borrow_mut().push(*index);
++            }
++        })
++    });
++    let cleared = serde_json::from_value(json!({
++        "sessionUpdate": "cursor_update",
++        "cursorId": BEFORE_SECOND,
++        "capabilities": null,
++    }))
++    .expect("a session update");
++    thread
++        .update(cx, |thread, cx| thread.handle_session_update(cleared, cx))
++        .expect("applied");
++    assert_eq!(*redrawn.borrow(), [2]);
++    assert!(!second_is_editable(&thread, cx));
++}
+diff --git a/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs b/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs
+index 0f08dd7e..74239b01 100644
+--- a/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs
++++ b/crates/agent_servers/src/acp/v1/turn_cursor_tests.rs
+@@ -28,6 +28,22 @@ pub(super) struct Script {
+     pub(super) restore_answer: serde_json::Value,
+     /// Answers `session/load` of this session with an error.
+     pub(super) refuse_load: Option<&'static str>,
++    /// 0450: replays two turns on `session/load`, the second one's prompt after a cursor that
++    /// takes `session/rewind`; and how the agent answers that request.
++    pub(super) session_rewind: Option<RewindAnswer>,
++}
++
++/// How the scripted agent answers `session/rewind` (0450).
++#[derive(Clone, Copy, PartialEq)]
++pub(super) enum RewindAnswer {
++    /// `session_rewound`, then the response.
++    Rewound,
++    /// The response alone.
++    Unconfirmed,
++    /// The cursor is no longer one the session can be rewound to.
++    StaleCursor,
++    /// The cut did not happen, and a retry can succeed.
++    Failed,
+ }
+ 
+ impl Default for Script {
+@@ -37,6 +53,7 @@ impl Default for Script {
+             restore_files: true,
+             refuse_fork: false,
+             refuse_load: None,
++            session_rewind: None,
+             restore_answer: json!({
+                 "status": "restored", "filesChanged": ["a.rs"], "insertions": 1, "deletions": 2,
+             }),
+@@ -103,7 +120,8 @@ impl CursorAgent {
+                 {
+                     let lifecycle = lifecycle.clone();
+                     let refuse = script.refuse_load;
+-                    async move |req: acp::LoadSessionRequest, responder, _cx| {
++                    let replay = script.session_rewind.is_some();
++                    async move |req: acp::LoadSessionRequest, responder, cx| {
+                         let id = req.session_id.0.to_string();
+                         lifecycle
+                             .lock()
+@@ -113,6 +131,9 @@ impl CursorAgent {
+                             return responder
+                                 .respond_with_error(agent_client_protocol::Error::internal_error());
+                         }
++                        if replay {
++                            super::session_rewind_tests::replay_two_turns(&req.session_id, &cx)?;
++                        }
+                         responder.respond(acp::LoadSessionResponse::new())
+                     }
+                 },
+@@ -153,6 +174,20 @@ impl CursorAgent {
+                 },
+                 agent_client_protocol::on_receive_request!(),
+             )
++            .on_receive_request(
++                {
++                    let events = events.clone();
++                    let answer = script.session_rewind;
++                    async move |req: acp::RewindSessionRequest, responder, cx| {
++                        events
++                            .lock()
++                            .expect("events")
++                            .push(format!("session/rewind {}", req.cursor_id.0));
++                        super::session_rewind_tests::answer_rewind(answer, req, responder, &cx)
++                    }
++                },
++                agent_client_protocol::on_receive_request!(),
++            )
+             .on_receive_notification(
+                 async move |_notif: acp::CancelNotification, _cx| Ok(()),
+                 agent_client_protocol::on_receive_notification!(),

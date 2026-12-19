@@ -1611,7 +1611,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="7de85334f17d1260bd7b1ab88657028a2973f9d9"
+EGIT_COMMIT="82c2690b36cd26636791e73126b94597a82556b4"
 # GPUI left the Zed repository at 2b464f8ca (2026-12-09): gpui, its platform
 # crates, http_client, refineable, scheduler and sum_tree are now a git
 # dependency on zed-industries/gpui. Zeo patches six of those crates, so the
@@ -1859,6 +1859,9 @@ DEPEND="
 # zeo-patches' `companions` table names, each with the patch that needs it; check-sync.sh
 # fails when one here is lower. A floor rises only when a patch needs it.
 # kyomei >= 0.10.0 since 0.63.0: 0394/0395 run `kyomei restore --host` and `kyomei move-dir`.
+# claude-agent-acp-plus >= 0.45.0 since 0.64.0 (operator, 2026-12-19): the first release with
+# session/rewind, which takes an edited message's own thread back (0450). Above the table's
+# 0.41.0 on purpose: with an older one Zeo works, and an edited message opens a sub-thread.
 # pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
 # inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
 # neither -> mupdf.
@@ -1871,7 +1874,7 @@ RDEPEND="
 	kyomei? ( >=app-crypt/kyomei-0.10.0 )
 	azukari? ( app-crypt/azukari )
 	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
-	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.41.0 )
+	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.45.0 )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
 	pdf? (
@@ -2150,6 +2153,10 @@ src_prepare() {
 		"${FILESDIR}/0370-agent-native-hooks-tool-input-as-claude-code-sees-it-subagentstop-no-file-read-per-call-background-deny.patch"
 		# 0371 (0.59.2): the en-US catalog follows 0369.
 		"${FILESDIR}/0371-zeo-i18n-the-catalog-follows-0369-the-hook-ask-prompt-and-its-cancel-message.patch"
+		# 0462 (operator, 2026-12-19): settings::ZEO_TEST_BUILD, true only in a test build, so no test
+		# finds the operator's own kyomei, kekkai, azukari or ssh-agent folder. Ungrouped and before 0398,
+		# its first user; the grouped ones (0217, 0223, 0235, 0270, 0393) apply later.
+		"${FILESDIR}/0462-settings-a-test-build-is-known-at-compile-time-so-no-test-reaches-the-operator-s-programs.patch"
 		# 0398 (§6.83 step 4): the companions table compiled in (crates/project/companions, held to
 		# zeo-patches' `companions` by check-sync.sh) and read against what Zeo finds; Plus or the TUI
 		# older than it fails to start as upstream's upgrade panel. Ungrouped: the adapters need no flag,
@@ -2177,6 +2184,26 @@ src_prepare() {
 		# 0412 (§6.61, finding 2, operator 2026-12-18): a REPL session's kernel waits for worktree trust,
 		# as 0401's notebook kernel does. On 0401.
 		"${FILESDIR}/0412-repl-a-repl-session-s-kernel-waits-for-worktree-trust.patch"
+		# 0440-0442 (r30 stage 8, operator 2026-12-19): three editor features from upstream Zed
+		# discussions, as Zeo patches. They change only upstream code every build has (git_ui,
+		# workspace, gpui, theme, ui), so UNGROUPED.
+		# 0440 (#68292): the git panel's Sort By gains lines_changed, lines_added and lines_removed.
+		"${FILESDIR}/0440-git-ui-the-git-panel-sorts-by-lines-changed-added-or-removed.patch"
+		# 0441 (#24435): open_links_with, an argument list in the USER's settings only, runs that
+		# program with an http/https link as its last argument -- no shell.
+		"${FILESDIR}/0441-workspace-gpui-web-links-open-with-the-program-the-user-s-settings-name.patch"
+		# 0442 (#46803): the theme tokens tab.active_border and tab.inactive_border, only made
+		# available; unset, a tab's border is `border`, as before.
+		"${FILESDIR}/0442-theme-ui-tab-active-border-and-tab-inactive-border-are-theme-tokens.patch"
+		# 0443: the catalog follows 0440 in sixteen languages.
+		"${FILESDIR}/0443-zeo-i18n-the-catalog-follows-0440-in-sixteen-languages.patch"
+		# 0459: closing a notebook's tab ends its kernel. Upstream code, ungrouped. On 0401, 0411.
+		"${FILESDIR}/0459-repl-a-closed-notebook-s-kernel-ends-with-its-tab.patch"
+		# 0457: a text field of the Settings window, cleared right after Enter saved it, stays clear.
+		# Zed's own field, so UNGROUPED.
+		"${FILESDIR}/0457-settings-ui-a-text-field-cleared-after-it-was-saved-stays-clear.patch"
+		# 0460: Escape cancels a translated prompt, and its question is translated. UNGROUPED, on 0195.
+		"${FILESDIR}/0460-ui-prompt-escape-cancels-a-prompt-and-its-question-is-translated-in-every-language.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2749,6 +2776,41 @@ src_prepare() {
 			# half of the operator's breadcrumb fix (2026-12-17), split from 0409 on 2026-12-18. On 0172,
 			# and 0382 for its test's page.
 			"${FILESDIR}/0410-settings-ui-0172-s-zeo-badge-stays-beside-the-page-s-name-in-a-long-breadcrumb.patch"
+			"${FILESDIR}/0418-agent-ui-up-opens-the-message-history-card-only-from-the-start-of-the-draft-ctrl-up-from-anywhere.patch"
+			"${FILESDIR}/0419-sidebar-the-drill-in-view-opens-on-a-double-click-or-right-and-left-goes-back.patch"
+			"${FILESDIR}/0420-zeo-i18n-the-catalog-follows-0418-and-0419-in-sixteen-languages.patch"
+			"${FILESDIR}/0421-agent-ui-settings-ui-spelling-corrections-are-the-composer-menu-s-last-section-the-suggestion-card-and-strip-are-removed.patch"
+			"${FILESDIR}/0422-spell-check-the-word-being-typed-is-completed-from-the-history-then-from-the-dictionaries-by-prefix.patch"
+			"${FILESDIR}/0423-agent-ui-settings-ui-the-grey-text-completes-the-word-being-typed-with-a-setting-of-its-own.patch"
+			"${FILESDIR}/0424-zeo-i18n-the-catalog-follows-0421-and-0423-in-sixteen-languages.patch"
+			"${FILESDIR}/0425-agent-ui-editor-the-spell-checker-also-serves-the-question-card-the-btw-field-the-thread-description-and-the-title.patch"
+			"${FILESDIR}/0426-agent-ui-the-btw-card-has-a-menu-back-to-the-composer-a-new-sub-thread-a-fork.patch"
+			"${FILESDIR}/0427-zeo-i18n-the-catalog-follows-0426-in-sixteen-languages.patch"
+			"${FILESDIR}/0428-agent-ui-spell-check-the-dictionary-completes-a-word-from-four-letters-and-a-word-being-completed-has-no-underline.patch"
+			"${FILESDIR}/0429-zeo-i18n-the-catalog-follows-0428-in-sixteen-languages.patch"
+			"${FILESDIR}/0430-agent-ui-a-word-just-completed-is-not-completed-again-until-its-letters-change.patch"
+			"${FILESDIR}/0431-sidebar-agent-ui-the-sidebar-s-rename-editor-has-the-thread-title-s-spell-checker.patch"
+			"${FILESDIR}/0432-agent-ui-sub-threads-are-one-level-deep-what-a-sub-thread-opens-is-its-sibling.patch"
+			"${FILESDIR}/0433-agent-ui-the-grandchildren-older-builds-made-move-once-under-their-family-s-first-thread.patch"
+			"${FILESDIR}/0434-sidebar-a-pinned-thread-s-sub-threads-follow-it-into-the-pinned-section.patch"
+			"${FILESDIR}/0435-sidebar-the-drill-in-view-is-the-thread-list-filtered-with-its-rows-search-and-keys.patch"
+			"${FILESDIR}/0436-zeo-i18n-the-catalog-follows-0433-in-sixteen-languages.patch"
+			"${FILESDIR}/0450-agent-servers-acp-thread-session-rewind-over-acp-v1-with-the-files-taken-back-first.patch"
+			"${FILESDIR}/0451-agent-ui-sending-an-edited-message-asks-whether-the-files-go-back-too-and-rewinds.patch"
+			"${FILESDIR}/0452-agent-ui-an-agent-that-cannot-rewind-in-place-sends-the-edited-message-in-a-sub-thread.patch"
+			"${FILESDIR}/0453-zeo-i18n-what-sending-an-edited-message-asks-in-the-fifteen-other-languages.patch"
+			"${FILESDIR}/0455-acp-thread-agent-ui-rewind-to-here-puts-the-files-first-and-offers-them-only-where-the-agent-has-a-copy.patch"
+			"${FILESDIR}/0456-acp-thread-agent-ui-a-message-the-agent-only-forks-before-is-edited-into-a-sub-thread.patch"
+			"${FILESDIR}/0458-agent-ui-a-sent-message-has-the-composer-s-spelling-only-while-it-is-being-edited.patch"
+			"${FILESDIR}/0461-acp-thread-agent-ui-fork-and-rewind-only-where-the-end-of-the-turn-is-certain.patch"
+			# 0444-0445 (r30 stage 6, operator 2026-12-18): the "Zeo edit" badge on what is Zed's but
+			# changed by Zeo, the "Zeo" badge in the navbar, a guard for rows without one, and rows for
+			# the settings that lived in settings.json only. 0446 (devtools-panel) and 0447 (voice)
+			# fill in two files 0445 leaves empty.
+			# 0448 (r30 stage 5): on an empty thread the /btw card floats on the composer's toolbar.
+			"${FILESDIR}/0444-settings-ui-the-zeo-edit-badge-badges-in-the-navbar-and-a-guard-for-rows-without-one.patch"
+			"${FILESDIR}/0445-settings-ui-zeo-i18n-the-settings-that-lived-in-settings-json-only-get-their-rows.patch"
+			"${FILESDIR}/0448-agent-ui-on-an-empty-thread-the-btw-card-floats-on-the-composer-s-toolbar.patch"
 		)
 	fi
 
@@ -3080,6 +3142,8 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0063-devtools-panel.patch" )
 		# 0184: the devtools panel's notices in en-US and pt-BR. On 0063.
 		PATCHES+=( "${FILESDIR}/0184-agent-ui-the-devtools-panel-s-notices-speak-pt-br.patch" )
+		# 0446: the devtools settings get rows on AI > Browser Devtools. Fills in 0445's file.
+		PATCHES+=( "${FILESDIR}/0446-settings-ui-the-devtools-settings-get-their-rows.patch" )
 	fi
 
 	# 0066 (story 042): the Epic Stories panel -- a read-only dock panel of the
@@ -3107,7 +3171,19 @@ src_prepare() {
 			"${FILESDIR}/0085-agent-ui-voice-button-beside-add-context.patch"
 			# 0185: voice input in en-US and pt-BR. On 0085.
 			"${FILESDIR}/0185-agent-ui-voice-input-voice-input-speaks-pt-br.patch"
+			# 0447: the voice input settings get rows on AI > Voice Input. Fills in 0445's file.
+			"${FILESDIR}/0447-settings-ui-the-voice-input-settings-get-their-rows.patch"
 		)
+	fi
+
+	# 0449: kekkai's path, the jails' ssh-agent, the older jails' Claude folder and the ai-memory
+	# address get controls in Settings.
+	if use kekkai; then
+		PATCHES+=( "${FILESDIR}/0449-agent-sandbox-settings-ui-the-kekkai-path-the-jails-ssh-agent-and-the-ai-memory-address-get-controls.patch" )
+	fi
+	# 0454: the kyomei program's path gets a row in Settings, reachable before kyomei is found.
+	if use kyomei; then
+		PATCHES+=( "${FILESDIR}/0454-settings-ui-zeo-kyomei-the-kyomei-program-s-path-gets-a-row-reachable-before-kyomei-is-found.patch" )
 	fi
 
 	# 0050 and 0051 change tests only -- nothing in them reaches the binary -- so

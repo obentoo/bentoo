@@ -1,0 +1,560 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0300
+Subject: [PATCH] agent_ui: sending an edited message asks whether the files go
+ back too, and rewinds
+
+With 0450 a sent message opens upstream's edit box. Sending it would remove
+the rest of the conversation at once and leave the files as they were. The
+operator's decision (2026-12-18): a question every time, "Conversation and
+Files" or "Conversation Only", the first one focused, so Enter takes it.
+
+Cancel leaves the edited text in its box. Where the agent has no copy of
+the files at that message (the cursor does not carry
+`_claude/restoreFiles`) the files answer is left out and the text says so.
+What upstream did here moves, unchanged but for the files, to
+`thread_view/message_rewind.rs`; the thread is checked again after the
+answer, since it may have moved on. The native agent's edit, which keeps
+its own checkpoints, asks nothing, as before.
+
+Upstream's `test_v2_regenerate_waits_for_rewind_before_resending` answers
+the question. Tests (agent_ui; filter `message_rewind`): seven. Red, one
+probe at a time: the files offered without a copy; Cancel rewinding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/crates/acp_thread/src/connection.rs b/crates/acp_thread/src/connection.rs
+index 0510dc69..4f0ae8be 100644
+--- a/crates/acp_thread/src/connection.rs
++++ b/crates/acp_thread/src/connection.rs
+@@ -1354,6 +1354,8 @@ mod test_support {
+         receipt_prompt: Arc<Mutex<Option<Vec<acp_v2::ContentBlock>>>>,
+         next_truncate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+         next_rewind_response: Arc<Mutex<Option<oneshot::Receiver<Result<()>>>>>,
++        /// Zeo 0451: the cursors the files were put back to, in order.
++        restored_files_at: Arc<Mutex<Vec<acp_v2::CursorId>>>,
+         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+         forked_from: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
+@@ -1410,6 +1412,7 @@ mod test_support {
+                 receipt_prompt: Default::default(),
+                 next_truncate: Default::default(),
+                 next_rewind_response: Default::default(),
++                restored_files_at: Default::default(),
+                 close_session_calls: Default::default(),
+                 forked_from: Default::default(),
+                 next_close_responses: Default::default(),
+@@ -1574,6 +1577,10 @@ mod test_support {
+             sender
+         }
+ 
++        pub fn restored_files_at(&self) -> Vec<acp_v2::CursorId> {
++            self.restored_files_at.lock().clone()
++        }
++
+         pub fn defer_next_rewind_response(&self) -> oneshot::Sender<Result<()>> {
+             let (sender, receiver) = oneshot::channel();
+             assert!(self.next_rewind_response.lock().replace(receiver).is_none());
+@@ -2070,6 +2077,16 @@ mod test_support {
+             }
+         }
+ 
++        fn restore_files_at(
++            &self,
++            _session_id: &acp_v2::SessionId,
++            cursor_id: acp_v2::CursorId,
++            _cx: &mut App,
++        ) -> Task<Result<()>> {
++            self.restored_files_at.lock().push(cursor_id);
++            Task::ready(Ok(()))
++        }
++
+         fn truncate(
+             &self,
+             _session_id: &acp_v2::SessionId,
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 31bfc8e7..0bfb30ef 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -4650,6 +4650,8 @@ pub(crate) mod tests {
+ 
+     mod story_model_tests;
+ 
++    mod message_rewind_tests;
++
+     mod recall_tests;
+ 
+     mod open_message_history_tests;
+@@ -17222,6 +17224,9 @@ pub(crate) mod tests {
+                 view.regenerate(1, editor.clone(), window, cx)
+             });
+             cx.run_until_parked();
++            // Zeo 0451 asks before every rewind.
++            cx.simulate_prompt_answer("Conversation Only");
++            cx.run_until_parked();
+             response
+         };
+ 
+diff --git a/crates/agent_ui/src/conversation_view/tests/message_rewind_tests.rs b/crates/agent_ui/src/conversation_view/tests/message_rewind_tests.rs
+new file mode 100644
+index 00000000..99c2cb97
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/tests/message_rewind_tests.rs
+@@ -0,0 +1,229 @@
++//! Zeo 0451: sending an edited message asks, every time, whether the files go back too, and only
++//! then rewinds. The rewind itself is upstream's, tested beside its own code, and 0450's.
++//! Filter: `message_rewind`.
++
++use super::*;
++
++const CURSOR: &str = "before:second";
++
++struct Edited {
++    connection: StubAgentConnection,
++    thread: Entity<AcpThread>,
++    view: Entity<ThreadView>,
++    editor: Entity<MessageEditor>,
++}
++
++/// An agent message, then a sent message the agent can rewind to, edited to "Edited".
++async fn edited(restores_files: bool, cx: &mut TestAppContext) -> (Edited, &mut VisualTestContext) {
++    init_test(cx);
++    cx.update(|cx| cx.update_flags(false, vec!["acp-beta".into()]));
++    let connection = StubAgentConnection::new()
++        .with_supports_truncate(false)
++        .with_receipt_submissions(true);
++    let (conversation, cx) =
++        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
++    add_to_workspace(conversation.clone(), cx);
++    let view = active_thread(&conversation, cx);
++    let thread = view.read_with(cx, |view, _| view.thread.clone());
++    thread.update(cx, |thread, cx| {
++        thread
++            .upsert_assistant_message(
++                acp_v2::AgentMessage::new("first").content(vec!["First".into()]),
++                cx,
++            )
++            .expect("a reply");
++        thread
++            .upsert_user_message(
++                acp_v2::UserMessage::new("second").content(vec!["Original".into()]),
++                cx,
++            )
++            .expect("a prompt");
++        let mut fork = acp_v2::CursorForkCapabilities::new();
++        if restores_files {
++            fork = fork.meta(acp_v2::Meta::from_iter([(
++                acp_thread::RESTORE_FILES_CAPABILITY.to_string(),
++                serde_json::json!({ "version": 1 }),
++            )]));
++        }
++        thread.apply_cursor_update(
++            acp_v2::CursorUpdate::new(CURSOR)
++                .anchor(acp_v2::CursorAnchor::AgentMessage(
++                    acp_v2::CursorMessageAnchor::new("first", acp_v2::CursorAnchorPosition::After),
++                ))
++                .capabilities(
++                    acp_v2::CursorCapabilities::new()
++                        .fork(fork)
++                        .rewind(acp_v2::CursorRewindCapabilities::new()),
++                ),
++            cx,
++        );
++    });
++    cx.run_until_parked();
++    let editor = view.read_with(cx, |view, cx| {
++        view.entry_view_state
++            .read(cx)
++            .entry(1)
++            .and_then(|entry| entry.message_editor())
++            .cloned()
++            .expect("the sent message's editor")
++    });
++    cx.focus(&editor);
++    editor.update_in(cx, |editor, window, cx| {
++        editor.set_text("Edited", window, cx)
++    });
++    let edited = Edited {
++        connection,
++        thread,
++        view,
++        editor,
++    };
++    (edited, cx)
++}
++
++impl Edited {
++    fn send(&self, cx: &mut VisualTestContext) {
++        self.view.update_in(cx, |view, window, cx| {
++            view.regenerate(1, self.editor.clone(), window, cx)
++        });
++        cx.run_until_parked();
++    }
++
++    /// Confirms a rewind the way an agent does: the update, then the response.
++    fn confirm(
++        &self,
++        response: futures::channel::oneshot::Sender<anyhow::Result<()>>,
++        cx: &mut VisualTestContext,
++    ) {
++        self.thread.update(cx, |thread, cx| {
++            thread
++                .apply_session_rewound(CURSOR.into(), cx)
++                .expect("rewound")
++        });
++        response.send(Ok(())).expect("a rewind waits");
++        cx.run_until_parked();
++    }
++}
++
++#[gpui::test]
++async fn message_rewind_asks_before_anything_is_sent(cx: &mut TestAppContext) {
++    let (edited, cx) = edited(true, cx).await;
++    edited.send(cx);
++    assert!(cx.has_pending_prompt(), "the question");
++    let (title, detail) = cx.pending_prompt().expect("the question");
++    assert_eq!(title, "Rewind to this message?");
++    assert!(
++        detail.contains("takes back the edits the agent made"),
++        "{detail}"
++    );
++    assert!(edited.connection.restored_files_at().is_empty());
++    assert!(edited.connection.take_receipt_prompt().is_none());
++}
++
++/// The first answer is the one Enter takes in Zeo's prompt and in the platforms' dialogs.
++#[gpui::test]
++fn message_rewind_focuses_conversation_and_files(cx: &mut TestAppContext) {
++    init_test(cx);
++    let answers = |offers_files| -> Vec<(String, Option<bool>)> {
++        super::thread_view::message_rewind::rewind_answers(offers_files)
++            .into_iter()
++            .map(|(label, choice)| (label.to_string(), choice))
++            .collect()
++    };
++    assert_eq!(
++        answers(true),
++        [
++            ("Conversation and Files".into(), Some(true)),
++            ("Conversation Only".into(), Some(false)),
++            ("Cancel".into(), None),
++        ]
++    );
++    assert_eq!(
++        answers(false),
++        [
++            ("Conversation Only".into(), Some(false)),
++            ("Cancel".into(), None)
++        ]
++    );
++}
++
++#[gpui::test]
++async fn message_rewind_with_the_files_restores_them_and_sends(cx: &mut TestAppContext) {
++    let (edited, cx) = edited(true, cx).await;
++    let response = edited.connection.defer_next_rewind_response();
++    let _receipt = edited.connection.defer_next_receipt_response();
++    edited.send(cx);
++    cx.simulate_prompt_answer("Conversation and Files");
++    cx.run_until_parked();
++    assert_eq!(edited.connection.restored_files_at(), [CURSOR.into()]);
++    assert!(
++        edited.connection.take_receipt_prompt().is_none(),
++        "not before the agent confirms the rewind"
++    );
++    edited.confirm(response, cx);
++    assert_eq!(
++        edited.connection.take_receipt_prompt(),
++        Some(vec!["Edited".into()])
++    );
++}
++
++#[gpui::test]
++async fn message_rewind_of_the_conversation_leaves_the_files(cx: &mut TestAppContext) {
++    let (edited, cx) = edited(true, cx).await;
++    let response = edited.connection.defer_next_rewind_response();
++    let _receipt = edited.connection.defer_next_receipt_response();
++    edited.send(cx);
++    cx.simulate_prompt_answer("Conversation Only");
++    cx.run_until_parked();
++    edited.confirm(response, cx);
++    assert!(edited.connection.restored_files_at().is_empty());
++    assert_eq!(
++        edited.connection.take_receipt_prompt(),
++        Some(vec!["Edited".into()])
++    );
++}
++
++#[gpui::test]
++async fn message_rewind_cancelled_keeps_the_edit_and_the_thread(cx: &mut TestAppContext) {
++    let (edited, cx) = edited(true, cx).await;
++    edited.send(cx);
++    cx.simulate_prompt_answer("Cancel");
++    cx.run_until_parked();
++    assert!(edited.connection.restored_files_at().is_empty());
++    assert!(edited.connection.take_receipt_prompt().is_none());
++    let text = edited.editor.read_with(cx, |editor, cx| editor.text(cx));
++    assert_eq!(text, "Edited");
++    let entries = edited
++        .thread
++        .read_with(cx, |thread, _| thread.entries().len());
++    assert_eq!(entries, 2);
++
++    // And the next one asks again.
++    edited.send(cx);
++    assert!(cx.has_pending_prompt());
++}
++
++#[gpui::test]
++async fn message_rewind_without_a_copy_of_the_files_says_so(cx: &mut TestAppContext) {
++    let (edited, cx) = edited(false, cx).await;
++    edited.send(cx);
++    let (_, detail) = cx.pending_prompt().expect("the question");
++    assert!(detail.contains("The files stay as they are"), "{detail}");
++}
++
++/// Hostile: the agent took the cursor away while the question was open.
++#[gpui::test]
++async fn message_rewind_answered_too_late_does_nothing(cx: &mut TestAppContext) {
++    let (edited, cx) = edited(true, cx).await;
++    edited.send(cx);
++    edited.thread.update(cx, |thread, cx| {
++        thread.apply_cursor_update(
++            acp_v2::CursorUpdate::new(CURSOR)
++                .capabilities(agent_client_protocol::schema::MaybeUndefined::Null),
++            cx,
++        );
++    });
++    cx.simulate_prompt_answer("Conversation and Files");
++    cx.run_until_parked();
++    assert!(edited.connection.restored_files_at().is_empty());
++    assert!(edited.connection.take_receipt_prompt().is_none());
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index bec768b8..784a57d1 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -592,6 +592,7 @@ mod context_usage_report;
+ mod copy_range;
+ mod hooks_review_callout;
+ mod message_history_card;
++pub(crate) mod message_rewind;
+ mod pinned_message;
+ mod plan_completed_filter;
+ mod queue_side_question;
+@@ -3206,38 +3207,10 @@ impl ThreadView {
+ 
+         let client_id = match thread.read(cx).edit_target(entry_ix, cx) {
+             Some(RewindTarget::Native(client_id)) => client_id,
++            // Zeo 0451: asks whether the files go back too; `message_rewind` then does what
++            // upstream did here.
+             Some(RewindTarget::Cursor(cursor_id)) => {
+-                // Resolve mentions and check the replacement before asking the agent
+-                // to permanently remove history. Keep queued prompts paused through
+-                // the idle update that can precede the rewind.
+-                let contents = self.resolve_message_contents(&message_editor, cx);
+-                let replacement = cx.spawn_in(window, async move |this, cx| {
+-                    let (contents, buffers) = contents.await?;
+-                    if contents.is_empty() {
+-                        return Ok(None);
+-                    }
+-                    thread.read_with(cx, |thread, _| thread.validate_prompt_content(&contents))?;
+-                    let rewind = thread.update(cx, |thread, cx| {
+-                        thread.rewind_to_cursor(entry_ix, cursor_id, cx)
+-                    });
+-                    if let Err(error) = rewind.await {
+-                        // Revoking the cursor restores the original text in the row.
+-                        thread.update(cx, |thread, cx| {
+-                            if thread.edit_target(entry_ix, cx).is_none() {
+-                                thread.save_failed_prompt(contents, &error, cx);
+-                            }
+-                        });
+-                        return Err(error);
+-                    }
+-                    this.update_in(cx, |this, window, cx| {
+-                        this.thread_feedback.clear();
+-                        this.message_queue.resume();
+-                        cx.emit(AcpThreadViewEvent::Interacted);
+-                        this.activation_focus_handle(cx).focus(window, cx);
+-                    })?;
+-                    Ok(Some((contents, buffers)))
+-                });
+-                self.send_content(replacement, false, window, cx);
++                self.ask_message_rewind(entry_ix, cursor_id, message_editor, window, cx);
+                 return;
+             }
+             None => return,
+@@ -9008,9 +8981,9 @@ impl ThreadView {
+                                                         .icon_color(Color::Muted)
+                                                         .icon_size(IconSize::XSmall)
+                                                         .tooltip(Tooltip::text(if matches!(rewind_target, Some(RewindTarget::Cursor(_))) {
+-                                                            "Editing removes later messages. File changes are kept."
++                                                            t!("message-rewind-tooltip")
+                                                         } else {
+-                                                            "Editing will restart the thread from this point."
++                                                            "Editing will restart the thread from this point.".into()
+                                                         }))
+                                                         .on_click(cx.listener({
+                                                             let editor = editor.clone();
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs b/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs
+new file mode 100644
+index 00000000..cae809af
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/thread_view/message_rewind.rs
+@@ -0,0 +1,137 @@
++//! What sending an edited message does (Zeo 0451; operator, 2026-12-18, stage 7). Upstream's
++//! edit box on a sent message opens where the agent can rewind to just before it; over ACP v1 that
++//! is `session/rewind` (0450).
++//!
++//! Every time, before anything is sent, a question: "Conversation and Files" or "Conversation
++//! Only". The first has the focus, so Enter takes it. Cancel leaves the edited text in its box.
++//! Where the agent has no copy of the files at that message, the files answer is left out.
++
++use acp_thread::RewindTarget;
++use agent_client_protocol::v2::schema as acp_v2;
++use gpui::{
++    Context, Entity, Focusable as _, PromptLevel, SharedString, Task, TaskExt as _, Window,
++};
++use zeo_i18n::t;
++
++use super::{AcpThreadViewEvent, ThreadView};
++use crate::message_editor::MessageEditor;
++
++/// The question's answers in prompt order, the first being the focused one, with what each asks
++/// for: `Some(restore_files)`, or `None` to do nothing.
++pub(crate) fn rewind_answers(offers_files: bool) -> Vec<(SharedString, Option<bool>)> {
++    let mut answers = Vec::with_capacity(3);
++    if offers_files {
++        answers.push((t!("message-rewind-files").into(), Some(true)));
++    }
++    answers.push((t!("message-rewind-conversation").into(), Some(false)));
++    answers.push((t!("message-rewind-cancel").into(), None));
++    answers
++}
++
++/// Asks, and resolves to the answer: `None` to do nothing.
++fn ask(
++    title: String,
++    detail: String,
++    offers_files: bool,
++    window: &mut Window,
++    cx: &mut Context<ThreadView>,
++) -> Task<Option<bool>> {
++    let (labels, choices): (Vec<_>, Vec<_>) = rewind_answers(offers_files).into_iter().unzip();
++    let labels: Vec<&str> = labels.iter().map(|label| label.as_ref()).collect();
++    let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &labels, cx);
++    cx.spawn(async move |_, _| choices.get(answer.await.ok()?).copied().flatten())
++}
++
++impl ThreadView {
++    /// The edited message at `entry_ix` replaces the one sent, and everything after it.
++    pub(super) fn ask_message_rewind(
++        &mut self,
++        entry_ix: usize,
++        cursor_id: acp_v2::CursorId,
++        message_editor: Entity<MessageEditor>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let offers_files = self.thread.read(cx).restores_files_at(&cursor_id);
++        let detail = if offers_files {
++            t!("message-rewind-detail")
++        } else {
++            t!("message-rewind-detail-no-files")
++        };
++        let answer = ask(t!("message-rewind-title"), detail, offers_files, window, cx);
++        cx.spawn_in(window, async move |this, cx| {
++            let Some(restore_files) = answer.await else {
++                this.update_in(cx, |_, window, cx| {
++                    message_editor.focus_handle(cx).focus(window, cx)
++                })?;
++                return anyhow::Ok(());
++            };
++            this.update_in(cx, |this, window, cx| {
++                this.rewind_and_send(
++                    entry_ix,
++                    cursor_id,
++                    restore_files,
++                    message_editor,
++                    window,
++                    cx,
++                )
++            })
++        })
++        .detach_and_log_err(cx);
++    }
++
++    /// What upstream's `regenerate` did at a cursor, with the files taken back when asked.
++    fn rewind_and_send(
++        &mut self,
++        entry_ix: usize,
++        cursor_id: acp_v2::CursorId,
++        restore_files: bool,
++        message_editor: Entity<MessageEditor>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        // The thread may have moved on while the question was open.
++        if self.is_loading_contents
++            || self.thread.read(cx).edit_target(entry_ix, cx)
++                != Some(RewindTarget::Cursor(cursor_id.clone()))
++        {
++            log::warn!(
++                "zeo_session_rewind event=skipped session={} reason=message_changed",
++                self.session_id
++            );
++            return;
++        }
++        let thread = self.thread.clone();
++        // Resolve mentions and check the replacement before asking the agent
++        // to permanently remove history. Keep queued prompts paused through
++        // the idle update that can precede the rewind.
++        let contents = self.resolve_message_contents(&message_editor, cx);
++        let replacement = cx.spawn_in(window, async move |this, cx| {
++            let (contents, buffers) = contents.await?;
++            if contents.is_empty() {
++                return Ok(None);
++            }
++            thread.read_with(cx, |thread, _| thread.validate_prompt_content(&contents))?;
++            let rewind = thread.update(cx, |thread, cx| {
++                thread.rewind_message(entry_ix, cursor_id, restore_files, cx)
++            });
++            if let Err(error) = rewind.await {
++                // Revoking the cursor restores the original text in the row.
++                thread.update(cx, |thread, cx| {
++                    if thread.edit_target(entry_ix, cx).is_none() {
++                        thread.save_failed_prompt(contents, &error, cx);
++                    }
++                });
++                return Err(error);
++            }
++            this.update_in(cx, |this, window, cx| {
++                this.thread_feedback.clear();
++                this.message_queue.resume();
++                cx.emit(AcpThreadViewEvent::Interacted);
++                this.activation_focus_handle(cx).focus(window, cx);
++            })?;
++            Ok(Some((contents, buffers)))
++        });
++        self.send_content(replacement, false, window, cx);
++    }
++}
+diff --git a/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl b/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl
+new file mode 100644
+index 00000000..204fa63e
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/agent-message-rewind.ftl
+@@ -0,0 +1,12 @@
++### Editing a sent message (agent_ui, conversation_view/thread_view/message_rewind.rs, 0451).
++
++# The question asked each time an edited message is sent: its title, what it does, and the
++# answers. The second detail is for an agent without a copy of the files at that message.
++message-rewind-title = Rewind to this message?
++message-rewind-detail = This message and everything after it leave the conversation, and the edited message is sent in their place. “Conversation and Files” also takes back the edits the agent made since.
++message-rewind-detail-no-files = This message and everything after it leave the conversation, and the edited message is sent in their place. The files stay as they are: the agent has no copy of them from that point.
++message-rewind-files = Conversation and Files
++message-rewind-conversation = Conversation Only
++message-rewind-cancel = Cancel
++# On the edited message's send button.
++message-rewind-tooltip = Rewind to Here and Send

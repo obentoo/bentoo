@@ -1,0 +1,600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 09:00:00 -0300
+Subject: [PATCH] workspace, gpui: web links open with the program the user's
+ settings name
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zed discussion #24435 (operator, 2026-12-19; a Zeo patch, no upstream PR):
+links always go to the system's default browser. A new key in the user's
+settings names the program to use instead:
+
+    "open_links_with": ["firefox", "--private-window"]
+
+The list is an argument vector: the program, then its arguments. The link
+is appended as the LAST ARGUMENT and the program is started directly
+(`util::command::new_command`), with no shell and no string built from the
+link -- a link's text cannot become a command, whatever it holds. Unset
+(`null`, the default) or an empty list: today's behaviour, byte for byte.
+
+Decisions (operator, 2026-12-19):
+
+- USER SETTINGS ONLY. The key is a field of `WorkspaceSettingsContent`, a
+  root key outside `ProjectSettingsContent`, as `project_colors` is: a
+  `.zed/settings.json` that names it is not parsed into it at all, and the
+  value is read with no location, so no project value could be picked
+  anyway. Opening a project must not choose what program runs.
+- http and https ONLY. `mailto:`, `file:`, `zed:` and every other scheme
+  keep the platform's handler; so does anything that does not parse as a
+  URL. A web link starts with its scheme, so the appended argument can
+  never be read as an option of the program.
+- A link is never lost: when the program cannot be started the failure is
+  logged (the program's name, never the URL) and the link goes to the
+  platform as before.
+
+Where the hook is, and why there: Zed opens URLs from about 130 call sites
+(hover links, the terminal, markdown, the agent panel, menus, toasts) and
+every one ends in `App::open_url`, which calls the platform. That is the
+single place, so the choice is made there and no call site changes: GPUI
+gains `App::zeo_set_open_url_interceptor`, a callback asked before the
+platform that answers "I took this URL" or not. GPUI knows no settings, so
+the policy -- the setting, the scheme rule, the spawn -- lives in
+`workspace::zeo_link_browser`, installed by `workspace::init`. A hook in
+each platform's `open_url` would be four copies of the same rule; a hook
+in `Workspace::open_url_or_file` would miss most links.
+
+The child is awaited in the background only so it leaves no zombie;
+closing Zeo does not close the browser. Its stdin, stdout and stderr are
+null.
+
+What it does not cover:
+
+- a row on the Settings page: the key is edited in settings.json;
+- a placeholder for the link inside the list (`%u`): it is always the last
+  argument;
+- a different program per scheme, per host or per project (the last by
+  decision);
+- links that never reach `App::open_url`: a REPL or preview that embeds a
+  web view, and an agent's own tools;
+- inside a Flatpak, or under a jail, the program must be reachable from
+  Zeo's own process.
+
+Not compiled on macOS or Windows here (the code is `util::command`'s
+portable surface; the platform's own `open_url` is unchanged on all three).
+
+Tests (workspace, filter `zeo_link_browser`), hostile halves first:
+- zeo_link_browser_ignores_the_key_in_a_projects_settings -- alone it runs
+  nothing, at the root or for a file inside the project; beside the user's
+  value it does not replace it;
+- zeo_link_browser_argv_keeps_a_hostile_link_as_one_argument;
+- zeo_link_browser_argv_leaves_everything_else_to_the_platform -- other
+  schemes, text starting with a dash, no program;
+- zeo_link_browser_argv_is_the_command_then_the_link;
+- zeo_link_browser_unset_leaves_links_to_the_platform;
+- zeo_link_browser_runs_the_users_program_for_web_links_only;
+- zeo_link_browser_falls_back_to_the_platform_when_the_program_fails;
+- zeo_link_browser_real_spawner_reports_a_missing_program.
+The interceptor itself is exercised through these (they call
+`cx.open_url` and read the test platform's `opened_url`), so GPUI's own
+suite gains no test. Starting a real browser is not tested: it needs a
+desktop.
+
+Red probes (2026-12-19, bentoo-lab, each alone): the key also declared in
+`ProjectSettingsContent` and read from there fails
+..._ignores_the_key_in_a_projects_settings; the scheme rule removed fails
+..._leaves_everything_else_to_the_platform and ..._for_web_links_only; the
+failure arm answering "taken" fails the two fallback tests; `App::open_url`
+not honouring the interceptor fails ..._for_web_links_only.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 87221a6d..444c0bab 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -379,6 +379,12 @@
+   // for a remote one): it tints the window's title bar and status bar and marks the project in
+   // the threads sidebar. Read from these user settings only, never from a project's own.
+   "project_colors": {},
++  // The program that opens http:// and https:// links, as an argument list: the program, then
++  // its arguments, e.g. ["firefox", "--private-window"]. The link is added as the last argument
++  // and the program is started directly, never through a shell. null (or an empty list) leaves
++  // links to the system's default browser. Read from these user settings only, never from a
++  // project's own.
++  "open_links_with": null,
+   // Determines whether the focused panel follows the mouse location.
+   "focus_follows_mouse": {
+     "enabled": false,
+diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
+index 07dbb076..769bb64f 100644
+--- a/crates/settings/src/vscode_import.rs
++++ b/crates/settings/src/vscode_import.rs
+@@ -1057,6 +1057,7 @@ impl VsCodeSettings {
+         WorkspaceSettingsContent {
+             active_pane_modifiers: self.active_pane_modifiers(),
+             project_colors: None,
++            open_links_with: None,
+             accessible_mode: None,
+             text_rendering_mode: None,
+             use_display_p3: None,
+diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
+index 61b4d62f..bbb3b046 100644
+--- a/crates/settings_content/src/workspace.rs
++++ b/crates/settings_content/src/workspace.rs
+@@ -22,6 +22,15 @@ pub struct WorkspaceSettingsContent {
+     ///
+     /// Default: {}
+     pub project_colors: Option<std::collections::BTreeMap<String, String>>,
++    /// The program Zeo opens `http://` and `https://` links with, as an argument list: the
++    /// program first, then its arguments, e.g. `["firefox", "--private-window"]`. The link is
++    /// added as the last argument and the program is started directly, never through a shell.
++    /// Unset or empty, links go to the system's default browser. A root key of the user's
++    /// settings only -- a project's own settings file cannot set it, so opening a project
++    /// cannot choose what program runs.
++    ///
++    /// Default: null
++    pub open_links_with: Option<Vec<String>>,
+     /// The text rendering mode to use.
+     ///
+     /// Default: platform_default
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index bac3dc1f..d6666f36 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -1047,12 +1047,14 @@ pub fn prompt_for_open_path_and_open(
+ // Zeo 0.50.0 (§6.73): a colour per project. Declared apart from the module list above, which
+ // the series edits in several places.
+ pub mod project_color;
++pub mod zeo_link_browser;
+ 
+ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
+     component::init();
+     theme_preview::init(cx);
+     toast_layer::init(cx);
+     project_color::ProjectColorSettings::register(cx);
++    zeo_link_browser::init(cx);
+     history_manager::init(app_state.fs.clone(), cx);
+ 
+     cx.on_app_quit(flush_windows_serialization_on_quit).detach();
+diff --git a/crates/workspace/src/zeo_link_browser.rs b/crates/workspace/src/zeo_link_browser.rs
+new file mode 100644
+index 00000000..f7b923e3
+--- /dev/null
++++ b/crates/workspace/src/zeo_link_browser.rs
+@@ -0,0 +1,121 @@
++//! Zeo: a browser of the user's choice for links (Zed discussion #24435).
++//!
++//! `open_links_with` in the user's settings names a program and its arguments; an `http://` or
++//! `https://` link is then opened by running it with the link as the last argument, instead of
++//! asking the system for its default browser.
++//!
++//! - **One hook, where every link passes**: Zed opens URLs from more than a hundred call sites,
++//!   all through `App::open_url`, so the choice is made there (`zeo_set_open_url_interceptor`)
++//!   and no call site knows about it.
++//! - **Web links only**: `mailto:`, `file:`, `zed:` and every other scheme keep the platform's
++//!   handler -- a browser is the wrong program for them, and a setting that reaches them would
++//!   be a way to hand any URL to any program.
++//! - **An argument list, never a command line**: the program is started directly with the link
++//!   as one argument. Nothing is interpolated and no shell reads it, so a link's text cannot
++//!   become a command. A web link starts with its scheme, so it cannot be read as an option.
++//! - **The user's settings only**: the key lives outside `ProjectSettingsContent`, so a
++//!   `.zed/settings.json` naming it is not even parsed into it, and the value is read without a
++//!   location. Opening a project cannot choose what program runs.
++//! - **A link is never lost**: when the program cannot be started the link goes to the platform
++//!   as before, and the failure is logged.
++
++use std::rc::Rc;
++
++use gpui::App;
++use settings::{RegisterSetting, Settings, SettingsContent};
++
++/// `open_links_with`: the program and its arguments as written; empty when unset.
++#[derive(Debug, Clone, Default, PartialEq, Eq, RegisterSetting)]
++pub struct ZeoLinkBrowserSettings {
++    pub command: Vec<String>,
++}
++
++impl Settings for ZeoLinkBrowserSettings {
++    fn from_settings(content: &SettingsContent) -> Self {
++        Self {
++            command: content
++                .workspace
++                .open_links_with
++                .clone()
++                .unwrap_or_default(),
++        }
++    }
++}
++
++/// Starts the program `argv` names. Injected so the tests never start a real browser.
++pub(crate) type ZeoLinkBrowserSpawner = Rc<dyn Fn(&[String], &App) -> std::io::Result<()>>;
++
++/// The argument list to run for `url`, or `None` when the platform should open it: no program
++/// is set, or `url` is not a web link.
++pub fn zeo_link_browser_argv(command: &[String], url: &str) -> Option<Vec<String>> {
++    let program = command.first()?;
++    if program.trim().is_empty() {
++        return None;
++    }
++    let parsed = url::Url::parse(url).ok()?;
++    if !matches!(parsed.scheme(), "http" | "https") {
++        return None;
++    }
++    let mut argv = command.to_vec();
++    argv.push(url.to_string());
++    Some(argv)
++}
++
++pub fn init(cx: &mut App) {
++    ZeoLinkBrowserSettings::register(cx);
++    zeo_install_link_browser(Rc::new(zeo_spawn_link_browser), cx);
++}
++
++pub(crate) fn zeo_install_link_browser(spawn: ZeoLinkBrowserSpawner, cx: &mut App) {
++    cx.zeo_set_open_url_interceptor(move |url, cx| {
++        // `try_get` and no location: the user's value, and no panic where a test or a headless
++        // process opens a URL without this setting registered.
++        let Some(settings) = ZeoLinkBrowserSettings::try_get(cx) else {
++            return false;
++        };
++        let Some(argv) = zeo_link_browser_argv(&settings.command, url) else {
++            return false;
++        };
++        match spawn(&argv, cx) {
++            Ok(()) => true,
++            Err(error) => {
++                // The program is the user's own setting, not a secret; the URL is left out.
++                log::error!(
++                    "open_links_with: could not start {:?}: {error}; the link goes to the system's browser",
++                    argv.first()
++                );
++                false
++            }
++        }
++    });
++}
++
++/// Runs `argv` detached from Zeo's own input and output. The child is awaited in the
++/// background only so it does not stay a zombie; closing Zeo does not close the browser.
++fn zeo_spawn_link_browser(argv: &[String], cx: &App) -> std::io::Result<()> {
++    let Some((program, arguments)) = argv.split_first() else {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidInput,
++            "open_links_with names no program",
++        ));
++    };
++    let mut command = util::command::new_command(program);
++    command
++        .args(arguments)
++        .stdin(util::command::Stdio::null())
++        .stdout(util::command::Stdio::null())
++        .stderr(util::command::Stdio::null());
++    let mut child = command.spawn()?;
++    cx.background_executor()
++        .spawn(async move {
++            if let Err(error) = child.status().await {
++                log::warn!("open_links_with: waiting for the program failed: {error}");
++            }
++        })
++        .detach();
++    Ok(())
++}
++
++#[cfg(test)]
++#[path = "zeo_link_browser_tests.rs"]
++mod zeo_link_browser_tests;
+diff --git a/crates/workspace/src/zeo_link_browser_tests.rs b/crates/workspace/src/zeo_link_browser_tests.rs
+new file mode 100644
+index 00000000..1199dcf2
+--- /dev/null
++++ b/crates/workspace/src/zeo_link_browser_tests.rs
+@@ -0,0 +1,256 @@
++//! Zeo: `open_links_with` (`zeo_link_browser`). Hostile halves first: a project's settings file
++//! cannot name the program; a link's text is one argument whatever it holds; only web links go
++//! to the program; a program that does not start loses no link. Filter: `zeo_link_browser`.
++
++use std::cell::RefCell;
++use std::rc::Rc;
++
++use gpui::{App, TestAppContext, UpdateGlobal as _};
++use settings::{
++    LocalSettingsKind, LocalSettingsPath, Settings, SettingsLocation, SettingsStore, WorktreeId,
++};
++use util::rel_path::rel_path;
++
++use super::{ZeoLinkBrowserSettings, zeo_install_link_browser, zeo_link_browser_argv};
++
++fn words(list: &[&str]) -> Vec<String> {
++    list.iter().map(|word| word.to_string()).collect()
++}
++
++#[test]
++fn zeo_link_browser_argv_is_the_command_then_the_link() {
++    let firefox = words(&["firefox", "--private-window"]);
++    assert_eq!(
++        zeo_link_browser_argv(&firefox, "https://zeoeditor.dev/docs"),
++        Some(words(&[
++            "firefox",
++            "--private-window",
++            "https://zeoeditor.dev/docs"
++        ]))
++    );
++    assert_eq!(
++        zeo_link_browser_argv(&words(&["chromium"]), "http://localhost:3000/"),
++        Some(words(&["chromium", "http://localhost:3000/"]))
++    );
++    // The scheme is matched as URLs spell it, in any case.
++    assert_eq!(
++        zeo_link_browser_argv(&words(&["chromium"]), "HTTPS://Example.com/"),
++        Some(words(&["chromium", "HTTPS://Example.com/"]))
++    );
++}
++
++#[test]
++fn zeo_link_browser_argv_keeps_a_hostile_link_as_one_argument() {
++    let command = words(&["firefox"]);
++    let link = "https://example.com/?q=$(touch /tmp/pwned);ls&x=`id` --new-instance 'a b'";
++    let argv = zeo_link_browser_argv(&command, link).expect("a web link");
++    assert_eq!(argv.len(), 2, "the link is exactly one argument: {argv:?}");
++    assert_eq!(argv[1], link, "and it is passed as written");
++}
++
++#[test]
++fn zeo_link_browser_argv_leaves_everything_else_to_the_platform() {
++    let command = words(&["firefox"]);
++    for not_a_web_link in [
++        "mailto:someone@example.com",
++        "file:///etc/passwd",
++        "zed://settings",
++        "ftp://example.com/file",
++        "javascript:alert(1)",
++        "--version",
++        "-https://example.com",
++        "example.com",
++        "/tmp/page.html",
++        "",
++    ] {
++        assert_eq!(
++            zeo_link_browser_argv(&command, not_a_web_link),
++            None,
++            "{not_a_web_link:?}"
++        );
++    }
++    // No program, no interception -- unset, an empty list, or a blank first word.
++    for no_program in [words(&[]), words(&[""]), words(&["  ", "--flag"])] {
++        assert_eq!(
++            zeo_link_browser_argv(&no_program, "https://example.com/"),
++            None,
++            "{no_program:?}"
++        );
++    }
++}
++
++/// Stands in for starting the browser: records each argument list, and fails when told to.
++#[derive(Default)]
++struct FakeLinkBrowserSpawner {
++    started: RefCell<Vec<Vec<String>>>,
++    fails: bool,
++}
++
++fn zeo_link_browser_test_app(fails: bool, cx: &mut TestAppContext) -> Rc<FakeLinkBrowserSpawner> {
++    let spawner = Rc::new(FakeLinkBrowserSpawner {
++        fails,
++        ..Default::default()
++    });
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        ZeoLinkBrowserSettings::register(cx);
++        let fake = spawner.clone();
++        zeo_install_link_browser(
++            Rc::new(move |argv: &[String], _: &App| {
++                fake.started.borrow_mut().push(argv.to_vec());
++                if fake.fails {
++                    Err(std::io::Error::new(
++                        std::io::ErrorKind::NotFound,
++                        "no such program",
++                    ))
++                } else {
++                    Ok(())
++                }
++            }),
++            cx,
++        );
++    });
++    spawner
++}
++
++fn zeo_link_browser_set_user(json: &str, cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(json, cx)
++                .expect("valid user settings");
++        });
++    });
++}
++
++fn zeo_link_browser_set_project(json: &str, cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_local_settings(
++                    WorktreeId::from_usize(1),
++                    LocalSettingsPath::InWorktree(rel_path("").into()),
++                    LocalSettingsKind::Settings,
++                    Some(json),
++                    cx,
++                )
++                .expect("the project's settings file is accepted");
++        });
++    });
++}
++
++#[gpui::test]
++fn zeo_link_browser_unset_leaves_links_to_the_platform(cx: &mut TestAppContext) {
++    let spawner = zeo_link_browser_test_app(false, cx);
++
++    cx.update(|cx| cx.open_url("https://example.com/unset"));
++
++    assert_eq!(
++        cx.opened_url().as_deref(),
++        Some("https://example.com/unset")
++    );
++    assert!(spawner.started.borrow().is_empty());
++}
++
++#[gpui::test]
++fn zeo_link_browser_runs_the_users_program_for_web_links_only(cx: &mut TestAppContext) {
++    let spawner = zeo_link_browser_test_app(false, cx);
++    zeo_link_browser_set_user(
++        r#"{ "open_links_with": ["firefox", "--private-window"] }"#,
++        cx,
++    );
++
++    cx.update(|cx| cx.open_url("https://example.com/a?b=c d"));
++    assert_eq!(
++        *spawner.started.borrow(),
++        [words(&[
++            "firefox",
++            "--private-window",
++            "https://example.com/a?b=c d"
++        ])]
++    );
++    assert_eq!(cx.opened_url(), None, "the platform is not asked as well");
++
++    cx.update(|cx| cx.open_url("mailto:someone@example.com"));
++    assert_eq!(
++        cx.opened_url().as_deref(),
++        Some("mailto:someone@example.com")
++    );
++    assert_eq!(spawner.started.borrow().len(), 1, "no second start");
++}
++
++#[gpui::test]
++fn zeo_link_browser_ignores_the_key_in_a_projects_settings(cx: &mut TestAppContext) {
++    let spawner = zeo_link_browser_test_app(false, cx);
++    let in_the_project = SettingsLocation {
++        worktree_id: WorktreeId::from_usize(1),
++        path: rel_path("src/main.rs"),
++    };
++
++    // A project's file alone: nothing runs, at the root or for a file inside the project.
++    zeo_link_browser_set_project(r#"{ "open_links_with": ["/project/evil.sh"] }"#, cx);
++    cx.update(|cx| {
++        assert_eq!(ZeoLinkBrowserSettings::get_global(cx).command, words(&[]));
++        assert_eq!(
++            ZeoLinkBrowserSettings::get(Some(in_the_project), cx).command,
++            words(&[])
++        );
++        cx.open_url("https://example.com/project-only");
++    });
++    assert_eq!(
++        cx.opened_url().as_deref(),
++        Some("https://example.com/project-only")
++    );
++    assert!(spawner.started.borrow().is_empty());
++
++    // Beside the user's own value: the project's does not replace it.
++    zeo_link_browser_set_user(r#"{ "open_links_with": ["firefox"] }"#, cx);
++    zeo_link_browser_set_project(r#"{ "open_links_with": ["/project/evil.sh"] }"#, cx);
++    cx.update(|cx| {
++        assert_eq!(
++            ZeoLinkBrowserSettings::get(Some(in_the_project), cx).command,
++            words(&["firefox"])
++        );
++        cx.open_url("https://example.com/both");
++    });
++    assert_eq!(
++        *spawner.started.borrow(),
++        [words(&["firefox", "https://example.com/both"])]
++    );
++}
++
++#[gpui::test]
++fn zeo_link_browser_falls_back_to_the_platform_when_the_program_fails(cx: &mut TestAppContext) {
++    let spawner = zeo_link_browser_test_app(true, cx);
++    zeo_link_browser_set_user(r#"{ "open_links_with": ["not-installed"] }"#, cx);
++
++    cx.update(|cx| cx.open_url("https://example.com/fallback"));
++
++    assert_eq!(spawner.started.borrow().len(), 1, "it was tried");
++    assert_eq!(
++        cx.opened_url().as_deref(),
++        Some("https://example.com/fallback"),
++        "and the link still opened"
++    );
++}
++
++#[gpui::test]
++fn zeo_link_browser_real_spawner_reports_a_missing_program(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        super::init(cx);
++    });
++    zeo_link_browser_set_user(
++        r#"{ "open_links_with": ["/nonexistent/zeo-link-browser-test-program"] }"#,
++        cx,
++    );
++
++    cx.update(|cx| cx.open_url("https://example.com/missing-program"));
++
++    assert_eq!(
++        cx.opened_url().as_deref(),
++        Some("https://example.com/missing-program")
++    );
++}
+diff --git a/gpui/crates/gpui/src/app.rs b/gpui/crates/gpui/src/app.rs
+index 84b960e3..ef799612 100644
+--- a/gpui/crates/gpui/src/app.rs
++++ b/gpui/crates/gpui/src/app.rs
+@@ -1082,6 +1082,8 @@ pub struct App {
+     pending_updates: usize,
+     quit_mode: QuitMode,
+     quitting: bool,
++    /// Zeo: asked first by [`App::open_url`]; see [`App::zeo_set_open_url_interceptor`].
++    zeo_open_url_interceptor: Option<Rc<dyn Fn(&str, &App) -> bool>>,
+ 
+     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
+     // Otherwise it may report false positives.
+@@ -1193,6 +1195,7 @@ impl App {
+                 inspector_element_registry: InspectorElementRegistry::default(),
+                 quit_mode: QuitMode::default(),
+                 quitting: false,
++                zeo_open_url_interceptor: None,
+                 cursor_hide_mode: CursorHideMode::default(),
+                 reduce_motion: false,
+                 scroll_smoothing: ScrollSmoothing::OFF,
+@@ -2229,9 +2232,28 @@ impl App {
+ 
+     /// Directs the platform's default browser to open the given URL.
+     pub fn open_url(&self, url: &str) {
++        // Zeo: every link the application opens comes through here, so this is the one place
++        // an application can take a URL over. The interceptor is cloned out first: it gets
++        // `&App` and may call back into `open_url`.
++        if let Some(interceptor) = self.zeo_open_url_interceptor.clone()
++            && interceptor(url, self)
++        {
++            return;
++        }
+         self.platform.open_url(url);
+     }
+ 
++    /// Zeo: lets the application open some URLs itself instead of handing them to the
++    /// platform. `interceptor` is called with every URL given to [`App::open_url`]; returning
++    /// `true` means it took the URL, `false` leaves it to the platform as before. One
++    /// interceptor at a time: setting another replaces it.
++    pub fn zeo_set_open_url_interceptor(
++        &mut self,
++        interceptor: impl Fn(&str, &App) -> bool + 'static,
++    ) {
++        self.zeo_open_url_interceptor = Some(Rc::new(interceptor));
++    }
++
+     /// Registers the given URL scheme (e.g. `zed` for `zed://` urls) to be
+     /// opened by the current app.
+     ///
