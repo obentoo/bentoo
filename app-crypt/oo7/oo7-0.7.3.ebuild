@@ -14,7 +14,7 @@ CRATES="
 	anstyle-wincon@3.0.11
 	anstyle@1.0.14
 	anyhow@1.0.104
-	ashpd@0.14.0
+	ashpd@0.14.2
 	async-channel@2.5.0
 	async-fs@2.2.0
 	async-io@2.6.0
@@ -30,22 +30,22 @@ CRATES="
 	block@0.1.6
 	blocking@1.7.0
 	blowfish@0.10.0
-	bumpalo@3.20.3
+	bumpalo@3.20.4
 	byteorder@1.5.0
-	bytes@1.12.1
+	bytes@1.12.2
 	cargo-credential@0.4.11
 	cbc@0.2.1
-	cc@1.11.0
+	cc@1.11.2
 	cfg-if@1.0.5
 	cipher@0.5.2
-	clap@4.6.7
+	clap@4.6.8
 	clap_builder@4.6.7
-	clap_derive@4.6.7
-	clap_lex@1.1.1
+	clap_derive@4.6.8
+	clap_lex@1.1.2
 	cmov@0.5.4
 	colorchoice@1.0.5
 	concurrent-queue@2.5.0
-	const-oid@0.10.2
+	const-oid@0.10.3
 	cpubits@0.1.1
 	cpufeatures@0.3.1
 	crossbeam-utils@0.8.23
@@ -55,7 +55,7 @@ CRATES="
 	digest@0.11.3
 	ecb@0.2.1
 	endi@1.1.1
-	errno@0.3.14
+	errno@0.3.15
 	event-listener-strategy@0.5.4
 	event-listener@5.4.2
 	fastrand@2.5.0
@@ -80,9 +80,9 @@ CRATES="
 	hkdf@0.13.0
 	hmac@0.13.0
 	hybrid-array@0.4.15
-	inout@0.2.5
+	inout@0.2.6
 	is_terminal_polyfill@1.70.2
-	itoa@1.0.18
+	itoa@1.0.19
 	js-sys@0.3.107
 	lazy_static@1.5.1
 	libc@0.2.191
@@ -96,7 +96,7 @@ CRATES="
 	md-5@0.11.0
 	memchr@2.8.3
 	memoffset@0.9.1
-	mio@1.2.4
+	mio@1.2.5
 	nu-ansi-term@0.50.3
 	num-bigint-dig@0.9.1
 	num-bigint@0.4.8
@@ -142,10 +142,10 @@ CRATES="
 	rand_chacha@0.9.0
 	rand_core@0.9.5
 	redox_syscall@0.5.18
-	regex-automata@0.4.18
-	regex-syntax@0.8.11
-	regex@1.13.1
-	rpassword@7.5.4
+	regex-automata@0.4.19
+	regex-syntax@0.8.12
+	regex@1.13.2
+	rpassword@7.5.5
 	rtoolbox@0.0.6
 	rustix@1.1.6
 	rustversion@1.0.23
@@ -162,13 +162,13 @@ CRATES="
 	shlex@2.0.1
 	signal-hook-registry@1.4.8
 	slab@0.4.12
-	smallvec@1.16.4
+	smallvec@1.16.6
 	socket2@0.6.5
 	strsim@0.11.1
 	subtle@2.6.1
 	syn@2.0.119
-	syn@3.0.9
-	target-lexicon@0.13.5
+	syn@3.0.10
+	target-lexicon@0.13.6
 	temp-dir@0.1.16
 	tempfile@3.27.0
 	thiserror-impl@2.0.21
@@ -190,7 +190,7 @@ CRATES="
 	uds_windows@1.2.1
 	unicode-ident@1.0.27
 	utf8parse@0.2.2
-	uuid@1.29.0
+	uuid@1.29.3
 	valuable@0.1.1
 	vcpkg@0.2.15
 	wasi@0.11.1+wasi-snapshot-preview1
@@ -206,18 +206,18 @@ CRATES="
 	windows-sys@0.61.2
 	winnow@1.0.5
 	wit-bindgen@0.57.1
-	zbus@6.2.1
-	zbus_macros@6.2.1
+	zbus@6.3.0
+	zbus_macros@6.3.0
 	zbus_utils@6.1.0
 	zcheapstr@1.2.0
 	zerocopy-derive@0.8.63
 	zerocopy@0.8.63
-	zeroize@1.9.1
+	zeroize@1.9.2
 	zeroize_derive@1.5.0
 	zgvariant@2.0.0
 	zgvariant_derive@2.0.0
 	zmij@1.0.23
-	zruntime@0.2.2
+	zruntime@0.2.3
 "
 
 RUST_MIN_VER="1.95"
