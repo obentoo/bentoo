@@ -3,7 +3,7 @@
 
 EAPI=8
 
-inherit go-module systemd
+inherit go-env go-module systemd
 
 DESCRIPTION="Model-swapping proxy for llama.cpp, vLLM and OpenAI-compatible servers"
 HOMEPAGE="https://github.com/mostlygeek/llama-swap"
@@ -19,9 +19,12 @@ HOMEPAGE="https://github.com/mostlygeek/llama-swap"
 SRC_URI="https://github.com/mostlygeek/${PN}/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz"
 # Vendored Go module tree, generated with `go mod vendor` (scripts/go-vendor.sh)
 # and hosted by the overlay, so the Go build carries a checksum and needs no
-# network. Upstream publishes no vendor/ directory. Every bump must publish a
-# new tarball first.
-SRC_URI+=" https://distfiles.obentoo.org/${P}-vendor.tar.xz"
+# network. Upstream publishes no vendor/ directory. A release that leaves the
+# module set alone keeps VENDOR_P on the release the tarball was generated from:
+# `go mod vendor` at 285 gives the tree of 279, byte for byte. Otherwise a bump
+# must publish a new tarball first.
+VENDOR_P="${PN}-279"
+SRC_URI+=" https://distfiles.obentoo.org/${VENDOR_P}-vendor.tar.xz"
 S="${WORKDIR}/${PN}-${PV}"
 
 LICENSE="MIT"
@@ -83,6 +86,16 @@ BDEPEND="
 # all the same: doebuild.py computes `networked` as true when "network-sandbox"
 # appears in PORTAGE_RESTRICT. Do NOT drop it from USE=ui: npm needs the network.
 RESTRICT="ui? ( network-sandbox )"
+
+# go-module_src_unpack runs `go mod verify` (network) unless ${S}/vendor exists
+# right after unpack; with VENDOR_P != P the tarball lands elsewhere.
+src_unpack() {
+	default
+	if [[ ${VENDOR_P} != "${P}" ]]; then
+		mv "${WORKDIR}/${VENDOR_P}/vendor" "${S}/" || die
+	fi
+	go-env_set_compile_environment
+}
 
 src_compile() {
 	local mytags=()

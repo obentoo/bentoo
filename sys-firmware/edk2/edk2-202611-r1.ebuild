@@ -37,8 +37,22 @@ BUNDLED_MIPI_SYS_T_SUBMODULE_SHA="370b5944c046bab043dd8b133727b2135af7747a"
 # this tag and follow the pin again.
 BUNDLED_OPENSSL_SUBMODULE_P="openssl-3.5.8"
 
-SBO_VER="1.6.5" # https://github.com/microsoft/secureboot_objects/releases
-DBX_URI="https://github.com/microsoft/secureboot_objects/raw/refs/tags/v${SBO_VER}/PostSignedObjects/DBX/@ARCH@/DBXUpdate.bin -> @ARCH@_DBXUpdate_v${SBO_VER}.bin"
+SBO_VER="1.7.2" # https://github.com/microsoft/secureboot_objects/releases
+# BENTOO-DIVERGENCE: SRC_URI - two revocation lists instead of one. Upstream
+# froze DBX/*/DBXUpdate.bin when the 2011 KEK expired and adds revocations only
+# to SignedByKEK2023. That list also dropped 154 x64 hashes (old Windows boot
+# managers, now revoked by SVN, which only those boot managers check), so it
+# cannot replace the frozen one: both are enrolled.
+DBX_BASE="https://github.com/microsoft/secureboot_objects/raw/refs/tags/v${SBO_VER}/PostSignedObjects"
+DBX_URI="
+	${DBX_BASE}/DBX/@ARCH@/DBXUpdate.bin -> @ARCH@_DBXUpdate_v${SBO_VER}.bin
+	${DBX_BASE}/SignedByKEK2023/dbx_@EFIARCH@.efiauth2 -> @ARCH@_dbx_KEK2023_v${SBO_VER}.efiauth2
+"
+
+dbx_uri() {
+	local uri=${DBX_URI//@ARCH@/$1}
+	echo "${uri//@EFIARCH@/$2}"
+}
 
 SRC_URI="
 	https://github.com/tianocore/${PN}/archive/${PN}-stable${PV}.tar.gz
@@ -53,8 +67,8 @@ SRC_URI="
 		-> mipi-sys-t-${BUNDLED_MIPI_SYS_T_SUBMODULE_SHA}.tar.gz
 	https://github.com/openssl/openssl/releases/download/${BUNDLED_OPENSSL_SUBMODULE_P}/${BUNDLED_OPENSSL_SUBMODULE_P}.tar.gz
 
-	amd64? ( ${DBX_URI//@ARCH@/amd64} )
-	arm64? ( ${DBX_URI//@ARCH@/arm64} )
+	amd64? ( $(dbx_uri amd64 x64) )
+	arm64? ( $(dbx_uri arm64 aarch64) )
 
 	!amd64? (
 		https://github.com/devicetree-org/pylibfdt/archive/${BUNDLED_LIBFDT_SUBMODULE_SHA}.tar.gz
@@ -219,11 +233,25 @@ sb_build() {
 		"${@}"
 }
 
+# Set args to the virt-fw-vars options enrolling both revocation lists. Only
+# amd64 and arm64 have any.
+dbx_args() {
+	args=()
+	case "${ARCH}" in
+	amd64|arm64)
+		args=(
+			--set-dbx "${DISTDIR}/${ARCH}_DBXUpdate_v${SBO_VER}.bin"
+			--add-dbx "${DISTDIR}/${ARCH}_dbx_KEK2023_v${SBO_VER}.efiauth2"
+		)
+		;;
+	esac
+}
+
 # Add the MS and Red Hat Secure Boot certificates and update the revocation list
 # in the given raw variable images.
 mk_fw_vars_raw() {
-	local input args=() dbx="${DISTDIR}/${ARCH}_DBXUpdate_v${SBO_VER}.bin"
-	[[ -e ${dbx} ]] && args+=( --set-dbx "${dbx}" )
+	local input args
+	dbx_args
 
 	for input; do
 		edo virt-fw-vars --secure-boot --enroll-redhat "${args[@]}" \
@@ -234,8 +262,8 @@ mk_fw_vars_raw() {
 # Write the MS and Red Hat Secure Boot certificates and the revocation list to a
 # JSON file for QEMU.
 mk_fw_vars_json() {
-	local args=() dbx="${DISTDIR}/${ARCH}_DBXUpdate_v${SBO_VER}.bin"
-	[[ -e ${dbx} ]] && args+=( --set-dbx "${dbx}" )
+	local args
+	dbx_args
 
 	edo virt-fw-vars --secure-boot --enroll-redhat "${args[@]}" \
 		--output-json "${S}/${ARCH}.qemuvars.json"

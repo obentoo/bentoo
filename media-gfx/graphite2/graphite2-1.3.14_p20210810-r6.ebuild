@@ -5,9 +5,12 @@ EAPI=8
 
 COMMIT=80c52493ef42e6fe605a69dcddd2a691cd8a1380
 GENTOO_DEPEND_ON_PERL="no"
-# Mirrored from ::gentoo only to add python3_15: no code change is needed
-# for it. Drop this copy once ::gentoo lists python3_15.
+# Carried for python3_15 and for one security fix ::gentoo's r5 lacks. Drop this
+# copy once ::gentoo lists python3_15 and ships the slotat fix (a backport, or a
+# snapshot from 2026-06-01 or later).
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
+# BENTOO-DIVERGENCE: PATCHES - slotat-underflow: out-of-bounds write from crafted fonts.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: ahead of ::gentoo, no longer a mirror.
 PYTHON_COMPAT=( python3_{11..15} )
 inherit flag-o-matic perl-module python-any-r1 cmake-multilib
 
@@ -18,7 +21,7 @@ S="${WORKDIR}/graphite-${COMMIT}"
 
 LICENSE="LGPL-2.1"
 SLOT="0"
-KEYWORDS="~alpha amd64 arm arm64 ~hppa ~loong ~mips ppc ppc64 ~riscv ~s390 ~sparc x86 ~arm64-macos ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 IUSE="perl test ${GENTOO_PERL_USESTRING}"
 RESTRICT="!test? ( test )"
 
@@ -55,6 +58,7 @@ PATCHES=(
 	"${FILESDIR}/${PN}-1.3.14-gcc15.patch"
 	"${FILESDIR}/${P}-cmake-minreqver-3.16.patch" # bug 951367, PR#92 + PR#97 pending
 	"${FILESDIR}/${P}-cmake-findpython3.patch" # TODO: upstream
+	"${FILESDIR}/${P}-slotat-underflow.patch"
 )
 
 pkg_setup() {
