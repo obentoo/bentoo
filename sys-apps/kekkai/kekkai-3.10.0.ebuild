@@ -209,7 +209,7 @@ IUSE="+ai-jail-symlink chromium-launcher"
 RDEPEND="
 	!sys-apps/ai-jail
 	!sys-apps/ai-jail-bin
-	sys-apps/bubblewrap
+	>=sys-apps/bubblewrap-0.12.0
 	chromium-launcher? ( www-client/chromium )
 "
 
@@ -278,6 +278,10 @@ PATCHES+=(
 # options that build refuses or ignores. A no-op on Linux; kept so the series
 # is one list. Before the rename.
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-macos-capabilities.patch )
+
+# kekkai's own: two launches at the same moment in one project no longer fail
+# on each other's .ai-jail placeholder. Before the rename.
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-concurrent-launch.patch )
 
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-rename.patch )
 
