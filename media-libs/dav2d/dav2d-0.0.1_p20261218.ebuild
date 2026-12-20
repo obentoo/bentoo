@@ -10,9 +10,10 @@ if [[ ${PV} == *9999* ]]; then
 else
 	# No official tarball: downloads.videolan.org has no dav2d release dir
 	# and the GitLab archive endpoint is behind Anubis anti-bot (returns HTML).
-	# Pin the peeled commit of tag 0.0.1 and fetch via git-r3.
+	# Pin a master commit and fetch via git-r3: the 0.0.1 tag (2026-04-30)
+	# cannot read current AV2 streams (AV02 IVF tag, frame headers).
 	EGIT_REPO_URI="https://code.videolan.org/videolan/dav2d"
-	EGIT_COMMIT="0430370c7f84de6b81839785c5e5411a9d39dcec"
+	EGIT_COMMIT="5ecf2ac5bb5e5c343de2ed41fb05d1eeed4760d9"
 	KEYWORDS="~amd64"
 fi
 
