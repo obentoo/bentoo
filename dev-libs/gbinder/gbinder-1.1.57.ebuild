@@ -21,11 +21,16 @@ DEPEND="
 	dev-libs/libglibutil
 "
 RDEPEND="${DEPEND}"
-BDEPEND="virtual/pkgconfig"
+# tools/binder-call calls bison and flex by name
+BDEPEND="
+	sys-devel/bison
+	sys-devel/flex
+	virtual/pkgconfig
+"
 
 PATCHES=(
-	# Use the system libglibutil, honour CFLAGS, RANLIB and STRIP
-	"${FILESDIR}"/${PN}-1.1.56-respect-env.patch
+	# Use the system libglibutil, honour CFLAGS and STRIP
+	"${FILESDIR}"/${PN}-1.1.57-respect-env.patch
 )
 
 src_configure() {

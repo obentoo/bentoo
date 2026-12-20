@@ -45,10 +45,10 @@ RESTRICT="!test? ( test )"
 # the Linux branch links drm_amdgpu unconditionally to read AMD GPU memory.
 COMMON_DEPEND="
 	>=app-arch/zstd-1.5.5:=
-	>=dev-cpp/cpp-httplib-0.26.0:=
+	>=dev-cpp/cpp-httplib-0.26.0:=[-mbedtls(-),ssl]
+	>=dev-libs/openssl-3.0:=
 	>=net-libs/libwebsockets-4.3.3:=
 	>=net-misc/curl-8.5.0:=
-	net-libs/mbedtls:3=
 	x11-libs/libdrm[video_cards_amdgpu]
 	caps? ( sys-libs/libcap )
 	systemd? ( sys-apps/systemd:= )
@@ -122,29 +122,6 @@ src_prepare() {
 			'set(LIBCAP_FOUND FALSE)' \
 			CMakeLists.txt
 	fi
-
-	# mbedtls (HTTPS, and the SHA-256/SHA-1 digest check lemond runs over every
-	# model it downloads) is looked up under its upstream names, but Gentoo
-	# suffixes the slot onto everything it installs: mbedtls-3.pc /
-	# libmbedtls-3.so, headers under /usr/include/mbedtls3.  Point pkg-config at
-	# the slotted module names.  Keep in sync with the slot in COMMON_DEPEND.
-	lemonade_sed_cmake \
-		'pkg_check_modules(MBEDTLS QUIET mbedtls mbedx509 mbedcrypto)' \
-		'pkg_check_modules(MBEDTLS QUIET mbedtls-3 mbedx509-3 mbedcrypto-3)' \
-		CMakeLists.txt
-
-	# Close the hand-rolled fallback the probe drops into when pkg-config comes
-	# up empty.  It searches for <mbedtls/ssl.h> and libmbedtls.so, and the :3
-	# slot installs neither, so it can only ever match net-libs/mbedtls:0 -- the
-	# 2.28 series, which upstream's BRANCHES.md no longer lists as a supported
-	# LTS and which this package does not depend on.  Nothing downstream catches
-	# that: the CLI only calls mbedtls_md_*, which is ABI-stable across 2.28 and
-	# 3.6, so the mismatch compiles, links, and ships a :3= subslot guarding a
-	# library the binary never loads.  Make the configure fail instead.
-	lemonade_sed_cmake \
-		'find_library(MBEDTLS_LIBRARY NAMES mbedtls)' \
-		'set(MBEDTLS_LIBRARY MBEDTLS_LIBRARY-NOTFOUND)' \
-		CMakeLists.txt
 
 	# dev-cpp/cpp-httplib ships a CMake package config (httplib::httplib) but no
 	# pkg-config file, while upstream only probes httplib through
