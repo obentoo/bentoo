@@ -1,0 +1,2664 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 23:55:00 -0300
+Subject: [PATCH] agent_sandbox, git_ui: a root .git is trusted only when it was
+ checked whole and nothing can write it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Trust This .git (0407) pins a root `.git` the jail started without.
+
+- The pin covers what git runs: what a linked hook points to, the linked worktrees' own config,
+  and every include and hooks path read as git reads them (`git_config_file`: quotes, escapes,
+  continued lines, any byte). A pin made of an ordinary `.git` by 0.64.0 still holds.
+- A `.git` that cannot be checked whole is not trusted, and a message says why: a file that is no
+  regular file or is over 16 MiB, a config git would refuse, a path only git can expand. Nothing
+  is waited for.
+- A trusted `.git` counts once no jail that started without one runs (`git_writers`): a launch
+  for as long as its process is there, a kernel for as long as its sockets are. The
+  confirmation says so while one does. No restart of Zeo is needed.
+- Initialize Repository trusts the new `.git` by itself only when none was there before and no
+  jail of the project runs; otherwise it asks, and about one that is there before anything runs:
+  Cancel runs nothing. `git init` starts no hook. One that failed is reported.
+- A jailed kernel's start updates the git screen as an agent's does, and a kernel whose program is
+  named as the sandbox runs in the jail as any other.
+- Reading a repository's core.hooksPath at a start ends after 5 seconds.
+
+On 0380, 0405, 0407 and 0415. The two sentences in sixteen languages are drafted by hand, NOT
+reviewed by a native speaker.
+
+Tests: root_git_pin_tests, root_git_trust_tests, kernel_jail_tests, hook_seal_tests,
+root_git_trust_init_tests, test_git_init_hands_the_new_repository_to_the_root_trust,
+test_realfs_git_init_reports_a_failure, test_realfs_git_init_runs_no_hook.
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index d4e395a..d3aed92 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -15,7 +15,9 @@ pub mod cpu_reserve;
+ pub mod disk_watch;
+ pub mod egress_watch;
+ pub mod env_masks;
++mod git_config_file;
+ pub mod git_reach;
++pub mod git_writers;
+ pub mod hook_seal;
+ pub mod host_view;
+ pub mod jail_hostname;
+@@ -123,6 +125,10 @@ mod relink_tests;
+ #[cfg(test)]
+ mod restart_request_tests;
+ #[cfg(test)]
++mod root_git_pin_tests;
++#[cfg(test)]
++mod root_git_trust_init_tests;
++#[cfg(test)]
+ mod root_git_trust_tests;
+ #[cfg(test)]
+ mod roundtrip_tests;
+diff --git a/crates/agent_sandbox/src/git_config_file.rs b/crates/agent_sandbox/src/git_config_file.rs
+new file mode 100644
+index 0000000..7ed1c8d
+--- /dev/null
++++ b/crates/agent_sandbox/src/git_config_file.rs
+@@ -0,0 +1,226 @@
++//! A git config file read as git's own parser reads it (`config.c`, `git_parse_source`), for the
++//! pin of a trusted `.git` (`root_git`): which files it includes and which folder its
++//! `core.hooksPath` names. Bytes in, bytes out -- a path need not be UTF-8 -- and an input git
++//! would refuse is an error here too, never a guess.
++
++use std::ffi::OsString;
++use std::io;
++use std::path::{Path, PathBuf};
++
++/// One `key = value`. The section and key are lowercased and the subsection is dropped
++/// (`[includeIf "gitdir:..."]` is `includeif`). `value` is `None` for a key with no `=`.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct ConfigEntry {
++    pub section: String,
++    pub key: String,
++    pub value: Option<Vec<u8>>,
++}
++
++struct Source<'a> {
++    bytes: &'a [u8],
++    at: usize,
++}
++
++impl Source<'_> {
++    /// The next byte; a CRLF reads as a newline, as in git.
++    fn next(&mut self) -> Option<u8> {
++        let byte = *self.bytes.get(self.at)?;
++        self.at += 1;
++        if byte == b'\r' && self.bytes.get(self.at) == Some(&b'\n') {
++            self.at += 1;
++            return Some(b'\n');
++        }
++        Some(byte)
++    }
++
++    fn peek(&self) -> Option<u8> {
++        self.bytes.get(self.at).copied()
++    }
++
++    fn error(&self) -> io::Error {
++        let line = self.bytes[..self.at.min(self.bytes.len())]
++            .iter()
++            .filter(|byte| **byte == b'\n')
++            .count()
++            + 1;
++        io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!("a git config file cannot be read near its line {line}"),
++        )
++    }
++}
++
++/// Every entry of a config file, in order.
++pub(crate) fn config_entries(bytes: &[u8]) -> io::Result<Vec<ConfigEntry>> {
++    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
++    let mut source = Source { bytes, at: 0 };
++    let mut entries = Vec::new();
++    let mut section = None::<String>;
++    while let Some(byte) = source.next() {
++        match byte {
++            b'#' | b';' => while source.next().is_some_and(|byte| byte != b'\n') {},
++            byte if is_space(byte) => {}
++            b'[' => section = Some(section_name(&mut source)?),
++            byte if byte.is_ascii_alphabetic() => {
++                let Some(section) = section.clone() else {
++                    return Err(source.error());
++                };
++                let mut key = String::from(byte.to_ascii_lowercase() as char);
++                while let Some(byte) = source
++                    .peek()
++                    .filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
++                {
++                    key.push(byte.to_ascii_lowercase() as char);
++                    source.at += 1;
++                }
++                while source
++                    .peek()
++                    .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
++                {
++                    source.at += 1;
++                }
++                let value = match source.next() {
++                    None | Some(b'\n') => None,
++                    Some(b'=') => Some(value(&mut source)?),
++                    Some(_) => return Err(source.error()),
++                };
++                entries.push(ConfigEntry {
++                    section,
++                    key,
++                    value,
++                });
++            }
++            _ => return Err(source.error()),
++        }
++    }
++    Ok(entries)
++}
++
++/// git's `isspace`.
++fn is_space(byte: u8) -> bool {
++    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
++}
++
++/// The section after a `[`, its subsection read and dropped.
++fn section_name(source: &mut Source) -> io::Result<String> {
++    let mut name = String::new();
++    loop {
++        match source.next() {
++            Some(b']') => break,
++            Some(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.') => {
++                name.push(byte.to_ascii_lowercase() as char)
++            }
++            Some(b' ' | b'\t') => {
++                while source
++                    .peek()
++                    .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
++                {
++                    source.at += 1;
++                }
++                if source.next() != Some(b'"') {
++                    return Err(source.error());
++                }
++                loop {
++                    match source.next() {
++                        Some(b'"') => break,
++                        Some(b'\\') if source.next().is_some_and(|byte| byte != b'\n') => {}
++                        None | Some(b'\\' | b'\n') => return Err(source.error()),
++                        Some(_) => {}
++                    }
++                }
++                if source.next() != Some(b']') {
++                    return Err(source.error());
++                }
++                break;
++            }
++            _ => return Err(source.error()),
++        }
++    }
++    // `[section.subsection]`, the old spelling.
++    Ok(match name.split_once('.') {
++        Some((section, _)) => section.to_owned(),
++        None => name,
++    })
++}
++
++/// The value after an `=`: quotes anywhere, escapes, a line continued with a backslash, a
++/// trailing comment and outer whitespace dropped.
++fn value(source: &mut Source) -> io::Result<Vec<u8>> {
++    let mut value = Vec::new();
++    // What outer whitespace at the end is trimmed back to.
++    let mut kept = 0;
++    let (mut quoted, mut comment) = (false, false);
++    loop {
++        let byte = source.next().unwrap_or(b'\n');
++        if byte == b'\n' {
++            if quoted {
++                return Err(source.error());
++            }
++            value.truncate(kept);
++            return Ok(value);
++        }
++        if comment {
++            continue;
++        }
++        if !quoted && is_space(byte) {
++            if !value.is_empty() {
++                value.push(byte);
++            }
++            continue;
++        }
++        if !quoted && matches!(byte, b'#' | b';') {
++            comment = true;
++            continue;
++        }
++        match byte {
++            b'\\' => match source.next() {
++                Some(b'\n') => continue,
++                Some(b't') => value.push(b'\t'),
++                Some(b'b') => value.push(0x08),
++                Some(b'n') => value.push(b'\n'),
++                Some(byte @ (b'\\' | b'"')) => value.push(byte),
++                _ => return Err(source.error()),
++            },
++            b'"' => quoted = !quoted,
++            byte => value.push(byte),
++        }
++        kept = value.len();
++    }
++}
++
++/// A path value as git expands it: `~/` is the home folder and a relative path is relative to
++/// `base`. `~user/` and `%(prefix)/` need what only git knows, so they are errors.
++pub(crate) fn config_path(value: &[u8], base: &Path) -> io::Result<PathBuf> {
++    let unsupported = || {
++        io::Error::new(
++            io::ErrorKind::Unsupported,
++            format!(
++                "the git config names a path Zeo cannot follow: {}",
++                String::from_utf8_lossy(value)
++            ),
++        )
++    };
++    if value == b"~" {
++        return Ok(paths::home_dir().clone());
++    }
++    if let Some(rest) = value.strip_prefix(b"~/") {
++        return Ok(paths::home_dir().join(os_string(rest)?));
++    }
++    if value.starts_with(b"~") || value.starts_with(b"%(prefix)/") {
++        return Err(unsupported());
++    }
++    Ok(base.join(os_string(value)?))
++}
++
++#[cfg(unix)]
++pub(crate) fn os_string(bytes: &[u8]) -> io::Result<OsString> {
++    use std::os::unix::ffi::OsStringExt as _;
++    Ok(OsString::from_vec(bytes.to_vec()))
++}
++
++#[cfg(not(unix))]
++pub(crate) fn os_string(bytes: &[u8]) -> io::Result<OsString> {
++    String::from_utf8(bytes.to_vec())
++        .map(OsString::from)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
++}
+diff --git a/crates/agent_sandbox/src/git_reach.rs b/crates/agent_sandbox/src/git_reach.rs
+index 0ceff21..ff725b4 100644
+--- a/crates/agent_sandbox/src/git_reach.rs
++++ b/crates/agent_sandbox/src/git_reach.rs
+@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, RwLock};
+ 
+ use crate::AgentSandboxSettings;
++use crate::git_writers::{GitWriters, UnlistedWriter};
+ use crate::validate::expand_tilde;
+ 
+ /// The jailed project roots and writable folders, each as written and, when it resolves, as its
+@@ -34,6 +35,11 @@ pub struct JailReach {
+     pub root_git_pins: Vec<(PathBuf, String)>,
+     /// When each root among `roots_started_without_git` had its record made, for the UI.
+     pub root_git_recorded_at: Vec<(PathBuf, u64)>,
++    /// The roots whose `.git` an agent running now can write (`git_writers`): a pin of one waits
++    /// until that agent ends.
++    pub roots_written_now: Vec<PathBuf>,
++    /// The same for a running jailed kernel, asked each time whether it still runs.
++    pub unlisted_writers: Vec<UnlistedWriter>,
+ }
+ 
+ /// What [`JailReach::classify_noting`] found about the `.git` of a root whose jail started
+@@ -42,12 +48,21 @@ pub struct JailReach {
+ pub enum RootGitVerdict {
+     /// The operator trusted it, and it still hashes to that pin.
+     Pinned,
++    /// The same, but a jail that can write it still runs: screened until that jail ends.
++    PinWaits,
+     /// Nobody trusted it.
+     Unpinned,
+     /// It was trusted, and its hooks or config changed since.
+     PinChanged,
+ }
+ 
++impl RootGitVerdict {
++    /// The operator trusted it as it is now, so nothing is left to ask.
++    fn is_trusted(self) -> bool {
++        matches!(self, Self::Pinned | Self::PinWaits)
++    }
++}
++
+ impl JailReach {
+     /// How far a jailed agent reaches the repository working in `work_dir` with the common git
+     /// directory `common_dir`. A repository under several entries gets the widest reach.
+@@ -75,6 +90,10 @@ impl JailReach {
+                 note(root, verdict);
+                 match verdict {
+                     RootGitVerdict::Pinned => reach = reach.max(AgentReach::RootGitDir),
++                    RootGitVerdict::PinWaits => {
++                        log_git_trust_waits_once(common_dir);
++                        return AgentReach::Writable;
++                    }
+                     RootGitVerdict::Unpinned => {
+                         log_git_dir_created_in_jail_once(common_dir);
+                         return AgentReach::Writable;
+@@ -130,11 +149,20 @@ impl JailReach {
+             return RootGitVerdict::Unpinned;
+         };
+         match crate::root_git::git_pin(git_dir) {
++            Ok(now) if now == pin && self.is_written_now(root) => RootGitVerdict::PinWaits,
+             Ok(now) if now == pin => RootGitVerdict::Pinned,
+             _ => RootGitVerdict::PinChanged,
+         }
+     }
+ 
++    fn is_written_now(&self, root: &Path) -> bool {
++        self.roots_written_now.iter().any(|written| written == root)
++            || self
++                .unlisted_writers
++                .iter()
++                .any(|writer| writer.root == root && writer.runs())
++    }
++
+     /// The UI's view of an untrusted root `.git`.
+     fn untrusted(&self, root: &Path, verdict: RootGitVerdict) -> UntrustedRootGit {
+         UntrustedRootGit {
+@@ -195,6 +223,22 @@ fn log_git_trust_pin_changed_once(git_dir: &Path, pin: Option<&str>) {
+     );
+ }
+ 
++/// Logs once per git dir: a trusted root `.git` is screened while a jail that can write it runs.
++fn log_git_trust_waits_once(git_dir: &Path) {
++    static LOGGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
++    let mut logged = LOGGED
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
++    if logged.iter().any(|seen| seen == git_dir) {
++        return;
++    }
++    logged.push(git_dir.to_path_buf());
++    log::info!(
++        "agent_sandbox event=git_trust_waits reason=jail_running path={:?}",
++        git_dir.display().to_string()
++    );
++}
++
+ /// The untrusted root `.git`s the UI shows (0407): set by [`refresh`], and kept current by every
+ /// git command's classification, so one created or changed mid-session shows without a refresh.
+ #[derive(Clone, Default)]
+@@ -203,7 +247,7 @@ pub(crate) struct UntrustedRootGits(Arc<RwLock<Vec<(UntrustedRootGit, PathBuf)>>
+ impl UntrustedRootGits {
+     fn note(&self, reach: &JailReach, root: &Path, verdict: RootGitVerdict) {
+         let known = self.find(root);
+-        if verdict == RootGitVerdict::Pinned {
++        if verdict.is_trusted() {
+             if known.is_some() {
+                 self.write()
+                     .retain(|(entry, canonical)| entry.root != root && canonical.as_path() != root);
+@@ -287,6 +331,7 @@ pub fn init(cx: &mut App) {
+         ask_to_trust: Arc::new(|entry, window, cx| {
+             crate::root_git_trust::ask_to_trust(entry, window, cx).detach()
+         }),
++        ask_before_init: Arc::new(crate::root_git_trust::ask_before_init),
+         trust_zeo_init: Arc::new(crate::root_git_trust::trust_zeo_init),
+         callout_text: Arc::new(crate::root_git_trust::callout_text),
+     });
+@@ -358,6 +403,8 @@ fn refresh(cx: &mut App) {
+     let home = paths::home_dir();
+     let data_dir = claude_home::home_dirs(cx).data_dir;
+ 
++    let (writers, unlisted) = (GitWriters::roots(cx), GitWriters::unlisted(cx));
++
+     let mut next = JailReach::default();
+     for project in &projects {
+         if !project.read(cx).is_local() {
+@@ -376,7 +423,21 @@ fn refresh(cx: &mut App) {
+             JailReach::push(&mut next.roots_started_without_git, root.clone());
+             let pin = crate::root_git::trusted_pin(&data_dir, &root);
+             let recorded_at = crate::root_git::recorded_at(&data_dir, &root);
+-            for spelling in spellings(&root) {
++            let spellings = spellings(&root);
++            let written = spellings.iter().any(|spelling| writers.contains(spelling));
++            let unlisted: Vec<_> = unlisted
++                .iter()
++                .filter(|writer| spellings.contains(&writer.root))
++                .collect();
++            for spelling in spellings {
++                if written {
++                    next.roots_written_now.push(spelling.clone());
++                }
++                next.unlisted_writers
++                    .extend(unlisted.iter().map(|writer| UnlistedWriter {
++                        root: spelling.clone(),
++                        alive_while: writer.alive_while.clone(),
++                    }));
+                 if let Some(pin) = &pin {
+                     next.root_git_pins.push((spelling.clone(), pin.clone()));
+                 }
+@@ -400,7 +461,7 @@ fn refresh(cx: &mut App) {
+             continue;
+         }
+         let verdict = next.root_git_verdict(root, &root.join(".git"));
+-        if verdict != RootGitVerdict::Pinned {
++        if !verdict.is_trusted() {
+             shown.push((next.untrusted(root, verdict), canonical));
+         }
+     }
+diff --git a/crates/agent_sandbox/src/git_writers.rs b/crates/agent_sandbox/src/git_writers.rs
+new file mode 100644
+index 0000000..dbce405
+--- /dev/null
++++ b/crates/agent_sandbox/src/git_writers.rs
+@@ -0,0 +1,152 @@
++//! The running jails that started while their project had no `.git` at its root (`root_git`):
++//! nothing is mounted over that path in them, so each can write the `.git` that is there now,
++//! whoever made it. While one runs, the operator's pin of that `.git` does not count -- what git
++//! reads after Zeo checked it could already be something else -- and it counts again once the
++//! last of them ends: a jail that starts with the `.git` there maps it read-only.
++
++use std::path::{Path, PathBuf};
++
++use gpui::{App, Global};
++use project::agent_server_store::AgentId;
++
++use crate::launch::{LaunchId, LaunchRegistry};
++
++/// Nothing at `<root>/.git`, not even a link: what makes a jail starting now a writer of it.
++pub(crate) fn has_no_git_dir(root: &Path) -> bool {
++    root.join(".git")
++        .symlink_metadata()
++        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
++}
++
++#[derive(Debug, Default)]
++pub(crate) struct GitWriters {
++    /// Planned starts not registered yet.
++    planned: Vec<(AgentId, PathBuf)>,
++    launches: Vec<(LaunchId, PathBuf)>,
++    unlisted: Vec<UnlistedWriter>,
++}
++
++impl Global for GitWriters {}
++
++/// A writer the launch registry does not list, asked whether it runs each time it matters.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct UnlistedWriter {
++    pub root: PathBuf,
++    pub alive_while: AliveWhile,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum AliveWhile {
++    /// A jailed kernel: the folder its sockets live in exists (crate `repl` removes that folder
++    /// with the kernel).
++    Folder(PathBuf),
++    /// The jail of a launch whose connection ended: its process exists.
++    Process(u32),
++}
++
++impl UnlistedWriter {
++    pub fn runs(&self) -> bool {
++        match &self.alive_while {
++            AliveWhile::Folder(folder) => folder.is_dir(),
++            AliveWhile::Process(pid) => process_exists(*pid),
++        }
++    }
++}
++
++/// A number that does not fit a pid, or that the kernel does not know, is no process.
++fn process_exists(pid: u32) -> bool {
++    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
++        return false;
++    };
++    // SAFETY: kill(2) with signal 0 sends nothing and touches no memory of ours.
++    let known = unsafe { libc::kill(pid, 0) } == 0;
++    known || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
++}
++
++impl GitWriters {
++    /// Notes a jailed start of `agent_id` in `root`, or forgets an earlier one that found a `.git`.
++    pub(crate) fn plan(agent_id: &AgentId, root: &Path, writes: bool, cx: &mut App) {
++        let planned = &mut cx.default_global::<Self>().planned;
++        planned.retain(|(agent, planned)| agent != agent_id || planned != root);
++        if writes {
++            planned.push((agent_id.clone(), root.to_path_buf()));
++        }
++    }
++
++    /// The planned start is launch `id` now.
++    pub(crate) fn started(id: LaunchId, agent_id: &AgentId, root: &Path, cx: &mut App) {
++        let writers = cx.default_global::<Self>();
++        let before = writers.planned.len();
++        writers
++            .planned
++            .retain(|(agent, planned)| agent != agent_id || planned != root);
++        if writers.planned.len() != before {
++            writers.launches.push((id, root.to_path_buf()));
++        }
++    }
++
++    /// Launch `id` is off the registry. Its jail writes for as long as `jail_pid`, its process,
++    /// is there.
++    pub(crate) fn ended(id: LaunchId, jail_pid: Option<u32>, cx: &mut App) {
++        let writers = cx.default_global::<Self>();
++        let Some(at) = writers
++            .launches
++            .iter()
++            .position(|(launch, _)| *launch == id)
++        else {
++            return;
++        };
++        let (_, root) = writers.launches.remove(at);
++        writers.unlisted.retain(UnlistedWriter::runs);
++        let Some(pid) = jail_pid else { return };
++        let writer = UnlistedWriter {
++            root,
++            alive_while: AliveWhile::Process(pid),
++        };
++        if writer.runs() {
++            writers.unlisted.push(writer);
++        }
++    }
++
++    /// A kernel's start in `root` while it had no `.git`, its sockets in `alive_while`.
++    pub(crate) fn kernel_started(root: &Path, alive_while: &Path, cx: &mut App) {
++        let unlisted = &mut cx.default_global::<Self>().unlisted;
++        unlisted.retain(UnlistedWriter::runs);
++        unlisted.push(UnlistedWriter {
++            root: root.to_path_buf(),
++            alive_while: AliveWhile::Folder(alive_while.to_path_buf()),
++        });
++    }
++
++    /// The roots a running agent writes the `.git` of.
++    pub(crate) fn roots(cx: &App) -> Vec<PathBuf> {
++        cx.try_global::<Self>()
++            .map(|writers| {
++                writers
++                    .launches
++                    .iter()
++                    .map(|(_, root)| root.clone())
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
++
++    pub(crate) fn unlisted(cx: &App) -> Vec<UnlistedWriter> {
++        cx.try_global::<Self>()
++            .map(|writers| writers.unlisted.clone())
++            .unwrap_or_default()
++    }
++}
++
++/// Whether any jail of `root` runs now, so a `.git` made there a moment ago may not be only
++/// Zeo's work.
++pub(crate) fn any_jail_runs(root: &Path, cx: &App) -> bool {
++    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
++    let same = |other: &Path| other == root || other == canonical;
++    LaunchRegistry::jailed_roots(cx)
++        .iter()
++        .any(|other| same(other))
++        || GitWriters::unlisted(cx)
++            .iter()
++            .any(|writer| same(&writer.root) && writer.runs())
++}
+diff --git a/crates/agent_sandbox/src/hook_seal.rs b/crates/agent_sandbox/src/hook_seal.rs
+index de2215b..236aca8 100644
+--- a/crates/agent_sandbox/src/hook_seal.rs
++++ b/crates/agent_sandbox/src/hook_seal.rs
+@@ -46,7 +46,11 @@
+ //! it exists at the start. One the agent creates in a root that had none is screened as writable
+ //! instead (`root_git`, security audit §6.61 finding 4).
+ 
++use std::io::Read as _;
+ use std::path::{Component, Path, PathBuf};
++use std::time::Duration;
++
++use futures::FutureExt as _;
+ 
+ /// Hook-manager entries named relative to a repository's top, each a direct child of it.
+ const HOOK_MANAGER_ENTRIES: &[&str] = &[
+@@ -218,7 +222,10 @@ fn holds_git_dir(folder: &Path) -> bool {
+     match std::fs::metadata(&dot_git) {
+         Ok(metadata) if metadata.is_dir() => true,
+         Ok(metadata) if metadata.is_file() => {
+-            std::fs::read(&dot_git).is_ok_and(|content| content.starts_with(b"gitdir:"))
++            let mut start = Vec::new();
++            claude_home::open_regular(&dot_git.canonicalize().unwrap_or(dot_git))
++                .and_then(|file| file.take(7).read_to_end(&mut start))
++                .is_ok_and(|_| start == b"gitdir:")
+         }
+         _ => false,
+     }
+@@ -257,10 +264,18 @@ fn normalize(path: &Path) -> PathBuf {
+     out
+ }
+ 
++/// What `git::agent_reach` gives git to answer about a config, too.
++const HOOKS_PATH_TIMEOUT: Duration = Duration::from_secs(5);
++
+ /// `core.hooksPath` for the repository at `repo`, read by git as it reads it before running a
+ /// hook: every config scope, `--type=path` so `~` is expanded. `None` when unset, when git is
+ /// missing or fails, or when `repo` is no repository's top: discovery stops at `repo`, so a
+-/// repository above it never answers for it.
++/// repository above it never answers for it. A git that does not answer within
++/// [`HOOKS_PATH_TIMEOUT`] is ended.
++#[allow(
++    clippy::disallowed_methods,
++    reason = "bounds a real process, as `git::worktree_config` does"
++)]
+ pub async fn git_hooks_path(repo: &Path) -> Option<PathBuf> {
+     let mut command = smol::process::Command::new("git");
+     command
+@@ -271,11 +286,21 @@ pub async fn git_hooks_path(repo: &Path) -> Option<PathBuf> {
+         .env_remove("GIT_WORK_TREE")
+         .env_remove("GIT_COMMON_DIR")
+         .stdin(std::process::Stdio::null())
+-        .stderr(std::process::Stdio::null());
++        .stderr(std::process::Stdio::null())
++        .kill_on_drop(true);
+     if let Some(parent) = repo.parent() {
+         command.env("GIT_CEILING_DIRECTORIES", parent);
+     }
+-    let output = command.output().await.ok()?;
++    let output = futures::select_biased! {
++        output = command.output().fuse() => output.ok()?,
++        _ = smol::Timer::after(HOOKS_PATH_TIMEOUT).fuse() => {
++            log::warn!(
++                "agent_sandbox event=hooks_path_timeout path={:?}",
++                repo.display().to_string()
++            );
++            return None;
++        }
++    };
+     if !output.status.success() {
+         return None;
+     }
+diff --git a/crates/agent_sandbox/src/hook_seal_tests.rs b/crates/agent_sandbox/src/hook_seal_tests.rs
+index 81eb2d9..fe5d6a5 100644
+--- a/crates/agent_sandbox/src/hook_seal_tests.rs
++++ b/crates/agent_sandbox/src/hook_seal_tests.rs
+@@ -379,3 +379,24 @@ async fn hook_seal_launch_warns_for_a_writable_repository(cx: &mut TestAppContex
+         warned[0].1
+     );
+ }
++
++/// A config that is a pipe does not hold a start.
++#[gpui::test]
++async fn hook_seal_a_config_that_never_answers_is_given_up(cx: &mut TestAppContext) {
++    use std::os::unix::ffi::OsStrExt as _;
++    cx.executor().allow_parking();
++    let t = tree();
++    let git = t.root.join(".git");
++    for folder in ["objects", "refs"] {
++        dir(&git.join(folder));
++    }
++    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
++    let config = std::ffi::CString::new(git.join("config").as_os_str().as_bytes()).unwrap();
++    // SAFETY: `config` is a valid C string for the call.
++    assert_eq!(unsafe { libc::mkfifo(config.as_ptr(), 0o600) }, 0);
++    let started = std::time::Instant::now();
++    assert_eq!(git_hooks_path(&t.root).await, None);
++    let took = started.elapsed();
++    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
++    assert!(took > std::time::Duration::from_secs(4), "git did read it");
++}
+diff --git a/crates/agent_sandbox/src/kernel_jail_tests.rs b/crates/agent_sandbox/src/kernel_jail_tests.rs
+index 7ba57f3..26218e7 100644
+--- a/crates/agent_sandbox/src/kernel_jail_tests.rs
++++ b/crates/agent_sandbox/src/kernel_jail_tests.rs
+@@ -91,3 +91,53 @@ async fn zeo_a_kernel_is_refused_when_its_jail_cannot_start(cx: &mut TestAppCont
+     let planned = plan_kernel(project, kernel_cmd(), Vec::new(), cx.to_async()).await;
+     assert!(planned.is_err(), "{planned:?}");
+ }
++
++/// Only Zeo's own wrapping is a jail: a kernel whose program has kekkai's name goes inside one.
++#[gpui::test]
++async fn zeo_a_kernel_named_as_the_sandbox_is_jailed_too(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    let project = project(&f, cx).await;
++    for name in ["kekkai", "ai-jail"] {
++        let mut command = kernel_cmd();
++        command.path = f.root.join(name);
++        let (jailed, _) = plan_kernel(project.clone(), command, Vec::new(), cx.to_async())
++            .await
++            .expect("not refused")
++            .expect("jailed");
++        assert_eq!(jailed.path, f.ai_jail, "{name}");
++    }
++}
++
++/// A kernel may be a project's first jailed start: a `.git` made in it is screened at once, with
++/// no agent started.
++#[gpui::test]
++async fn zeo_a_kernels_start_updates_the_git_screen(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    std::fs::remove_dir_all(f.root.join(".git")).ok();
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    let project = project(&f, cx).await;
++    cx.run_until_parked();
++    let screen = |cx: &mut TestAppContext| {
++        cx.update(|cx| {
++            let check = cx.global::<project::git_store::GitAgentReach>().0.clone();
++            check(&f.root, &f.root.join(".git"))
++        })
++    };
++    assert_eq!(screen(cx), git::agent_reach::AgentReach::RootGitDir);
++    let data_dir = cx.update(|cx| claude_home::home_dirs(cx).data_dir);
++    let env = crate::launch::LaunchEnv {
++        data_dir: data_dir.clone(),
++        ..crate::launch::LaunchEnv::from_process()
++    };
++    crate::launch::plan_kernel_in(project, kernel_cmd(), Vec::new(), env, &mut cx.to_async())
++        .await
++        .expect("not refused")
++        .expect("jailed");
++    std::fs::create_dir(f.root.join(".git")).unwrap();
++    let after = screen(cx);
++    std::fs::remove_file(crate::root_git::record_path(&data_dir, &f.root)).ok();
++    assert_eq!(after, git::agent_reach::AgentReach::Writable);
++}
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index c683734..abf5df3 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -24,6 +24,7 @@ use crate::command::{
+     JailInputs, NO_PROXY_CARRIER, generate, keep_loopback_off_proxy, loopback_no_proxy,
+ };
+ use crate::cpu_reserve::{self, CpuReservation};
++use crate::git_writers::GitWriters;
+ use crate::host_view;
+ use crate::jail_secrets;
+ use crate::probe::{self, ProbeError};
+@@ -577,7 +578,7 @@ pub(crate) struct LaunchEnv {
+ }
+ 
+ impl LaunchEnv {
+-    fn from_process() -> Self {
++    pub(crate) fn from_process() -> Self {
+         Self {
+             home: paths::home_dir().clone(),
+             config_dir: paths::config_dir().clone(),
+@@ -665,7 +666,12 @@ pub(crate) async fn plan_in(
+     env: LaunchEnv,
+     cx: &mut AsyncApp,
+ ) -> LaunchPlan {
+-    plan_with(agent_id, project, cmd, configured_env, env, None, cx).await
++    let plan = plan_with(agent_id, project, cmd, configured_env, env, None, cx).await;
++    if let LaunchDecision::Jailed(record, _) = &plan.decision {
++        let writes = crate::git_writers::has_no_git_dir(&record.project_root);
++        cx.update(|cx| GitWriters::plan(&record.agent_id, &record.project_root, writes, cx));
++    }
++    plan
+ }
+ 
+ /// The agent id a jailed kernel or interpreter probe is planned, logged and journaled under.
+@@ -687,6 +693,16 @@ pub async fn plan_kernel(
+     cmd: AgentServerCommand,
+     rw_maps: Vec<PathBuf>,
+     mut cx: AsyncApp,
++) -> anyhow::Result<Option<(AgentServerCommand, PathBuf)>> {
++    plan_kernel_in(project, cmd, rw_maps, LaunchEnv::from_process(), &mut cx).await
++}
++
++pub(crate) async fn plan_kernel_in(
++    project: Entity<Project>,
++    cmd: AgentServerCommand,
++    rw_maps: Vec<PathBuf>,
++    env: LaunchEnv,
++    cx: &mut AsyncApp,
+ ) -> anyhow::Result<Option<(AgentServerCommand, PathBuf)>> {
+     let configured_env: HashSet<String> = cmd
+         .env
+@@ -694,14 +710,15 @@ pub async fn plan_kernel(
+         .flatten()
+         .map(|(name, _)| name.clone())
+         .collect();
++    let sockets = rw_maps.first().cloned();
+     let plan = plan_with(
+         AgentId::new(KERNEL_AGENT_ID),
+         &project,
+         cmd,
+         &configured_env,
+-        LaunchEnv::from_process(),
++        env,
+         Some(rw_maps),
+-        &mut cx,
++        cx,
+     )
+     .await;
+     match plan.decision {
+@@ -715,6 +732,16 @@ pub async fn plan_kernel(
+                 record.rw_maps.len()
+             );
+             jailed.env = Some(spawn.env.into_iter().collect());
++            // A kernel is never registered, and its start may be the first to leave a `root_git`
++            // record: the git screen reads it now.
++            cx.update(|cx| {
++                if let Some(sockets) = sockets.as_deref()
++                    && crate::git_writers::has_no_git_dir(&record.project_root)
++                {
++                    GitWriters::kernel_started(&record.project_root, sockets, cx);
++                }
++                crate::git_reach::refresh_reach(cx);
++            });
+             Ok(Some((jailed, spawn.cwd)))
+         }
+         LaunchDecision::Unchanged(record) => {
+@@ -765,11 +792,13 @@ async fn plan_with(
+         ));
+     }
+     // Round 0.40.0: the sandbox as the agent's own command, under its new name or its old one.
+-    if local
+-        .cmd
+-        .path
+-        .file_name()
+-        .is_some_and(probe::is_sandbox_binary)
++    // A kernel of that name is no jail Zeo started: it goes inside one as any other.
++    if local.kernel_rw_maps.is_none()
++        && local
++            .cmd
++            .path
++            .file_name()
++            .is_some_and(probe::is_sandbox_binary)
+     {
+         return LaunchPlan::without_spawn(LaunchDecision::Unchanged(
+             local.unmanaged_record(Reason::OwnCommand),
+@@ -2142,7 +2171,9 @@ impl LaunchRegistry {
+         let registry = cx.default_global::<Self>();
+         registry.next_id += 1;
+         let id = LaunchId(registry.next_id);
++        let (agent_id, root) = (record.agent_id.clone(), record.project_root.clone());
+         registry.launches.push((id, record));
++        GitWriters::started(id, &agent_id, &root, cx);
+         // The start may have left a `root_git` record the git screen must read now.
+         crate::git_reach::refresh_reach(cx);
+         id
+@@ -2179,6 +2210,20 @@ impl LaunchRegistry {
+             .map(|(_, record)| record.clone())
+     }
+ 
++    /// The roots of the jails running now.
++    pub fn jailed_roots(cx: &App) -> Vec<PathBuf> {
++        cx.try_global::<Self>()
++            .map(|registry| {
++                registry
++                    .launches
++                    .iter()
++                    .filter(|(_, record)| record.reason == Reason::On)
++                    .map(|(_, record)| record.project_root.clone())
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
++
+     /// The live launch of `agent_id` in `root` and its id, for the watchdog's Resume.
+     pub fn get_with_id(
+         agent_id: &AgentId,
+@@ -2423,7 +2468,9 @@ impl LaunchRegistry {
+         if cx.has_global::<Self>() {
+             let registry = cx.global_mut::<Self>();
+             let mut ended = Vec::new();
++            let mut jail_pid = None;
+             for (_, record) in registry.launches.iter().filter(|(launch, _)| *launch == id) {
++                jail_pid = record.jail_pid;
+                 thaw_if_paused(record);
+                 if record.reason == Reason::On {
+                     ended.push((record.project_root.clone(), record.agent_id.0.to_string()));
+@@ -2439,6 +2486,8 @@ impl LaunchRegistry {
+             for (root, agent) in ended {
+                 crate::jail_log::record(&root, crate::jail_log::JailEvent::Ended { agent }, cx);
+             }
++            GitWriters::ended(id, jail_pid, cx);
++            crate::git_reach::refresh_reach(cx);
+         }
+     }
+ 
+diff --git a/crates/agent_sandbox/src/launch_tests.rs b/crates/agent_sandbox/src/launch_tests.rs
+index 3a9209d..bdcd10d 100644
+--- a/crates/agent_sandbox/src/launch_tests.rs
++++ b/crates/agent_sandbox/src/launch_tests.rs
+@@ -141,6 +141,30 @@ pub(crate) async fn project(f: &Fixture, cx: &mut TestAppContext) -> Entity<Proj
+     project
+ }
+ 
++/// The record of a jailed start with nothing else to say.
++pub(crate) fn plain_record(agent: &str, root: &Path) -> LaunchRecord {
++    LaunchRecord {
++        agent_id: AgentId::new(agent.to_string()),
++        project_root: root.to_path_buf(),
++        reason: Reason::On,
++        ai_jail_version: Some(semver::Version::new(2, 8, 1)),
++        ai_jail_path: Some(PathBuf::from("/usr/bin/ai-jail")),
++        rw_maps: vec![],
++        allow_hosts: vec![],
++        forward_ports: vec![],
++        memory_port: crate::launch::MemoryPort::Off,
++        settings_fingerprint: 0,
++        memory_fingerprint: 0,
++        settings_key: None,
++        jail_pid: None,
++        paused: false,
++        claude_config_dir: None,
++        login_program: None,
++        ai_jail_missing: false,
++        skipped_defaults: Vec::new(),
++    }
++}
++
+ pub(crate) fn agent_cmd(path: &str) -> AgentServerCommand {
+     AgentServerCommand {
+         path: PathBuf::from(path),
+@@ -940,24 +964,8 @@ mod run_additions {
+     fn launch_registry_removes_only_its_own(cx: &mut TestAppContext) {
+         init(cx);
+         let record = |agent: &str, root: &str, version: u64| LaunchRecord {
+-            agent_id: AgentId::new(agent.to_string()),
+-            project_root: PathBuf::from(root),
+-            reason: Reason::On,
+             ai_jail_version: Some(semver::Version::new(2, 8, version)),
+-            ai_jail_path: Some(PathBuf::from("/usr/bin/ai-jail")),
+-            rw_maps: vec![],
+-            allow_hosts: vec![],
+-            forward_ports: vec![],
+-            memory_port: MemoryPort::Off,
+-            settings_fingerprint: 0,
+-            memory_fingerprint: 0,
+-            settings_key: None,
+-            jail_pid: None,
+-            paused: false,
+-            claude_config_dir: None,
+-            login_program: None,
+-            ai_jail_missing: false,
+-            skipped_defaults: Vec::new(),
++            ..plain_record(agent, Path::new(root))
+         };
+         cx.update(|cx| {
+             let first = LaunchRegistry::register(record("plus", "/w/app", 1), cx);
+diff --git a/crates/agent_sandbox/src/root_git.rs b/crates/agent_sandbox/src/root_git.rs
+index 586eb80..70ed2f1 100644
+--- a/crates/agent_sandbox/src/root_git.rs
++++ b/crates/agent_sandbox/src/root_git.rs
+@@ -23,12 +23,16 @@
+ //! runs on the host ([`git_pin`]) -- in a second file beside the record. While the hash still
+ //! matches, the root's `.git` is the root's own again (`RootGitDir`); once a hook or the config
+ //! changes, it is untrusted again. Zeo's own Initialize Repository pins the `.git` it creates.
++//! While a jail that started without a `.git` still runs, its agent can write the one that is
++//! there, so the pin waits until that jail ends ([`crate::git_writers`]).
+ 
+ use std::io::{self, Read as _};
+ use std::path::{Path, PathBuf};
+ 
+ use sha2::{Digest as _, Sha256};
+ 
++use crate::git_config_file::{config_entries, config_path, os_string};
++
+ /// The record's file name, in the project's folder under Zeo's data dir.
+ pub const ROOT_GIT_ABSENT_RECORD: &str = "jail-root-git-absent.json";
+ /// The operator's pin (0407), beside the record: trust holds while [`git_pin`] still matches.
+@@ -136,13 +140,22 @@ pub fn trust(data_dir: &Path, root: &Path, reason: TrustReason) -> io::Result<St
+ 
+ /// Nested includes followed at most this deep; git itself stops at 10.
+ const MAX_INCLUDE_DEPTH: usize = 10;
++/// The largest file a pin covers. A larger one is refused: no part of it goes unread.
++const MAX_FILE: u64 = 16 << 20;
++/// The most a pin reads in all, and the most names it lists: it is taken on every git command.
++const MAX_TOTAL: u64 = 64 << 20;
++const MAX_NAMES: usize = 10_000;
+ 
+ /// A hash over what decides which programs git runs for the repository at `dot_git` (a root's
+ /// `.git`): what that path is (a folder, a `gitdir:` file, a link), the git dir's `config`,
+ /// `config.worktree`, `info/attributes` and `commondir`, every `hooks/` entry (name, kind,
+-/// executable bit, content or link target), the files the config includes (whatever their
+-/// condition), and the folder `core.hooksPath` names. The same for the common dir when
+-/// `commondir` names one. Blocking: a handful of small files.
++/// executable bit, content, and for a link also where it points), each linked worktree's own
++/// `config.worktree` and a `commondir` that is not this git dir, the files a config includes
++/// (whatever their condition), and the folder `core.hooksPath` names. The same for the common
++/// dir when `commondir` names one. Blocking: a handful of small files.
++///
++/// A file it cannot cover is an error, so the `.git` is not trusted: one that is no regular file
++/// (opened without waiting on it), one over [`MAX_FILE`], a config git itself would refuse.
+ ///
+ /// What it does not cover is what a pinned hook or helper itself reads from the working tree;
+ /// that is the trust any repository present at a jail start has (0190's `RootGitDir`), and 0380
+@@ -150,42 +163,56 @@ const MAX_INCLUDE_DEPTH: usize = 10;
+ pub fn git_pin(dot_git: &Path) -> io::Result<String> {
+     let mut pin = Pin::default();
+     let meta = dot_git.symlink_metadata()?;
++    let base = dot_git.parent().unwrap_or(Path::new("/"));
+     let git_dir = if meta.file_type().is_symlink() {
+         pin.entry(
+             "dot_git:link",
+             Some(std::fs::read_link(dot_git)?.as_os_str().as_encoded_bytes()),
+         );
+         dot_git.to_path_buf()
+-    } else if meta.is_file() {
+-        let text = std::fs::read(dot_git)?;
+-        pin.entry("dot_git:file", Some(&text));
+-        let target = String::from_utf8_lossy(&text)
+-            .lines()
+-            .find_map(|line| {
+-                line.strip_prefix("gitdir:")
+-                    .map(|path| path.trim().to_owned())
+-            })
+-            .unwrap_or_default();
+-        let base = dot_git.parent().unwrap_or(Path::new("/"));
+-        base.join(target)
+-    } else {
++    } else if meta.is_dir() {
+         pin.entry("dot_git:dir", None);
+         dot_git.to_path_buf()
++    } else {
++        let text = pin.read(dot_git)?;
++        pin.entry("dot_git:file", Some(&text));
++        let target = text.strip_prefix(b"gitdir: ").ok_or_else(|| {
++            io::Error::new(io::ErrorKind::InvalidData, ".git is a file of another kind")
++        })?;
++        base.join(line_path(target)?)
+     };
+-    let work_tree = dot_git.parent().unwrap_or(Path::new("/")).to_path_buf();
++    let work_tree = base.to_path_buf();
+     pin.git_dir(&git_dir, &work_tree)?;
+-    if let Some(common) = std::fs::read_to_string(git_dir.join("commondir"))
+-        .ok()
+-        .map(|text| git_dir.join(text.trim()))
+-    {
+-        pin.git_dir(&common, &work_tree)?;
++    if let Some(common) = pin.read_if_there(&git_dir.join("commondir"))? {
++        pin.git_dir(&git_dir.join(line_path(&common)?), &work_tree)?;
+     }
+     Ok(pin.finish())
+ }
+ 
+-#[derive(Default)]
++/// The path in a one-line file of git's (`.git`, `commondir`), without its line end;
++/// git takes every other byte as it is, a leading space included.
++fn line_path(line: &[u8]) -> io::Result<std::ffi::OsString> {
++    let end = line
++        .iter()
++        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
++        .map_or(0, |last| last + 1);
++    os_string(&line[..end])
++}
++
+ struct Pin {
+     hasher: Sha256,
++    bytes_left: u64,
++    names_left: usize,
++}
++
++impl Default for Pin {
++    fn default() -> Self {
++        Self {
++            hasher: Sha256::default(),
++            bytes_left: MAX_TOTAL,
++            names_left: MAX_NAMES,
++        }
++    }
+ }
+ 
+ impl Pin {
+@@ -204,13 +231,43 @@ impl Pin {
+         }
+     }
+ 
++    /// Reads a file whole, counted against what the pin may read.
++    fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
++        let bytes = read_file(path, MAX_FILE.min(self.bytes_left))?;
++        self.bytes_left = self.bytes_left.saturating_sub(bytes.len() as u64);
++        Ok(bytes)
++    }
++
++    fn read_if_there(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
++        match self.read(path) {
++            Ok(bytes) => Ok(Some(bytes)),
++            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(error) => Err(error),
++        }
++    }
++
+     fn file(&mut self, label: &str, path: &Path) -> io::Result<()> {
+-        match read_file(path) {
+-            Ok(bytes) => self.entry(label, Some(&bytes)),
+-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.entry(label, None),
++        let bytes = self.read_if_there(path)?;
++        self.entry(label, bytes.as_deref());
++        Ok(())
++    }
++
++    /// A folder's entries sorted by name, `None` when it does not exist.
++    fn names(&mut self, folder: &Path) -> io::Result<Option<Vec<std::fs::DirEntry>>> {
++        let entries = match std::fs::read_dir(folder) {
++            Ok(entries) => entries,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+             Err(error) => return Err(error),
++        };
++        let mut entries = entries
++            .take(self.names_left + 1)
++            .collect::<io::Result<Vec<_>>>()?;
++        if entries.len() > self.names_left {
++            return Err(too_large(folder));
+         }
+-        Ok(())
++        self.names_left -= entries.len();
++        entries.sort_by_key(|entry| entry.file_name());
++        Ok(Some(entries))
+     }
+ 
+     fn git_dir(&mut self, git_dir: &Path, work_tree: &Path) -> io::Result<()> {
+@@ -223,42 +280,80 @@ impl Pin {
+         for name in ["config", "config.worktree"] {
+             self.config_references(&git_dir.join(name), work_tree, 0, &mut seen)?;
+         }
++        self.worktrees(git_dir, work_tree, &mut seen)
++    }
++
++    /// The linked worktrees' own config. Only what exists is named, and not a `commondir` that
++    /// says what git writes there, so adding a worktree does not change the pin.
++    fn worktrees(
++        &mut self,
++        git_dir: &Path,
++        work_tree: &Path,
++        seen: &mut Vec<PathBuf>,
++    ) -> io::Result<()> {
++        for entry in self.names(&git_dir.join("worktrees"))?.unwrap_or_default() {
++            let worktree = entry.path();
++            if !worktree.is_dir() {
++                continue;
++            }
++            let label = |name: &str| format!("{}:{name}", worktree.display());
++            if let Some(common) = self.read_if_there(&worktree.join("commondir"))?
++                && line_path(&common)? != "../.."
++            {
++                self.entry(&label("commondir"), Some(&common));
++            }
++            let config = worktree.join("config.worktree");
++            if let Some(bytes) = self.read_if_there(&config)? {
++                self.entry(&label("config.worktree"), Some(&bytes));
++                self.config_references(&config, work_tree, 0, seen)?;
++            }
++        }
+         Ok(())
+     }
+ 
+     /// Every entry of a hooks folder, sorted by name; git runs no hook from a subfolder, so one is
+     /// named but not read.
+     fn folder(&mut self, label: &str, folder: &Path) -> io::Result<()> {
+-        let entries = match std::fs::read_dir(folder) {
+-            Ok(entries) => entries,
+-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+-                self.entry(label, None);
+-                return Ok(());
+-            }
+-            Err(error) => return Err(error),
++        let Some(entries) = self.names(folder)? else {
++            self.entry(label, None);
++            return Ok(());
+         };
+-        let mut entries = entries.collect::<io::Result<Vec<_>>>()?;
+-        entries.sort_by_key(|entry| entry.file_name());
+         self.entry(label, Some(&(entries.len() as u64).to_le_bytes()));
+         for entry in entries {
+             let name = format!("{label}/{}", entry.file_name().to_string_lossy());
+-            let meta = entry.path().symlink_metadata()?;
++            let path = entry.path();
++            let meta = path.symlink_metadata()?;
+             if meta.file_type().is_symlink() {
+-                let target = std::fs::read_link(entry.path())?;
++                let target = std::fs::read_link(&path)?;
+                 self.entry(
+                     &format!("{name}:link"),
+                     Some(target.as_os_str().as_encoded_bytes()),
+                 );
+-            } else if meta.is_dir() {
+-                self.entry(&format!("{name}:dir"), None);
++                match std::fs::metadata(&path) {
++                    Ok(meta) => self.hook(&format!("{name}:to"), &path, &meta)?,
++                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
++                        self.entry(&format!("{name}:to"), None)
++                    }
++                    Err(error) => return Err(error),
++                }
+             } else {
+-                let kind = if is_executable(&meta) { "exec" } else { "file" };
+-                self.entry(&format!("{name}:{kind}"), Some(&read_file(&entry.path())?));
++                self.hook(&name, &path, &meta)?;
+             }
+         }
+         Ok(())
+     }
+ 
++    fn hook(&mut self, name: &str, path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
++        if meta.is_dir() {
++            self.entry(&format!("{name}:dir"), None);
++        } else {
++            let kind = if is_executable(meta) { "exec" } else { "file" };
++            let bytes = self.read(path)?;
++            self.entry(&format!("{name}:{kind}"), Some(&bytes));
++        }
++        Ok(())
++    }
++
+     /// The files a config file includes, and the folder its `core.hooksPath` names, recursively.
+     fn config_references(
+         &mut self,
+@@ -271,17 +366,21 @@ impl Pin {
+             return Ok(());
+         }
+         seen.push(config.to_path_buf());
+-        let Ok(text) = std::fs::read_to_string(config) else {
++        let Some(bytes) = self.read_if_there(config)? else {
+             return Ok(());
+         };
+         let base = config.parent().unwrap_or(Path::new("/"));
+-        for (section, key, value) in config_entries(&text) {
+-            if section.starts_with("include") && key == "path" {
+-                let include = resolve_config_path(&value, base);
++        for entry in config_entries(&bytes)? {
++            let Some(value) = entry.value.filter(|value| !value.is_empty()) else {
++                continue;
++            };
++            if entry.section.starts_with("include") && entry.key == "path" {
++                let include = config_path(&value, base)?;
+                 self.file(&format!("include:{}", include.display()), &include)?;
+                 self.config_references(&include, work_tree, depth + 1, seen)?;
+-            } else if section == "core" && key == "hookspath" {
+-                let hooks = resolve_config_path(&value, work_tree);
++            } else if entry.section == "core" && entry.key == "hookspath" {
++                let value = value.strip_prefix(b":(optional)").unwrap_or(&value);
++                let hooks = config_path(value, work_tree)?;
+                 self.folder(&format!("hooks_path:{}", hooks.display()), &hooks)?;
+             }
+         }
+@@ -297,14 +396,35 @@ impl Pin {
+     }
+ }
+ 
+-/// Reads a file whole; a hook larger than this is hashed only to here, which still pins it: a
+-/// change past the cap would need the first 16 MiB kept byte for byte.
+-fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+-    const CAP: u64 = 16 << 20;
++fn too_large(path: &Path) -> io::Error {
++    io::Error::new(
++        io::ErrorKind::FileTooLarge,
++        format!("{} is too large to check", path.display()),
++    )
++}
++
++/// Reads a regular file whole, through a link too, or fails: never waits for a pipe or a device
++/// to answer, and never returns only the start of a file over `max`.
++fn read_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
++    let mut options = std::fs::OpenOptions::new();
++    options.read(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt as _;
++        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
++    }
++    let file = options.open(path)?;
++    if !file.metadata()?.is_file() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!("{} is not a regular file", path.display()),
++        ));
++    }
+     let mut bytes = Vec::new();
+-    std::fs::File::open(path)?
+-        .take(CAP)
+-        .read_to_end(&mut bytes)?;
++    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
++    if bytes.len() as u64 > max {
++        return Err(too_large(path));
++    }
+     Ok(bytes)
+ }
+ 
+@@ -319,70 +439,6 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
+     false
+ }
+ 
+-/// `~/` is the home folder, a relative path is relative to `base`, as git resolves both.
+-fn resolve_config_path(value: &str, base: &Path) -> PathBuf {
+-    match value.strip_prefix("~/") {
+-        Some(rest) => paths::home_dir().join(rest),
+-        None => base.join(value),
+-    }
+-}
+-
+-/// `(section, key, value)` of a git config file, section and key lowercased, the subsection
+-/// dropped (`[includeIf "gitdir:..."]` is `includeif`). Enough for the two keys [`git_pin`]
+-/// follows; anything it misreads is still in the hash through the file itself.
+-fn config_entries(text: &str) -> Vec<(String, String, String)> {
+-    let mut entries = Vec::new();
+-    let mut section = String::new();
+-    for line in text.lines() {
+-        let mut line = line.trim();
+-        if let Some(rest) = line.strip_prefix('[') {
+-            let Some(end) = rest.find(']') else {
+-                continue;
+-            };
+-            section = rest[..end]
+-                .split(|c: char| c.is_whitespace() || c == '"')
+-                .next()
+-                .unwrap_or_default()
+-                .to_ascii_lowercase();
+-            line = rest[end + 1..].trim();
+-        }
+-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+-            continue;
+-        }
+-        let Some((key, value)) = line.split_once('=') else {
+-            continue;
+-        };
+-        entries.push((
+-            section.clone(),
+-            key.trim().to_ascii_lowercase(),
+-            config_value(value.trim()),
+-        ));
+-    }
+-    entries
+-}
+-
+-/// A config value without its quotes or a trailing comment.
+-fn config_value(value: &str) -> String {
+-    if let Some(rest) = value.strip_prefix('"') {
+-        let mut out = String::new();
+-        let mut chars = rest.chars();
+-        while let Some(c) = chars.next() {
+-            match c {
+-                '\\' => out.extend(chars.next()),
+-                '"' => break,
+-                c => out.push(c),
+-            }
+-        }
+-        return out;
+-    }
+-    value
+-        .split(['#', ';'])
+-        .next()
+-        .unwrap_or_default()
+-        .trim()
+-        .to_owned()
+-}
+-
+ /// `2026-12-17 14:02` in the local time zone: when a record was made, for the UI. Numeric, not
+ /// an English month name: the catalog (0408) words the sentence around it in sixteen languages and
+ /// formats no dates itself, so a year-month-day every one of them reads is what it is handed, as
+diff --git a/crates/agent_sandbox/src/root_git_pin_tests.rs b/crates/agent_sandbox/src/root_git_pin_tests.rs
+new file mode 100644
+index 0000000..97abf8c
+--- /dev/null
++++ b/crates/agent_sandbox/src/root_git_pin_tests.rs
+@@ -0,0 +1,323 @@
++// The pin of a trusted root `.git` (0407) covers what git would run, refuses what it cannot
++// cover, and waits while a jail that can write the `.git` runs. Filter: `root_git_pin`.
++
++use std::os::unix::fs::symlink;
++use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
++
++use gpui::TestAppContext;
++use project::agent_server_store::AgentId;
++
++use crate::git_config_file::{config_entries, config_path};
++use crate::git_writers::GitWriters;
++use crate::launch::LaunchRegistry;
++use crate::root_git::git_pin;
++
++struct Repo {
++    dir: tempfile::TempDir,
++}
++
++impl Repo {
++    /// The files `git init` leaves that a pin reads, without running git.
++    fn new() -> Self {
++        let dir = tempfile::tempdir().expect("tempdir");
++        let git = dir.path().join("app/.git");
++        std::fs::create_dir_all(git.join("hooks")).expect("hooks");
++        std::fs::create_dir_all(git.join("info")).expect("info");
++        std::fs::write(git.join("config"), "[core]\n\tbare = false\n").expect("config");
++        Self { dir }
++    }
++
++    fn git(&self) -> PathBuf {
++        self.dir.path().join("app/.git")
++    }
++
++    /// Outside the project.
++    fn beside(&self, name: &str) -> PathBuf {
++        self.dir.path().join(name)
++    }
++
++    fn pin(&self) -> String {
++        git_pin(&self.git()).expect("a pin")
++    }
++
++    fn config(&self, text: impl AsRef<[u8]>) {
++        std::fs::write(self.git().join("config"), text).expect("config");
++    }
++}
++
++fn write(path: &Path, text: &str) {
++    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
++    std::fs::write(path, text).expect("write");
++}
++
++/// Whether the pin changes when `file` does.
++#[track_caller]
++fn follows(repo: &Repo, file: &Path, what: &str) {
++    write(file, "# one");
++    let before = repo.pin();
++    assert_eq!(before, repo.pin(), "{what}: the same content, the same pin");
++    write(file, "# two");
++    assert_ne!(before, repo.pin(), "{what}");
++}
++
++#[test]
++fn root_git_pin_covers_what_a_linked_hook_runs() {
++    let repo = Repo::new();
++    let script = repo.beside("app/scripts/pre-commit");
++    write(&script, "zero");
++    symlink(&script, repo.git().join("hooks/pre-commit")).expect("link");
++    follows(&repo, &script, "what the linked hook runs");
++    // A link to nothing is pinned as such.
++    std::fs::remove_file(&script).expect("remove");
++    let missing = repo.pin();
++    write(&script, "zero");
++    assert_ne!(missing, repo.pin());
++}
++
++#[test]
++fn root_git_pin_follows_the_paths_git_reads() {
++    let home = paths::home_dir();
++    assert_eq!(
++        config_path(b"~/x", Path::new("/b")).expect("home"),
++        home.join("x")
++    );
++    assert!(config_path(b"~other/x", Path::new("/b")).is_err());
++    assert!(config_path(b"%(prefix)/x", Path::new("/b")).is_err());
++
++    let values: [(&str, &str); 6] = [
++        ("\"extra conf\"", "extra conf"),
++        ("ex\"tra co\"nf", "extra conf"),
++        ("extra.conf ; a comment", "extra.conf"),
++        ("\"a;b#c.conf\"", "a;b#c.conf"),
++        ("ext\\\nra.conf", "extra.conf"),
++        ("a\\\\b.conf", "a\\b.conf"),
++    ];
++    for (written, name) in values {
++        let repo = Repo::new();
++        repo.config(format!(
++            "[core]\n\tbare = false\n[include] path = {written}\n"
++        ));
++        follows(&repo, &repo.git().join(name), written);
++    }
++
++    // A byte that is not UTF-8, before and in the path.
++    let repo = Repo::new();
++    repo.config(b"[user]\n\tname = \xff\n[includeIf \"onbranch:a]b\\\"\"]\n\tpath = extra.conf\n");
++    follows(&repo, &repo.git().join("extra.conf"), "after another byte");
++
++    let repo = Repo::new();
++    repo.config("[core]\n\thooksPath = \"my hooks\"\n");
++    follows(
++        &repo,
++        &repo.beside("app/my hooks/pre-push"),
++        "core.hooksPath",
++    );
++}
++
++#[test]
++fn root_git_pin_covers_a_linked_worktrees_own_config() {
++    let repo = Repo::new();
++    let before = repo.pin();
++    let worktree = repo.git().join("worktrees/feature");
++    write(&worktree.join("commondir"), "../..\n");
++    write(&worktree.join("gitdir"), "/w/feature/.git\n");
++    assert_eq!(before, repo.pin(), "a worktree git adds keeps the trust");
++    follows(
++        &repo,
++        &worktree.join("config.worktree"),
++        "its config.worktree",
++    );
++    std::fs::remove_file(worktree.join("config.worktree")).expect("remove");
++    write(&worktree.join("commondir"), "/elsewhere\n");
++    assert_ne!(before, repo.pin(), "its common folder moved");
++}
++
++/// `commondir` is read byte by byte, as git does: a leading space is part of the name.
++#[test]
++fn root_git_pin_covers_the_common_folder_git_reads() {
++    let repo = Repo::new();
++    write(&repo.git().join("commondir"), " common\n");
++    follows(
++        &repo,
++        &repo.git().join(" common/config"),
++        "the common folder's config",
++    );
++}
++
++/// Nothing is trusted on the strength of a part of it, and nothing is waited for.
++#[test]
++#[allow(clippy::disallowed_methods)]
++fn root_git_pin_refuses_what_it_cannot_cover() {
++    let started = Instant::now();
++    let refused: [(&str, fn(&Repo)); 7] = [
++        ("a hook over the limit", |repo| {
++            let hook = std::fs::File::create(repo.git().join("hooks/pre-commit")).expect("hook");
++            hook.set_len((16 << 20) + 1).expect("grow");
++        }),
++        ("a hook that is a pipe", |repo| {
++            fifo(&repo.git().join("hooks/pre-commit"))
++        }),
++        ("a hook linked to a device", |repo| {
++            symlink("/dev/zero", repo.git().join("hooks/pre-commit")).expect("link")
++        }),
++        ("a config that is a pipe", |repo| {
++            std::fs::remove_file(repo.git().join("config")).expect("remove");
++            fifo(&repo.git().join("config"))
++        }),
++        ("an include that is a device", |repo| {
++            repo.config("[include]\n\tpath = /dev/zero\n")
++        }),
++        ("an include of another user's home", |repo| {
++            repo.config("[include]\n\tpath = ~other/x\n")
++        }),
++        ("a config git refuses", |repo| repo.config("[core\n")),
++    ];
++    for (what, plant) in refused {
++        let repo = Repo::new();
++        plant(&repo);
++        assert!(git_pin(&repo.git()).is_err(), "{what}");
++    }
++    assert!(started.elapsed() < Duration::from_secs(20), "none waited");
++}
++
++fn fifo(path: &Path) {
++    use std::os::unix::ffi::OsStrExt as _;
++    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
++    // SAFETY: `path` is a valid C string for the call.
++    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
++}
++
++/// A pin 0.64.0 made of an ordinary `.git` still holds: the hash of the same entries.
++#[test]
++fn root_git_pin_of_an_ordinary_repository_is_the_one_of_before() {
++    use sha2::{Digest as _, Sha256};
++    use std::os::unix::fs::PermissionsExt as _;
++    let repo = Repo::new();
++    let git = repo.git();
++    let hook = git.join("hooks/pre-push");
++    write(&hook, "#!/bin/sh\ngit lfs pre-push \"$@\"\n");
++    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++    let mut hasher = Sha256::new();
++    let mut entry = |label: String, content: Option<&[u8]>| {
++        hasher.update((label.len() as u64).to_le_bytes());
++        hasher.update(label.as_bytes());
++        match content {
++            Some(bytes) => {
++                hasher.update([1]);
++                hasher.update((bytes.len() as u64).to_le_bytes());
++                hasher.update(bytes);
++            }
++            None => hasher.update([0]),
++        }
++    };
++    let at = |name: &str| format!("{}:{name}", git.display());
++    entry("dot_git:dir".into(), None);
++    entry(at("config"), Some(b"[core]\n\tbare = false\n"));
++    entry(at("config.worktree"), None);
++    entry(at("info/attributes"), None);
++    entry(at("commondir"), None);
++    entry(at("hooks"), Some(&1u64.to_le_bytes()));
++    entry(
++        at("hooks/pre-push:exec"),
++        Some(b"#!/bin/sh\ngit lfs pre-push \"$@\"\n"),
++    );
++    let expected: String = hasher
++        .finalize()
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect();
++    assert_eq!(repo.pin(), expected);
++}
++
++#[test]
++fn root_git_pin_reads_a_config_as_git_does() {
++    let read = |text: &str| {
++        config_entries(text.as_bytes()).map(|entries| {
++            entries
++                .into_iter()
++                .map(|entry| {
++                    let value = entry
++                        .value
++                        .map(|value| String::from_utf8(value).expect("UTF-8"));
++                    (entry.section, entry.key, value)
++                })
++                .collect::<Vec<_>>()
++        })
++    };
++    let entry = |section: &str, key: &str, value: Option<&str>| {
++        (
++            section.to_string(),
++            key.to_string(),
++            value.map(str::to_string),
++        )
++    };
++    assert_eq!(
++        read(
++            "\u{feff}# c\r\n[Core] hooksPath = a  b \t; c\r\n\tbare\n[a.B]x=\n[remote \"o\\\"]\"]url=\"u \" v"
++        )
++        .expect("a config"),
++        [
++            entry("core", "hookspath", Some("a  b")),
++            entry("core", "bare", None),
++            entry("a", "x", Some("")),
++            entry("remote", "url", Some("u  v")),
++        ]
++    );
++    for bad in [
++        "x = 1",
++        "[a]\nx = \"1",
++        "[a]\nx = \\q",
++        "[a b]",
++        "[a]\n1 = 2",
++    ] {
++        assert!(read(bad).is_err(), "{bad:?}");
++    }
++}
++
++/// The agent of a jail that started without a `.git` writes the one there now, until it ends.
++#[gpui::test]
++#[allow(clippy::disallowed_methods, reason = "a real process is the point")]
++fn root_git_pin_the_writers_of_a_git_dir_are_known_until_they_end(cx: &mut TestAppContext) {
++    let dir = tempfile::tempdir().expect("tempdir");
++    let root = dir.path();
++    let agent = AgentId::new("agent");
++    let record = crate::launch_tests::plain_record("agent", root);
++    cx.update(|cx| {
++        // A start that found a `.git` writes none.
++        GitWriters::plan(&agent, root, true, cx);
++        GitWriters::plan(&agent, root, false, cx);
++        let id = LaunchRegistry::register(record.clone(), cx);
++        assert!(GitWriters::roots(cx).is_empty());
++        LaunchRegistry::remove_launch(id, cx);
++
++        GitWriters::plan(&agent, root, true, cx);
++        let id = LaunchRegistry::register(record.clone(), cx);
++        assert_eq!(GitWriters::roots(cx), [root.to_path_buf()]);
++        assert!(crate::git_writers::any_jail_runs(root, cx));
++        LaunchRegistry::remove_launch(id, cx);
++        assert!(GitWriters::roots(cx).is_empty());
++        assert!(!crate::git_writers::any_jail_runs(root, cx));
++
++        // Its connection ended and its process runs: it writes until that ends too.
++        GitWriters::plan(&agent, root, true, cx);
++        let id = LaunchRegistry::register(record.clone(), cx);
++        let mut jail = std::process::Command::new("sleep")
++            .arg("60")
++            .spawn()
++            .expect("a process");
++        LaunchRegistry::set_jail_pid(id, jail.id(), cx);
++        LaunchRegistry::remove_launch(id, cx);
++        assert!(crate::git_writers::any_jail_runs(root, cx));
++        jail.kill().expect("kill");
++        jail.wait().expect("wait");
++        assert!(!crate::git_writers::any_jail_runs(root, cx));
++
++        let sockets = root.join("sockets");
++        std::fs::create_dir(&sockets).expect("sockets");
++        GitWriters::kernel_started(root, &sockets, cx);
++        assert!(crate::git_writers::any_jail_runs(root, cx));
++        std::fs::remove_dir(&sockets).expect("the kernel ended");
++        assert!(!crate::git_writers::any_jail_runs(root, cx));
++    });
++}
+diff --git a/crates/agent_sandbox/src/root_git_trust.rs b/crates/agent_sandbox/src/root_git_trust.rs
+index 50e7d14..42f1dc1 100644
+--- a/crates/agent_sandbox/src/root_git_trust.rs
++++ b/crates/agent_sandbox/src/root_git_trust.rs
+@@ -3,13 +3,14 @@
+ //!
+ //! Both ask the same confirmation ([`ask_to_trust`]); a yes pins the `.git` as it is now
+ //! ([`crate::root_git::trust`]) and the reach is recomputed, so the next git command runs it
+-//! trusted. Zeo's own Initialize Repository pins without asking ([`trust_zeo_init`]): Zeo wrote
+-//! that `.git`, not the agent.
++//! trusted. Zeo's own Initialize Repository pins without asking ([`trust_zeo_init`]) when Zeo
++//! alone can have written that `.git`: none was there before, and no jail of the project runs.
++//! Otherwise it asks too, and about one that is there before anything runs ([`ask_before_init`]).
+ 
+ use std::path::Path;
+ 
+ use gpui::{App, PromptLevel, Task, Window};
+-use project::git_store::UntrustedRootGit;
++use project::git_store::{InitOver, UntrustedRootGit};
+ use zeo_i18n::t;
+ 
+ use crate::confirm::cancel_first;
+@@ -19,7 +20,11 @@ use crate::root_git::{TrustReason, local_time_label};
+ /// approved drawing's order (operator, 2026-12-17): Zed's prompt preselects the first button and
+ /// Enter answers it, so a stray Enter trusts nothing, as in every other confirmation of the
+ /// sandbox (`confirm.rs`, `capabilities.rs`).
+-pub fn confirmation(untrusted: &UntrustedRootGit) -> (String, String, [String; 2]) {
++/// With `jail_runs`, a fourth paragraph says that the trust starts when that jail ends.
++pub fn confirmation(
++    untrusted: &UntrustedRootGit,
++    jail_runs: bool,
++) -> (String, String, [String; 2]) {
+     let path = untrusted.git_dir.display().to_string();
+     let date = untrusted.recorded_at.map(local_time_label);
+     let first = match (untrusted.pin_changed, untrusted.recorded_at) {
+@@ -34,12 +39,15 @@ pub fn confirmation(untrusted: &UntrustedRootGit) -> (String, String, [String; 2
+             path = path.as_str()
+         ),
+     };
+-    let detail = [
++    let mut detail = vec![
+         first,
+         t!("agent-root-git-confirm-runs"),
+         t!("agent-root-git-confirm-only"),
+-    ]
+-    .join("\n\n");
++    ];
++    if jail_runs {
++        detail.push(t!("agent-root-git-confirm-waits"));
++    }
++    let detail = detail.join("\n\n");
+     (
+         t!("agent-root-git-confirm"),
+         detail,
+@@ -71,7 +79,23 @@ pub(crate) const TRUST_INDEX: usize = 1;
+ /// Asks [`confirmation`]; on Trust This .git pins the `.git` and resolves to `true`. Cancel, a
+ /// dismissed prompt and a dropped one write nothing.
+ pub fn ask_to_trust(untrusted: UntrustedRootGit, window: &mut Window, cx: &mut App) -> Task<bool> {
+-    let (message, detail, buttons) = confirmation(&untrusted);
++    let window_handle = window.window_handle();
++    let root = untrusted.root.clone();
++    let answer = ask(untrusted, window, cx);
++    cx.spawn(async move |cx| {
++        if !answer.await {
++            return false;
++        }
++        window_handle
++            .update(cx, |_, window, cx| trust_or_tell(&root, window, cx))
++            .is_ok_and(|trusted| trusted)
++    })
++}
++
++/// Asks [`confirmation`] and pins nothing.
++fn ask(untrusted: UntrustedRootGit, window: &mut Window, cx: &mut App) -> Task<bool> {
++    let jail_runs = crate::git_writers::any_jail_runs(&untrusted.root, cx);
++    let (message, detail, buttons) = confirmation(&untrusted, jail_runs);
+     let answer = window.prompt(
+         PromptLevel::Warning,
+         &message,
+@@ -79,21 +103,37 @@ pub fn ask_to_trust(untrusted: UntrustedRootGit, window: &mut Window, cx: &mut A
+         &cancel_first([&buttons[0], &buttons[1]]),
+         cx,
+     );
+-    cx.spawn(async move |cx| {
+-        if answer.await != Ok(TRUST_INDEX) {
++    cx.spawn(async move |_| {
++        let yes = answer.await == Ok(TRUST_INDEX);
++        if !yes {
+             log::debug!(
+                 "agent_sandbox event=git_trust_declined path={:?}",
+                 untrusted.git_dir.display().to_string()
+             );
+-            return false;
+         }
+-        cx.update(|cx| trust_root_git(&untrusted.root, TrustReason::Operator, cx))
++        yes
+     })
+ }
+ 
++/// The operator's yes: pins `root`'s `.git`, or says why it could not be checked whole.
++fn trust_or_tell(root: &Path, window: &mut Window, cx: &mut App) -> bool {
++    let Err(error) = trust_root_git(root, TrustReason::Operator, cx) else {
++        return true;
++    };
++    let told = window.prompt(
++        PromptLevel::Warning,
++        &t!("agent-root-git-trust-failed"),
++        Some(&error.to_string()),
++        &["OK"],
++        cx,
++    );
++    cx.spawn(async move |_| told.await.ok()).detach();
++    false
++}
++
+ /// Pins `root`'s `.git`, logs it, and recomputes the reach so the next git command and the next
+-/// frame see it trusted. `true` when the pin was written.
+-pub fn trust_root_git(root: &Path, reason: TrustReason, cx: &mut App) -> bool {
++/// frame see it trusted. An error when it could not be checked whole, and then nothing is pinned.
++pub fn trust_root_git(root: &Path, reason: TrustReason, cx: &mut App) -> std::io::Result<()> {
+     let data_dir = claude_home::home_dirs(cx).data_dir;
+     let git_dir = root.join(".git");
+     match crate::root_git::trust(&data_dir, root, reason) {
+@@ -105,7 +145,7 @@ pub fn trust_root_git(root: &Path, reason: TrustReason, cx: &mut App) -> bool {
+             );
+             crate::git_reach::refresh_reach(cx);
+             cx.refresh_windows();
+-            true
++            Ok(())
+         }
+         Err(error) => {
+             log::error!(
+@@ -114,18 +154,43 @@ pub fn trust_root_git(root: &Path, reason: TrustReason, cx: &mut App) -> bool {
+                 git_dir.display().to_string(),
+                 error.to_string()
+             );
+-            false
++            Err(error)
+         }
+     }
+ }
+ 
++/// Before Zeo's own `git init` over the `.git` in `root`: the question of [`ask_to_trust`] when
++/// 0405 screens that `.git`, and a no runs no init. `None` for one of the operator's own.
++pub fn ask_before_init(root: &Path, window: &mut Window, cx: &mut App) -> Option<Task<bool>> {
++    crate::git_reach::refresh_reach(cx);
++    let untrusted = crate::git_reach::untrusted_root_git(root, cx)?;
++    Some(ask(untrusted, window, cx))
++}
++
+ /// After Zeo's own `git init` in `root`: pins the new `.git` when 0405 would screen it, so the
+-/// operator who initialised it is not asked to trust what Zeo wrote.
+-pub fn trust_zeo_init(root: &Path, cx: &mut App) {
++/// operator who initialised it is not asked to trust what Zeo wrote, nor asked twice about one
++/// they trusted before the init. With another `.git` there before, or a jail of the project
++/// running, it may not be Zeo's work alone: asks.
++pub fn trust_zeo_init(root: &Path, over: InitOver, window: &mut Window, cx: &mut App) {
+     let data_dir = claude_home::home_dirs(cx).data_dir;
+-    if crate::root_git::started_without_git_dir(&data_dir, root)
+-        && root.join(".git").symlink_metadata().is_ok()
+-    {
+-        trust_root_git(root, TrustReason::ZeoInit, cx);
++    let git_dir = root.join(".git");
++    let Ok(meta) = git_dir.symlink_metadata() else {
++        return;
++    };
++    if !crate::root_git::started_without_git_dir(&data_dir, root) {
++        return;
++    }
++    if over == InitOver::TrustedGitDir {
++        trust_or_tell(root, window, cx);
++        return;
++    }
++    let new = over == InitOver::Nothing && meta.is_dir();
++    if new && !crate::git_writers::any_jail_runs(root, cx) {
++        trust_root_git(root, TrustReason::ZeoInit, cx).ok();
++        return;
++    }
++    crate::git_reach::refresh_reach(cx);
++    if let Some(untrusted) = crate::git_reach::untrusted_root_git(root, cx) {
++        ask_to_trust(untrusted, window, cx).detach();
+     }
+ }
+diff --git a/crates/agent_sandbox/src/root_git_trust_init_tests.rs b/crates/agent_sandbox/src/root_git_trust_init_tests.rs
+new file mode 100644
+index 0000000..2c4f385
+--- /dev/null
++++ b/crates/agent_sandbox/src/root_git_trust_init_tests.rs
+@@ -0,0 +1,126 @@
++// When Zeo's own Initialize Repository asks, and when a trusted `.git` waits or is refused: the
++// cases beside `root_git_trust_tests`, whose project they use. Filter: `root_git_trust`.
++
++use git::agent_reach::AgentReach;
++use gpui::TestAppContext;
++use project::git_store::{GitRootTrust, InitOver};
++
++use crate::root_git::pin_path;
++use crate::root_git_trust_tests::{git, open_jailed_project, screen, shown, zeo_init};
++
++/// (c2) A `.git` that was there before Zeo's init is asked about, as any other.
++#[gpui::test]
++async fn root_git_trust_zeo_init_over_a_git_dir_asks(cx: &mut TestAppContext) {
++    let (_dir, data_dir, root, _project) = open_jailed_project(cx).await;
++    let window = cx.add_empty_window();
++    git(&root, &["init", "-q", "-b", "main"]);
++    std::fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
++    zeo_init(&root, InitOver::GitDir, window);
++    assert!(window.has_pending_prompt(), "not Zeo's work alone: asked");
++    assert!(!pin_path(&data_dir, &root).exists(), "nothing pinned yet");
++    window.simulate_prompt_answer("Cancel");
++    window.run_until_parked();
++    assert!(!pin_path(&data_dir, &root).exists());
++    assert_eq!(screen(&root, window), AgentReach::Writable);
++}
++
++/// (c2) ... and before the init runs. A yes is not asked for again; one of the operator's own is
++/// never asked about.
++#[gpui::test]
++async fn root_git_trust_asks_before_an_init_over_a_git_dir(cx: &mut TestAppContext) {
++    let (_dir, data_dir, root, _project) = open_jailed_project(cx).await;
++    let window = cx.add_empty_window();
++    let question = |root: &std::path::Path, window: &mut gpui::VisualTestContext| {
++        window.update(|window, cx| {
++            let trust = cx.global::<GitRootTrust>().ask_before_init.clone();
++            trust(root, window, cx)
++        })
++    };
++    assert!(question(&root, window).is_none(), "nothing is there");
++
++    // No repository yet: git finds no HEAD in it.
++    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
++    let asked = question(&root, window).expect("asked");
++    window.simulate_prompt_answer("Cancel");
++    assert!(!asked.await);
++    let asked = question(&root, window).expect("asked again");
++    window.simulate_prompt_answer("Trust This .git");
++    assert!(asked.await);
++    assert!(
++        !pin_path(&data_dir, &root).exists(),
++        "pinned after the init"
++    );
++
++    git(&root, &["init", "-q", "-b", "main"]);
++    zeo_init(&root, InitOver::TrustedGitDir, window);
++    assert!(!window.has_pending_prompt(), "asked once");
++    assert_eq!(screen(&root, window), AgentReach::RootGitDir);
++    assert!(question(&root, window).is_none(), "trusted");
++
++    let elsewhere = root.parent().unwrap().join("elsewhere");
++    std::fs::create_dir_all(elsewhere.join(".git")).unwrap();
++    assert!(question(&elsewhere, window).is_none(), "no jail's project");
++}
++
++/// (c3) While a jail that started without a `.git` runs, Zeo's init asks, and a yes waits for
++/// that jail to end; then the pin counts, with nothing left to ask.
++#[gpui::test]
++async fn root_git_trust_waits_for_a_running_jail(cx: &mut TestAppContext) {
++    let (_dir, data_dir, root, _project) = open_jailed_project(cx).await;
++    let agent = project::agent_server_store::AgentId::new("agent");
++    let id = cx.update(|cx| {
++        crate::git_writers::GitWriters::plan(&agent, &root, true, cx);
++        crate::LaunchRegistry::register(crate::launch_tests::plain_record("agent", &root), cx)
++    });
++    let window = cx.add_empty_window();
++    git(&root, &["init", "-q", "-b", "main"]);
++    zeo_init(&root, InitOver::Nothing, window);
++    let (_, detail) = window.pending_prompt().expect("asked");
++    assert!(
++        detail.contains("takes effect when that jail ends"),
++        "{detail}"
++    );
++    window.simulate_prompt_answer("Trust This .git");
++    window.run_until_parked();
++    assert!(pin_path(&data_dir, &root).exists());
++    assert_eq!(screen(&root, window), AgentReach::Writable, "still written");
++    assert!(!shown(&root, window), "trusted: nothing left to ask");
++
++    window
++        .cx
++        .update(|cx| crate::LaunchRegistry::remove_launch(id, cx));
++    assert_eq!(screen(&root, window), AgentReach::RootGitDir);
++
++    // A kernel that started without one, for as long as its folder is there.
++    let sockets = root.parent().unwrap().join("sockets");
++    std::fs::create_dir(&sockets).unwrap();
++    window.cx.update(|cx| {
++        crate::git_writers::GitWriters::kernel_started(&root, &sockets, cx);
++        crate::git_reach::refresh_reach(cx);
++    });
++    assert_eq!(screen(&root, window), AgentReach::Writable);
++    std::fs::remove_dir(&sockets).unwrap();
++    assert_eq!(screen(&root, window), AgentReach::RootGitDir);
++}
++
++/// (c4) A `.git` Zeo cannot check whole is not trusted, and the operator is told.
++#[gpui::test]
++async fn root_git_trust_says_when_it_could_not_check_the_git_dir(cx: &mut TestAppContext) {
++    let (_dir, data_dir, root, _project) = open_jailed_project(cx).await;
++    git(&root, &["init", "-q", "-b", "main"]);
++    std::os::unix::fs::symlink("/dev/zero", root.join(".git/hooks/pre-commit")).unwrap();
++    assert_eq!(screen(&root, cx), AgentReach::Writable);
++    let window = cx.add_empty_window();
++    let task = window.update(|window, cx| {
++        let untrusted = (cx.global::<GitRootTrust>().untrusted)(&root).unwrap();
++        crate::root_git_trust::ask_to_trust(untrusted, window, cx)
++    });
++    window.run_until_parked();
++    window.simulate_prompt_answer("Trust This .git");
++    window.run_until_parked();
++    let (_, detail) = window.pending_prompt().expect("told");
++    assert!(detail.contains("pre-commit"), "{detail}");
++    window.simulate_prompt_answer("OK");
++    assert!(!task.await);
++    assert!(!pin_path(&data_dir, &root).exists());
++}
+diff --git a/crates/agent_sandbox/src/root_git_trust_tests.rs b/crates/agent_sandbox/src/root_git_trust_tests.rs
+index 6930956..f466110 100644
+--- a/crates/agent_sandbox/src/root_git_trust_tests.rs
++++ b/crates/agent_sandbox/src/root_git_trust_tests.rs
+@@ -13,7 +13,7 @@
+ use git::agent_reach::AgentReach;
+ use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
+ use project::Project;
+-use project::git_store::{GitAgentReach, GitRootTrust, UntrustedRootGit};
++use project::git_store::{GitAgentReach, GitRootTrust, InitOver, UntrustedRootGit};
+ use serde_json::json;
+ use settings::SettingsStore;
+ use std::path::{Path, PathBuf};
+@@ -23,7 +23,7 @@ use crate::git_reach::{JailReach, RootGitVerdict};
+ use crate::root_git::{TrustReason, git_pin, pin_path, trust, trusted_pin};
+ 
+ #[allow(clippy::disallowed_methods)]
+-fn git(dir: &Path, args: &[&str]) {
++pub(crate) fn git(dir: &Path, args: &[&str]) {
+     let output = Command::new("git")
+         .current_dir(dir)
+         .env("GIT_CONFIG_GLOBAL", "")
+@@ -184,7 +184,7 @@ fn set_jail(root: &Path, cx: &mut TestAppContext) {
+ }
+ 
+ /// A jailed project open on `root`, whose jail start found no `.git`; `.git` is created after.
+-async fn open_jailed_project(
++pub(crate) async fn open_jailed_project(
+     cx: &mut TestAppContext,
+ ) -> (tempfile::TempDir, PathBuf, PathBuf, gpui::Entity<Project>) {
+     init(cx);
+@@ -203,12 +203,12 @@ async fn open_jailed_project(
+     (dir, data_dir, root, project)
+ }
+ 
+-fn screen(root: &Path, cx: &mut TestAppContext) -> AgentReach {
++pub(crate) fn screen(root: &Path, cx: &mut TestAppContext) -> AgentReach {
+     let git_dir = root.join(".git");
+     cx.update(|cx| (cx.global::<GitAgentReach>().0)(root, &git_dir))
+ }
+ 
+-fn shown(root: &Path, cx: &mut TestAppContext) -> bool {
++pub(crate) fn shown(root: &Path, cx: &mut TestAppContext) -> bool {
+     cx.update(|cx| (cx.global::<GitRootTrust>().untrusted)(root).is_some())
+ }
+ 
+@@ -265,6 +265,14 @@ async fn root_git_trust_confirm_writes_the_pin_and_cancel_does_not(cx: &mut Test
+     );
+ }
+ 
++pub(crate) fn zeo_init(root: &Path, over: InitOver, window: &mut VisualTestContext) {
++    window.update(|window, cx| {
++        let trust = cx.global::<GitRootTrust>().trust_zeo_init.clone();
++        trust(root, over, window, cx)
++    });
++    window.run_until_parked();
++}
++
+ /// (c) Zeo's own Initialize Repository: the `.git` it creates is pinned with no prompt, and a
+ /// directory with no record gets no pin.
+ #[gpui::test]
+@@ -272,8 +280,7 @@ async fn root_git_trust_zeo_init_is_trusted_without_a_prompt(cx: &mut TestAppCon
+     let (_dir, data_dir, root, _project) = open_jailed_project(cx).await;
+     let window = cx.add_empty_window();
+     git(&root, &["init", "-q", "-b", "main"]);
+-    window.update(|_, cx| (cx.global::<GitRootTrust>().trust_zeo_init.clone())(&root, cx));
+-    window.run_until_parked();
++    zeo_init(&root, InitOver::Nothing, window);
+     assert!(!window.has_pending_prompt(), "Zeo's own init asks nothing");
+     let pin: serde_json::Value =
+         serde_json::from_str(&std::fs::read_to_string(pin_path(&data_dir, &root)).unwrap())
+@@ -281,13 +288,14 @@ async fn root_git_trust_zeo_init_is_trusted_without_a_prompt(cx: &mut TestAppCon
+     assert_eq!(pin["reason"], "zeo_init");
+     assert_eq!(screen(&root, window), AgentReach::RootGitDir);
+     assert!(!shown(&root, window));
++    // Run again over the repository trusted already: nothing to ask.
++    zeo_init(&root, InitOver::GitDir, window);
++    assert!(!window.has_pending_prompt());
+ 
+     let elsewhere = root.parent().unwrap().join("elsewhere");
+     std::fs::create_dir(&elsewhere).unwrap();
+     git(&elsewhere, &["init", "-q", "-b", "main"]);
+-    window
+-        .cx
+-        .update(|cx| (cx.global::<GitRootTrust>().trust_zeo_init.clone())(&elsewhere, cx));
++    zeo_init(&elsewhere, InitOver::Nothing, window);
+     assert!(
+         !pin_path(&data_dir, &elsewhere).exists(),
+         "no record, no pin"
+@@ -305,7 +313,7 @@ fn root_git_trust_the_confirmation_puts_cancel_first() {
+         recorded_at: Some(0),
+         pin_changed: false,
+     };
+-    let (_, _, buttons) = crate::root_git_trust::confirmation(&untrusted);
++    let (_, _, buttons) = crate::root_git_trust::confirmation(&untrusted, false);
+     assert_eq!(
+         buttons,
+         ["Cancel", "Trust This .git"],
+diff --git a/crates/fs/src/fs.rs b/crates/fs/src/fs.rs
+index fd83945..c367fb4 100644
+--- a/crates/fs/src/fs.rs
++++ b/crates/fs/src/fs.rs
+@@ -1403,12 +1403,26 @@ impl Fs for RealFs {
+             _ => fallback_branch_name,
+         };
+ 
+-        new_command("git")
++        // Zeo: whatever `.git` is there, even one made a moment ago, this starts none of its hooks.
++        let directory = abs_work_directory_path.to_path_buf();
++        let no_hooks = smol::unblock(move || {
++            git::agent_programs::init_overrides(Path::new("git"), &directory)
++        })
++        .await
++        .context("git init failed: the .git that is there cannot be read")?;
++
++        let output = new_command("git")
+             .current_dir(abs_work_directory_path)
++            .args(no_hooks)
+             .args(&["init", "-b"])
+             .arg(branch_name.trim())
+             .output()
+             .await?;
++        anyhow::ensure!(
++            output.status.success(),
++            "git init failed: {}",
++            String::from_utf8_lossy(&output.stderr).trim()
++        );
+ 
+         Ok(())
+     }
+diff --git a/crates/fs/tests/integration/fs_tests.rs b/crates/fs/tests/integration/fs_tests.rs
+index 70d6191..eefe598 100644
+--- a/crates/fs/tests/integration/fs_tests.rs
++++ b/crates/fs/tests/integration/fs_tests.rs
+@@ -483,6 +483,50 @@ async fn test_copy_recursive_with_ignoring(executor: BackgroundExecutor) {
+     );
+ }
+ 
++/// Zeo: an init git refused is not reported as done.
++#[gpui::test]
++async fn test_realfs_git_init_reports_a_failure(executor: BackgroundExecutor) {
++    let fs = RealFs::new(None, executor);
++    let dir = TempDir::new().unwrap();
++    std::fs::write(dir.path().join(".git"), "not a repository").unwrap();
++    let error = gpui::block_on(fs.git_init(dir.path(), "main".into())).unwrap_err();
++    assert!(error.to_string().contains("git init failed"), "{error:#}");
++    std::fs::remove_file(dir.path().join(".git")).unwrap();
++    gpui::block_on(fs.git_init(dir.path(), "main".into())).unwrap();
++    assert!(dir.path().join(".git").is_dir());
++}
++
++/// Zeo: an init starts no hook of the `.git` that is there, and keeps what its config says.
++#[cfg(unix)]
++#[gpui::test]
++async fn test_realfs_git_init_runs_no_hook(executor: BackgroundExecutor) {
++    use std::os::unix::fs::PermissionsExt as _;
++    let fs = RealFs::new(None, executor);
++    let dir = TempDir::new().unwrap();
++    let (git_dir, marker) = (dir.path().join(".git"), dir.path().join("ran"));
++    let program = format!("echo x >> '{}'", marker.display());
++    let hook = git_dir.join("hooks/reference-transaction");
++    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
++    std::fs::write(&hook, format!("#!/bin/sh\n{program}\n")).unwrap();
++    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
++    let config = format!(
++        "[hook \"mine\"]\n\tevent = reference-transaction\n\tcommand = \"{program}\"\n\
++         [user]\n\tname = me\n"
++    );
++    std::fs::write(git_dir.join("config"), &config).unwrap();
++    gpui::block_on(fs.git_init(dir.path(), "main".into())).unwrap();
++    assert!(git_dir.join("HEAD").is_file());
++    assert!(!marker.exists());
++    let after = std::fs::read_to_string(git_dir.join("config")).unwrap();
++    assert!(after.contains("name = me") && !after.contains("hooksPath"));
++
++    // What cannot be read is not started from.
++    std::fs::remove_file(git_dir.join("HEAD")).unwrap();
++    std::fs::write(git_dir.join("config"), "[hook \"a=b\"]\n\tcommand = x\n").unwrap();
++    gpui::block_on(fs.git_init(dir.path(), "main".into())).unwrap_err();
++    assert!(!git_dir.join("HEAD").exists());
++}
++
+ #[gpui::test]
+ async fn test_realfs_atomic_write(executor: BackgroundExecutor) {
+     // With the file handle still open, the file should be replaced
+diff --git a/crates/git/src/agent_programs.rs b/crates/git/src/agent_programs.rs
+index b6c8be8..99d4a8d 100644
+--- a/crates/git/src/agent_programs.rs
++++ b/crates/git/src/agent_programs.rs
+@@ -22,7 +22,9 @@
+ //! - Git LFS's own transfer programs and extensions (`lfs.customtransfer`, `lfs.extension`): the
+ //!   command is refused, since what the file would hold without them is unknown.
+ 
+-use crate::agent_reach::UnscreenableDrivers;
++use std::path::Path;
++
++use crate::agent_reach::{CONFIG_READ_TIMEOUT, UnscreenableDrivers, output_within};
+ 
+ /// The hooks git knows (githooks(5), 2.56.1). A name git does not know is never run by git itself.
+ const HOOK_EVENTS: &[&str] = &[
+@@ -100,6 +102,48 @@ pub(crate) fn fixed_overrides() -> Vec<String> {
+         .collect()
+ }
+ 
++/// The `-c` arguments of a `git init` in `directory`: it runs no hook, neither of a `.git` that is
++/// there nor of its config. An error when that config cannot be read, or names a hook that no
++/// argument can address; nothing is run then.
++pub fn init_overrides(git_binary_path: &Path, directory: &Path) -> std::io::Result<Vec<String>> {
++    let mut settings = vec!["-c".to_string(), "core.hooksPath=/dev/null".to_string()];
++    settings.extend(fixed_overrides());
++    // Read as files: `git config` finds no repository in a `.git` without a HEAD, and init does.
++    for name in ["config", "config.worktree"] {
++        let config = directory.join(".git").join(name);
++        if config.symlink_metadata().is_err() {
++            continue;
++        }
++        settings.extend(hooks_off(git_binary_path, directory, &config)?);
++    }
++    Ok(settings)
++}
++
++#[allow(clippy::disallowed_methods, reason = "bounded by `output_within`")]
++fn hooks_off(git: &Path, directory: &Path, config: &Path) -> std::io::Result<Vec<String>> {
++    let mut command = std::process::Command::new(git);
++    command
++        .current_dir(directory)
++        .env("LC_ALL", "C")
++        .args(["config", "--file"])
++        .arg(config)
++        .args(["--includes", "--name-only", "--get-regexp", r"^hook\."]);
++    let output = output_within(command, CONFIG_READ_TIMEOUT)?;
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    match output.status.code() {
++        Some(0) => {
++            let listing: String = String::from_utf8_lossy(&output.stdout)
++                .lines()
++                .map(|key| format!("local\t{key}\n"))
++                .collect();
++            listed_overrides(&listing).map_err(|error| std::io::Error::other(error.to_string()))
++        }
++        // `--get-regexp` exits 1 when nothing matches.
++        Some(1) if stderr.trim().is_empty() => Ok(Vec::new()),
++        _ => Err(std::io::Error::other(stderr.trim().to_string())),
++    }
++}
++
+ /// The `-c` arguments for the keys of `listing` that match [`PROGRAM_KEYS_PATTERN`] and are the
+ /// repository's own (`git config --show-scope --name-only`).
+ pub(crate) fn listed_overrides(listing: &str) -> Result<Vec<String>, UnscreenableDrivers> {
+diff --git a/crates/git/src/git.rs b/crates/git/src/git.rs
+index 1ba05e8..fa16172 100644
+--- a/crates/git/src/git.rs
++++ b/crates/git/src/git.rs
+@@ -1,4 +1,4 @@
+-mod agent_programs;
++pub mod agent_programs;
+ #[cfg(all(test, unix))]
+ mod agent_programs_tests;
+ pub mod agent_reach;
+diff --git a/crates/git_ui/src/git_panel.rs b/crates/git_ui/src/git_panel.rs
+index 9cf9e81..8dfd6b4 100644
+--- a/crates/git_ui/src/git_panel.rs
++++ b/crates/git_ui/src/git_panel.rs
+@@ -71,8 +71,8 @@ use notifications::status_toast::StatusToast;
+ use project::{
+     Fs, Project, ProjectPath,
+     git_store::{
+-        CommitDataState, GitRootTrust, GitStore, GitStoreEvent, Repository, RepositoryEvent,
+-        RepositoryId, UntrustedRootGit,
++        CommitDataState, GitRootTrust, GitStore, GitStoreEvent, InitOver, Repository,
++        RepositoryEvent, RepositoryId, UntrustedRootGit,
+         diff_buffer_list::{BranchDiffEvent, DiffBase, DiffBufferList},
+         pending_op,
+     },
+@@ -5268,6 +5268,32 @@ impl GitPanel {
+                 }
+             };
+ 
++            let Ok((fs, dot_git)) = this.update(cx, |this, cx| {
++                (this.fs.clone(), worktree.read(cx).abs_path().join(".git"))
++            }) else {
++                return;
++            };
++            // What cannot be looked at counts as there.
++            let git_existed = !matches!(fs.metadata(&dot_git).await, Ok(None));
++            let mut over = InitOver::Nothing;
++            if git_existed {
++                // Zeo: one that a jailed agent may have made is asked about first.
++                let Ok(question) = this.update_in(cx, |_, window, cx| {
++                    let trust = cx.try_global::<GitRootTrust>().cloned()?;
++                    let root = worktree.read(cx).abs_path();
++                    (trust.ask_before_init)(&root, window, cx)
++                }) else {
++                    return;
++                };
++                over = InitOver::GitDir;
++                if let Some(question) = question {
++                    if !question.await {
++                        return;
++                    }
++                    over = InitOver::TrustedGitDir;
++                }
++            }
++
+             let Ok(result) = this.update(cx, |this, cx| {
+                 let fallback_branch_name = GitPanelSettings::get_global(cx)
+                     .fallback_branch_name
+@@ -5283,12 +5309,14 @@ impl GitPanel {
+ 
+             let result = result.await;
+ 
+-            this.update_in(cx, |this, _, cx| match result {
++            this.update_in(cx, |this, window, cx| match result {
+                 Ok(()) => {
+                     // Zeo (0407): the .git Zeo just created is not the agent's -- pin it, so a
+-                    // jail that started without one does not screen it.
++                    // jail that started without one does not screen it. One that was there
++                    // before, or that a running agent can write, is asked about instead.
+                     if let Some(trust) = cx.try_global::<GitRootTrust>().cloned() {
+-                        (trust.trust_zeo_init)(&worktree.read(cx).abs_path(), cx);
++                        let root = worktree.read(cx).abs_path();
++                        (trust.trust_zeo_init)(&root, over, window, cx);
+                     }
+                 }
+                 Err(e) => this.show_error_toast("init", e, cx),
+@@ -12117,14 +12145,21 @@ mod tests {
+         let fs = FakeFs::new(cx.background_executor.clone());
+         fs.insert_tree(path!("/demo"), json!({ "plain.txt": "hello" }))
+             .await;
+-        let trusted = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
++        let trusted = Arc::new(std::sync::Mutex::new(
++            Vec::<(std::path::PathBuf, InitOver)>::new(),
++        ));
++        let answer = Arc::new(std::sync::Mutex::new(None::<bool>));
+         cx.update(|cx| {
+             let trusted = trusted.clone();
+             cx.set_global(GitRootTrust {
+                 untrusted: Arc::new(|_| None),
+                 ask_to_trust: Arc::new(|_, _, _| panic!("Zeo's own init asks nothing")),
+-                trust_zeo_init: Arc::new(move |root, _| {
+-                    trusted.lock().unwrap().push(root.to_path_buf())
++                ask_before_init: Arc::new({
++                    let answer = answer.clone();
++                    move |_, _, _| (*answer.lock().unwrap()).map(Task::ready)
++                }),
++                trust_zeo_init: Arc::new(move |root, over, _, _| {
++                    trusted.lock().unwrap().push((root.to_path_buf(), over))
+                 }),
+                 callout_text: Arc::new(|_| Default::default()),
+             });
+@@ -12147,9 +12182,29 @@ mod tests {
+         assert!(fs.is_dir(Path::new(path!("/demo/.git"))).await);
+         assert_eq!(
+             *trusted.lock().unwrap(),
+-            [std::path::PathBuf::from(path!("/demo"))],
++            [(std::path::PathBuf::from(path!("/demo")), InitOver::Nothing)],
+             "the new .git is handed over once, by its directory"
+         );
++
++        // Run again over a .git that is there: a no runs nothing, and what is run is handed
++        // over as such.
++        for (said, over) in [
++            (Some(false), None),
++            (None, Some(InitOver::GitDir)),
++            (Some(true), Some(InitOver::TrustedGitDir)),
++        ] {
++            trusted.lock().unwrap().clear();
++            *answer.lock().unwrap() = said;
++            panel.update_in(cx, |panel, window, cx| panel.git_init(window, cx));
++            cx.run_until_parked();
++            let handed: Vec<_> = trusted
++                .lock()
++                .unwrap()
++                .iter()
++                .map(|(_, over)| *over)
++                .collect();
++            assert_eq!(handed, Vec::from_iter(over), "answered {said:?}");
++        }
+     }
+ 
+     /// Opens a History tab over three commits, returned newest first.
+diff --git a/crates/project/src/git_store.rs b/crates/project/src/git_store.rs
+index d907525..41d0f65 100644
+--- a/crates/project/src/git_store.rs
++++ b/crates/project/src/git_store.rs
+@@ -1009,8 +1009,13 @@ pub struct GitRootTrust {
+     pub untrusted: Arc<dyn Fn(&Path) -> Option<UntrustedRootGit> + Send + Sync>,
+     /// Asks the operator, and on their yes pins the `.git` as it is now and trusts it.
+     pub ask_to_trust: Arc<dyn Fn(UntrustedRootGit, &mut gpui::Window, &mut App) + Send + Sync>,
+-    /// Called after Zeo's own `git init` in this directory: pins what it just created.
+-    pub trust_zeo_init: Arc<dyn Fn(&Path, &mut App) + Send + Sync>,
++    /// Called before Zeo's own `git init` in a directory that has a `.git`: asks whether to
++    /// trust it, and a no runs nothing. `None` when there is nothing to ask.
++    pub ask_before_init:
++        Arc<dyn Fn(&Path, &mut gpui::Window, &mut App) -> Option<Task<bool>> + Send + Sync>,
++    /// Called after Zeo's own `git init` in this directory: pins what Zeo just created, or what
++    /// the operator said yes to, and asks when it may be neither.
++    pub trust_zeo_init: Arc<dyn Fn(&Path, InitOver, &mut gpui::Window, &mut App) + Send + Sync>,
+     /// The git panel's callout for it -- title, description, button, tooltip -- in the UI's
+     /// language: worded where the confirmation is, since `git_ui` has no catalog of its own.
+     pub callout_text: Arc<dyn Fn(&UntrustedRootGit) -> [String; 4] + Send + Sync>,
+@@ -1018,6 +1023,15 @@ pub struct GitRootTrust {
+ 
+ impl gpui::Global for GitRootTrust {}
+ 
++/// What was at `.git` before Zeo's own `git init`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InitOver {
++    Nothing,
++    GitDir,
++    /// One the operator trusted in [`GitRootTrust::ask_before_init`].
++    TrustedGitDir,
++}
++
+ #[derive(Clone)]
+ pub struct RemoteRepositoryState {
+     pub project_id: ProjectId,
+diff --git a/crates/zeo_i18n/locales/cs/agent-root-git.ftl b/crates/zeo_i18n/locales/cs/agent-root-git.ftl
+index 5662536..92c2c96 100644
+--- a/crates/zeo_i18n/locales/cs/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/cs/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } se objevil po spuštění ja
+ agent-root-git-confirm-changed = { $path } se objevil po spuštění jailu agenta a jeho hooky nebo konfigurace se změnily poté, co mu byla dána důvěra, takže je mohl zapsat agent.
+ agent-root-git-confirm-runs = Pokud mu budete důvěřovat, jeho hooky, filtry, příkaz ssh a credential helper poběží na tomto počítači, pod vaším účtem, mimo jail, kdykoli zde Zeo spustí git: commit, push, fetch, dokonce i stav, který panel git obnovuje sám.
+ agent-root-git-confirm-only = Důvěřujte mu jen tehdy, pokud jste ho vytvořili sami, například příkazem git init po spuštění jailu.
++agent-root-git-confirm-waits = Jail tohoto projektu běží a jeho agent může do tohoto .git stále zapisovat, takže důvěra začne platit, až tento jail skončí nebo se restartuje.
++agent-root-git-trust-failed = Tomuto .git nebyla udělena důvěra: Zeo ho nedokázalo celé zkontrolovat
+ agent-root-git-button-trust = Důvěřovat tomuto .git
+ agent-root-git-title = Repozitář projektu
+ agent-root-git-note = Složka .git, která se objeví v kořeni projektu po spuštění jailu, může pocházet od agenta. Zeo v ní spouští git bez jejích hooků, filtrů, příkazu ssh a credential helperu, dokud jí nedáte důvěru.
+diff --git a/crates/zeo_i18n/locales/de/agent-root-git.ftl b/crates/zeo_i18n/locales/de/agent-root-git.ftl
+index 36b759e..64b03e1 100644
+--- a/crates/zeo_i18n/locales/de/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/de/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } ist nach dem Start des Jails
+ agent-root-git-confirm-changed = { $path } ist nach dem Start des Jails des Agenten entstanden, und seine Hooks oder seine Konfiguration haben sich geändert, nachdem Sie ihm vertraut haben; der Agent könnte sie also geschrieben haben.
+ agent-root-git-confirm-runs = Wenn Sie ihm vertrauen, laufen seine Hooks, Filter, sein SSH-Befehl und sein Credential-Helper auf diesem Computer, als Sie, außerhalb des Jails, sobald Zeo hier git ausführt: commit, push, fetch, sogar der Status, den das Git-Panel von selbst aktualisiert.
+ agent-root-git-confirm-only = Vertrauen Sie ihm nur, wenn Sie es selbst erstellt haben, zum Beispiel mit git init nach dem Start des Jails.
++agent-root-git-confirm-waits = Ein Jail dieses Projekts läuft, und sein Agent kann dieses .git noch beschreiben; das Vertrauen gilt daher erst, wenn dieser Jail endet oder neu startet.
++agent-root-git-trust-failed = Diesem .git wurde nicht vertraut: Zeo konnte es nicht vollständig prüfen
+ agent-root-git-button-trust = Diesem .git vertrauen
+ agent-root-git-title = Projekt-Repository
+ agent-root-git-note = Ein .git, das nach dem Start des Jails im Stammordner des Projekts erscheint, kann vom Agenten stammen. Zeo führt git dort ohne dessen Hooks, Filter, SSH-Befehl oder Credential-Helper aus, bis Sie ihm vertrauen.
+diff --git a/crates/zeo_i18n/locales/en-US/agent-root-git.ftl b/crates/zeo_i18n/locales/en-US/agent-root-git.ftl
+index 0a90245..b282801 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-root-git.ftl
+@@ -13,6 +13,8 @@ agent-root-git-confirm-appeared-undated = { $path } appeared after the agent's j
+ agent-root-git-confirm-changed = { $path } appeared after the agent's jail started, and its hooks or config changed after you trusted it, so the agent could have written them.
+ agent-root-git-confirm-runs = If you trust it, its hooks, filters, ssh command and credential helper run on this computer, as you, outside the jail, whenever Zeo runs git here: commit, push, fetch, even the status the git panel refreshes on its own.
+ agent-root-git-confirm-only = Only trust it if you created it yourself, for example with git init after the jail started.
++agent-root-git-confirm-waits = A jail of this project is running and its agent can still write this .git, so the trust takes effect when that jail ends or restarts.
++agent-root-git-trust-failed = This .git was not trusted: Zeo could not check all of it
+ agent-root-git-button-trust = Trust This .git
+ 
+ ## Settings page: This Project › Project Repository
+diff --git a/crates/zeo_i18n/locales/es/agent-root-git.ftl b/crates/zeo_i18n/locales/es/agent-root-git.ftl
+index bd1f547..e32b352 100644
+--- a/crates/zeo_i18n/locales/es/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/es/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } apareció después de que se
+ agent-root-git-confirm-changed = { $path } apareció después de que se iniciara el jail del agente, y sus hooks o su configuración cambiaron después de que confiaras en él, así que el agente podría haberlos escrito.
+ agent-root-git-confirm-runs = Si confías en él, sus hooks, filtros, comando ssh y asistente de credenciales se ejecutan en este equipo, como tú, fuera del jail, cada vez que Zeo ejecute git aquí: commit, push, fetch, incluso el estado que el panel de git actualiza por su cuenta.
+ agent-root-git-confirm-only = Confía en él solo si lo creaste tú, por ejemplo con git init después de que se iniciara el jail.
++agent-root-git-confirm-waits = Hay un jail de este proyecto en ejecución y su agente todavía puede escribir en este .git, así que la confianza tendrá efecto cuando ese jail termine o se reinicie.
++agent-root-git-trust-failed = No se confió en este .git: Zeo no pudo comprobarlo por completo
+ agent-root-git-button-trust = Confiar en este .git
+ agent-root-git-title = Repositorio del proyecto
+ agent-root-git-note = Un .git que aparece en la raíz del proyecto después de que se inicie el jail puede ser del agente. Zeo ejecuta git ahí sin sus hooks, filtros, comando ssh ni asistente de credenciales hasta que confíes en él.
+diff --git a/crates/zeo_i18n/locales/fr/agent-root-git.ftl b/crates/zeo_i18n/locales/fr/agent-root-git.ftl
+index ac36dea..3764b7e 100644
+--- a/crates/zeo_i18n/locales/fr/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } est apparu après le démarr
+ agent-root-git-confirm-changed = { $path } est apparu après le démarrage du jail de l'agent, et ses hooks ou sa configuration ont changé après que vous lui avez fait confiance : l'agent a donc pu les écrire.
+ agent-root-git-confirm-runs = Si vous lui faites confiance, ses hooks, filtres, commande ssh et assistant d'identification s'exécutent sur cet ordinateur, en votre nom, hors du jail, chaque fois que Zeo exécute git ici : commit, push, fetch, et même le statut que le panneau git actualise de lui-même.
+ agent-root-git-confirm-only = Ne lui faites confiance que si vous l'avez créé vous-même, par exemple avec git init après le démarrage du jail.
++agent-root-git-confirm-waits = Un jail de ce projet est en cours d'exécution et son agent peut encore écrire dans ce .git ; la confiance prendra donc effet quand ce jail se terminera ou redémarrera.
++agent-root-git-trust-failed = Ce .git n'a pas été approuvé : Zeo n'a pas pu le vérifier en entier
+ agent-root-git-button-trust = Faire confiance à ce .git
+ agent-root-git-title = Dépôt du projet
+ agent-root-git-note = Un .git qui apparaît à la racine du projet après le démarrage du jail peut venir de l'agent. Zeo y exécute git sans ses hooks, filtres, commande ssh ni assistant d'identification tant que vous ne lui faites pas confiance.
+diff --git a/crates/zeo_i18n/locales/it/agent-root-git.ftl b/crates/zeo_i18n/locales/it/agent-root-git.ftl
+index a47e61a..d181a21 100644
+--- a/crates/zeo_i18n/locales/it/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/it/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } è comparso dopo l'avvio del
+ agent-root-git-confirm-changed = { $path } è comparso dopo l'avvio del jail dell'agente, e i suoi hook o la sua configurazione sono cambiati dopo che l'hai considerato attendibile, quindi l'agente potrebbe averli scritti.
+ agent-root-git-confirm-runs = Se lo consideri attendibile, i suoi hook, filtri, comando ssh e credential helper vengono eseguiti su questo computer, come te, fuori dal jail, ogni volta che Zeo esegue git qui: commit, push, fetch, persino lo stato che il pannello git aggiorna da solo.
+ agent-root-git-confirm-only = Consideralo attendibile solo se l'hai creato tu, ad esempio con git init dopo l'avvio del jail.
++agent-root-git-confirm-waits = Un jail di questo progetto è in esecuzione e il suo agente può ancora scrivere in questo .git, quindi l'attendibilità avrà effetto quando quel jail terminerà o si riavvierà.
++agent-root-git-trust-failed = Questo .git non è stato considerato attendibile: Zeo non è riuscito a verificarlo per intero
+ agent-root-git-button-trust = Considera attendibile questo .git
+ agent-root-git-title = Repository del progetto
+ agent-root-git-note = Un .git che compare nella radice del progetto dopo l'avvio del jail potrebbe essere dell'agente. Zeo vi esegue git senza i suoi hook, filtri, comando ssh o credential helper finché non lo consideri attendibile.
+diff --git a/crates/zeo_i18n/locales/ja/agent-root-git.ftl b/crates/zeo_i18n/locales/ja/agent-root-git.ftl
+index dacbf85..09f9eb4 100644
+--- a/crates/zeo_i18n/locales/ja/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } はエージェントの jai
+ agent-root-git-confirm-changed = { $path } はエージェントの jail の起動後に現れ、信頼した後にフックまたは設定が変更されました。エージェントが書き込んだ可能性があります。
+ agent-root-git-confirm-runs = 信頼すると、Zeo がここで git を実行するたびに (commit、push、fetch、さらに git パネルが自動で更新するステータスも)、そのフック、フィルター、ssh コマンド、認証情報ヘルパーがこのコンピューター上で、あなたとして、jail の外で実行されます。
+ agent-root-git-confirm-only = 自分で作成した場合 (たとえば jail の起動後に git init で作成した場合) にのみ信頼してください。
++agent-root-git-confirm-waits = このプロジェクトの jail が実行中で、エージェントはまだこの .git に書き込めます。そのため、信頼はその jail が終了または再起動した時点で有効になります。
++agent-root-git-trust-failed = この .git は信頼されませんでした: Zeo はその全体を確認できませんでした
+ agent-root-git-button-trust = この .git を信頼
+ agent-root-git-title = プロジェクトのリポジトリ
+ agent-root-git-note = jail の起動後にプロジェクトのルートに現れた .git は、エージェントのものである可能性があります。信頼するまで、Zeo はそのフック、フィルター、ssh コマンド、認証情報ヘルパーを使わずにそこで git を実行します。
+diff --git a/crates/zeo_i18n/locales/ko/agent-root-git.ftl b/crates/zeo_i18n/locales/ko/agent-root-git.ftl
+index f4358b6..306e627 100644
+--- a/crates/zeo_i18n/locales/ko/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/ko/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path }은(는) 에이전트의 jail
+ agent-root-git-confirm-changed = { $path }은(는) 에이전트의 jail이 시작된 뒤에 생겼고, 신뢰한 뒤에 훅이나 설정이 바뀌었습니다. 에이전트가 작성했을 수 있습니다.
+ agent-root-git-confirm-runs = 신뢰하면 Zeo가 여기서 git을 실행할 때마다(commit, push, fetch, 그리고 git 패널이 스스로 새로 고치는 상태까지) 그 훅, 필터, ssh 명령, 자격 증명 도우미가 이 컴퓨터에서 사용자 권한으로 jail 밖에서 실행됩니다.
+ agent-root-git-confirm-only = 직접 만든 경우에만 신뢰하세요. 예를 들어 jail이 시작된 뒤 git init으로 만든 경우입니다.
++agent-root-git-confirm-waits = 이 프로젝트의 jail이 실행 중이고 에이전트가 아직 이 .git에 쓸 수 있으므로, 신뢰는 그 jail이 끝나거나 다시 시작될 때 적용됩니다.
++agent-root-git-trust-failed = 이 .git을 신뢰하지 않았습니다. Zeo가 전체를 확인할 수 없었습니다
+ agent-root-git-button-trust = 이 .git 신뢰
+ agent-root-git-title = 프로젝트 저장소
+ agent-root-git-note = jail이 시작된 뒤 프로젝트 루트에 생긴 .git은 에이전트의 것일 수 있습니다. 신뢰하기 전까지 Zeo는 그 훅, 필터, ssh 명령, 자격 증명 도우미 없이 그곳에서 git을 실행합니다.
+diff --git a/crates/zeo_i18n/locales/pl/agent-root-git.ftl b/crates/zeo_i18n/locales/pl/agent-root-git.ftl
+index 4d08322..860f1fc 100644
+--- a/crates/zeo_i18n/locales/pl/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/pl/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } pojawił się po starcie jai
+ agent-root-git-confirm-changed = { $path } pojawił się po starcie jaila agenta, a jego hooki lub konfiguracja zmieniły się po tym, jak mu zaufano, więc agent mógł je zapisać.
+ agent-root-git-confirm-runs = Po zaufaniu jego hooki, filtry, polecenie ssh i credential helper działają na tym komputerze, z uprawnieniami użytkownika, poza jailem, za każdym razem, gdy Zeo uruchamia tu git: commit, push, fetch, a nawet status, który panel git odświeża sam.
+ agent-root-git-confirm-only = Należy mu zaufać tylko wtedy, gdy utworzono go samodzielnie, na przykład przez git init po starcie jaila.
++agent-root-git-confirm-waits = Jail tego projektu działa, a jego agent nadal może zapisywać w tym .git, więc zaufanie zacznie obowiązywać, gdy ten jail się zakończy lub uruchomi ponownie.
++agent-root-git-trust-failed = Temu .git nie zaufano: Zeo nie udało się sprawdzić go w całości
+ agent-root-git-button-trust = Zaufaj temu .git
+ agent-root-git-title = Repozytorium projektu
+ agent-root-git-note = Plik .git, który pojawia się w katalogu głównym projektu po starcie jaila, może pochodzić od agenta. Zeo uruchamia tam git bez jego hooków, filtrów, polecenia ssh i credential helpera, dopóki mu się nie zaufa.
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-root-git.ftl b/crates/zeo_i18n/locales/pt-BR/agent-root-git.ftl
+index 8ea5887..0fa5188 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } apareceu depois que o jail d
+ agent-root-git-confirm-changed = { $path } apareceu depois que o jail do agente iniciou, e os hooks ou a configuração dele mudaram depois que você confiou nele, então o agente pode tê-los escrito.
+ agent-root-git-confirm-runs = Se você confiar nele, os hooks, filtros, comando ssh e auxiliar de credenciais dele rodam neste computador, como você, fora do jail, sempre que o Zeo rodar git aqui: commit, push, fetch, até o status que o painel do git atualiza sozinho.
+ agent-root-git-confirm-only = Só confie nele se você mesmo o criou, por exemplo com git init depois que o jail iniciou.
++agent-root-git-confirm-waits = Um jail deste projeto está rodando e o agente dele ainda pode gravar neste .git, então a confiança passa a valer quando esse jail terminar ou reiniciar.
++agent-root-git-trust-failed = Este .git não recebeu confiança: o Zeo não conseguiu verificá-lo por inteiro
+ agent-root-git-button-trust = Confiar Neste .git
+ agent-root-git-title = Repositório do projeto
+ agent-root-git-note = Um .git que aparece na raiz do projeto depois que o jail iniciou pode ser do agente. O Zeo roda git ali sem os hooks, filtros, comando ssh ou auxiliar de credenciais dele até você confiar nele.
+diff --git a/crates/zeo_i18n/locales/pt-PT/agent-root-git.ftl b/crates/zeo_i18n/locales/pt-PT/agent-root-git.ftl
+index db4800b..86b68c8 100644
+--- a/crates/zeo_i18n/locales/pt-PT/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } apareceu depois de o jail do
+ agent-root-git-confirm-changed = { $path } apareceu depois de o jail do agente arrancar, e os hooks ou a configuração dele mudaram depois de ter confiado nele, por isso o agente pode tê-los escrito.
+ agent-root-git-confirm-runs = Se confiar nele, os hooks, filtros, comando ssh e auxiliar de credenciais dele são executados neste computador, em seu nome, fora do jail, sempre que o Zeo executar o git aqui: commit, push, fetch, até o estado que o painel do git atualiza sozinho.
+ agent-root-git-confirm-only = Só confie nele se o criou o próprio, por exemplo com git init depois de o jail arrancar.
++agent-root-git-confirm-waits = Um jail deste projeto está em execução e o agente dele ainda pode escrever neste .git, por isso a confiança só tem efeito quando esse jail terminar ou reiniciar.
++agent-root-git-trust-failed = Este .git não recebeu confiança: o Zeo não conseguiu verificá-lo por completo
+ agent-root-git-button-trust = Confiar Neste .git
+ agent-root-git-title = Repositório do projeto
+ agent-root-git-note = Um .git que aparece na raiz do projeto depois de o jail arrancar pode ser do agente. O Zeo executa o git aí sem os hooks, filtros, comando ssh ou auxiliar de credenciais dele até confiar nele.
+diff --git a/crates/zeo_i18n/locales/ru/agent-root-git.ftl b/crates/zeo_i18n/locales/ru/agent-root-git.ftl
+index 965e69f..678bcf6 100644
+--- a/crates/zeo_i18n/locales/ru/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } появился после
+ agent-root-git-confirm-changed = { $path } появился после запуска jail агента, и его хуки или конфигурация изменились после того, как вы ему доверились, так что их мог записать агент.
+ agent-root-git-confirm-runs = Если вы ему доверитесь, его хуки, фильтры, команда ssh и credential helper будут выполняться на этом компьютере от вашего имени, вне jail, всякий раз, когда Zeo запускает здесь git: commit, push, fetch и даже статус, который панель git обновляет сама.
+ agent-root-git-confirm-only = Доверяйте ему, только если вы создали его сами, например командой git init после запуска jail.
++agent-root-git-confirm-waits = Jail этого проекта запущен, и его агент всё ещё может писать в этот .git, поэтому доверие начнёт действовать, когда этот jail завершится или перезапустится.
++agent-root-git-trust-failed = Этот .git не стал доверенным: Zeo не удалось проверить его целиком
+ agent-root-git-button-trust = Доверять этому .git
+ agent-root-git-title = Репозиторий проекта
+ agent-root-git-note = Папка .git, появившаяся в корне проекта после запуска jail, может принадлежать агенту. Zeo запускает там git без её хуков, фильтров, команды ssh и credential helper, пока вы ей не доверитесь.
+diff --git a/crates/zeo_i18n/locales/tr/agent-root-git.ftl b/crates/zeo_i18n/locales/tr/agent-root-git.ftl
+index 3fc5a92..19fd376 100644
+--- a/crates/zeo_i18n/locales/tr/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/tr/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path }, ajanın jail'i başladıkta
+ agent-root-git-confirm-changed = { $path }, ajanın jail'i başladıktan sonra ortaya çıktı ve siz ona güvendikten sonra hook'ları ya da yapılandırması değişti; yani bunları ajan yazmış olabilir.
+ agent-root-git-confirm-runs = Ona güvenirseniz hook'ları, filtreleri, ssh komutu ve kimlik bilgisi yardımcısı, Zeo burada git'i her çalıştırdığında bu bilgisayarda, sizin adınıza, jail'in dışında çalışır: commit, push, fetch, hatta git panelinin kendiliğinden yenilediği durum bile.
+ agent-root-git-confirm-only = Ona yalnızca kendiniz oluşturduysanız güvenin; örneğin jail başladıktan sonra git init ile.
++agent-root-git-confirm-waits = Bu projenin bir jail'i çalışıyor ve ajanı bu .git'e hâlâ yazabiliyor; bu yüzden güven, o jail bittiğinde veya yeniden başladığında geçerli olur.
++agent-root-git-trust-failed = Bu .git'e güvenilmedi: Zeo onun tamamını denetleyemedi
+ agent-root-git-button-trust = Bu .git'e Güven
+ agent-root-git-title = Proje deposu
+ agent-root-git-note = Jail başladıktan sonra projenin kök dizininde ortaya çıkan bir .git ajana ait olabilir. Siz ona güvenene kadar Zeo orada git'i hook'ları, filtreleri, ssh komutu ve kimlik bilgisi yardımcısı olmadan çalıştırır.
+diff --git a/crates/zeo_i18n/locales/uk/agent-root-git.ftl b/crates/zeo_i18n/locales/uk/agent-root-git.ftl
+index 57e1aed..f0fc6b8 100644
+--- a/crates/zeo_i18n/locales/uk/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/uk/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path } з'явився після 
+ agent-root-git-confirm-changed = { $path } з'явився після запуску jail агента, і його хуки або конфігурація змінилися після того, як ви йому довірилися, тож їх міг записати агент.
+ agent-root-git-confirm-runs = Якщо ви йому довіритеся, його хуки, фільтри, команда ssh і credential helper виконуватимуться на цьому комп'ютері від вашого імені, поза jail, щоразу, коли Zeo запускає тут git: commit, push, fetch і навіть статус, який панель git оновлює сама.
+ agent-root-git-confirm-only = Довіряйте йому, лише якщо ви створили його самі, наприклад командою git init після запуску jail.
++agent-root-git-confirm-waits = Jail цього проєкту працює, і його агент ще може записувати в цей .git, тому довіра почне діяти, коли цей jail завершиться або перезапуститься.
++agent-root-git-trust-failed = Цей .git не став довіреним: Zeo не вдалося перевірити його повністю
+ agent-root-git-button-trust = Довіряти цьому .git
+ agent-root-git-title = Репозиторій проєкту
+ agent-root-git-note = Тека .git, що з'являється в корені проєкту після запуску jail, може належати агенту. Zeo запускає там git без її хуків, фільтрів, команди ssh і credential helper, доки ви їй не довіритеся.
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-root-git.ftl b/crates/zeo_i18n/locales/zh-CN/agent-root-git.ftl
+index b23b0a9..bc4318e 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path }是在智能体的jail启动
+ agent-root-git-confirm-changed = { $path }是在智能体的jail启动后出现的，并且在你信任它之后，它的钩子或配置发生了变化，因此可能是智能体写入的。
+ agent-root-git-confirm-runs = 如果你信任它，每当Zeo在此运行git时（commit、push、fetch，甚至git面板自行刷新的状态），它的钩子、过滤器、ssh命令和凭据助手都会以你的身份在这台计算机上、在jail之外运行。
+ agent-root-git-confirm-only = 只有当它是你自己创建的时候才信任它，例如在jail启动后用git init创建的。
++agent-root-git-confirm-waits = 此项目有一个jail正在运行，其智能体仍可写入此.git，因此信任将在该jail结束或重启后生效。
++agent-root-git-trust-failed = 未信任此.git：Zeo无法完整检查它
+ agent-root-git-button-trust = 信任此 .git
+ agent-root-git-title = 项目仓库
+ agent-root-git-note = jail启动后出现在项目根目录的.git可能属于智能体。在你信任它之前，Zeo在那里运行git时不使用它的钩子、过滤器、ssh命令或凭据助手。
+diff --git a/crates/zeo_i18n/locales/zh-TW/agent-root-git.ftl b/crates/zeo_i18n/locales/zh-TW/agent-root-git.ftl
+index ff59fa8..61d9ad0 100644
+--- a/crates/zeo_i18n/locales/zh-TW/agent-root-git.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/agent-root-git.ftl
+@@ -9,6 +9,8 @@ agent-root-git-confirm-appeared-undated = { $path }是在代理程式的jail啟
+ agent-root-git-confirm-changed = { $path }是在代理程式的jail啟動後出現的，而且在你信任它之後，它的掛鉤或設定有所變更，因此可能是代理程式寫入的。
+ agent-root-git-confirm-runs = 如果你信任它，每當Zeo在此執行git時（commit、push、fetch，甚至git面板自行重新整理的狀態），它的掛鉤、篩選器、ssh指令和認證輔助程式都會以你的身分在這台電腦上、在jail之外執行。
+ agent-root-git-confirm-only = 只有在它是你自己建立的時候才信任它，例如在jail啟動後用git init建立的。
++agent-root-git-confirm-waits = 此專案有一個jail正在執行，其代理程式仍可寫入此.git，因此信任將在該jail結束或重新啟動後生效。
++agent-root-git-trust-failed = 未信任此.git：Zeo無法完整檢查它
+ agent-root-git-button-trust = 信任此 .git
+ agent-root-git-title = 專案儲存庫
+ agent-root-git-note = jail啟動後出現在專案根目錄的.git可能屬於代理程式。在你信任它之前，Zeo在那裡執行git時不使用它的掛鉤、篩選器、ssh指令或認證輔助程式。

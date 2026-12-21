@@ -1,0 +1,816 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 23:50:00 -0300
+Subject: [PATCH] agent_sandbox: the .env files of every folder a jail sees are masked, and its
+ read-only folders are known
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+0297's walk covers the project and the operator's extra folders, writable and read-only: the
+project first, each folder with a bound of its own, the files nearest to its top first. A `.env` that is a link is masked where it leads, when the jail
+sees that file. When a walk stops at its bound, the lock says that some files may be visible.
+Changing the masks or Start in Bypass asks for a restart, as the other start settings do.
+
+A launch records its read-only folders, so what Zeo shows of the jail's view (0146) counts them.
+
+0324's note says when Start in Bypass applies: after the agent restarts.
+
+One string in sixteen languages, one edited in the two that have it. Tests: env_masks_tests,
+operator_ro_maps_tests. On 0146, 0297 and 0324.
+---
+
+diff --git a/crates/agent_sandbox/src/egress_watch_tests.rs b/crates/agent_sandbox/src/egress_watch_tests.rs
+index 7cdf23c..841c023 100644
+--- a/crates/agent_sandbox/src/egress_watch_tests.rs
++++ b/crates/agent_sandbox/src/egress_watch_tests.rs
+@@ -165,6 +165,7 @@ fn running() -> LaunchRecord {
+         ai_jail_version: Some(semver::Version::parse("3.7.1").expect("version")),
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+diff --git a/crates/agent_sandbox/src/env_masks.rs b/crates/agent_sandbox/src/env_masks.rs
+index a009d9f..600269f 100644
+--- a/crates/agent_sandbox/src/env_masks.rs
++++ b/crates/agent_sandbox/src/env_masks.rs
+@@ -15,6 +15,7 @@
+ //!
+ //! Only files that exist at the start are masked: one the agent creates in the jail is its own.
+ 
++use std::collections::VecDeque;
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+@@ -46,9 +47,10 @@ const SKIPPED_DIRS: &[&str] = &[
+ /// How deep the walk goes below the project root: a monorepo keeps a `.env` per package, a few
+ /// levels down (`apps/web/.env`), and nothing a human keeps by hand sits deeper.
+ const MAX_DEPTH: usize = 5;
+-/// Entries read before the walk stops: a bound on a start's cost, whatever the project holds.
++/// Entries read in each folder the jail sees before its walk stops: a bound on a start's cost,
++/// whatever that folder holds.
+ const MAX_ENTRIES: usize = 50_000;
+-/// Files masked at most: each is one mount.
++/// Files masked at most, the project's before any other folder's: each is one mount.
+ const MAX_MASKS: usize = 64;
+ 
+ const TEMPLATE_SUFFIXES: &[&str] = &["example", "sample", "template", "dist", "defaults"];
+@@ -78,13 +80,30 @@ pub struct EnvFiles {
+     pub truncated: bool,
+ }
+ 
+-/// The project's `.env` files, by a bounded walk from `root` that follows no symlink (a link
+-/// out of the project is not the project's file, and the jail resolves it to its own view).
+-pub fn find_env_files(root: &Path) -> EnvFiles {
++impl EnvFiles {
++    fn sorted(mut self) -> Self {
++        self.paths.sort();
++        self
++    }
++}
++
++/// The `.env` files of `roots` -- the project first, then every extra folder the jail sees. Each
++/// has a bounded walk of its own, the files nearest to its top first, and the masks go to the
++/// roots in order: what one folder holds leaves those before it as they are. A linked folder is
++/// not followed: the jail resolves it to its own view. A `.env` that is a link is masked where it
++/// leads, when the jail sees that file too.
++pub fn find_env_files(roots: &[PathBuf]) -> EnvFiles {
+     let mut found = EnvFiles::default();
++    for root in roots {
++        walk(root, roots, &mut found);
++    }
++    found.sorted()
++}
++
++fn walk(root: &Path, roots: &[PathBuf], found: &mut EnvFiles) {
+     let mut entries = 0usize;
+-    let mut stack = vec![(root.to_path_buf(), 0usize)];
+-    while let Some((dir, depth)) = stack.pop() {
++    let mut pending = VecDeque::from([(root.to_path_buf(), 0usize)]);
++    while let Some((dir, depth)) = pending.pop_front() {
+         let Ok(read) = fs::read_dir(&dir) else {
+             continue;
+         };
+@@ -92,9 +111,9 @@ pub fn find_env_files(root: &Path) -> EnvFiles {
+         children.sort_by_key(|entry| entry.file_name());
+         for entry in children {
+             entries += 1;
+-            if entries > MAX_ENTRIES || found.paths.len() >= MAX_MASKS {
++            if entries > MAX_ENTRIES {
+                 found.truncated = true;
+-                return found;
++                return;
+             }
+             let Ok(kind) = entry.file_type() else {
+                 continue;
+@@ -103,15 +122,32 @@ pub fn find_env_files(root: &Path) -> EnvFiles {
+             let Some(name) = name.to_str() else {
+                 continue;
+             };
+-            if kind.is_file() && is_env_file(name) {
+-                found.paths.push(entry.path());
+-            } else if kind.is_dir() && depth < MAX_DEPTH && !SKIPPED_DIRS.contains(&name) {
+-                stack.push((entry.path(), depth + 1));
++            if kind.is_dir() {
++                if depth < MAX_DEPTH && !SKIPPED_DIRS.contains(&name) {
++                    pending.push_back((entry.path(), depth + 1));
++                }
++                continue;
++            }
++            if !is_env_file(name) {
++                continue;
++            }
++            let file = if kind.is_symlink() {
++                entry.path().canonicalize().ok().filter(|target| {
++                    target.is_file() && roots.iter().any(|root| target.starts_with(root))
++                })
++            } else {
++                kind.is_file().then(|| entry.path())
++            };
++            let Some(file) = file.filter(|file| !found.paths.contains(file)) else {
++                continue;
++            };
++            if found.paths.len() >= MAX_MASKS {
++                found.truncated = true;
++                return;
+             }
++            found.paths.push(file);
+         }
+     }
+-    found.paths.sort();
+-    found
+ }
+ 
+ /// kekkai's options for `files`.
+diff --git a/crates/agent_sandbox/src/env_masks_tests.rs b/crates/agent_sandbox/src/env_masks_tests.rs
+index 0faa48f..0038dac 100644
+--- a/crates/agent_sandbox/src/env_masks_tests.rs
++++ b/crates/agent_sandbox/src/env_masks_tests.rs
+@@ -5,7 +5,7 @@
+ use std::fs;
+ use std::path::Path;
+ 
+-use super::{EnvFiles, find_env_files, is_env_file, mask_args};
++use super::{EnvFiles, MAX_ENTRIES, MAX_MASKS, find_env_files, is_env_file, mask_args};
+ 
+ #[test]
+ fn env_masks_names() {
+@@ -54,7 +54,7 @@ fn env_masks_walk_skips_dependencies_links_and_depth() {
+     #[cfg(unix)]
+     std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("linked")).unwrap();
+ 
+-    let found = find_env_files(&root);
++    let found = find_env_files(std::slice::from_ref(&root));
+     assert_eq!(
+         found,
+         EnvFiles {
+@@ -71,7 +71,83 @@ fn env_masks_walk_skips_dependencies_links_and_depth() {
+ #[test]
+ fn env_masks_missing_root_is_nothing() {
+     assert_eq!(
+-        find_env_files(Path::new("/nonexistent/zeo-env-masks")),
++        find_env_files(&["/nonexistent/zeo-env-masks".into()]),
+         EnvFiles::default()
+     );
+ }
++
++/// Every folder the jail sees is walked, not the project alone.
++#[test]
++fn env_masks_cover_the_extra_folders() {
++    let tmp = tempfile::tempdir().unwrap();
++    let (project, extra) = (tmp.path().join("project"), tmp.path().join("extra"));
++    touch(&project, "README");
++    touch(&extra, "deploy/.env.production");
++    let found = find_env_files(&[project, extra.clone()]);
++    assert_eq!(found.paths, [extra.join("deploy/.env.production")]);
++}
++
++/// The files nearest to a root are masked first, and stopping early is said.
++#[test]
++fn env_masks_take_the_nearest_files_first_and_say_when_they_stop() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path().join("project");
++    // Each folder is deep enough to use up the bound alone, whichever the walk enters first.
++    for folder in ["web", "api"] {
++        touch(&root, &format!("{folder}/app/.env"));
++        for number in 0..MAX_MASKS {
++            touch(&root, &format!("{folder}/app/a/b/.env.{number}"));
++        }
++    }
++    let found = find_env_files(std::slice::from_ref(&root));
++    assert!(found.truncated);
++    assert_eq!(found.paths.len(), MAX_MASKS);
++    assert!(found.paths.contains(&root.join("web/app/.env")));
++    assert!(found.paths.contains(&root.join("api/app/.env")));
++
++    fs::remove_dir_all(root.join("api")).unwrap();
++    fs::remove_file(root.join("web/app/a/b/.env.0")).unwrap();
++    assert!(!find_env_files(&[root]).truncated, "exactly at the bound");
++}
++
++/// An extra folder that holds more files, or more `.env` files, than a walk takes leaves the
++/// project's own masks whole.
++#[test]
++fn env_masks_the_project_comes_before_the_extra_folders() {
++    let tmp = tempfile::tempdir().unwrap();
++    let at = |name: &str| tmp.path().join(name);
++    let (project, keys, full, last) = (at("project"), at("keys"), at("full"), at("last"));
++    touch(&project, "apps/web/.env");
++    for number in 0..MAX_MASKS {
++        touch(&keys, &format!(".env.{number}"));
++    }
++    let found = find_env_files(&[project.clone(), keys]);
++    assert!(found.truncated);
++    assert_eq!(found.paths.len(), MAX_MASKS);
++    assert!(found.paths.contains(&project.join("apps/web/.env")));
++
++    fs::create_dir(&full).unwrap();
++    for number in 0..=MAX_ENTRIES {
++        fs::File::create(full.join(number.to_string())).unwrap();
++    }
++    touch(&last, "deploy/.env");
++    let found = find_env_files(&[project.clone(), full, last.clone()]);
++    assert!(found.truncated);
++    let both = [last.join("deploy/.env"), project.join("apps/web/.env")];
++    assert_eq!(found.paths, both, "each folder has its own walk");
++}
++
++/// A `.env` that is a link is masked where it leads, if the jail sees that file.
++#[cfg(unix)]
++#[test]
++fn env_masks_follow_a_linked_file_inside_the_jails_view() {
++    let tmp = tempfile::tempdir().unwrap();
++    let base = tmp.path().canonicalize().unwrap();
++    let root = base.join("project");
++    touch(&root, "config/shared-settings");
++    touch(&base, "outside/settings");
++    std::os::unix::fs::symlink("config/shared-settings", root.join(".env")).unwrap();
++    std::os::unix::fs::symlink(base.join("outside/settings"), root.join(".env.local")).unwrap();
++    let found = find_env_files(std::slice::from_ref(&root));
++    assert_eq!(found.paths, [root.join("config/shared-settings")]);
++}
+diff --git a/crates/agent_sandbox/src/host_view.rs b/crates/agent_sandbox/src/host_view.rs
+index 611bd41..3450a83 100644
+--- a/crates/agent_sandbox/src/host_view.rs
++++ b/crates/agent_sandbox/src/host_view.rs
+@@ -249,8 +249,8 @@ pub fn visible_roots(own: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+         .collect()
+ }
+ 
+-/// [`visible_roots`] for a jailed launch: its project, as spelled and resolved, and its writable
+-/// folders (the state folder first). `None` for a start that is not jailed.
++/// [`visible_roots`] for a jailed launch: its project, as spelled and resolved, its writable
++/// folders (the state folder first) and its read-only ones. `None` for a start that is not jailed.
+ pub fn jail_roots(record: &LaunchRecord) -> Option<Vec<PathBuf>> {
+     if record.reason != Reason::On {
+         return None;
+@@ -261,7 +261,7 @@ pub fn jail_roots(record: &LaunchRecord) -> Option<Vec<PathBuf>> {
+     {
+         own.push(resolved);
+     }
+-    own.extend(record.rw_maps.iter().cloned());
++    own.extend(record.rw_maps.iter().chain(&record.ro_maps).cloned());
+     Some(visible_roots(own))
+ }
+ 
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 20b681d..be62c67 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -109,6 +109,8 @@ pub struct LaunchRecord {
+     pub ai_jail_path: Option<PathBuf>,
+     /// The Claude config directory first, then every other writable folder, canonical.
+     pub rw_maps: Vec<PathBuf>,
++    /// Every folder the jail sees read-only at its own path: the operator's, and Zeo's own.
++    pub ro_maps: Vec<PathBuf>,
+     pub allow_hosts: Vec<String>,
+     pub forward_ports: Vec<u16>,
+     pub memory_port: MemoryPort,
+@@ -1273,6 +1275,7 @@ impl LocalLaunch {
+             .collect();
+         record.allow_hosts = checked.allow_hosts;
+         record.skipped_defaults = checked.skipped_defaults;
++        record.ro_maps = ro_maps;
+         record.forward_ports = checked.forward_ports;
+         record.memory_port = checked.memory_port;
+         record.ai_jail_path = Some(checked.ai_jail);
+@@ -1492,22 +1495,6 @@ impl LocalLaunch {
+             minimal_etc,
+         };
+         let mut host_args = host_view::host_args_for(mask_host, host_layer, Path::exists);
+-        // 0.50.0: the project's .env files, found by Zeo's bounded walk (kekkai's own glob walks
+-        // the whole tree at every start) and masked by literal path. Off the main thread: it reads
+-        // the project's directories.
+-        if mask_env_files {
+-            let walk_root = canonical_root.clone();
+-            let found = self
+-                .executor
+-                .spawn(async move { crate::env_masks::find_env_files(&walk_root) })
+-                .await;
+-            log::info!(
+-                "agent_sandbox event=env_files_masked count={} truncated={}",
+-                found.paths.len(),
+-                found.truncated
+-            );
+-            host_args.extend(crate::env_masks::mask_args(&found));
+-        }
+         // 0.40.0: the GPU is the opposite of hiding the host -- device passthrough, asked for
+         // per project -- but it is the same kind of option, about what of the host the jail sees.
+         if gpu {
+@@ -1606,6 +1593,26 @@ impl LocalLaunch {
+                 operator_ro_maps.push(map);
+             }
+         }
++        // 0.50.0: the .env files of the project and of the operator's extra folders, found by Zeo's
++        // bounded walk (kekkai's own glob walks the whole tree at every start) and masked by
++        // literal path. Off the main thread: it reads the directories.
++        if mask_env_files {
++            let mut folders = vec![canonical_root.clone()];
++            folders.extend(rw_maps.iter().chain(&operator_ro_maps).cloned());
++            let found = self
++                .executor
++                .spawn(async move { crate::env_masks::find_env_files(&folders) })
++                .await;
++            log::info!(
++                "agent_sandbox event=env_files_masked count={} truncated={}",
++                found.paths.len(),
++                found.truncated
++            );
++            if found.truncated {
++                skipped_defaults.push(SkippedDefault::SomeEnvMasks);
++            }
++            host_args.extend(crate::env_masks::mask_args(&found));
++        }
+         let mut allow_hosts = Vec::with_capacity(policy.allow_hosts.len());
+         for raw in &policy.allow_hosts {
+             let host = validate::validate_host(raw)
+@@ -1821,6 +1828,7 @@ impl LocalLaunch {
+             ai_jail_version: None,
+             ai_jail_path: None,
+             rw_maps: Vec::new(),
++            ro_maps: Vec::new(),
+             allow_hosts: Vec::new(),
+             forward_ports: Vec::new(),
+             memory_port: MemoryPort::Off,
+@@ -2113,6 +2121,9 @@ fn settings_fingerprint(
+     sandbox.gpu_for_key(key).hash(&mut hasher);
+     sandbox.kernel_release_for_key(key).hash(&mut hasher);
+     sandbox.claude_ai_connectors_for_key(key).hash(&mut hasher);
++    // The `.env` files are masked, and the starting mode is chosen, when the agent starts.
++    sandbox.mask_env_files_for_key(key).hash(&mut hasher);
++    sandbox.start_in_bypass_for_key(key).hash(&mut hasher);
+     sandbox.reserve_cpus_for_key(key).hash(&mut hasher);
+     // The skills' maps are made at start; the MCP list is read at each session/new, so a change
+     // to it applies to the next thread without a restart and is left out.
+diff --git a/crates/agent_sandbox/src/launch_tests.rs b/crates/agent_sandbox/src/launch_tests.rs
+index bdcd10d..e3edf50 100644
+--- a/crates/agent_sandbox/src/launch_tests.rs
++++ b/crates/agent_sandbox/src/launch_tests.rs
+@@ -150,6 +150,7 @@ pub(crate) fn plain_record(agent: &str, root: &Path) -> LaunchRecord {
+         ai_jail_version: Some(semver::Version::new(2, 8, 1)),
+         ai_jail_path: Some(PathBuf::from("/usr/bin/ai-jail")),
+         rw_maps: vec![],
++        ro_maps: Vec::new(),
+         allow_hosts: vec![],
+         forward_ports: vec![],
+         memory_port: crate::launch::MemoryPort::Off,
+diff --git a/crates/agent_sandbox/src/operator_pause_tests.rs b/crates/agent_sandbox/src/operator_pause_tests.rs
+index 853c053..267ffeb 100644
+--- a/crates/agent_sandbox/src/operator_pause_tests.rs
++++ b/crates/agent_sandbox/src/operator_pause_tests.rs
+@@ -16,6 +16,7 @@ fn running(pid: Option<u32>) -> LaunchRecord {
+         ai_jail_version: Some(semver::Version::parse("3.5.0").expect("version")),
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+diff --git a/crates/agent_sandbox/src/operator_ro_maps_tests.rs b/crates/agent_sandbox/src/operator_ro_maps_tests.rs
+index bed7f0b..ca2b7b3 100644
+--- a/crates/agent_sandbox/src/operator_ro_maps_tests.rs
++++ b/crates/agent_sandbox/src/operator_ro_maps_tests.rs
+@@ -8,7 +8,9 @@ use gpui::TestAppContext;
+ use project::agent_registry_store::ZEO_PLUS_AGENT_ID;
+ use project::agent_server_store::AgentId;
+ use serde_json::{Value, json};
++use settings::Settings as _;
+ 
++use crate::AgentSandboxSettings;
+ use crate::launch::{LaunchDecision, LaunchEnv, decide_in};
+ use crate::launch_tests::*;
+ 
+@@ -95,3 +97,81 @@ async fn operator_ro_maps_skills_off_leaves_out_the_skill_maps(cx: &mut TestAppC
+     let (_, skills) = map_counts(false, cx).await;
+     assert_eq!(skills, 0, "Skills off: no skill map");
+ }
++
++/// A start with one read-only folder, and the settings it used.
++async fn start_with_shared(cx: &mut TestAppContext) -> (Fixture, PathBuf, LaunchDecision) {
++    init(cx);
++    let f = fixture("ai-jail 3.5.0");
++    write_script(&f.ai_jail, HELP);
++    let (home, _) = home_with_skills(&f);
++    let shared = f.base.join("shared");
++    std::fs::create_dir_all(&shared).expect("shared");
++    std::fs::write(shared.join(".env"), "KEY=value\n").expect("an env file");
++    set_user_settings(settings(&f, &shared, true), cx);
++    let project = project(&f, cx).await;
++    let mut async_cx = cx.to_async();
++    let decision = decide_in(
++        AgentId::new(ZEO_PLUS_AGENT_ID),
++        &project,
++        agent_cmd("/usr/bin/claude-agent-acp-plus"),
++        &Default::default(),
++        LaunchEnv {
++            home: home.clone(),
++            config_dir: home.join(".config/zeo"),
++            hostname_secret: home.join(".local/share/zeo/agent_sandbox/hostname.key"),
++            data_dir: home.join(".local/share/zeo"),
++            runtime_dir: None,
++        },
++        &mut async_cx,
++    )
++    .await;
++    let shared = shared.canonicalize().expect("shared");
++    (f, shared, decision)
++}
++
++/// 0146: an MCP server in a folder the operator mapped read-only is inside the jail's view.
++#[gpui::test]
++async fn operator_ro_maps_are_part_of_what_the_jail_sees(cx: &mut TestAppContext) {
++    let (_f, shared, decision) = start_with_shared(cx).await;
++    let (record, _) = jailed(decision);
++    let roots = crate::host_view::jail_roots(&record).expect("a jailed start");
++    let server = shared.join("server/bin/start");
++    assert_eq!(
++        crate::host_view::hidden_server_path(&server, &[], &roots),
++        None
++    );
++}
++
++/// 0297: the operator's extra folders are walked for `.env` files as the project is.
++#[gpui::test]
++async fn operator_ro_maps_have_their_env_files_masked(cx: &mut TestAppContext) {
++    let (_f, shared, decision) = start_with_shared(cx).await;
++    let (_, cmd) = jailed(decision);
++    let file = shared.join(".env").display().to_string();
++    assert_eq!(count(&cmd.args, "--mask", &file), 1, "{:?}", cmd.args);
++}
++
++/// 0297, 0324: both are read when the agent starts, so changing either asks for a restart.
++#[gpui::test]
++async fn env_masks_and_start_in_bypass_changes_ask_for_a_restart(cx: &mut TestAppContext) {
++    let (f, shared, decision) = start_with_shared(cx).await;
++    let (record, _) = jailed(decision);
++    let drifted = |cx: &mut TestAppContext| {
++        cx.update(|cx| crate::launch::drifted(&record, AgentSandboxSettings::get_global(cx)))
++    };
++    assert!(!drifted(cx));
++    for key in ["mask_env_files", "start_in_bypass"] {
++        let mut changed = settings(&f, &shared, true);
++        let project = changed["agent_sandbox"]["projects"]
++            .as_object_mut()
++            .and_then(|projects| projects.values_mut().next())
++            .expect("the project's entry");
++        project[key] = json!(key == "start_in_bypass");
++        set_user_settings(changed, cx);
++        cx.run_until_parked();
++        assert!(drifted(cx), "{key}");
++        set_user_settings(settings(&f, &shared, true), cx);
++        cx.run_until_parked();
++        assert!(!drifted(cx), "{key} back to what the agent started with");
++    }
++}
+diff --git a/crates/agent_sandbox/src/platform_defaults.rs b/crates/agent_sandbox/src/platform_defaults.rs
+index 56b0343..f6d9f4c 100644
+--- a/crates/agent_sandbox/src/platform_defaults.rs
++++ b/crates/agent_sandbox/src/platform_defaults.rs
+@@ -15,6 +15,9 @@ pub enum SkippedDefault {
+     /// `agent_sandbox.mask_host` and its layers (overlays, syscall view, minimal `/etc`,
+     /// hostname, kernel release).
+     HostView,
++    /// `agent_sandbox.mask_env_files`, on any platform: the walk reached its bound, so a `.env`
++    /// file past it is not masked.
++    SomeEnvMasks,
+ }
+ 
+ impl SkippedDefault {
+@@ -23,6 +26,7 @@ impl SkippedDefault {
+         match self {
+             Self::Limits => "limits",
+             Self::HostView => "host_view",
++            Self::SomeEnvMasks => "some_env_masks",
+         }
+     }
+ }
+diff --git a/crates/agent_sandbox/src/roundtrip_tests.rs b/crates/agent_sandbox/src/roundtrip_tests.rs
+index 1ddd173..cf7b0d4 100644
+--- a/crates/agent_sandbox/src/roundtrip_tests.rs
++++ b/crates/agent_sandbox/src/roundtrip_tests.rs
+@@ -231,6 +231,7 @@ fn roundtrip_contract_shapes_carry_every_field_the_consumers_read(cx: &mut TestA
+         ai_jail_version: Some(semver::Version::new(2, 8, 1)),
+         ai_jail_path: Some(PathBuf::from("/usr/bin/ai-jail")),
+         rw_maps: vec![PathBuf::from("/home/u/.claude-jailed")],
++        ro_maps: Vec::new(),
+         allow_hosts: vec!["anthropic.com".to_string()],
+         forward_ports: vec![49374],
+         memory_port: MemoryPort::Forwarded(49374),
+@@ -264,6 +265,7 @@ fn roundtrip_contract_shapes_carry_every_field_the_consumers_read(cx: &mut TestA
+             forward_ports,
+             memory_port,
+             settings_fingerprint: _,
++            ro_maps: _,
+             memory_fingerprint: _,
+             settings_key: _,
+             jail_pid: _,
+diff --git a/crates/agent_ui/src/agent_jail_status.rs b/crates/agent_ui/src/agent_jail_status.rs
+index e2ad14e..9a990cb 100644
+--- a/crates/agent_ui/src/agent_jail_status.rs
++++ b/crates/agent_ui/src/agent_jail_status.rs
+@@ -208,6 +208,7 @@ fn skipped_default_line(skipped: agent_sandbox::platform_defaults::SkippedDefaul
+     match skipped {
+         SkippedDefault::Limits => t!("agent-jail-status-skipped-limits"),
+         SkippedDefault::HostView => t!("agent-jail-status-skipped-host-view"),
++        SkippedDefault::SomeEnvMasks => t!("agent-jail-status-skipped-env-masks"),
+     }
+ }
+ 
+@@ -257,7 +258,8 @@ pub fn render_jail_status_button(
+         .icon_color(color)
+         .tooltip(Tooltip::element(move |_window, _cx| {
+             v_flex()
+-                .w(rems_from_px(320_f32))
++                // As wide as a tooltip can be: wider, a long line ran over its edge.
++                .w_72()
+                 .gap_1()
+                 .child(Label::new(t!("agent-jail-status-title")))
+                 .children(lines.iter().map(|line| {
+diff --git a/crates/agent_ui/src/agent_jail_status_cpu_tests.rs b/crates/agent_ui/src/agent_jail_status_cpu_tests.rs
+index df49d2f..49fa165 100644
+--- a/crates/agent_ui/src/agent_jail_status_cpu_tests.rs
++++ b/crates/agent_ui/src/agent_jail_status_cpu_tests.rs
+@@ -18,6 +18,7 @@ fn jailed() -> LaunchRecord {
+         ai_jail_version: Some(semver::Version::parse("99.0.0").expect("version")),
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+diff --git a/crates/agent_ui/src/agent_jail_status_pending_tests.rs b/crates/agent_ui/src/agent_jail_status_pending_tests.rs
+index 1a695b6..0141597 100644
+--- a/crates/agent_ui/src/agent_jail_status_pending_tests.rs
++++ b/crates/agent_ui/src/agent_jail_status_pending_tests.rs
+@@ -16,6 +16,7 @@ fn record(reason: Reason) -> LaunchRecord {
+         ai_jail_version: Some(semver::Version::parse("2.9.0").expect("version")),
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+diff --git a/crates/agent_ui/src/agent_jail_status_tests.rs b/crates/agent_ui/src/agent_jail_status_tests.rs
+index b4cc4ea..bf02053 100644
+--- a/crates/agent_ui/src/agent_jail_status_tests.rs
++++ b/crates/agent_ui/src/agent_jail_status_tests.rs
+@@ -71,6 +71,7 @@ fn record(root: &str, reason: Reason, version: Option<&str>) -> LaunchRecord {
+             PathBuf::from("/h/.claude-jailed"),
+             PathBuf::from("/data/cache"),
+         ],
++        ro_maps: Vec::new(),
+         allow_hosts: vec!["anthropic.com".into(), "registry.npmjs.org".into()],
+         forward_ports: vec![49374],
+         memory_port: MemoryPort::Off,
+diff --git a/crates/agent_ui/src/conversation_view/tests/settings_restart_tests.rs b/crates/agent_ui/src/conversation_view/tests/settings_restart_tests.rs
+index 442f6db..791d549 100644
+--- a/crates/agent_ui/src/conversation_view/tests/settings_restart_tests.rs
++++ b/crates/agent_ui/src/conversation_view/tests/settings_restart_tests.rs
+@@ -61,6 +61,7 @@ fn drifted_launch(root: &Path) -> LaunchRecord {
+         ai_jail_version: None,
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+diff --git a/crates/zeo_i18n/locales/cs/agent-jail.ftl b/crates/zeo_i18n/locales/cs/agent-jail.ftl
+index 33bde45..d361b4f 100644
+--- a/crates/zeo_i18n/locales/cs/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/cs/agent-jail.ftl
+@@ -120,6 +120,7 @@ agent-jail-status-remote-unjailed = Jeho agent běží na vzdáleném počítač
+ agent-jail-status-own-command = V sandboxu díky vlastnímu příkazu v agent_servers; Zeo ho nespravuje.
+ agent-jail-status-skipped-limits = Limity jsou vypnuté: kekkai je na této platformě nedokáže uplatnit, proto bylo výchozí nastavení přeskočeno.
+ agent-jail-status-skipped-host-view = Hostitel není maskovaný: kekkai ho na této platformě nedokáže skrýt, proto bylo výchozí nastavení přeskočeno.
++agent-jail-status-skipped-env-masks = Některé soubory .env mohou být viditelné: projekt má více souborů, než Zeo při startu kontroluje, takže nebyly skryty všechny.
+ agent-jail-status-not-claude = Nejde o agenta Claude: sandbox agenta platí jen pro adaptéry Claude.
+ agent-jail-status-drifted = Nové nastavení se projeví po restartu agenta.
+ agent-jail-status-pending-on = Sandbox zapnut — projeví se po restartu agenta. Kliknutím restartovat.
+diff --git a/crates/zeo_i18n/locales/de/agent-jail.ftl b/crates/zeo_i18n/locales/de/agent-jail.ftl
+index c4bf829..59dd23b 100644
+--- a/crates/zeo_i18n/locales/de/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/de/agent-jail.ftl
+@@ -126,6 +126,7 @@ agent-jail-status-remote-unjailed = Sein Agent läuft ohne Jail auf dem entfernt
+ agent-jail-status-own-command = Durch seinen agent_servers-Befehl in einer Sandbox; nicht von Zeo verwaltet.
+ agent-jail-status-skipped-limits = Limits aus: kekkai kann sie auf dieser Plattform nicht anwenden, daher wurde die Voreinstellung übersprungen.
+ agent-jail-status-skipped-host-view = Der Host ist nicht maskiert: kekkai kann ihn auf dieser Plattform nicht verbergen, daher wurde die Voreinstellung übersprungen.
++agent-jail-status-skipped-env-masks = Einige .env-Dateien sind möglicherweise sichtbar: Dieses Projekt hat mehr Dateien, als Zeo beim Start prüft, daher wurden nicht alle ausgeblendet.
+ agent-jail-status-not-claude = Kein Claude-Agent: Die Agent-Sandbox gilt nur für die Claude-Adapter.
+ agent-jail-status-drifted = Starten Sie den Agenten neu, um die neue Einstellung anzuwenden.
+ agent-jail-status-pending-on = Sandbox an – starten Sie den Agenten neu, um sie anzuwenden. Zum Neustarten klicken.
+diff --git a/crates/zeo_i18n/locales/en-US/agent-jail.ftl b/crates/zeo_i18n/locales/en-US/agent-jail.ftl
+index bfcecb5..3a93b53 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-jail.ftl
+@@ -146,6 +146,7 @@ agent-jail-status-remote-unjailed = Its agent runs unjailed on the remote machin
+ agent-jail-status-own-command = Sandboxed by its agent_servers command; not managed by Zeo.
+ agent-jail-status-skipped-limits = Limits are off: kekkai on this platform cannot apply them, so the default was skipped.
+ agent-jail-status-skipped-host-view = The host is not masked: kekkai on this platform cannot hide it, so the default was skipped.
++agent-jail-status-skipped-env-masks = Some .env files may be visible: this project has more files than Zeo checks at a start, so not all of them were hidden.
+ agent-jail-status-not-claude = Not a Claude agent: the agent sandbox applies only to the Claude adapters.
+ agent-jail-status-drifted = Restart the agent to apply the new setting.
+ agent-jail-status-pending-on = Sandbox on — restart the agent to apply it. Click to restart.
+diff --git a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+index 16f5a5f..335adba 100644
+--- a/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/en-US/agent-sandbox.ftl
+@@ -118,7 +118,7 @@ agent-sandbox-gpu = Give the GPU
+     .note = Let this project's jail use the GPU's render devices (/dev/dri, and NVIDIA's where present), for GPU work inside the jail. It hands the agent the graphics driver, a large part of the kernel, so it is off unless you turn it on here. Restart the agent to apply.
+ # Zed #57402: the jailed agent starts in bypass mode; outside the jail a bypass start is refused.
+ agent-sandbox-start-in-bypass = Start in Bypass
+-    .note = Start this project's agent in bypass mode, with no permission prompts for its tools, while it runs in the jail. Its questions, plan approvals and the classifier's escalations still come to you. Outside the jail a bypass start is never used, even as a default. Applies to the next thread.
++    .note = Start this project's agent in bypass mode, with no permission prompts for its tools, while it runs in the jail. Its questions, plan approvals and the classifier's escalations still come to you. Outside the jail a bypass start is never used, even as a default. Restart the agent to apply.
+ 
+ ## Page: capabilities
+ 
+diff --git a/crates/zeo_i18n/locales/es/agent-jail.ftl b/crates/zeo_i18n/locales/es/agent-jail.ftl
+index 34d1719..76194e7 100644
+--- a/crates/zeo_i18n/locales/es/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/es/agent-jail.ftl
+@@ -125,6 +125,7 @@ agent-jail-status-remote-unjailed = Su agente se ejecuta sin jail en la máquina
+ agent-jail-status-own-command = Aislado en sandbox por su comando agent_servers; no lo gestiona Zeo.
+ agent-jail-status-skipped-limits = Límites desactivados: kekkai en esta plataforma no puede aplicarlos, así que se omitió el valor predeterminado.
+ agent-jail-status-skipped-host-view = El host no está enmascarado: kekkai en esta plataforma no puede ocultarlo, así que se omitió el valor predeterminado.
++agent-jail-status-skipped-env-masks = Algunos archivos .env pueden estar visibles: este proyecto tiene más archivos de los que Zeo revisa al iniciar, así que no se ocultaron todos.
+ agent-jail-status-not-claude = No es un agente de Claude: el sandbox del agente solo se aplica a los adaptadores de Claude.
+ agent-jail-status-drifted = Reinicia el agente para aplicar la nueva configuración.
+ agent-jail-status-pending-on = Sandbox activado: reinicia el agente para aplicarlo. Haz clic para reiniciar.
+diff --git a/crates/zeo_i18n/locales/fr/agent-jail.ftl b/crates/zeo_i18n/locales/fr/agent-jail.ftl
+index 4983300..9a23f28 100644
+--- a/crates/zeo_i18n/locales/fr/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/fr/agent-jail.ftl
+@@ -118,6 +118,7 @@ agent-jail-status-remote-unjailed = Son agent s’exécute sans jail sur la mach
+ agent-jail-status-own-command = Isolé par sa propre commande agent_servers ; non géré par Zeo.
+ agent-jail-status-skipped-limits = Limites désactivées : kekkai ne peut pas les appliquer sur cette plateforme, la valeur par défaut a donc été ignorée.
+ agent-jail-status-skipped-host-view = L'hôte n'est pas masqué : kekkai ne peut pas le cacher sur cette plateforme, la valeur par défaut a donc été ignorée.
++agent-jail-status-skipped-env-masks = Certains fichiers .env peuvent être visibles : ce projet contient plus de fichiers que Zeo n'en vérifie au démarrage, ils n'ont donc pas tous été masqués.
+ agent-jail-status-not-claude = Pas un agent Claude : le sandbox de l'agent ne s'applique qu'aux adaptateurs Claude.
+ agent-jail-status-drifted = Redémarrez l'agent pour appliquer le nouveau réglage.
+ agent-jail-status-pending-on = Sandbox activé — redémarrez l'agent pour l'appliquer. Cliquez pour redémarrer.
+diff --git a/crates/zeo_i18n/locales/it/agent-jail.ftl b/crates/zeo_i18n/locales/it/agent-jail.ftl
+index 1296bbc..1483b12 100644
+--- a/crates/zeo_i18n/locales/it/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/it/agent-jail.ftl
+@@ -118,6 +118,7 @@ agent-jail-status-remote-unjailed = Il suo agente gira senza jail sulla macchina
+ agent-jail-status-own-command = In sandbox tramite il suo comando agent_servers; non gestito da Zeo.
+ agent-jail-status-skipped-limits = Limiti disattivati: kekkai su questa piattaforma non può applicarli, quindi il valore predefinito è stato saltato.
+ agent-jail-status-skipped-host-view = L'host non è mascherato: kekkai su questa piattaforma non può nasconderlo, quindi il valore predefinito è stato saltato.
++agent-jail-status-skipped-env-masks = Alcuni file .env potrebbero essere visibili: questo progetto ha più file di quanti Zeo ne controlli all'avvio, quindi non tutti sono stati nascosti.
+ agent-jail-status-not-claude = Non è un agente Claude: la sandbox dell'agente si applica solo agli adapter Claude.
+ agent-jail-status-drifted = Riavvia l'agente per applicare la nuova impostazione.
+ agent-jail-status-pending-on = Sandbox attiva — riavvia l'agente per applicarla. Fai clic per riavviare.
+diff --git a/crates/zeo_i18n/locales/ja/agent-jail.ftl b/crates/zeo_i18n/locales/ja/agent-jail.ftl
+index 949c157..490c80f 100644
+--- a/crates/zeo_i18n/locales/ja/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ja/agent-jail.ftl
+@@ -124,6 +124,7 @@ agent-jail-status-remote-unjailed = このエージェントはリモートマ
+ agent-jail-status-own-command = agent_servers のコマンドで sandbox 化されています。Zeo の管理対象外です。
+ agent-jail-status-skipped-limits = 制限はオフです: このプラットフォームの kekkai は制限を適用できないため、既定値をスキップしました。
+ agent-jail-status-skipped-host-view = ホストはマスクされていません: このプラットフォームの kekkai はホストを隠せないため、既定値をスキップしました。
++agent-jail-status-skipped-env-masks = 一部の .env ファイルが見えている可能性があります: このプロジェクトのファイル数は起動時に Zeo が確認する数を超えているため、すべては隠されていません。
+ agent-jail-status-not-claude = Claude エージェントではありません。エージェントの sandbox は Claude アダプターにのみ適用されます。
+ agent-jail-status-drifted = 新しい設定を適用するには、エージェントを再起動してください。
+ agent-jail-status-pending-on = sandbox オン — 適用するにはエージェントを再起動してください。クリックで再起動します。
+diff --git a/crates/zeo_i18n/locales/ko/agent-jail.ftl b/crates/zeo_i18n/locales/ko/agent-jail.ftl
+index 462f9c7..4847f3f 100644
+--- a/crates/zeo_i18n/locales/ko/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ko/agent-jail.ftl
+@@ -124,6 +124,7 @@ agent-jail-status-remote-unjailed = 이 프로젝트의 에이전트는 원격 
+ agent-jail-status-own-command = agent_servers 명령으로 sandbox가 적용되며, Zeo가 관리하지 않습니다.
+ agent-jail-status-skipped-limits = 제한이 꺼져 있습니다: 이 플랫폼의 kekkai는 제한을 적용할 수 없어 기본값을 건너뛰었습니다.
+ agent-jail-status-skipped-host-view = 호스트가 가려지지 않았습니다: 이 플랫폼의 kekkai는 호스트를 숨길 수 없어 기본값을 건너뛰었습니다.
++agent-jail-status-skipped-env-masks = 일부 .env 파일이 보일 수 있습니다: 이 프로젝트에는 시작할 때 Zeo가 확인하는 것보다 많은 파일이 있어 모두 숨기지는 못했습니다.
+ agent-jail-status-not-claude = Claude 에이전트가 아닙니다. 에이전트 sandbox는 Claude 어댑터에만 적용됩니다.
+ agent-jail-status-drifted = 새 설정을 적용하려면 에이전트를 다시 시작하세요.
+ agent-jail-status-pending-on = Sandbox 켜짐 — 적용하려면 에이전트를 다시 시작하세요. 클릭하면 다시 시작합니다.
+diff --git a/crates/zeo_i18n/locales/pl/agent-jail.ftl b/crates/zeo_i18n/locales/pl/agent-jail.ftl
+index 4d437a1..e813bf6 100644
+--- a/crates/zeo_i18n/locales/pl/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/pl/agent-jail.ftl
+@@ -120,6 +120,7 @@ agent-jail-status-remote-unjailed = Jego agent działa bez jaila na zdalnej masz
+ agent-jail-status-own-command = Izolowany przez własne polecenie z agent_servers; Zeo nim nie zarządza.
+ agent-jail-status-skipped-limits = Limity są wyłączone: kekkai na tej platformie nie może ich zastosować, więc pominięto ustawienie domyślne.
+ agent-jail-status-skipped-host-view = Host nie jest zamaskowany: kekkai na tej platformie nie może go ukryć, więc pominięto ustawienie domyślne.
++agent-jail-status-skipped-env-masks = Niektóre pliki .env mogą być widoczne: projekt ma więcej plików, niż Zeo sprawdza przy starcie, więc nie wszystkie ukryto.
+ agent-jail-status-not-claude = To nie jest agent Claude: sandbox agenta dotyczy tylko adapterów Claude.
+ agent-jail-status-drifted = Nowe ustawienie zacznie obowiązywać po ponownym uruchomieniu agenta.
+ agent-jail-status-pending-on = Sandbox włączony — zacznie obowiązywać po ponownym uruchomieniu agenta. Kliknięcie uruchamia go ponownie.
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl b/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
+index b2ef6ae..e6ad7a1 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-jail.ftl
+@@ -143,6 +143,7 @@ agent-jail-status-remote-unjailed = O agente dele roda sem jail na máquina remo
+ agent-jail-status-own-command = Isolado pelo próprio comando de agent_servers; não é gerenciado pelo Zeo.
+ agent-jail-status-skipped-limits = Limites desligados: o kekkai desta plataforma não consegue aplicá-los, então o padrão foi pulado.
+ agent-jail-status-skipped-host-view = O host não está mascarado: o kekkai desta plataforma não consegue ocultá-lo, então o padrão foi pulado.
++agent-jail-status-skipped-env-masks = Alguns arquivos .env podem estar visíveis: este projeto tem mais arquivos do que o Zeo verifica ao iniciar, então nem todos foram ocultados.
+ agent-jail-status-not-claude = Não é um agente Claude: o sandbox do agente vale só para os adaptadores do Claude.
+ agent-jail-status-drifted = Reinicie o agente para aplicar a nova configuração.
+ agent-jail-status-pending-on = Sandbox ligado — reinicie o agente para aplicar. Clique para reiniciar.
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+index 67b8fd6..630a82d 100644
+--- a/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/agent-sandbox.ftl
+@@ -117,7 +117,7 @@ agent-sandbox-reserve-cpus = Reservar CPUs
+ agent-sandbox-gpu = Dar a GPU
+     .note = Deixa o jail deste projeto usar os dispositivos de renderização da GPU (/dev/dri, e os da NVIDIA onde existirem), para trabalho com GPU dentro do jail. Isso entrega ao agente o driver gráfico, uma parte grande do kernel, por isso fica desligado até você ligar aqui. Reinicie o agente para aplicar.
+ agent-sandbox-start-in-bypass = Iniciar em Bypass
+-    .note = Inicia o agente deste projeto em modo bypass, sem pedidos de permissão para as ferramentas, enquanto ele roda no jail. As perguntas dele, as aprovações de plano e as escalações do classificador continuam chegando a você. Fora do jail um início em bypass nunca é usado, nem como padrão. Vale para a próxima thread.
++    .note = Inicia o agente deste projeto em modo bypass, sem pedidos de permissão para as ferramentas, enquanto ele roda no jail. As perguntas dele, as aprovações de plano e as escalações do classificador continuam chegando a você. Fora do jail um início em bypass nunca é usado, nem como padrão. Reinicie o agente para aplicar.
+ 
+ ## Page: capabilities
+ 
+diff --git a/crates/zeo_i18n/locales/pt-PT/agent-jail.ftl b/crates/zeo_i18n/locales/pt-PT/agent-jail.ftl
+index 7cc0fba..2267ffa 100644
+--- a/crates/zeo_i18n/locales/pt-PT/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/agent-jail.ftl
+@@ -141,6 +141,7 @@ agent-jail-status-remote-unjailed = O agente dele é executado sem jail na máqu
+ agent-jail-status-own-command = Isolado pelo próprio comando de agent_servers; não é gerido pelo Zeo.
+ agent-jail-status-skipped-limits = Limites desligados: o kekkai desta plataforma não os consegue aplicar, por isso o predefinido foi ignorado.
+ agent-jail-status-skipped-host-view = O anfitrião não está mascarado: o kekkai desta plataforma não o consegue ocultar, por isso o predefinido foi ignorado.
++agent-jail-status-skipped-env-masks = Alguns ficheiros .env podem estar visíveis: este projeto tem mais ficheiros do que o Zeo verifica ao iniciar, pelo que nem todos foram ocultados.
+ agent-jail-status-not-claude = Não é um agente Claude: a sandbox do agente aplica-se só aos adaptadores do Claude.
+ agent-jail-status-drifted = Reinicie o agente para aplicar a nova definição.
+ agent-jail-status-pending-on = Sandbox ativada — reinicie o agente para a aplicar. Clique para reiniciar.
+diff --git a/crates/zeo_i18n/locales/ru/agent-jail.ftl b/crates/zeo_i18n/locales/ru/agent-jail.ftl
+index 06409d9..7fb2c27 100644
+--- a/crates/zeo_i18n/locales/ru/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/ru/agent-jail.ftl
+@@ -120,6 +120,7 @@ agent-jail-status-remote-unjailed = Его агент работает без ja
+ agent-jail-status-own-command = Изолирован собственной командой из agent_servers; Zeo им не управляет.
+ agent-jail-status-skipped-limits = Лимиты выключены: kekkai на этой платформе не может их применить, поэтому значение по умолчанию пропущено.
+ agent-jail-status-skipped-host-view = Хост не замаскирован: kekkai на этой платформе не может его скрыть, поэтому значение по умолчанию пропущено.
++agent-jail-status-skipped-env-masks = Некоторые файлы .env могут быть видны: в проекте больше файлов, чем Zeo проверяет при запуске, поэтому скрыты не все.
+ agent-jail-status-not-claude = Не агент Claude: sandbox агента применяется только к адаптерам Claude.
+ agent-jail-status-drifted = Перезапустите агента, чтобы применить новую настройку.
+ agent-jail-status-pending-on = Sandbox включен — перезапустите агента, чтобы применить. Нажмите для перезапуска.
+diff --git a/crates/zeo_i18n/locales/tr/agent-jail.ftl b/crates/zeo_i18n/locales/tr/agent-jail.ftl
+index 60773c2..d2fc154 100644
+--- a/crates/zeo_i18n/locales/tr/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/tr/agent-jail.ftl
+@@ -125,6 +125,7 @@ agent-jail-status-remote-unjailed = Ajanı uzak makinede jail olmadan, oradaki h
+ agent-jail-status-own-command = agent_servers komutuyla sandbox'a alınmış; Zeo tarafından yönetilmiyor.
+ agent-jail-status-skipped-limits = Sınırlar kapalı: bu platformdaki kekkai bunları uygulayamıyor, bu yüzden varsayılan atlandı.
+ agent-jail-status-skipped-host-view = Ana makine maskelenmedi: bu platformdaki kekkai onu gizleyemiyor, bu yüzden varsayılan atlandı.
++agent-jail-status-skipped-env-masks = Bazı .env dosyaları görünür olabilir: bu projede Zeo'nun başlangıçta denetlediğinden fazla dosya var, bu yüzden hepsi gizlenmedi.
+ agent-jail-status-not-claude = Claude ajanı değil: ajan sandbox'ı yalnızca Claude adaptörleri için geçerlidir.
+ agent-jail-status-drifted = Yeni ayarı uygulamak için ajanı yeniden başlatın.
+ agent-jail-status-pending-on = Sandbox açık — uygulamak için ajanı yeniden başlatın. Yeniden başlatmak için tıklayın.
+diff --git a/crates/zeo_i18n/locales/uk/agent-jail.ftl b/crates/zeo_i18n/locales/uk/agent-jail.ftl
+index 6f39227..1d5bdb9 100644
+--- a/crates/zeo_i18n/locales/uk/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/uk/agent-jail.ftl
+@@ -120,6 +120,7 @@ agent-jail-status-remote-unjailed = Його агент працює без jail
+ agent-jail-status-own-command = Ізольовано власною командою з agent_servers; Zeo нею не керує.
+ agent-jail-status-skipped-limits = Ліміти вимкнено: kekkai на цій платформі не може їх застосувати, тому типове значення пропущено.
+ agent-jail-status-skipped-host-view = Хост не замасковано: kekkai на цій платформі не може його приховати, тому типове значення пропущено.
++agent-jail-status-skipped-env-masks = Деякі файли .env можуть бути видимі: у проєкті більше файлів, ніж Zeo перевіряє під час запуску, тому приховано не всі.
+ agent-jail-status-not-claude = Не є агентом Claude: sandbox агента застосовується лише до адаптерів Claude.
+ agent-jail-status-drifted = Перезапустіть агента, щоб застосувати нове налаштування.
+ agent-jail-status-pending-on = Sandbox увімкнено — перезапустіть агента, щоб застосувати. Натисніть, щоб перезапустити.
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl b/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
+index 18707b1..7e60de4 100644
+--- a/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/agent-jail.ftl
+@@ -140,6 +140,7 @@ agent-jail-status-remote-unjailed = 它的智能体在远程机器上不经 jail
+ agent-jail-status-own-command = 由其agent_servers命令置于sandbox中；不由Zeo管理。
+ agent-jail-status-skipped-limits = 限制已关闭：此平台上的 kekkai 无法应用限制，因此跳过了默认值。
+ agent-jail-status-skipped-host-view = 主机未被遮蔽：此平台上的 kekkai 无法隐藏主机，因此跳过了默认值。
++agent-jail-status-skipped-env-masks = 部分 .env 文件可能可见：此项目的文件数超过 Zeo 启动时检查的数量，因此未能全部隐藏。
+ agent-jail-status-not-claude = 不是Claude智能体：智能体sandbox仅适用于Claude适配器。
+ agent-jail-status-drifted = 重启智能体以应用新设置。
+ agent-jail-status-pending-on = Sandbox已开启——重启智能体以应用。点击重启。
+diff --git a/crates/zeo_i18n/locales/zh-TW/agent-jail.ftl b/crates/zeo_i18n/locales/zh-TW/agent-jail.ftl
+index e97f26e..c0bff32 100644
+--- a/crates/zeo_i18n/locales/zh-TW/agent-jail.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/agent-jail.ftl
+@@ -140,6 +140,7 @@ agent-jail-status-remote-unjailed = 它的代理程式在遠端機器上不經ja
+ agent-jail-status-own-command = 由其agent_servers指令置於sandbox中；不受Zeo管理。
+ agent-jail-status-skipped-limits = 限制已關閉：此平台上的 kekkai 無法套用限制，因此略過了預設值。
+ agent-jail-status-skipped-host-view = 主機未被遮蔽：此平台上的 kekkai 無法隱藏主機，因此略過了預設值。
++agent-jail-status-skipped-env-masks = 部分 .env 檔案可能可見：此專案的檔案數超過 Zeo 啟動時檢查的數量，因此未能全部隱藏。
+ agent-jail-status-not-claude = 不是Claude代理程式：代理程式sandbox僅適用於Claude轉接器。
+ agent-jail-status-drifted = 重新啟動代理程式以套用新設定。
+ agent-jail-status-pending-on = Sandbox已開啟——重新啟動代理程式以套用。按一下即可重新啟動。

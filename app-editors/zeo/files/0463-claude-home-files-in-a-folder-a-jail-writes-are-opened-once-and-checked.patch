@@ -1,0 +1,1225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 23:30:00 -0300
+Subject: [PATCH] claude_home: files in a folder a jail writes are opened once
+ and checked
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A project's Claude folder is mapped read-write into its jail, and Zeo reads and writes files
+there too. `private_file` is the one place for that:
+
+- `open_regular`, `read_regular`: a regular file, opened once without following a link and
+  without waiting, checked on the open file, read up to a limit. `open_regular_with` is the same
+  for an append.
+- `write_private_atomic`, `copy_regular`: a new file under a random name, then a rename.
+- `move_aside`: what stands at a path gets a new name beside it; nothing is deleted.
+- `is_linked_below`: whether a folder between two paths is a link.
+
+Other crates use it through `claude_home`. Windows has no jail; there the name is checked, since
+it has no flag for the open. UNGROUPED, on 0242: the accounts (kyomei) write files too, with or
+without the jail.
+
+Tests: private_file_tests.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 724b759..0c997a2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3061,6 +3061,7 @@ dependencies = [
+  "collections",
+  "futures 0.3.34",
+  "gpui",
++ "libc",
+  "log",
+  "paths",
+  "serde",
+diff --git a/crates/claude_home/Cargo.toml b/crates/claude_home/Cargo.toml
+index 2d7590b..ec04be4 100644
+--- a/crates/claude_home/Cargo.toml
++++ b/crates/claude_home/Cargo.toml
+@@ -17,6 +17,7 @@ anyhow.workspace = true
+ collections.workspace = true
+ futures.workspace = true
+ gpui.workspace = true
++libc.workspace = true
+ log.workspace = true
+ paths.workspace = true
+ serde.workspace = true
+diff --git a/crates/claude_home/src/claude_home.rs b/crates/claude_home/src/claude_home.rs
+index 2e46003..c648bc6 100644
+--- a/crates/claude_home/src/claude_home.rs
++++ b/crates/claude_home/src/claude_home.rs
+@@ -33,6 +33,7 @@ mod layout;
+ mod marker;
+ mod mcp;
+ mod migrate;
++mod private_file;
+ mod shared;
+ mod state;
+ 
+@@ -48,6 +49,10 @@ pub use layout::{
+ };
+ pub use marker::{MARKER_FILE, Marker, Mode, Origin, read_marker};
+ pub use migrate::{Choice, LegacySource, Outcome, ProjectPaths, apply_choice};
++pub use private_file::{
++    SMALL_FILE_MAX, copy_regular, is_linked_below, is_not_regular, move_aside,
++    move_aside_unless_regular, open_regular, open_regular_with, read_regular, write_private_atomic,
++};
+ pub use shared::{PLUGIN_CACHE_ENV, SHARED_ENTRIES, shared_env, shared_paths};
+ pub use state::{
+     Answer, ChoiceRequest, ClaudeHome, HomeDirs, NativeBlock, ProjectState, apply_project_choice,
+@@ -63,8 +68,12 @@ mod copy_tests;
+ #[cfg(test)]
+ mod history_tests;
+ #[cfg(test)]
++mod jail_folder_tests;
++#[cfg(test)]
+ mod migrate_tests;
+ #[cfg(test)]
++mod private_file_tests;
++#[cfg(test)]
+ mod shared_tests;
+ #[cfg(test)]
+ mod state_tests;
+diff --git a/crates/claude_home/src/cleanup.rs b/crates/claude_home/src/cleanup.rs
+index 568c016..cb2e988 100644
+--- a/crates/claude_home/src/cleanup.rs
++++ b/crates/claude_home/src/cleanup.rs
+@@ -20,10 +20,12 @@ use serde_json::{Map, Value};
+ 
+ use crate::copy::atomic_copy;
+ use crate::history::{is_real_dir, is_real_file};
+-use crate::layout::{
+-    CLAUDE_DIR, PROJECTS_DIR, create_private_dirs, now_secs, write_private_atomic,
+-};
++use crate::layout::{CLAUDE_DIR, PROJECTS_DIR, create_private_dirs, now_secs};
+ use crate::migrate::LegacySource;
++use crate::private_file::{
++    SMALL_FILE_MAX, is_linked_below, is_not_regular, open_regular, read_regular,
++    write_private_atomic,
++};
+ 
+ /// The folders of an old dir whose files must be found elsewhere before it can go.
+ const CHECKED_DIRS: [&str; 2] = [PROJECTS_DIR, crate::copy::FILE_HISTORY_DIR];
+@@ -103,7 +105,10 @@ pub struct Carried {
+ /// Code syncs again), MCP servers the host lacks, and `settings.json` when the host has none.
+ pub fn carry_shared(source: &Path, host: &Path, host_json: &Path) -> io::Result<Carried> {
+     let mut carried = Carried::default();
+-    if let Ok(entries) = std::fs::read_dir(source.join("skills")) {
++    let skills = source.join("skills");
++    if is_real_dir(&skills)
++        && let Ok(entries) = std::fs::read_dir(&skills)
++    {
+         for entry in entries.flatten() {
+             let name = entry.file_name();
+             if name == "synced" || !is_real_dir(&entry.path()) {
+@@ -124,16 +129,22 @@ pub fn carry_shared(source: &Path, host: &Path, host_json: &Path) -> io::Result<
+         carried.settings = true;
+     }
+     carried.mcp_servers = carry_mcp_servers(&source.join(".claude.json"), host_json)?;
+-    let installed = |dir: &Path| -> Vec<String> {
+-        std::fs::read(dir.join("plugins").join("installed_plugins.json"))
+-            .ok()
++    let installed = |read: io::Result<Vec<u8>>| -> Vec<String> {
++        read.ok()
+             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+             .and_then(|root| root.get("plugins").and_then(Value::as_object).cloned())
+             .map(|plugins| plugins.keys().cloned().collect())
+             .unwrap_or_default()
+     };
+-    let host_plugins = installed(host);
+-    carried.plugins_left = installed(source)
++    let plugins_file = Path::new("plugins").join("installed_plugins.json");
++    let host_plugins = installed(std::fs::read(host.join(&plugins_file)));
++    let own = source.join(&plugins_file);
++    let own = if is_linked_below(source, &own) {
++        Vec::new()
++    } else {
++        installed(read_regular(&own, SMALL_FILE_MAX))
++    };
++    carried.plugins_left = own
+         .into_iter()
+         .filter(|name| !host_plugins.contains(name))
+         .collect();
+@@ -175,7 +186,7 @@ pub fn retire_legacy(check: &LegacyCheck, data_dir: &Path) -> io::Result<Option<
+ }
+ 
+ fn carry_mcp_servers(source: &Path, host_json: &Path) -> io::Result<usize> {
+-    let servers = match std::fs::read(source) {
++    let servers = match read_regular(source, SMALL_FILE_MAX) {
+         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+             Ok(Value::Object(mut root)) => match root.remove("mcpServers") {
+                 Some(Value::Object(servers)) if !servers.is_empty() => servers,
+@@ -183,7 +194,9 @@ fn carry_mcp_servers(source: &Path, host_json: &Path) -> io::Result<usize> {
+             },
+             _ => return Ok(0),
+         },
+-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
++        Err(error) if error.kind() == io::ErrorKind::NotFound || is_not_regular(&error) => {
++            return Ok(0);
++        }
+         Err(error) => return Err(error),
+     };
+     let mut root = match std::fs::read(host_json) {
+@@ -241,7 +254,7 @@ fn covers(home: &Path, legacy: &Path) -> bool {
+     if !home_meta.is_file() || home_meta.len() < legacy_meta.len() {
+         return false;
+     }
+-    let (Ok(home_file), Ok(legacy_file)) = (std::fs::File::open(home), std::fs::File::open(legacy))
++    let (Ok(home_file), Ok(legacy_file)) = (open_regular(home), open_regular(legacy))
+     else {
+         return false;
+     };
+diff --git a/crates/claude_home/src/conflicts.rs b/crates/claude_home/src/conflicts.rs
+index 3905dfc..62dc198 100644
+--- a/crates/claude_home/src/conflicts.rs
++++ b/crates/claude_home/src/conflicts.rs
+@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::copy::{CopyContext, atomic_copy};
+-use crate::layout::{create_private_dirs, now_secs, write_private_atomic};
++use crate::layout::{CLAUDE_DIR, create_private_dirs, now_secs};
++use crate::private_file::{is_linked_below, write_private_atomic};
+ 
+ /// The folder of a project's pending conflicts, inside its Zeo folder.
+ pub const CONFLICTS_DIR: &str = "conflicts";
+@@ -129,6 +130,15 @@ pub fn resolve_conflict(
+     if conflict.id.is_empty() || conflict.id.contains(['/', '\\', '.']) {
+         return Err(io::Error::other("invalid conflict id"));
+     }
++    // The conflicts are beside the project's own folder: a file in it is written there, not
++    // where a linked folder leads.
++    let own_folder = conflicts_dir.with_file_name(CLAUDE_DIR);
++    if conflict.dest.starts_with(&own_folder) && is_linked_below(&own_folder, &conflict.dest) {
++        return Err(io::Error::other(format!(
++            "a folder above {} is a link",
++            conflict.dest.display()
++        )));
++    }
+     let dir = conflicts_dir.join(&conflict.id);
+     let incoming = dir.join(INCOMING_FILE);
+     let file_name = conflict
+diff --git a/crates/claude_home/src/copy.rs b/crates/claude_home/src/copy.rs
+index df4ce2b..dcf5a56 100644
+--- a/crates/claude_home/src/copy.rs
++++ b/crates/claude_home/src/copy.rs
+@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
+ use crate::conflicts::{ConflictKind, store_conflict};
+ use crate::history::ProjectHistory;
+ use crate::layout::create_private_dirs;
++use crate::private_file::{
++    SMALL_FILE_MAX, copy_regular, is_linked_below, open_regular, open_regular_with, read_regular,
++    write_private_atomic,
++};
+ 
+ /// What a copy did, over every file it looked at.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -42,9 +46,31 @@ pub struct CopyContext<'a> {
+     pub conflicts_dir: &'a Path,
+     pub dest_label: &'a str,
+     pub source_label: &'a str,
++    /// The operator's own config dir. On any other side of a copy a folder that is a link is
++    /// left alone: a jail may have written there.
++    pub host_dir: &'a Path,
+     pub report: CopyReport,
+ }
+ 
++impl CopyContext<'_> {
++    /// Whether `path` may be read or written in `config`: no folder on the way, nor `path`, is a
++    /// link -- but the operator's own dir is theirs to arrange.
++    fn allows(&self, config: &Path, path: &Path) -> bool {
++        let allowed =
++            config == self.host_dir || !(is_linked_below(config, path) || is_symlink(path));
++        if !allowed {
++            log::warn!(
++                "{}",
++                serde_json::json!({
++                    "event": "history_copy_skipped_link",
++                    "path": path.display().to_string(),
++                })
++            );
++        }
++        allowed
++    }
++}
++
+ /// Copies the project's history -- each folder of `projects/` that [`project_history`] found:
+ /// its sessions with their sub-agent folders, `memory/` and whatever else it holds, but never a
+ /// session another directory's `cwd` recorded (a sibling of the same name, a nested project) --
+@@ -63,7 +89,12 @@ pub fn copy_history(
+     }
+     for key in &history.keys {
+         let from = source.join("projects").join(&key.key);
+-        if !from.is_dir() || is_symlink(&from) {
++        let to = dest.join("projects").join(&key.key);
++        if !from.is_dir()
++            || is_symlink(&from)
++            || !ctx.allows(source, &from)
++            || !ctx.allows(dest, &to)
++        {
+             continue;
+         }
+         let foreign: HashSet<OsString> = key
+@@ -76,18 +107,17 @@ pub fn copy_history(
+                 ]
+             })
+             .collect();
+-        copy_tree_except(&from, &dest.join("projects").join(&key.key), &foreign, ctx)?;
++        copy_tree_except(&from, &to, &foreign, ctx)?;
+     }
+     for session in history.session_ids() {
+         let from = source.join(FILE_HISTORY_DIR).join(session);
+-        if from.is_dir() && !is_symlink(&from) {
+-            copy_tree(
+-                &from,
+-                &dest.join(FILE_HISTORY_DIR).join(session),
+-                1,
+-                false,
+-                ctx,
+-            )?;
++        let to = dest.join(FILE_HISTORY_DIR).join(session);
++        if from.is_dir()
++            && !is_symlink(&from)
++            && ctx.allows(source, &from)
++            && ctx.allows(dest, &to)
++        {
++            copy_tree(&from, &to, 1, false, ctx)?;
+         }
+     }
+     Ok(())
+@@ -97,6 +127,8 @@ pub fn copy_history(
+ pub const FILE_HISTORY_DIR: &str = "file-history";
+ /// Every prompt typed, one JSON line each, with the project it was typed in.
+ pub const PROMPT_HISTORY_FILE: &str = "history.jsonl";
++/// The prompts of years of work are a few megabytes.
++const PROMPT_HISTORY_MAX: u64 = 1 << 30;
+ 
+ /// Appends to `dest`'s `history.jsonl` the lines of `source`'s typed in the project (`project`
+ /// at or below one of `roots`, not below a `nested` project) that `dest` lacks -- one line is
+@@ -134,7 +166,7 @@ pub fn merge_prompt_history(
+         Some((timestamp, display, project))
+     };
+     let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+-    if let Ok(text) = std::fs::read_to_string(&to) {
++    if let Ok(text) = read_prompts(&to) {
+         for line in text.lines() {
+             if let Some((timestamp, display, _)) = identity(line) {
+                 seen.insert((timestamp, display));
+@@ -143,7 +175,7 @@ pub fn merge_prompt_history(
+     }
+     let mut added = String::new();
+     let mut count = 0;
+-    for line in std::fs::read_to_string(&from)?.lines() {
++    for line in read_prompts(&from)?.lines() {
+         let Some((timestamp, display, Some(project))) = identity(line) else {
+             continue;
+         };
+@@ -167,11 +199,9 @@ pub fn merge_prompt_history(
+         use std::os::unix::fs::OpenOptionsExt as _;
+         options.mode(0o600);
+     }
+-    let mut file = options.open(&to)?;
++    let mut file = open_regular_with(&to, &mut options)?;
+     // A file that did not end with a newline would glue the first line to its last.
+-    let needs_newline = std::fs::read(&to)
+-        .map(|bytes| bytes.last().is_some_and(|last| *last != b'\n'))
+-        .unwrap_or(false);
++    let needs_newline = read_prompts(&to).is_ok_and(|text| !text.is_empty() && !text.ends_with('\n'));
+     if needs_newline {
+         file.write_all(b"\n")?;
+     }
+@@ -179,6 +209,10 @@ pub fn merge_prompt_history(
+     Ok(count)
+ }
+ 
++fn read_prompts(path: &Path) -> io::Result<String> {
++    String::from_utf8(read_regular(path, PROMPT_HISTORY_MAX)?).map_err(io::Error::other)
++}
++
+ /// Copies one file only when `dest` has none: what a login file gets, never merged or replaced.
+ pub fn copy_if_missing(from: &Path, dest: &Path) -> io::Result<bool> {
+     if dest.symlink_metadata().is_ok() || !from.is_file() || is_symlink(from) {
+@@ -187,8 +221,8 @@ pub fn copy_if_missing(from: &Path, dest: &Path) -> io::Result<bool> {
+     if let Some(parent) = dest.parent() {
+         create_private_dirs(parent)?;
+     }
+-    let bytes = std::fs::read(from)?;
+-    crate::layout::write_private_atomic(dest, &bytes)?;
++    let bytes = read_regular(from, SMALL_FILE_MAX)?;
++    write_private_atomic(dest, &bytes)?;
+     Ok(true)
+ }
+ 
+@@ -230,6 +264,11 @@ fn copy_tree_filtered(
+         let name = entry.file_name();
+         let target = to.join(&name);
+         if kind.is_dir() {
++            // Where a file goes, a link is never replaced; where a folder goes, never followed.
++            if !to.starts_with(ctx.host_dir) && is_symlink(&target) {
++                ctx.report.skipped += 1;
++                continue;
++            }
+             copy_tree(&entry.path(), &target, depth + 1, entries_tree, ctx)?;
+         } else if kind.is_file() {
+             // A session is a transcript at the project folder's top, `memory/` holds pages and an
+@@ -321,8 +360,8 @@ fn relation(source: &Path, dest: &Path) -> io::Result<Relation> {
+ 
+ /// Whether the whole of `short` is the start of `long`.
+ fn is_prefix(short: &Path, long: &Path) -> io::Result<bool> {
+-    let mut a = io::BufReader::new(std::fs::File::open(short)?);
+-    let mut b = io::BufReader::new(std::fs::File::open(long)?);
++    let mut a = io::BufReader::new(open_regular(short)?);
++    let mut b = io::BufReader::new(open_regular(long)?);
+     let (mut buf_a, mut buf_b) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+     loop {
+         let read = a.read(&mut buf_a)?;
+@@ -340,17 +379,7 @@ pub(crate) fn atomic_copy(from: &Path, to: &Path) -> io::Result<()> {
+     if let Some(parent) = to.parent() {
+         create_private_dirs(parent)?;
+     }
+-    let temporary = to.with_file_name(format!(
+-        ".{}.zeo-carry-{}",
+-        to.file_name().unwrap_or_default().to_string_lossy(),
+-        std::process::id()
+-    ));
+-    std::fs::copy(from, &temporary)?;
+-    if let Err(error) = std::fs::rename(&temporary, to) {
+-        std::fs::remove_file(&temporary).ok();
+-        return Err(error);
+-    }
+-    Ok(())
++    copy_regular(from, to)
+ }
+ 
+ pub(crate) fn is_symlink(path: &Path) -> bool {
+diff --git a/crates/claude_home/src/copy_tests.rs b/crates/claude_home/src/copy_tests.rs
+index 9cbcd8a..7110d7b 100644
+--- a/crates/claude_home/src/copy_tests.rs
++++ b/crates/claude_home/src/copy_tests.rs
+@@ -24,6 +24,7 @@ fn run(source: &Path, dest: &Path, conflicts: &Path) -> CopyReport {
+         conflicts_dir: conflicts,
+         dest_label: "Zeo",
+         source_label: "~/.claude",
++        host_dir: source,
+         report: CopyReport::default(),
+     };
+     let roots = [PathBuf::from(ROOT)];
+diff --git a/crates/claude_home/src/history.rs b/crates/claude_home/src/history.rs
+index e48e47a..bf71635 100644
+--- a/crates/claude_home/src/history.rs
++++ b/crates/claude_home/src/history.rs
+@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
+ 
+ use crate::layout::{PROJECTS_DIR, key_prefix, project_key};
+ use crate::marker::{MARKER_FILE, read_marker};
++use crate::private_file::open_regular;
+ 
+ /// How far into a transcript its `cwd` is looked for: Claude Code writes it with the first
+ /// message, after a few bookkeeping lines (measured on 300 transcripts: line 3 to 5 for most,
+@@ -166,7 +167,7 @@ pub fn belongs(cwd: &Path, roots: &[PathBuf], nested: &[PathBuf]) -> bool {
+ 
+ /// The working directory a transcript records, from its first lines.
+ pub fn transcript_cwd(path: &Path) -> Option<PathBuf> {
+-    let file = std::fs::File::open(path).ok()?;
++    let file = open_regular(path).ok()?;
+     let reader = io::BufReader::new(io::Read::take(file, CWD_SCAN_BYTES));
+     for line in reader.lines().take(CWD_SCAN_LINES) {
+         let Ok(line) = line else {
+diff --git a/crates/claude_home/src/jail_folder_tests.rs b/crates/claude_home/src/jail_folder_tests.rs
+new file mode 100644
+index 0000000..052640b
+--- /dev/null
++++ b/crates/claude_home/src/jail_folder_tests.rs
+@@ -0,0 +1,219 @@
++//! A project's Claude folder as a jail can leave it: a link where Zeo reads or writes.
++#![cfg(unix)]
++
++use std::os::unix::fs::symlink;
++use std::path::{Path, PathBuf};
++
++use crate::cleanup::carry_shared;
++use crate::conflicts::{Conflict, ConflictKind, Resolution, resolve_conflict};
++use crate::copy::{CopyContext, CopyReport, copy_history, merge_prompt_history};
++use crate::history::project_history;
++use crate::layout::project_key;
++use crate::mcp::sync_mcp_servers;
++use crate::private_file::{is_not_regular, move_aside_unless_regular};
++
++const ROOT: &str = "/work/app";
++
++fn write(path: &Path, text: &str) {
++    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++    std::fs::write(path, text).unwrap();
++}
++
++fn read(path: &Path) -> String {
++    std::fs::read_to_string(path).unwrap()
++}
++
++struct Dirs {
++    temp: tempfile::TempDir,
++    host: PathBuf,
++    folder: PathBuf,
++}
++
++impl Dirs {
++    fn new() -> Self {
++        let temp = tempfile::tempdir().unwrap();
++        let (host, folder) = (temp.path().join("host"), temp.path().join("project/claude"));
++        std::fs::create_dir_all(&host).unwrap();
++        std::fs::create_dir_all(&folder).unwrap();
++        Self { temp, host, folder }
++    }
++
++    fn at(&self, name: &str) -> PathBuf {
++        self.temp.path().join(name)
++    }
++
++    fn copy(&self, source: &Path, dest: &Path) -> CopyReport {
++        let conflicts = self.at("project/conflicts");
++        let mut ctx = CopyContext {
++            conflicts_dir: &conflicts,
++            dest_label: "dest",
++            source_label: "source",
++            host_dir: &self.host,
++            report: CopyReport::default(),
++        };
++        let history = project_history(source, &[PathBuf::from(ROOT)], &[]);
++        copy_history(source, dest, &history, &mut ctx).unwrap();
++        ctx.report
++    }
++}
++
++fn session(config: &Path) -> PathBuf {
++    config
++        .join("projects")
++        .join(project_key(Path::new(ROOT)))
++        .join("s1.jsonl")
++}
++
++const LINE: &str = "{\"cwd\":\"/work/app\"}\n";
++
++#[test]
++fn zeo_a_linked_claude_json_is_neither_read_nor_replaced_by_the_sync() {
++    let dirs = Dirs::new();
++    let other = dirs.at("other.json");
++    write(&other, r#"{"account":"the host's","mcpServers":{}}"#);
++    let source = dirs.at("host.json");
++    write(&source, r#"{"mcpServers":{"figma":{"command":"f"}}}"#);
++    let target = dirs.folder.join(".claude.json");
++    symlink(&other, &target).unwrap();
++
++    let error = sync_mcp_servers(&source, &target, &dirs.at("record")).unwrap_err();
++    assert!(is_not_regular(&error), "{error}");
++    assert!(target.symlink_metadata().unwrap().is_symlink());
++
++    // Moved aside, as a start does first, it makes room for a file of the folder's own.
++    let aside = move_aside_unless_regular(&target).unwrap().unwrap();
++    assert_eq!(std::fs::read_link(&aside).unwrap(), other);
++    sync_mcp_servers(&source, &target, &dirs.at("record")).unwrap();
++    assert!(target.symlink_metadata().unwrap().is_file());
++    assert!(!read(&target).contains("the host's"));
++    assert_eq!(move_aside_unless_regular(&target).unwrap(), None);
++    assert!(read(&other).contains("the host's"));
++}
++
++#[test]
++fn zeo_a_copy_into_the_folder_follows_no_link_in_it() {
++    let dirs = Dirs::new();
++    write(&session(&dirs.host), LINE);
++    write(&dirs.host.join("file-history/s1/a@v1"), "checkpoint");
++    let outside = dirs.at("outside");
++    std::fs::create_dir(&outside).unwrap();
++    for name in ["projects", "file-history"] {
++        symlink(&outside, dirs.folder.join(name)).unwrap();
++    }
++    assert_eq!(dirs.copy(&dirs.host, &dirs.folder), CopyReport::default());
++    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
++
++    // One level further down, too.
++    std::fs::remove_file(dirs.folder.join("projects")).unwrap();
++    write(&session(&dirs.host).with_file_name("memory/a.md"), "page");
++    let key = session(&dirs.folder).parent().unwrap().to_path_buf();
++    std::fs::create_dir_all(&key).unwrap();
++    symlink(&outside, key.join("memory")).unwrap();
++    assert_eq!(dirs.copy(&dirs.host, &dirs.folder).copied, 1);
++    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
++}
++
++#[test]
++fn zeo_a_copy_out_of_the_folder_takes_no_linked_checkpoints() {
++    let dirs = Dirs::new();
++    write(&session(&dirs.folder), LINE);
++    write(&dirs.at("outside/s1/private"), "text");
++    symlink(dirs.at("outside"), dirs.folder.join("file-history")).unwrap();
++    assert_eq!(dirs.copy(&dirs.folder, &dirs.host).copied, 1);
++    assert!(session(&dirs.host).is_file());
++    assert!(!dirs.host.join("file-history").exists());
++}
++
++/// The operator's own dir is theirs: folders kept elsewhere and linked go on working.
++#[test]
++fn zeo_links_in_the_operators_own_dir_are_followed() {
++    let dirs = Dirs::new();
++    let kept = dirs.at("dotfiles/file-history");
++    write(&kept.join("s1/a@v1"), "checkpoint");
++    symlink(&kept, dirs.host.join("file-history")).unwrap();
++    write(&session(&dirs.host), LINE);
++    assert_eq!(dirs.copy(&dirs.host, &dirs.folder).copied, 2);
++
++    let projects = dirs.at("dotfiles/projects");
++    std::fs::remove_dir_all(dirs.host.join("projects")).unwrap();
++    std::fs::create_dir(&projects).unwrap();
++    symlink(&projects, dirs.host.join("projects")).unwrap();
++    assert_eq!(dirs.copy(&dirs.folder, &dirs.host).copied, 1);
++    assert!(session(&dirs.host).is_file());
++}
++
++#[test]
++fn zeo_prompts_are_appended_to_a_file_only() {
++    let dirs = Dirs::new();
++    let line = "{\"display\":\"hi\",\"timestamp\":1,\"project\":\"/work/app\"}\n";
++    write(&dirs.host.join("history.jsonl"), line);
++    let other = dirs.at("other");
++    write(&other, "kept\n");
++    symlink(&other, dirs.folder.join("history.jsonl")).unwrap();
++    let roots = [PathBuf::from(ROOT)];
++    assert_eq!(
++        merge_prompt_history(&dirs.host, &dirs.folder, &roots, &[]).unwrap(),
++        0
++    );
++    assert_eq!(read(&other), "kept\n");
++    std::fs::remove_file(dirs.folder.join("history.jsonl")).unwrap();
++    write(&dirs.folder.join("history.jsonl"), "{}");
++    assert_eq!(
++        merge_prompt_history(&dirs.host, &dirs.folder, &roots, &[]).unwrap(),
++        1
++    );
++    assert_eq!(
++        read(&dirs.folder.join("history.jsonl")),
++        format!("{{}}\n{line}")
++    );
++}
++
++#[test]
++fn zeo_a_choice_about_a_copy_is_not_written_through_a_linked_folder() {
++    let dirs = Dirs::new();
++    let conflicts = dirs.at("project/conflicts");
++    write(&conflicts.join("c1/incoming"), "incoming");
++    let outside = dirs.at("outside");
++    write(&outside.join("notes.md"), "kept");
++    symlink(&outside, dirs.folder.join("memory")).unwrap();
++    let mut conflict = Conflict {
++        id: "c1".into(),
++        kind: ConflictKind::File,
++        dest: dirs.folder.join("memory/notes.md"),
++        session_id: None,
++        dest_label: "Zeo".into(),
++        incoming_label: "jail".into(),
++        dest_len: 0,
++        incoming_len: 0,
++        created_at: 0,
++    };
++    let resolve = |conflict: &Conflict| {
++        let backups = dirs.at("backups");
++        resolve_conflict(&conflicts, &backups, conflict, Resolution::UseIncoming)
++    };
++    resolve(&conflict).unwrap_err();
++    assert_eq!(read(&outside.join("notes.md")), "kept");
++    assert!(conflicts.join("c1/incoming").is_file());
++
++    conflict.dest = dirs.folder.join("notes.md");
++    resolve(&conflict).unwrap();
++    assert_eq!(read(&conflict.dest), "incoming");
++}
++
++#[test]
++fn zeo_only_the_older_folders_own_files_are_carried_to_the_host() {
++    let dirs = Dirs::new();
++    let (older, host_json) = (dirs.at("older"), dirs.at("host.json"));
++    std::fs::create_dir(&older).unwrap();
++    write(&dirs.at("outside/skills/x/SKILL.md"), "x");
++    write(
++        &dirs.at("outside/claude.json"),
++        r#"{"mcpServers":{"other":{"env":{"KEY":"k"}}}}"#,
++    );
++    symlink(dirs.at("outside/skills"), older.join("skills")).unwrap();
++    symlink(dirs.at("outside/claude.json"), older.join(".claude.json")).unwrap();
++    let carried = carry_shared(&older, &dirs.host, &host_json).unwrap();
++    assert_eq!((carried.skills, carried.mcp_servers), (0, 0));
++    assert!(!dirs.host.join("skills").exists());
++    assert!(!host_json.exists());
++}
+diff --git a/crates/claude_home/src/layout.rs b/crates/claude_home/src/layout.rs
+index 8caf742..602afaa 100644
+--- a/crates/claude_home/src/layout.rs
++++ b/crates/claude_home/src/layout.rs
+@@ -147,32 +147,6 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+     Ok(())
+ }
+ 
+-/// Writes `bytes` to `path` through a temporary name and a rename, readable by its owner only, so
+-/// a reader never sees half a file.
+-pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+-    use std::io::Write as _;
+-    let temporary = path.with_file_name(format!(
+-        ".{}.zeo-tmp-{}",
+-        path.file_name().unwrap_or_default().to_string_lossy(),
+-        std::process::id()
+-    ));
+-    let mut options = std::fs::OpenOptions::new();
+-    options.write(true).create(true).truncate(true);
+-    #[cfg(unix)]
+-    {
+-        use std::os::unix::fs::OpenOptionsExt as _;
+-        options.mode(0o600);
+-    }
+-    let result = options
+-        .open(&temporary)
+-        .and_then(|mut file| file.write_all(bytes))
+-        .and_then(|()| std::fs::rename(&temporary, path));
+-    if result.is_err() {
+-        std::fs::remove_file(&temporary).ok();
+-    }
+-    result
+-}
+-
+ /// Seconds since the epoch, for the records this crate writes.
+ pub fn now_secs() -> u64 {
+     std::time::SystemTime::now()
+diff --git a/crates/claude_home/src/marker.rs b/crates/claude_home/src/marker.rs
+index b6a6ca2..e3476bc 100644
+--- a/crates/claude_home/src/marker.rs
++++ b/crates/claude_home/src/marker.rs
+@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
+ 
+ use serde::{Deserialize, Serialize};
+ 
+-use crate::layout::{create_private_dirs, now_secs, write_private_atomic};
++use crate::layout::{create_private_dirs, now_secs};
++use crate::private_file::write_private_atomic;
+ 
+ pub const MARKER_FILE: &str = "zeo-project.json";
+ /// The version of the marker's fields; a reader seeing a higher one treats the project as
+diff --git a/crates/claude_home/src/mcp.rs b/crates/claude_home/src/mcp.rs
+index 05b0482..23a8416 100644
+--- a/crates/claude_home/src/mcp.rs
++++ b/crates/claude_home/src/mcp.rs
+@@ -20,7 +20,7 @@ use std::path::Path;
+ 
+ use serde_json::{Map, Value};
+ 
+-use crate::layout::write_private_atomic;
++use crate::private_file::{SMALL_FILE_MAX, read_regular, write_private_atomic};
+ 
+ /// The names of the servers Zeo wrote into a folder's `.claude.json`, in the project's folder.
+ pub const MCP_RECORD_FILE: &str = "mcp-servers-synced.json";
+@@ -44,8 +44,9 @@ impl McpSync {
+ /// target, and every server the project added itself, is left alone. A source that cannot be
+ /// read or parsed changes nothing -- Claude Code rewrites `~/.claude.json` often, and a half-read
+ /// file must never empty the project's list; a missing source is a host with no servers. A target
+-/// that is not a JSON object is an error, never overwritten. Written through a temporary name and
+-/// a rename, readable by its owner only, and only when something changed.
++/// that is not a JSON object, or not a regular file, is an error, never overwritten. Written
++/// through a temporary name and a rename, readable by its owner only, and only when something
++/// changed.
+ pub fn sync_mcp_servers(source: &Path, target: &Path, record: &Path) -> io::Result<McpSync> {
+     let host: Map<String, Value> = match std::fs::read(source) {
+         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+@@ -67,7 +68,7 @@ pub fn sync_mcp_servers(source: &Path, target: &Path, record: &Path) -> io::Resu
+         .ok()
+         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+         .unwrap_or_default();
+-    let mut root = match std::fs::read(target) {
++    let mut root = match read_regular(target, SMALL_FILE_MAX) {
+         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+             Ok(Value::Object(root)) => root,
+             _ => {
+diff --git a/crates/claude_home/src/migrate.rs b/crates/claude_home/src/migrate.rs
+index d83e17a..e533fdb 100644
+--- a/crates/claude_home/src/migrate.rs
++++ b/crates/claude_home/src/migrate.rs
+@@ -119,7 +119,7 @@ pub fn apply_choice(
+         Choice::Migrate | Choice::Fresh => {
+             create_private_dirs(&paths.claude_dir)?;
+             for source in legacy {
+-                let mut ctx = context(&conflicts_dir, "Zeo", &source.label);
++                let mut ctx = context(paths, &conflicts_dir, "Zeo", &source.label);
+                 let history = project_history(&source.dir, &paths.cwds, &nested);
+                 copy_history(&source.dir, &paths.claude_dir, &history, &mut ctx)?;
+                 prompts +=
+@@ -131,7 +131,7 @@ pub fn apply_choice(
+                 report.add(ctx.report);
+             }
+             if choice == Choice::Migrate {
+-                let mut ctx = context(&conflicts_dir, "Zeo", "~/.claude");
++                let mut ctx = context(paths, &conflicts_dir, "Zeo", "~/.claude");
+                 let history = project_history(&paths.host_dir, &paths.cwds, &nested);
+                 copy_history(&paths.host_dir, &paths.claude_dir, &history, &mut ctx)?;
+                 prompts +=
+@@ -191,7 +191,7 @@ fn copy_back(
+         if !source.dir.is_dir() {
+             continue;
+         }
+-        let mut ctx = context(&conflicts_dir, "~/.claude", &source.label);
++        let mut ctx = context(paths, &conflicts_dir, "~/.claude", &source.label);
+         let history = project_history(&source.dir, &paths.cwds, nested);
+         copy_history(&source.dir, &paths.host_dir, &history, &mut ctx)?;
+         prompts += merge_prompt_history(&source.dir, &paths.host_dir, &paths.cwds, nested)?;
+@@ -200,11 +200,14 @@ fn copy_back(
+     Ok((report, prompts))
+ }
+ 
+-fn context<'a>(conflicts_dir: &'a Path, dest: &'a str, source: &'a str) -> CopyContext<'a> {
++fn context<'a>(
++    paths: &'a ProjectPaths,
++    conflicts_dir: &'a Path, dest: &'a str, source: &'a str) -> CopyContext<'a> {
+     CopyContext {
+         conflicts_dir,
+         dest_label: dest,
+         source_label: source,
++        host_dir: &paths.host_dir,
+         report: CopyReport::default(),
+     }
+ }
+diff --git a/crates/claude_home/src/private_file.rs b/crates/claude_home/src/private_file.rs
+new file mode 100644
+index 0000000..8850f8f
+--- /dev/null
++++ b/crates/claude_home/src/private_file.rs
+@@ -0,0 +1,214 @@
++//! Reading and writing files in a folder that another program also writes: a project's Claude
++//! folder is mapped read-write into its jail, and Zeo works in it from outside (Zeo 0.64.1).
++//!
++//! A name in such a folder can change between a check and the use. So a file is opened once,
++//! without following a link and without waiting, and the open file itself is checked; a write
++//! goes to a name nobody had, then is renamed into place. Only the last part of a path is covered:
++//! the folders above it are for [`is_linked_below`].
++
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read as _, Write as _};
++use std::path::{Path, PathBuf};
++
++use crate::layout::now_secs;
++
++/// More than any settings, record or `.claude.json` file holds.
++pub const SMALL_FILE_MAX: u64 = 64 * 1024 * 1024;
++
++/// What stands at a path is not a regular file: a link, a folder, a pipe, a device.
++#[derive(Debug)]
++struct NotRegular(PathBuf);
++
++impl std::fmt::Display for NotRegular {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "{} is not a regular file", self.0.display())
++    }
++}
++
++impl std::error::Error for NotRegular {}
++
++fn not_regular(path: &Path) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidInput, NotRegular(path.to_path_buf()))
++}
++
++/// Whether `error` says that the path held something other than a regular file.
++pub fn is_not_regular(error: &io::Error) -> bool {
++    error
++        .get_ref()
++        .is_some_and(|inner| inner.is::<NotRegular>())
++}
++
++/// Opens `path` for reading when it is a regular file itself: never through a link, never
++/// waiting on a pipe.
++pub fn open_regular(path: &Path) -> io::Result<File> {
++    open_regular_with(path, OpenOptions::new().read(true))
++}
++
++/// [`open_regular`] with the caller's options, for an append. Never with truncate, which acts
++/// before the check: replace a file with [`write_private_atomic`].
++pub fn open_regular_with(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt as _;
++        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
++    }
++    let file = options
++        .open(path)
++        .map_err(|error| match path.symlink_metadata() {
++            Ok(meta) if !meta.is_file() => not_regular(path),
++            _ => error,
++        })?;
++    if !file.metadata()?.is_file() {
++        return Err(not_regular(path));
++    }
++    #[cfg(not(unix))]
++    if path.symlink_metadata()?.file_type().is_symlink() {
++        return Err(not_regular(path));
++    }
++    Ok(file)
++}
++
++/// The content of the regular file `path`; one longer than `max` bytes is an error.
++pub fn read_regular(path: &Path, max: u64) -> io::Result<Vec<u8>> {
++    let mut bytes = Vec::new();
++    open_regular(path)?
++        .take(max.saturating_add(1))
++        .read_to_end(&mut bytes)?;
++    if bytes.len() as u64 > max {
++        return Err(io::Error::new(
++            io::ErrorKind::FileTooLarge,
++            format!("{} holds more than {max} bytes", path.display()),
++        ));
++    }
++    Ok(bytes)
++}
++
++/// Writes `bytes` to `path` through a new temporary name and a rename, readable by its owner
++/// only. What stood at `path` is replaced, a link as a link.
++pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
++    replace_with(path, |file| file.write_all(bytes))
++}
++
++/// Copies the regular file `from` over `to` the same way, with `from`'s permissions.
++pub fn copy_regular(from: &Path, to: &Path) -> io::Result<()> {
++    let mut source = open_regular(from)?;
++    let permissions = source.metadata()?.permissions();
++    replace_with(to, |file| {
++        io::copy(&mut source, file)?;
++        file.set_permissions(permissions)
++    })
++}
++
++fn replace_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
++    let (mut file, temporary) = create_new_beside(path)?;
++    let filled = fill(&mut file);
++    drop(file);
++    let result = filled.and_then(|()| std::fs::rename(&temporary, path));
++    if result.is_err() {
++        std::fs::remove_file(&temporary).ok();
++    }
++    result
++}
++
++/// A new file beside `path` and its name. The open refuses a name something already has, a link
++/// included, and another is tried.
++pub(crate) fn create_new_beside(path: &Path) -> io::Result<(File, PathBuf)> {
++    let name = path.file_name().unwrap_or_default().to_string_lossy();
++    let mut options = OpenOptions::new();
++    options.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt as _;
++        options.mode(0o600);
++    }
++    let mut tries = 0;
++    loop {
++        let id = uuid::Uuid::new_v4().simple();
++        let temporary = path.with_file_name(format!(".{name}.zeo-tmp-{id}"));
++        match options.open(&temporary) {
++            Ok(file) => return Ok((file, temporary)),
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
++            Err(error) => return Err(error),
++        }
++    }
++}
++
++/// Renames what stands at `path` -- a link as a link -- to `<name>.jail-<YYYYMMDD-HHMMSS>` beside
++/// it and answers where it went. Nothing is deleted.
++pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
++    let name = path.file_name().unwrap_or_default().to_string_lossy();
++    let stamp = utc_stamp(now_secs());
++    let mut aside = path.with_file_name(format!("{name}.jail-{stamp}"));
++    let mut n = 1;
++    while aside.symlink_metadata().is_ok() {
++        aside = path.with_file_name(format!("{name}.jail-{stamp}-{n}"));
++        n += 1;
++    }
++    std::fs::rename(path, &aside)?;
++    Ok(aside)
++}
++
++/// [`move_aside`] when something other than a regular file stands at `path`; `None` when a regular
++/// file does, or nothing.
++pub fn move_aside_unless_regular(path: &Path) -> io::Result<Option<PathBuf>> {
++    match path.symlink_metadata() {
++        Ok(meta) if !meta.is_file() => {
++            let aside = move_aside(path)?;
++            log::warn!(
++                "{}",
++                serde_json::json!({
++                    "event": "claude_home_not_a_file_moved_aside",
++                    "path": path.display().to_string(),
++                    "moved_to": aside.display().to_string(),
++                })
++            );
++            Ok(Some(aside))
++        }
++        Ok(_) => Ok(None),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++        Err(error) => Err(error),
++    }
++}
++
++/// Whether a folder between `root` and `path` is a link, or `path` is not below `root`. `root`
++/// itself may be a link, being the caller's; `path`'s own last part is for the open to check.
++pub fn is_linked_below(root: &Path, path: &Path) -> bool {
++    let Ok(relative) = path.strip_prefix(root) else {
++        return true;
++    };
++    let mut at = root.to_path_buf();
++    for part in relative.parent().into_iter().flat_map(Path::components) {
++        if !matches!(part, std::path::Component::Normal(_)) {
++            return true;
++        }
++        at.push(part);
++        match at.symlink_metadata() {
++            Ok(meta) if meta.is_dir() => {}
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
++            _ => return true,
++        }
++    }
++    false
++}
++
++/// `YYYYMMDD-HHMMSS` in UTC for `secs` since the epoch (Howard Hinnant's `civil_from_days`; the
++/// crate has no calendar dependency).
++pub(crate) fn utc_stamp(secs: u64) -> String {
++    let days = (secs / 86_400) as i64;
++    let rem = secs % 86_400;
++    let z = days + 719_468;
++    let era = z.div_euclid(146_097);
++    let doe = z.rem_euclid(146_097);
++    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let day = doy - (153 * mp + 2) / 5 + 1;
++    let month = if mp < 10 { mp + 3 } else { mp - 9 };
++    let year = yoe + era * 400 + i64::from(month <= 2);
++    format!(
++        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
++        rem / 3_600,
++        rem % 3_600 / 60,
++        rem % 60
++    )
++}
+diff --git a/crates/claude_home/src/private_file_tests.rs b/crates/claude_home/src/private_file_tests.rs
+new file mode 100644
+index 0000000..03a5138
+--- /dev/null
++++ b/crates/claude_home/src/private_file_tests.rs
+@@ -0,0 +1,153 @@
++use std::path::{Path, PathBuf};
++
++use crate::private_file::{
++    SMALL_FILE_MAX, copy_regular, create_new_beside, is_linked_below, is_not_regular, move_aside,
++    read_regular, write_private_atomic,
++};
++
++fn names(dir: &Path) -> Vec<String> {
++    let mut names: Vec<String> = std::fs::read_dir(dir)
++        .unwrap()
++        .flatten()
++        .map(|entry| entry.file_name().to_string_lossy().into_owned())
++        .collect();
++    names.sort();
++    names
++}
++
++#[test]
++fn zeo_a_write_replaces_the_file_and_leaves_nothing_beside_it() {
++    let temp = tempfile::tempdir().unwrap();
++    let path = temp.path().join("a.json");
++    write_private_atomic(&path, b"one").unwrap();
++    write_private_atomic(&path, b"two").unwrap();
++    assert_eq!(std::fs::read(&path).unwrap(), b"two");
++    assert_eq!(names(temp.path()), ["a.json"]);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt as _;
++        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
++        assert_eq!(mode & 0o777, 0o600);
++    }
++}
++
++#[test]
++fn zeo_every_write_has_a_temporary_name_of_its_own() {
++    let temp = tempfile::tempdir().unwrap();
++    let path = temp.path().join("a.json");
++    let (_first, one) = create_new_beside(&path).unwrap();
++    let (_second, two) = create_new_beside(&path).unwrap();
++    assert_ne!(one, two);
++}
++
++/// A link beside the file, whatever its name, stays what it is.
++#[cfg(unix)]
++#[test]
++fn zeo_a_write_and_a_copy_go_through_no_link_beside_the_file() {
++    let temp = tempfile::tempdir().unwrap();
++    let (folder, elsewhere) = (temp.path().join("folder"), temp.path().join("elsewhere"));
++    std::fs::create_dir(&folder).unwrap();
++    std::fs::write(&elsewhere, "kept").unwrap();
++    for tag in ["zeo-tmp", "zeo-carry"] {
++        let name = format!(".a.json.{tag}-{}", std::process::id());
++        std::os::unix::fs::symlink(&elsewhere, folder.join(name)).unwrap();
++    }
++    let path = folder.join("a.json");
++    write_private_atomic(&path, b"new").unwrap();
++    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
++    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
++
++    let source = temp.path().join("source");
++    std::fs::write(&source, "copied").unwrap();
++    crate::copy::atomic_copy(&source, &path).unwrap();
++    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
++    assert_eq!(std::fs::read_to_string(&path).unwrap(), "copied");
++    assert!(path.symlink_metadata().unwrap().is_file());
++}
++
++#[cfg(unix)]
++#[test]
++fn zeo_a_link_at_the_target_is_replaced_not_written_through() {
++    let temp = tempfile::tempdir().unwrap();
++    let (path, elsewhere) = (temp.path().join("a.json"), temp.path().join("elsewhere"));
++    std::fs::write(&elsewhere, "kept").unwrap();
++    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
++    write_private_atomic(&path, b"new").unwrap();
++    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
++    assert!(path.symlink_metadata().unwrap().is_file());
++}
++
++#[cfg(unix)]
++#[test]
++fn zeo_only_a_regular_file_is_read() {
++    let temp = tempfile::tempdir().unwrap();
++    let at = |name: &str| temp.path().join(name);
++    std::fs::write(at("file"), "text").unwrap();
++    std::os::unix::fs::symlink(at("file"), at("link")).unwrap();
++    std::fs::create_dir(at("dir")).unwrap();
++    let pipe = std::ffi::CString::new(at("pipe").to_str().unwrap()).unwrap();
++    // SAFETY: a NUL-terminated path that outlives the call.
++    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
++    let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
++
++    assert_eq!(read_regular(&at("file"), 4).unwrap(), b"text");
++    for path in ["link", "dir", "pipe", "socket"].map(at) {
++        let error = read_regular(&path, 4).unwrap_err();
++        assert!(is_not_regular(&error), "{}: {error}", path.display());
++        assert!(copy_regular(&path, &at("copy")).is_err());
++    }
++    let device = read_regular(Path::new("/dev/zero"), 4).unwrap_err();
++    assert!(is_not_regular(&device), "{device}");
++    let missing = read_regular(&at("missing"), SMALL_FILE_MAX).unwrap_err();
++    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
++    assert!(!is_not_regular(&missing));
++    let long = read_regular(&at("file"), 3).unwrap_err();
++    assert_eq!(long.kind(), std::io::ErrorKind::FileTooLarge);
++}
++
++#[cfg(unix)]
++#[test]
++fn zeo_a_copy_keeps_the_permissions() {
++    use std::os::unix::fs::PermissionsExt as _;
++    let temp = tempfile::tempdir().unwrap();
++    let (from, to) = (temp.path().join("from.sh"), temp.path().join("to.sh"));
++    std::fs::write(&from, "#!/bin/sh\n").unwrap();
++    std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o755)).unwrap();
++    copy_regular(&from, &to).unwrap();
++    let mode = std::fs::metadata(&to).unwrap().permissions().mode();
++    assert_eq!(mode & 0o777, 0o755);
++}
++
++#[test]
++fn zeo_what_is_moved_aside_never_lands_on_another() {
++    let temp = tempfile::tempdir().unwrap();
++    let path = temp.path().join("a.json");
++    let mut moved: Vec<PathBuf> = Vec::new();
++    for text in ["one", "two", "three"] {
++        std::fs::write(&path, text).unwrap();
++        moved.push(move_aside(&path).unwrap());
++    }
++    let texts: Vec<String> = moved
++        .iter()
++        .map(|path| std::fs::read_to_string(path).unwrap())
++        .collect();
++    assert_eq!(texts, ["one", "two", "three"]);
++    assert_eq!(names(temp.path()).len(), 3);
++}
++
++#[cfg(unix)]
++#[test]
++fn zeo_a_linked_folder_below_the_root_is_seen() {
++    let temp = tempfile::tempdir().unwrap();
++    let root = temp.path().join("root");
++    std::fs::create_dir_all(root.join("a/b")).unwrap();
++    std::fs::create_dir(temp.path().join("other")).unwrap();
++    std::os::unix::fs::symlink(temp.path().join("other"), root.join("a/link")).unwrap();
++    assert!(!is_linked_below(&root, &root.join("a/b/file")));
++    assert!(!is_linked_below(&root, &root.join("new/deep/file")));
++    // The last part is the caller's open to check.
++    assert!(!is_linked_below(&root, &root.join("a/link")));
++    assert!(is_linked_below(&root, &root.join("a/link/file")));
++    assert!(is_linked_below(&root, &root.join("a/../../other/file")));
++    assert!(is_linked_below(&root, &temp.path().join("other/file")));
++}
+diff --git a/crates/claude_home/src/shared.rs b/crates/claude_home/src/shared.rs
+index 527b481..3b11c68 100644
+--- a/crates/claude_home/src/shared.rs
++++ b/crates/claude_home/src/shared.rs
+@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
+ use sha2::{Digest as _, Sha256};
+ 
+ use crate::layout::{create_private_dirs, now_secs};
++use crate::private_file::{SMALL_FILE_MAX, read_regular};
+ 
+ /// The host config's entries every Zeo folder links to.
+ pub const SHARED_ENTRIES: [&str; 6] = [
+@@ -180,7 +181,7 @@ fn file_is_covered(
+     relative: &str,
+     manifest: &BTreeMap<String, String>,
+ ) -> bool {
+-    let Ok(bytes) = std::fs::read(file) else {
++    let Ok(bytes) = read_regular(file, SMALL_FILE_MAX) else {
+         return false;
+     };
+     if std::fs::read(source).is_ok_and(|other| other == bytes) {
+@@ -231,7 +232,7 @@ fn tree_is_covered(
+ }
+ 
+ fn read_seed_manifest(folder: &Path) -> BTreeMap<String, String> {
+-    std::fs::read(folder.join(SEED_MANIFEST))
++    read_regular(&folder.join(SEED_MANIFEST), SMALL_FILE_MAX)
+         .ok()
+         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+         .unwrap_or_default()
+diff --git a/crates/claude_home/src/state.rs b/crates/claude_home/src/state.rs
+index 7153ec0..8dace23 100644
+--- a/crates/claude_home/src/state.rs
++++ b/crates/claude_home/src/state.rs
+@@ -19,6 +19,7 @@ use crate::layout::{create_private_dirs, host_config_dir};
+ use crate::marker::{Marker, Mode, read_marker};
+ use crate::mcp::{MCP_RECORD_FILE, sync_mcp_servers};
+ use crate::migrate::{Choice, LegacySource, Outcome, ProjectPaths, apply_choice, revert};
++use crate::private_file::move_aside_unless_regular;
+ use crate::shared::{link_shared, shared_env};
+ 
+ /// The agents that are Claude Code underneath: the registry's Claude Agent and Zeo's two
+@@ -406,9 +407,14 @@ async fn prepare_folder(paths: ProjectPaths, cx: &AsyncApp) -> Result<()> {
+     create_private_dirs(&paths.claude_dir)?;
+     run_blocking(cx, "zeo-claude-home-share", move || {
+         let links = link_shared(&paths.host_dir, &paths.claude_dir, &paths.backups_dir);
++        let target = paths.claude_dir.join(".claude.json");
++        // A jail writes this folder: what is read and written back is a file of the folder's own.
++        if let Err(error) = move_aside_unless_regular(&target) {
++            log::warn!("event=claude_json_not_moved_aside error={error}");
++        }
+         let mcp = sync_mcp_servers(
+             &paths.host_json,
+-            &paths.claude_dir.join(".claude.json"),
++            &target,
+             &paths.project_dir.join(MCP_RECORD_FILE),
+         );
+         let links_json: serde_json::Map<String, serde_json::Value> = links

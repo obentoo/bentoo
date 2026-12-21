@@ -240,19 +240,19 @@ CRATES="
 	cpubits@0.1.1
 	cpufeatures@0.2.17
 	cpufeatures@0.3.0
-	cranelift-assembler-x64-meta@0.135.11
-	cranelift-assembler-x64@0.135.11
-	cranelift-bforest@0.135.11
-	cranelift-bitset@0.135.11
-	cranelift-codegen-meta@0.135.11
-	cranelift-codegen-shared@0.135.11
-	cranelift-codegen@0.135.11
-	cranelift-control@0.135.11
-	cranelift-entity@0.135.11
-	cranelift-frontend@0.135.11
-	cranelift-isle@0.135.11
-	cranelift-native@0.135.11
-	cranelift-srcgen@0.135.11
+	cranelift-assembler-x64-meta@0.135.12
+	cranelift-assembler-x64@0.135.12
+	cranelift-bforest@0.135.12
+	cranelift-bitset@0.135.12
+	cranelift-codegen-meta@0.135.12
+	cranelift-codegen-shared@0.135.12
+	cranelift-codegen@0.135.12
+	cranelift-control@0.135.12
+	cranelift-entity@0.135.12
+	cranelift-frontend@0.135.12
+	cranelift-isle@0.135.12
+	cranelift-native@0.135.12
+	cranelift-srcgen@0.135.12
 	crash-handler@0.8.1
 	crc-catalog@2.4.0
 	crc-fast@1.9.0
@@ -905,8 +905,8 @@ CRATES="
 	pulldown-cmark-escape@0.10.1
 	pulldown-cmark@0.10.3
 	pulldown-cmark@0.13.6
-	pulley-interpreter@48.0.11
-	pulley-macros@48.0.11
+	pulley-interpreter@48.0.12
+	pulley-macros@48.0.12
 	pxfm@0.1.25
 	qoi@0.4.1
 	quick-error@1.2.3
@@ -1035,7 +1035,7 @@ CRATES="
 	serde_derive@1.0.229
 	serde_derive_internals@0.29.1
 	serde_fmt@1.0.3
-	serde_json@1.0.154
+	serde_json@1.0.157
 	serde_json_lenient@0.2.4
 	serde_path_to_error@0.1.20
 	serde_repr@0.1.20
@@ -1310,21 +1310,21 @@ CRATES="
 	wasmparser@0.254.2
 	wasmprinter@0.254.2
 	wasmtime-c-api-impl@48.0.10
-	wasmtime-environ@48.0.11
+	wasmtime-environ@48.0.12
 	wasmtime-internal-c-api-macros@48.0.10
-	wasmtime-internal-component-macro@48.0.11
-	wasmtime-internal-component-util@48.0.11
-	wasmtime-internal-core@48.0.11
-	wasmtime-internal-cranelift@48.0.11
-	wasmtime-internal-fiber@48.0.11
-	wasmtime-internal-jit-debug@48.0.11
-	wasmtime-internal-jit-icache-coherence@48.0.11
-	wasmtime-internal-unwinder@48.0.11
-	wasmtime-internal-versioned-export-macros@48.0.11
-	wasmtime-internal-wit-bindgen@48.0.11
-	wasmtime-wasi-io@48.0.7
-	wasmtime-wasi@48.0.7
-	wasmtime@48.0.11
+	wasmtime-internal-component-macro@48.0.12
+	wasmtime-internal-component-util@48.0.12
+	wasmtime-internal-core@48.0.12
+	wasmtime-internal-cranelift@48.0.12
+	wasmtime-internal-fiber@48.0.12
+	wasmtime-internal-jit-debug@48.0.12
+	wasmtime-internal-jit-icache-coherence@48.0.12
+	wasmtime-internal-unwinder@48.0.12
+	wasmtime-internal-versioned-export-macros@48.0.12
+	wasmtime-internal-wit-bindgen@48.0.12
+	wasmtime-wasi-io@48.0.12
+	wasmtime-wasi@48.0.12
+	wasmtime@48.0.12
 	wax@0.7.0
 	wayland-backend@0.3.15
 	wayland-client@0.31.11
@@ -1611,7 +1611,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="82c2690b36cd26636791e73126b94597a82556b4"
+EGIT_COMMIT="424843ec7fd80495be12ed3d7daaa4f4dbc4dacf"
 # GPUI left the Zed repository at 2b464f8ca (2026-12-09): gpui, its platform
 # crates, http_client, refineable, scheduler and sum_tree are now a git
 # dependency on zed-industries/gpui. Zeo patches six of those crates, so the
@@ -1859,6 +1859,7 @@ DEPEND="
 # zeo-patches' `companions` table names, each with the patch that needs it; check-sync.sh
 # fails when one here is lower. A floor rises only when a patch needs it.
 # kyomei >= 0.10.0 since 0.63.0: 0394/0395 run `kyomei restore --host` and `kyomei move-dir`.
+# kyomei >= 0.10.1 since 0.64.1: its exit code says whether a badge left the folder (0478).
 # claude-agent-acp-plus >= 0.45.0 since 0.64.0 (operator, 2026-12-19): the first release with
 # session/rewind, which takes an edited message's own thread back (0450). Above the table's
 # 0.41.0 on purpose: with an older one Zeo works, and an edited message opens a sub-thread.
@@ -1870,8 +1871,8 @@ RDEPEND="
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
-	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
-	kyomei? ( >=app-crypt/kyomei-0.10.0 )
+	kekkai? ( >=sys-apps/kekkai-3.10.0 )
+	kyomei? ( >=app-crypt/kyomei-0.10.1 )
 	azukari? ( app-crypt/azukari )
 	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.45.0 )
@@ -2072,6 +2073,8 @@ src_prepare() {
 		# one shared source for instructions, skills, agents, plugins, settings and MCP servers; the
 		# question as three verbs and a jail switch, older folders offered for removal.
 		"${FILESDIR}/0242-claude-home-every-project-asked-history-by-cwd-one-shared-source.patch"
+		# 0463 (0.64.1): files in a folder a jail writes are opened once and checked to be regular.
+		"${FILESDIR}/0463-claude-home-files-in-a-folder-a-jail-writes-are-opened-once-and-checked.patch"
 		"${FILESDIR}/0243-agent-ui-the-claude-folder-question-verbs-a-jail-switch-older-folders.patch"
 		# 0272: accessible_mode also turns on the accessibility tree (AccessKit), read at startup;
 		# ZED_EXPERIMENTAL_A11Y=1/0 overrides it. Off by default, as upstream.
@@ -2204,6 +2207,12 @@ src_prepare() {
 		"${FILESDIR}/0457-settings-ui-a-text-field-cleared-after-it-was-saved-stays-clear.patch"
 		# 0460: Escape cancels a translated prompt, and its question is translated. UNGROUPED, on 0195.
 		"${FILESDIR}/0460-ui-prompt-escape-cancels-a-prompt-and-its-question-is-translated-in-every-language.patch"
+		# 0470 (0.64.1): which files a jailed agent writes, asked with or without the jail.
+		"${FILESDIR}/0470-project-which-files-a-jailed-agent-writes-is-asked-without-the-jail.patch"
+		# 0481 (0.64.1): serde_json and wasmtime at the patch releases that fix published advisories.
+		"${FILESDIR}/0481-cargo-serde-json-1-0-157-and-wasmtime-48-0-12-carry-their-published-fixes.patch"
+		# 0486 (0.64.1): the search row Zed 424843ec added, in sixteen languages.
+		"${FILESDIR}/0486-zeo-i18n-the-catalog-follows-zed-424843ec-2-new-strings-in-sixteen-languages.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2810,6 +2819,8 @@ src_prepare() {
 			# 0448 (r30 stage 5): on an empty thread the /btw card floats on the composer's toolbar.
 			"${FILESDIR}/0444-settings-ui-the-zeo-edit-badge-badges-in-the-navbar-and-a-guard-for-rows-without-one.patch"
 			"${FILESDIR}/0445-settings-ui-zeo-i18n-the-settings-that-lived-in-settings-json-only-get-their-rows.patch"
+			# 0485 (0.64.1): links open with a browser picked from the installed ones, private if asked.
+			"${FILESDIR}/0485-settings-ui-workspace-open-links-with-lists-the-installed-browsers-and-opens-private-windows.patch"
 			"${FILESDIR}/0448-agent-ui-on-an-empty-thread-the-btw-card-floats-on-the-composer-s-toolbar.patch"
 		)
 	fi
@@ -3006,6 +3017,18 @@ src_prepare() {
 			# 0415 (§6.61, finding 2, operator 2026-12-18): a jailed project's notebook and REPL kernels and
 			# its interpreter probe run inside kekkai, over IPC sockets in a private folder. On 0401, 0412.
 			"${FILESDIR}/0415-repl-agent-sandbox-a-jailed-project-s-kernels-and-interpreter-probe-run-inside-its-jail.patch"
+			# 0464 (0.64.1): what a jail adds to the project's Claude folder beside the operator's shared
+			# entries is moved aside at the next start, with a toast and Put Back. On 0413, 0417 and 0463.
+			"${FILESDIR}/0464-claude-home-what-a-jail-adds-to-the-claude-folder-is-moved-aside-and-can-be-put-back.patch"
+			# 0465 (0.64.1): git run in a repository a jailed agent can write starts no program its config
+			# names, stays out of its submodules and is not fetched by itself. On 0190 and 0404.
+			"${FILESDIR}/0465-git-a-repository-a-jailed-agent-can-write-runs-no-program-its-config-names.patch"
+			# 0466 (0.64.1): a read-only folder the jail would not keep read-only refuses the start, and the
+			# settings page, with both paths. On 0221.
+			"${FILESDIR}/0466-agent-sandbox-settings-ui-a-read-only-folder-the-jail-would-not-keep-so-is-refused.patch"
+			# 0467 (0.64.1): the pin of a root .git covers all git runs, waits while a jail that can write the
+			# .git runs, and Initialize Repository asks unless the .git is Zeo's alone. On 0380, 0407, 0415.
+			"${FILESDIR}/0467-agent-sandbox-git-ui-a-root-git-is-trusted-only-when-it-was-checked-whole-and-nothing-can-write-it.patch"
 		)
 	fi
 
@@ -3083,6 +3106,9 @@ src_prepare() {
 			# 0400 (§6.83 step 4): a kyomei command that fails from a kyomei older than the companions
 			# floor says "kyomei 0.6.0 found, 0.10.0 needed" in the message it already reaches. On 0398.
 			"${FILESDIR}/0400-zeo-kyomei-a-kyomei-older-than-the-series-needs-says-so-when-a-command-fails.patch"
+			# 0478 (0.64.1): a start waits for kyomei to say the account; a badge kyomei 0.10.1 could not
+			# take out is said and starts nothing; a swap that does not apply says so. On 0400.
+			"${FILESDIR}/0478-zeo-kyomei-a-start-waits-for-kyomei-and-a-badge-left-behind-is-said.patch"
 		)
 	fi
 
@@ -3219,6 +3245,43 @@ src_prepare() {
 			"${FILESDIR}/0302-settings-ui-a-key-already-in-plain-text-when-zeo-starts-goes-to-the-vault-too.patch"
 			# 0304 (0.51.0): the interception also covers the key fields of an extension server's settings.
 			"${FILESDIR}/0304-settings-ui-a-key-left-in-plain-text-in-an-extension-server-s-settings-goes-to-the-vault-too.patch"
+		)
+	fi
+
+	# 0.64.1, after every group they are on. The jail: a login follows its own launch and Stop
+	# waits for no ssh-agent (0471), a blocked host in the form a start accepts (0472), the .env
+	# masks of every folder (0473), one Stop question (0474), references of extension servers (0475).
+	if use kekkai; then
+		PATCHES+=(
+			"${FILESDIR}/0471-agent-sandbox-agent-ui-agent-servers-a-login-follows-its-own-launch-and-stop-waits-for-no-ssh-agent.patch"
+			"${FILESDIR}/0472-agent-sandbox-agent-ui-a-blocked-host-is-allowed-in-the-form-a-start-accepts.patch"
+			"${FILESDIR}/0473-agent-sandbox-the-env-files-of-every-folder-a-jail-sees-are-masked-and-its-read-only-folders-are-known.patch"
+			"${FILESDIR}/0474-agent-sandbox-agent-ui-stop-agent-asks-one-translated-question-everywhere.patch"
+			"${FILESDIR}/0475-settings-ui-the-secrets-page-sees-references-in-an-extension-server-s-settings.patch"
+		)
+	fi
+	# 0476: the dev server of a project a jailed agent writes starts after a question.
+	if use devtools-panel; then
+		PATCHES+=(
+			"${FILESDIR}/0476-agent-ui-the-dev-server-of-a-project-a-jailed-agent-writes-starts-after-a-question.patch"
+		)
+	fi
+	# 0477: the Claude Code server keeps accepting, and serves only authenticated clients.
+	if use claude-code-ide; then
+		PATCHES+=(
+			"${FILESDIR}/0477-claude-code-ide-the-server-keeps-accepting-and-serves-only-authenticated-clients.patch"
+		)
+	fi
+	# 0479: a jail's account is delivered, checked and recorded as an unjailed one's.
+	if use kyomei && use kekkai; then
+		PATCHES+=(
+			"${FILESDIR}/0479-agent-sandbox-settings-ui-a-jail-s-account-is-delivered-checked-and-recorded-as-an-unjailed-one-s.patch"
+		)
+	fi
+	# 0480: a key moves to the vault beside others, and its file is opened checked.
+	if use azukari && use kekkai; then
+		PATCHES+=(
+			"${FILESDIR}/0480-settings-ui-secret-vault-a-key-moves-to-the-vault-beside-others-and-files-are-opened-checked.patch"
 		)
 	fi
 

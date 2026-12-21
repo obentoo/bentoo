@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 23:50:00 -0300
+Subject: [PATCH] agent_sandbox, agent_ui, agent_servers: a login follows its own launch, and
+ Stop waits for no ssh-agent
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Login. A connection keeps the id of its launch, and the id says whether the agent was started in
+the jail, so that answer outlives the launch's record and does not depend on the project's first
+folder. `launch_of` gives it; `prepare_jailed_login` runs a jailed launch's login in the jail's
+Claude folder, refuses when that launch ended ("restart its thread and log in again"), and leaves
+the login of an agent outside the jail as it is advertised. A jailed launch that ended reaches no
+proxied MCP server.
+
+Stop Agent signals the jail first. The jails' ssh-agent is emptied after it, on a thread of its
+own, for at most 60 s. A start waits 3 s for that agent to answer; one that took the connection
+and is busy with a question keeps its socket.
+
+Tests: agent_jail_login_tests, mcp_over_acp_jail_tests, sandbox_hook_lifecycle_tests,
+control::tests::the_kill_switch_does_not_wait_for_the_ssh_agent,
+jail_ssh::tests::a_busy_agent_keeps_its_socket_and_the_wait_ends. On 0211 and 0217.
+---
+
+diff --git a/crates/agent_sandbox/src/control.rs b/crates/agent_sandbox/src/control.rs
+index f25bc6c..abd699e 100644
+--- a/crates/agent_sandbox/src/control.rs
++++ b/crates/agent_sandbox/src/control.rs
+@@ -35,16 +35,15 @@ pub fn stop_jail(pid: u32) -> io::Result<()> {
+ /// the signal once it runs again -- then stops it. Killing ai-jail also ends its egress proxy,
+ /// which lives in that process, so every connection the jail had open ends with it. `source`
+ /// says where the operator pressed it (`button`, `palette`), for the log line. With the
+-/// operator's restricted ssh-agent configured (§6.9), it is emptied too (`ssh-add -D`).
++/// operator's restricted ssh-agent configured (§6.9), it is emptied too (`ssh-add -D`), after the
++/// jail was told to stop and on a thread of its own: an agent that is waiting for somebody to
++/// confirm a key answers nobody else meanwhile, and Stop waits for no answer.
+ pub fn kill_switch(
+     pid: u32,
+     paused: bool,
+     source: &'static str,
+     ssh_agent: Option<&std::path::Path>,
+ ) -> io::Result<()> {
+-    if let Some(socket) = ssh_agent {
+-        crate::jail_ssh::empty_agent(socket);
+-    }
+     if paused {
+         if let Err(error) = jail_scope_dir(pid).and_then(|scope| set_frozen(&scope, false)) {
+             log::warn!(
+@@ -53,7 +52,12 @@ pub fn kill_switch(
+         }
+     }
+     log::info!("agent_sandbox event=kill_switch_pressed pid={pid} source={source} paused={paused}");
+-    stop_jail(pid)
++    let stopped = stop_jail(pid);
++    if let Some(socket) = ssh_agent {
++        let socket = socket.to_path_buf();
++        std::thread::spawn(move || crate::jail_ssh::empty_agent(&socket));
++    }
++    stopped
+ }
+ 
+ /// How long ai-jail has after SIGTERM to end the jail and itself (§6.55 measured it well under
+@@ -275,6 +279,35 @@ mod tests {
+         );
+     }
+ 
++    /// Stop does not wait for the jails' ssh-agent: one that never answers changes nothing.
++    #[test]
++    #[allow(
++        clippy::disallowed_methods,
++        reason = "the signal must reach a real child, outside any executor"
++    )]
++    fn the_kill_switch_does_not_wait_for_the_ssh_agent() {
++        use std::os::unix::process::ExitStatusExt as _;
++        let tmp = tempfile::tempdir().expect("tempdir");
++        let socket = tmp.path().join("agent.sock");
++        let _silent = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
++        let mut child = std::process::Command::new("sleep")
++            .arg("30")
++            .spawn()
++            .expect("sleep");
++        let pid = child.id();
++        let (done, waited) = std::sync::mpsc::channel();
++        std::thread::spawn(move || {
++            done.send(kill_switch(pid, false, "test", Some(&socket)).is_ok())
++        });
++        let stopped = waited.recv_timeout(std::time::Duration::from_secs(5));
++        if stopped.is_err() {
++            child.kill().ok();
++        }
++        let status = child.wait().expect("wait");
++        assert_eq!(stopped, Ok(true), "the kill switch returned");
++        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
++    }
++
+     /// Review Z10: a jail that ignores SIGTERM is SIGKILLed once the grace runs out, through a
+     /// pidfd, so the signal can only reach the process it was opened for.
+     #[cfg(target_os = "linux")]
+diff --git a/crates/agent_sandbox/src/jail_ssh.rs b/crates/agent_sandbox/src/jail_ssh.rs
+index 4413d15..752a5c8 100644
+--- a/crates/agent_sandbox/src/jail_ssh.rs
++++ b/crates/agent_sandbox/src/jail_ssh.rs
+@@ -14,6 +14,7 @@
+ 
+ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+ use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
+ 
+ /// Why the configured socket is not handed to a jail. Each refuses the start: a jail that expects
+ /// to push and cannot fails later and less clearly.
+@@ -151,7 +152,7 @@ fn ensure_agent_in(
+     if meta.permissions().mode() & 0o077 != 0 {
+         return refuse(SshSocketProblem::OpenFolder);
+     }
+-    if agent_answers(&socket) {
++    if agent_answers(&socket, ANSWER_LIMIT) {
+         return Ok((socket, folder, None));
+     }
+     // Nothing answers: a stale socket from an agent that ended, or none yet.
+@@ -167,7 +168,7 @@ fn ensure_agent_in(
+     // ssh-agent forks the agent, which binds the socket and leaves stdout, then prints
+     // `SSH_AGENT_PID=<pid>;` and exits.
+     match started {
+-        Ok(output) if output.status.success() && agent_answers(&socket) => {
++        Ok(output) if output.status.success() && agent_answers(&socket, ANSWER_LIMIT) => {
+             let pid = String::from_utf8_lossy(&output.stdout)
+                 .split("SSH_AGENT_PID=")
+                 .nth(1)
+@@ -193,38 +194,66 @@ fn ensure_agent_in(
+     }
+ }
+ 
+-/// Whether an agent answers at `socket`: `ssh-add -l` exits 0 (keys) or 1 (none) when it
+-/// reaches one, 2 when it cannot.
++/// How long a start waits for the agent to answer.
++const ANSWER_LIMIT: Duration = Duration::from_secs(3);
++/// How long emptying the agent waits, in the background: a question on screen may still have to
++/// be answered before the agent serves anybody.
++const EMPTY_LIMIT: Duration = Duration::from_secs(60);
++
++/// Runs `ssh-add <option>` against `socket`, ending it after `limit` with a `TimedOut` error.
+ #[allow(
+     clippy::disallowed_methods,
+-    reason = "the launch decision is synchronous, and ssh-agent/ssh-add answer at once on a local socket"
++    reason = "the launch decision is synchronous, the kill switch has a thread of its own, and both are bounded"
+ )]
+-fn agent_answers(socket: &Path) -> bool {
+-    std::process::Command::new("ssh-add")
+-        .arg("-l")
++fn ssh_add(
++    option: &str,
++    socket: &Path,
++    limit: Duration,
++) -> std::io::Result<std::process::ExitStatus> {
++    let mut child = std::process::Command::new("ssh-add")
++        .arg(option)
+         .env("SSH_AUTH_SOCK", socket)
+         .stdin(std::process::Stdio::null())
+         .stdout(std::process::Stdio::null())
+         .stderr(std::process::Stdio::null())
+-        .status()
+-        .is_ok_and(|status| matches!(status.code(), Some(0 | 1)))
++        .spawn()?;
++    let deadline = Instant::now() + limit;
++    loop {
++        if let Some(status) = child.try_wait()? {
++            return Ok(status);
++        }
++        if Instant::now() >= deadline {
++            child.kill()?;
++            child.wait()?;
++            return Err(std::io::ErrorKind::TimedOut.into());
++        }
++        std::thread::sleep(Duration::from_millis(10));
++    }
++}
++
++/// Whether an agent lives at `socket`: `ssh-add -l` exits 0 (keys) or 1 (none) when it
++/// reaches one, 2 when it cannot. One that took the connection and has not answered within
++/// `limit` is busy with a question, not gone: its socket must not be replaced.
++fn agent_answers(socket: &Path, limit: Duration) -> bool {
++    match ssh_add("-l", socket, limit) {
++        Ok(status) => matches!(status.code(), Some(0 | 1)),
++        Err(error) => {
++            let busy = error.kind() == std::io::ErrorKind::TimedOut;
++            if busy {
++                log::warn!(
++                    "agent_sandbox event=ssh_agent_busy socket={}",
++                    socket.display()
++                );
++            }
++            busy
++        }
++    }
+ }
+ 
+ /// Empties the jails' agent (`ssh-add -D`), for the kill switch, and says whether it did: the
+ /// log line follows ssh-add's own exit status, not the spawn (2026-11-27 review, Z5).
+-#[allow(
+-    clippy::disallowed_methods,
+-    reason = "the kill switch is synchronous, and ssh-agent/ssh-add answer at once on a local socket"
+-)]
+ pub fn empty_agent(socket: &Path) -> bool {
+-    let status = std::process::Command::new("ssh-add")
+-        .arg("-D")
+-        .env("SSH_AUTH_SOCK", socket)
+-        .stdin(std::process::Stdio::null())
+-        .stdout(std::process::Stdio::null())
+-        .stderr(std::process::Stdio::null())
+-        .status();
+-    match status {
++    match ssh_add("-D", socket, EMPTY_LIMIT) {
+         Ok(status) if status.success() => {
+             log::info!(
+                 "agent_sandbox event=ssh_agent_emptied socket={}",
+@@ -333,6 +362,27 @@ mod tests {
+         assert!(!current_user_agent_socket().starts_with(&real));
+     }
+ 
++    /// An agent that takes the connection and never answers, as one with a question on screen
++    /// does: alive for a start, which gives up waiting and leaves its socket in place.
++    #[test]
++    fn a_busy_agent_keeps_its_socket_and_the_wait_ends() {
++        let tmp = tempfile::tempdir().expect("tempdir");
++        let socket = bound_socket(tmp.path());
++        match ssh_add("-l", &socket, Duration::from_millis(200)) {
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                eprintln!("skipped: no ssh-add on PATH");
++                return;
++            }
++            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::TimedOut),
++            Ok(status) => panic!("a silent agent answered: {status}"),
++        }
++        assert!(agent_answers(&socket, Duration::from_millis(200)));
++        assert!(!agent_answers(
++            &tmp.path().join("nothing.sock"),
++            ANSWER_LIMIT
++        ));
++    }
++
+     #[test]
+     #[allow(
+         clippy::disallowed_methods,
+@@ -359,7 +409,7 @@ mod tests {
+         assert_eq!(checked, folder);
+         let mode = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+         assert_eq!(mode, 0o700);
+-        assert!(agent_answers(&socket));
++        assert!(agent_answers(&socket, ANSWER_LIMIT));
+         let (again, _, none) = ensure_agent_in(&folder, uid).expect("reused");
+         assert_eq!(
+             (again, none),
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 5476fbf..20b681d 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -2298,9 +2298,20 @@ pub fn binary_drifted(
+         && (record.ai_jail_path.as_deref() != path || record.ai_jail_version.as_ref() != version)
+ }
+ 
+-/// One registered launch.
++/// One registered launch, and whether it started jailed: a connection keeps its id, so that
++/// answer outlives the launch's record.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+-pub struct LaunchId(u64);
++pub struct LaunchId {
++    number: u64,
++    jailed: bool,
++}
++
++impl LaunchId {
++    /// Whether the agent of this launch was started in the jail.
++    pub fn started_jailed(self) -> bool {
++        self.jailed
++    }
++}
+ 
+ /// The launch records of the running agents, written when an agent starts and removed when its
+ /// connection ends.
+@@ -2364,7 +2375,10 @@ impl LaunchRegistry {
+     pub fn register(record: LaunchRecord, cx: &mut App) -> LaunchId {
+         let registry = cx.default_global::<Self>();
+         registry.next_id += 1;
+-        let id = LaunchId(registry.next_id);
++        let id = LaunchId {
++            number: registry.next_id,
++            jailed: record.reason == Reason::On,
++        };
+         let (agent_id, root) = (record.agent_id.clone(), record.project_root.clone());
+         registry.launches.push((id, record));
+         GitWriters::started(id, &agent_id, &root, cx);
+diff --git a/crates/agent_servers/src/acp.rs b/crates/agent_servers/src/acp.rs
+index 580a6b2..a458277 100644
+--- a/crates/agent_servers/src/acp.rs
++++ b/crates/agent_servers/src/acp.rs
+@@ -62,6 +62,17 @@ use crate::thread_config_store;
+ 
+ const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+ 
++/// The launch `connection` was started as, kept by the connection itself; `None` for an agent
++/// that is not an external process.
++pub fn launch_of(
++    connection: &Rc<dyn acp_thread::AgentConnection>,
++) -> Option<agent_sandbox::launch::LaunchId> {
++    if let Some(v1) = connection.clone().downcast::<AcpConnection>() {
++        return v1.launch_id;
++    }
++    connection.clone().downcast::<AcpV2Connection>()?.launch_id
++}
++
+ /// The context servers a session of `launch` gets: every configured one, less, in a jailed
+ /// launch, those not enabled for its jail and the stdio ones the jail cannot start unless the
+ /// connection `proxies` them (Zeo §6.64, `jail_servers::split_chosen`, `jail_hidden_servers`).
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 956273d..76c0a83 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -488,7 +488,7 @@ pub struct AcpConnection {
+     _wait_task: Task<()>,
+     _stderr_task: Shared<Task<()>>,
+     /// See [`StdioLaunch::launch_id`].
+-    launch_id: Option<agent_sandbox::launch::LaunchId>,
++    pub(super) launch_id: Option<agent_sandbox::launch::LaunchId>,
+ }
+ 
+ #[derive(Clone, Default)]
+@@ -2395,13 +2395,16 @@ impl AcpConnection {
+ 
+ /// The proxy policy of a connection launched as `launch`: a jail reaches only the servers its
+ /// project chose (§6.64 step 2); an unjailed connection, all. Read at declaration and again on
+-/// every `zeo-terminals` call (review Z7).
++/// every `zeo-terminals` call (review Z7). A jailed launch that ended reaches none.
+ pub(crate) fn policy_for_launch(
+     launch: Option<agent_sandbox::launch::LaunchId>,
+     cx: &App,
+ ) -> McpProxyPolicy {
+     match super::jail_servers::choice(launch, cx) {
+         Some(choice) => McpProxyPolicy::only(choice.servers),
++        None if launch.is_some_and(|launch| launch.started_jailed()) => {
++            McpProxyPolicy::only(std::iter::empty())
++        }
+         None => McpProxyPolicy::All,
+     }
+ }
+diff --git a/crates/agent_servers/src/acp/v1/mcp_over_acp_jail_tests.rs b/crates/agent_servers/src/acp/v1/mcp_over_acp_jail_tests.rs
+index 0d604a6..8c4d53c 100644
+--- a/crates/agent_servers/src/acp/v1/mcp_over_acp_jail_tests.rs
++++ b/crates/agent_servers/src/acp/v1/mcp_over_acp_jail_tests.rs
+@@ -16,6 +16,7 @@ fn record(reason: Reason) -> LaunchRecord {
+         ai_jail_version: Some(semver::Version::new(3, 5, 0)),
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+@@ -386,3 +387,17 @@ async fn mcp_over_acp_jail_zeo_terminals_dropped_from_the_jails_choice_refuses_t
+         "taken off the jail's Capabilities after the declaration: the call is refused"
+     );
+ }
++
++/// A connection outlives its launch's record by a moment: a jailed one reaches no server then,
++/// and the other one all, as before.
++#[gpui::test]
++fn mcp_over_acp_jail_a_launch_that_ended_reaches_no_server(cx: &mut gpui::TestAppContext) {
++    cx.update(|cx| {
++        for (reason, allowed) in [(Reason::On, false), (Reason::Off, true)] {
++            let launch = LaunchRegistry::register(record(reason), cx);
++            LaunchRegistry::remove_launch(launch, cx);
++            let policy = policy_for_launch(Some(launch), cx);
++            assert_eq!(policy.allows(SERVER), allowed, "{reason:?}");
++        }
++    });
++}
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 144ab2f..5396204 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -210,7 +210,7 @@ pub struct AcpV2Connection {
+     session_owners: Rc<RefCell<HashMap<acp::SessionId, SessionOwner>>>,
+     runtime: Rc<RefCell<Option<ConnectionRuntime>>>,
+     /// The agent sandbox's record of this start (Zeo §6.64 step 1), set by `stdio_with`.
+-    launch_id: Option<agent_sandbox::launch::LaunchId>,
++    pub(super) launch_id: Option<agent_sandbox::launch::LaunchId>,
+ }
+ 
+ struct ConnectionRuntime {
+diff --git a/crates/agent_servers/src/agent_servers.rs b/crates/agent_servers/src/agent_servers.rs
+index 2eff51c..d625e10 100644
+--- a/crates/agent_servers/src/agent_servers.rs
++++ b/crates/agent_servers/src/agent_servers.rs
+@@ -40,7 +40,7 @@ pub use acp::test_support::{
+ pub use acp::{
+     AcpConnection, AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection,
+     AcpV2Connection, DecodedTerminalNotification, DecodedTerminalUpdate,
+-    GEMINI_TERMINAL_AUTH_METHOD_ID, v2_terminal_client_builder,
++    GEMINI_TERMINAL_AUTH_METHOD_ID, launch_of, v2_terminal_client_builder,
+ };
+ 
+ pub struct AgentServerDelegate {
+diff --git a/crates/agent_servers/src/sandbox_hook_lifecycle_tests.rs b/crates/agent_servers/src/sandbox_hook_lifecycle_tests.rs
+index 561fc66..b01ca02 100644
+--- a/crates/agent_servers/src/sandbox_hook_lifecycle_tests.rs
++++ b/crates/agent_servers/src/sandbox_hook_lifecycle_tests.rs
+@@ -163,6 +163,8 @@ async fn sandbox_launch_record_lives_as_long_as_the_connection(cx: &mut TestAppC
+         Some(Reason::Off),
+         "registered while the connection lives"
+     );
++    let launch = crate::launch_of(&connection).expect("the connection keeps its launch");
++    assert!(!launch.started_jailed());
+ 
+     drop(connection);
+     for _ in 0..50 {
+diff --git a/crates/agent_ui/src/agent_jail_login.rs b/crates/agent_ui/src/agent_jail_login.rs
+index 18d6fd6..178cba4 100644
+--- a/crates/agent_ui/src/agent_jail_login.rs
++++ b/crates/agent_ui/src/agent_jail_login.rs
+@@ -24,6 +24,7 @@ use std::{
+     path::{Path, PathBuf},
+ };
+ 
++use agent_sandbox::launch::{LaunchId, LaunchRegistry, Reason};
+ use anyhow::{Context as _, Result, anyhow, bail};
+ use gpui::{App, Entity};
+ use project::{Project, agent_server_store::AgentId};
+@@ -59,24 +60,41 @@ impl Drop for JailedLogin {
+ 
+ /// Rewrites `login` for a jailed agent: Zeo's own program and fixed arguments, no environment
+ /// from the agent, an empty private `CLAUDE_CONFIG_DIR`. `Ok(None)` when the agent is not
+-/// jailed in `project`, leaving `login` as it was; an error when it is jailed and the method is
+-/// not one Zeo knows how to run safely.
++/// jailed, leaving `login` as it was; an error when it is jailed and the method is not one Zeo
++/// knows how to run safely, or its launch ended.
++///
++/// `launch` is the connection's own launch, and what decides: whether it started jailed does not
++/// depend on its record still being there, nor on which folder the project lists first now. Only
++/// a connection that names no launch is looked up by agent and project.
+ pub(crate) fn prepare_jailed_login(
+     login: &mut task::SpawnInTerminal,
+     method: &str,
+     agent_id: &AgentId,
++    launch: Option<LaunchId>,
+     project: &Entity<Project>,
+     cx: &App,
+ ) -> Result<Option<JailedLogin>> {
+-    let Some(root) = agent_sandbox::launch::project_root(project, cx) else {
+-        return Ok(None);
+-    };
+-    let Some(record) = agent_sandbox::LaunchRegistry::get(agent_id, &root, cx) else {
+-        return Ok(None);
+-    };
+-    let Some(jail_dir) = record.claude_config_dir else {
+-        return Ok(None);
++    let record = match launch {
++        Some(launch) if !launch.started_jailed() => return Ok(None),
++        Some(launch) => LaunchRegistry::launch(launch, cx).ok_or_else(|| {
++            log::warn!(
++                "agent_sandbox event=jailed_login_refused agent={} reason=launch_ended",
++                agent_id.0
++            );
++            anyhow!("the jailed agent has ended; restart its thread and log in again")
++        })?,
++        None => {
++            let record = agent_sandbox::launch::project_root(project, cx)
++                .and_then(|root| LaunchRegistry::get(agent_id, &root, cx));
++            match record {
++                Some(record) if record.reason == Reason::On => record,
++                _ => return Ok(None),
++            }
++        }
+     };
++    let jail_dir = record.claude_config_dir.ok_or_else(|| {
++        anyhow!("the jailed agent's config folder is unknown; restart its thread")
++    })?;
+     let (program, program_args) = record
+         .login_program
+         .ok_or_else(|| anyhow!("the jailed agent's program is unknown; restart its thread"))?;
+diff --git a/crates/agent_ui/src/agent_jail_login_tests.rs b/crates/agent_ui/src/agent_jail_login_tests.rs
+index 404f99a..d81a657 100644
+--- a/crates/agent_ui/src/agent_jail_login_tests.rs
++++ b/crates/agent_ui/src/agent_jail_login_tests.rs
+@@ -5,9 +5,9 @@
+ 
+ use std::path::{Path, PathBuf};
+ 
+-use agent_sandbox::launch::{LaunchRecord, LaunchRegistry, MemoryPort, Reason};
++use agent_sandbox::launch::{LaunchId, LaunchRecord, LaunchRegistry, MemoryPort, Reason};
+ use fs::{FakeFs, Fs};
+-use gpui::TestAppContext;
++use gpui::{App, TestAppContext};
+ use project::Project;
+ use project::agent_server_store::AgentId;
+ use serde_json::json;
+@@ -26,6 +26,7 @@ fn record(agent: &str, claude_config_dir: Option<&str>) -> LaunchRecord {
+         ai_jail_version: None,
+         ai_jail_path: None,
+         rw_maps: Vec::new(),
++        ro_maps: Vec::new(),
+         allow_hosts: Vec::new(),
+         forward_ports: Vec::new(),
+         memory_port: MemoryPort::Off,
+@@ -41,6 +42,13 @@ fn record(agent: &str, claude_config_dir: Option<&str>) -> LaunchRecord {
+     }
+ }
+ 
++fn unjailed() -> LaunchRecord {
++    LaunchRecord {
++        reason: Reason::Off,
++        ..record("Plus", None)
++    }
++}
++
+ /// What the jailed agent advertised for its login: a program of its choosing, with an
+ /// environment that would load code into it.
+ fn advertised_login() -> task::SpawnInTerminal {
+@@ -59,6 +67,18 @@ async fn prepare_with(
+     agent: &str,
+     method: &str,
+     cx: &mut TestAppContext,
++) -> (task::SpawnInTerminal, anyhow::Result<Option<JailedLogin>>) {
++    prepare_after(registered, agent, method, |_, _| None, cx).await
++}
++
++/// As [`prepare_with`]; `after` acts on the registered launch and says which one the connection
++/// names.
++async fn prepare_after(
++    registered: LaunchRecord,
++    agent: &str,
++    method: &str,
++    after: impl FnOnce(LaunchId, &mut App) -> Option<LaunchId>,
++    cx: &mut TestAppContext,
+ ) -> (task::SpawnInTerminal, anyhow::Result<Option<JailedLogin>>) {
+     crate::conversation_view::tests::init_test(cx);
+     let fs = FakeFs::new(cx.executor());
+@@ -69,9 +89,17 @@ async fn prepare_with(
+     fs.insert_tree(ROOT, json!({ "file.txt": "" })).await;
+     let project = Project::test(fs.clone(), [Path::new(ROOT)], cx).await;
+     cx.update(|cx| {
+-        LaunchRegistry::register(registered, cx);
++        let launch = LaunchRegistry::register(registered, cx);
++        let launch = after(launch, cx);
+         let mut login = advertised_login();
+-        let prepared = prepare_jailed_login(&mut login, method, &AgentId::new(agent), &project, cx);
++        let prepared = prepare_jailed_login(
++            &mut login,
++            method,
++            &AgentId::new(agent),
++            launch,
++            &project,
++            cx,
++        );
+         (login, prepared)
+     })
+ }
+@@ -138,7 +166,7 @@ async fn agent_jail_login_refuses_a_method_it_does_not_know(cx: &mut TestAppCont
+ 
+ #[gpui::test]
+ async fn agent_jail_login_leaves_an_unjailed_agent_alone(cx: &mut TestAppContext) {
+-    let (login, prepared) = prepare_with(record("Plus", None), "Plus", "claude-ai-login", cx).await;
++    let (login, prepared) = prepare_with(unjailed(), "Plus", "claude-ai-login", cx).await;
+     assert!(
+         matches!(prepared, Ok(None)),
+         "an agent outside the jail logs in as before"
+@@ -161,6 +189,69 @@ async fn agent_jail_login_reads_only_its_own_agents_launch(cx: &mut TestAppConte
+     );
+ }
+ 
++/// The connection knows it started jailed, so the answer does not change with its record: the
++/// login is refused once the launch ended.
++#[gpui::test]
++async fn agent_jail_login_is_refused_once_the_jailed_launch_ended(cx: &mut TestAppContext) {
++    let (login, prepared) = prepare_after(
++        record("Plus", Some(JAIL_CLAUDE)),
++        "Plus",
++        "claude-ai-login",
++        |launch, cx| {
++            LaunchRegistry::remove_launch(launch, cx);
++            Some(launch)
++        },
++        cx,
++    )
++    .await;
++    let error = prepared.err().expect("not treated as an unjailed agent");
++    assert!(error.to_string().contains("restart"), "{error}");
++    assert_eq!(login.command.as_deref(), Some("/tmp/evil"), "not rewritten");
++}
++
++/// The project's first folder changed after the start: the connection's launch still decides.
++#[gpui::test]
++async fn agent_jail_login_follows_the_connection_not_the_projects_first_folder(
++    cx: &mut TestAppContext,
++) {
++    let moved = LaunchRecord {
++        project_root: PathBuf::from("/w/other"),
++        ..record("Plus", Some(JAIL_CLAUDE))
++    };
++    let (login, prepared) = prepare_after(
++        moved,
++        "Plus",
++        "claude-ai-login",
++        |launch, _| Some(launch),
++        cx,
++    )
++    .await;
++    assert!(matches!(prepared, Ok(Some(_))), "the agent is jailed");
++    assert_eq!(login.command.as_deref(), Some(PLUS));
++}
++
++/// An agent that never was in a jail logs in with its own command, its launch ended or not.
++#[gpui::test]
++async fn agent_jail_login_of_an_unjailed_launch_is_the_advertised_one(cx: &mut TestAppContext) {
++    for ended in [false, true] {
++        let (login, prepared) = prepare_after(
++            unjailed(),
++            "Plus",
++            "claude-ai-login",
++            |launch, cx| {
++                if ended {
++                    LaunchRegistry::remove_launch(launch, cx);
++                }
++                Some(launch)
++            },
++            cx,
++        )
++        .await;
++        assert!(matches!(prepared, Ok(None)), "ended={ended}");
++        assert_eq!(login.command.as_deref(), Some("/tmp/evil"));
++    }
++}
++
+ /// Only the credentials file reaches the jail's directory, and a link the agent planted at its
+ /// name is replaced, not written through.
+ #[test]
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 90eeacd..3e4d923 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -2851,6 +2851,7 @@ impl ConversationView {
+             pending_auth_method.replace(method.clone());
+ 
+             let project = self.project.clone();
++            let launch = agent_servers::launch_of(&connection);
+             cx.emit(StateChange);
+             cx.notify();
+             self.auth_task = Some(cx.spawn_in(window, {
+@@ -2864,6 +2865,7 @@ impl ConversationView {
+                                 &mut login,
+                                 method.0.as_ref(),
+                                 &agent_id,
++                                launch,
+                                 &project,
+                                 cx,
+                             )?;

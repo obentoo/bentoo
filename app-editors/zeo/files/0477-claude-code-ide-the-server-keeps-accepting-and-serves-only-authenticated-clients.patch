@@ -1,0 +1,568 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 19 Dec 2026 23:50:00 -0300
+Subject: [PATCH] claude_code_ide: the server keeps accepting, and serves only authenticated
+ clients
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A failed `accept` is logged and tried again, with a pause that grows to 5 s; the integration used
+to end there without a word. A client gets 5 s to complete the handshake with the lock file's
+token, at most 16 at once, and counts as a session only after it. A remote project publishes no
+folder in the lock file: its terminals and paths are on the other machine. A proposed change to a
+file that cannot be read is an error instead of a diff against nothing; a file that does not exist
+yet still shows as new.
+
+Tests: accept_tests, a_remote_project_publishes_no_folder, only_a_missing_file_is_shown_as_new.
+On 0002.
+---
+
+diff --git a/crates/claude_code_ide/src/accept.rs b/crates/claude_code_ide/src/accept.rs
+new file mode 100644
+index 0000000..6686e7f
+--- /dev/null
++++ b/crates/claude_code_ide/src/accept.rs
+@@ -0,0 +1,113 @@
++//! The server's accept loop: it outlives a failed `accept`, and hands over a connection only
++//! once its client presented the lock file's token, in time.
++
++use std::{cell::Cell, io, rc::Rc, time::Duration};
++
++use anyhow::{Result, anyhow};
++use async_tungstenite::WebSocketStream;
++use futures::{AsyncRead, AsyncWrite, FutureExt as _};
++use gpui::{AsyncApp, BackgroundExecutor};
++
++use crate::server::authenticate;
++
++/// How long a client has to complete the handshake, token included.
++pub(crate) const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
++/// How many clients may be in the handshake at once; one more is closed. Clients that showed
++/// the token do not count.
++pub(crate) const MAX_HANDSHAKES: usize = 16;
++/// The pause after a failed `accept`, doubled by each failure in a row up to the longest.
++const RETRY_FIRST: Duration = Duration::from_millis(100);
++const RETRY_LONGEST: Duration = Duration::from_secs(5);
++
++/// The pause before the next `accept`, after `failures` in a row before this one.
++fn retry_pause(failures: u32) -> Duration {
++    RETRY_FIRST
++        .saturating_mul(1 << failures.min(16))
++        .min(RETRY_LONGEST)
++}
++
++/// One place in the handshake, given back on drop.
++struct Place(Rc<Cell<usize>>);
++
++impl Place {
++    fn take(taken: &Rc<Cell<usize>>) -> Option<Self> {
++        (taken.get() < MAX_HANDSHAKES).then(|| {
++            taken.set(taken.get() + 1);
++            Self(taken.clone())
++        })
++    }
++}
++
++impl Drop for Place {
++    fn drop(&mut self) {
++        self.0.set(self.0.get().saturating_sub(1));
++    }
++}
++
++/// The handshake of one client, given up after [`HANDSHAKE_LIMIT`].
++async fn handshake<S>(
++    stream: S,
++    auth_token: String,
++    executor: BackgroundExecutor,
++) -> Result<WebSocketStream<S>>
++where
++    S: AsyncRead + AsyncWrite + Unpin,
++{
++    futures::select_biased! {
++        client = authenticate(stream, auth_token).boxed_local().fuse() => client,
++        _ = executor.timer(HANDSHAKE_LIMIT).fuse() => {
++            Err(anyhow!("no handshake within {HANDSHAKE_LIMIT:?}"))
++        }
++    }
++}
++
++/// Accepts clients for as long as the task lives, and gives each one that showed `auth_token`
++/// to `serve`. An `accept` that fails is logged, once per run of failures, and tried again.
++pub(crate) async fn accept_loop<S>(
++    mut accept: impl AsyncFnMut() -> io::Result<S>,
++    auth_token: &str,
++    serve: impl Fn(WebSocketStream<S>, &mut AsyncApp) + 'static,
++    cx: &mut AsyncApp,
++) where
++    S: AsyncRead + AsyncWrite + Unpin + 'static,
++{
++    let serve = Rc::new(serve);
++    let handshakes = Rc::new(Cell::new(0));
++    let mut failures = 0;
++    loop {
++        let stream = match accept().await {
++            Ok(stream) => stream,
++            Err(error) => {
++                if failures == 0 {
++                    log::warn!("claude_code_ide event=accept_failed error={error}");
++                }
++                cx.background_executor().timer(retry_pause(failures)).await;
++                failures = failures.saturating_add(1);
++                continue;
++            }
++        };
++        if failures > 0 {
++            log::info!("claude_code_ide event=accept_recovered failures={failures}");
++            failures = 0;
++        }
++        let Some(place) = Place::take(&handshakes) else {
++            log::warn!("claude_code_ide event=busy handshakes={MAX_HANDSHAKES} client=closed");
++            continue;
++        };
++        let (serve, auth_token) = (serve.clone(), auth_token.to_owned());
++        let executor = cx.background_executor().clone();
++        cx.spawn(async move |cx| {
++            let client = handshake(stream, auth_token, executor).await;
++            drop(place);
++            match client {
++                Ok(client) => serve(client, cx),
++                Err(error) => log::warn!("claude_code_ide event=client_refused error={error:#}"),
++            }
++        })
++        .detach();
++    }
++}
++
++#[cfg(test)]
++#[path = "accept_tests.rs"]
++mod accept_tests;
+diff --git a/crates/claude_code_ide/src/accept_tests.rs b/crates/claude_code_ide/src/accept_tests.rs
+new file mode 100644
+index 0000000..55f2986
+--- /dev/null
++++ b/crates/claude_code_ide/src/accept_tests.rs
+@@ -0,0 +1,136 @@
++// The accept loop on scripted streams: no socket, no port. Filter: `accept_tests`.
++
++use std::{cell::Cell, collections::VecDeque, io, rc::Rc};
++
++use async_tungstenite::tungstenite::client::IntoClientRequest as _;
++use futures::io::Cursor;
++use gpui::TestAppContext;
++
++use super::*;
++use crate::server::AUTH_HEADER;
++
++/// A client's side of the stream: what it sends, or silence.
++enum Client {
++    Says(Cursor<Vec<u8>>),
++    Silent,
++}
++
++impl AsyncRead for Client {
++    fn poll_read(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++        buffer: &mut [u8],
++    ) -> std::task::Poll<io::Result<usize>> {
++        match self.get_mut() {
++            Self::Says(text) => std::pin::Pin::new(text).poll_read(cx, buffer),
++            Self::Silent => std::task::Poll::Pending,
++        }
++    }
++}
++
++impl AsyncWrite for Client {
++    fn poll_write(
++        self: std::pin::Pin<&mut Self>,
++        _: &mut std::task::Context<'_>,
++        buffer: &[u8],
++    ) -> std::task::Poll<io::Result<usize>> {
++        std::task::Poll::Ready(Ok(buffer.len()))
++    }
++    fn poll_flush(
++        self: std::pin::Pin<&mut Self>,
++        _: &mut std::task::Context<'_>,
++    ) -> std::task::Poll<io::Result<()>> {
++        std::task::Poll::Ready(Ok(()))
++    }
++    fn poll_close(
++        self: std::pin::Pin<&mut Self>,
++        _: &mut std::task::Context<'_>,
++    ) -> std::task::Poll<io::Result<()>> {
++        std::task::Poll::Ready(Ok(()))
++    }
++}
++
++/// The upgrade request of a CLI that presents `token`.
++fn cli(token: &str) -> io::Result<Client> {
++    let request = "ws://127.0.0.1:1/".into_client_request().unwrap();
++    let mut text = String::from("GET / HTTP/1.1\r\n");
++    for (name, value) in request.headers() {
++        text += &format!("{name}: {}\r\n", value.to_str().unwrap());
++    }
++    text += &format!("{AUTH_HEADER}: {token}\r\n\r\n");
++    Ok(Client::Says(Cursor::new(text.into_bytes())))
++}
++
++/// Runs the loop over `clients`, then lets it wait; the clients that were served.
++fn serve_all(clients: Vec<io::Result<Client>>, cx: &mut TestAppContext) -> Rc<Cell<usize>> {
++    let served = Rc::new(Cell::new(0));
++    let counted = served.clone();
++    let mut clients = VecDeque::from(clients);
++    cx.spawn(async move |mut cx| {
++        accept_loop(
++            async || match clients.pop_front() {
++                Some(client) => client,
++                None => futures::future::pending().await,
++            },
++            "the-token",
++            move |_, _| counted.set(counted.get() + 1),
++            &mut cx,
++        )
++        .await
++    })
++    .detach();
++    cx.run_until_parked();
++    served
++}
++
++#[gpui::test]
++fn a_failed_accept_does_not_end_the_server(cx: &mut TestAppContext) {
++    let too_many = || Err(io::Error::other("too many open files"));
++    let served = serve_all(vec![too_many(), too_many(), cli("the-token")], cx);
++    assert_eq!(served.get(), 0, "it waits before the next accept");
++    cx.executor().advance_clock(RETRY_LONGEST);
++    cx.run_until_parked();
++    cx.executor().advance_clock(RETRY_LONGEST);
++    cx.run_until_parked();
++    assert_eq!(served.get(), 1, "and serves the next client");
++}
++
++#[gpui::test]
++fn only_a_client_with_the_token_is_served(cx: &mut TestAppContext) {
++    let served = serve_all(
++        vec![cli("another"), Ok(Client::Silent), cli("the-token")],
++        cx,
++    );
++    assert_eq!(served.get(), 1);
++}
++
++/// Silent clients fill the places; one more is closed, and the places come back in time.
++#[gpui::test]
++fn silent_clients_give_their_places_back(cx: &mut TestAppContext) {
++    let handshakes = Rc::new(Cell::new(0));
++    let places: Vec<_> = (0..MAX_HANDSHAKES)
++        .map(|_| Place::take(&handshakes).expect("a free place"))
++        .collect();
++    assert!(Place::take(&handshakes).is_none());
++    drop(places);
++    assert_eq!(handshakes.get(), 0);
++
++    let executor = cx.executor();
++    let client = cx.spawn(async move |_| {
++        handshake(Client::Silent, "the-token".into(), executor)
++            .await
++            .is_err()
++    });
++    cx.run_until_parked();
++    assert!(!client.is_ready());
++    cx.executor().advance_clock(HANDSHAKE_LIMIT);
++    cx.run_until_parked();
++    assert!(client.is_ready(), "given up after the limit");
++}
++
++#[test]
++fn the_pause_grows_to_a_limit() {
++    assert_eq!(retry_pause(0), RETRY_FIRST);
++    assert_eq!(retry_pause(1), RETRY_FIRST * 2);
++    assert_eq!(retry_pause(u32::MAX), RETRY_LONGEST);
++}
+diff --git a/crates/claude_code_ide/src/claude_code_ide.rs b/crates/claude_code_ide/src/claude_code_ide.rs
+index fa29d9a..f8e2ae8 100644
+--- a/crates/claude_code_ide/src/claude_code_ide.rs
++++ b/crates/claude_code_ide/src/claude_code_ide.rs
+@@ -10,6 +10,7 @@
+ //! loopback port, writes the lock file, and serves connections until the window
+ //! closes, at which point the lock file is removed.
+ 
++mod accept;
+ mod diagnostics;
+ mod diff_tabs;
+ mod lockfile;
+@@ -331,25 +332,25 @@ impl ClaudeCodeIdeServer {
+ 
+         log::info!("Claude Code IDE server listening on 127.0.0.1:{port}");
+ 
+-        // Each accepted connection is served on the foreground executor so its
+-        // tool handlers can touch workspace entities; the async I/O still yields,
+-        // so it never blocks the UI.
+-        let mut next_id = 0;
+-        while let Ok((stream, _addr)) = listener.accept().await {
+-            let id = next_id;
+-            next_id += 1;
++        // Each client is served on the foreground executor so its tool handlers can
++        // touch workspace entities; the async I/O still yields, so it never blocks
++        // the UI. It counts as a session from here on, its token checked.
++        let next_id = Cell::new(0);
++        let selection = shared.selection;
++        let serve = move |client, cx: &mut AsyncApp| {
++            let id = next_id.replace(next_id.get() + 1);
+             let current = workspace
+                 .update(cx, |workspace, cx| {
+                     let item = workspace.active_item(cx);
+                     let observed = selection_watch::observe_active_item(item, cx);
+-                    let mut selection = shared.selection.borrow_mut();
++                    let mut selection = selection.borrow_mut();
+                     selection.observe(observed);
+                     selection.state().notification()
+                 })
+                 .unwrap_or_else(|_| selection::selection_changed_notification(None));
+             let (selection_updates, updates) = mpsc::unbounded();
+             let (notify, notifications) = mpsc::unbounded();
+-            shared.selection.borrow_mut().connect(Connection {
++            selection.borrow_mut().connect(Connection {
+                 id,
+                 selection_updates,
+                 notifications: notify.clone(),
+@@ -360,24 +361,20 @@ impl ClaudeCodeIdeServer {
+             })
+             .detach();
+ 
+-            let dispatcher = WorkspaceDispatcher::new(
+-                workspace.clone(),
+-                window,
+-                shared.selection.clone(),
+-                cx.clone(),
+-            );
+-            let auth_token = auth_token.clone();
+-            let selection = shared.selection.clone();
++            let dispatcher =
++                WorkspaceDispatcher::new(workspace.clone(), window, selection.clone(), cx.clone());
++            let selection = selection.clone();
+             cx.spawn(async move |_cx| {
+-                serve_connection(stream, auth_token, dispatcher, notifications)
++                server::serve_client(client, dispatcher, notifications)
+                     .await
+                     .log_err();
+                 // Dropping the schedule's sender ends its pump too.
+                 selection.borrow_mut().disconnect(id);
+             })
+             .detach();
+-        }
+-
++        };
++        let accept = async || listener.accept().await.map(|(stream, _)| stream);
++        accept::accept_loop(accept, &auth_token, serve, cx).await;
+         Ok(())
+     }
+ 
+@@ -410,6 +407,9 @@ impl Drop for ClaudeCodeIdeServer {
+ /// directory, so it can only mislead the CLI, and a port without a lock file
+ /// gives a CLI started in that workspace's terminal no token to authenticate
+ /// with -- it would fail the handshake instead of running without an IDE.
++///
++/// A project on another machine has none here: its terminals run there, where
++/// nothing listens on this port, and its paths name nothing on this machine.
+ fn publish(
+     port: u16,
+     auth_token: &str,
+@@ -421,12 +421,18 @@ fn publish(
+     let ide_name = ReleaseChannel::try_global(cx)
+         .unwrap_or(ReleaseChannel::Stable)
+         .display_name();
++    let folders = folders_here(project.read(cx).is_local(), folders);
+     let advertised = advertise(port, auth_token, folders, ide_name, lock_dir);
+     project.update(cx, |project, _| {
+         project.set_claude_code_ide_port(advertised)
+     });
+ }
+ 
++/// The folders of a project that are on this machine.
++fn folders_here(is_local: bool, folders: &[PathBuf]) -> &[PathBuf] {
++    if is_local { folders } else { &[] }
++}
++
+ /// `publish`'s decision: writes the lock file and returns the port to advertise when
+ /// there are folders, removes it and returns `None` when there are none.
+ fn advertise(
+@@ -461,6 +467,13 @@ fn workspace_folders_of(workspace: &Workspace, cx: &App) -> Vec<PathBuf> {
+ mod publish_tests {
+     use super::*;
+ 
++    #[test]
++    fn a_remote_project_publishes_no_folder() {
++        let folders = [PathBuf::from("/work/app")];
++        assert_eq!(folders_here(true, &folders), folders);
++        assert!(folders_here(false, &folders).is_empty());
++    }
++
+     /// 2026-10-01's fix: a window with folders writes the lock file and advertises the
+     /// port its terminals hand the CLI; once it has none, both are withdrawn -- a lock
+     /// file listing no folders matches nothing, and a port without one makes a CLI
+diff --git a/crates/claude_code_ide/src/lockfile.rs b/crates/claude_code_ide/src/lockfile.rs
+index b1f01e1..af5aed6 100644
+--- a/crates/claude_code_ide/src/lockfile.rs
++++ b/crates/claude_code_ide/src/lockfile.rs
+@@ -68,20 +68,10 @@ pub fn generate_auth_token() -> String {
+     uuid::Uuid::new_v4().to_string()
+ }
+ 
+-/// Writes the lock file for `port`, returning its path.
++/// Writes the lock file for `port` in `dir`, returning its path.
+ ///
+ /// The write is atomic (temp file + rename) so the CLI never observes a
+ /// partially written file while scanning the directory.
+-pub fn create(
+-    port: u16,
+-    ide_name: &str,
+-    auth_token: &str,
+-    workspace_folders: &[PathBuf],
+-) -> Result<PathBuf> {
+-    create_in(&lock_dir(), port, ide_name, auth_token, workspace_folders)
+-}
+-
+-/// `create`, in `dir` rather than the resolved lock directory.
+ pub(crate) fn create_in(
+     dir: &std::path::Path,
+     port: u16,
+diff --git a/crates/claude_code_ide/src/open_diff.rs b/crates/claude_code_ide/src/open_diff.rs
+index 7b5b46d..824a303 100644
+--- a/crates/claude_code_ide/src/open_diff.rs
++++ b/crates/claude_code_ide/src/open_diff.rs
+@@ -35,6 +35,15 @@ use workspace::{
+     notifications::{NotificationId, simple_message_notification::MessageNotification},
+ };
+ 
++/// What a file held before the proposed change, from reading it: nothing when there is no such
++/// file. One that cannot be read is an error, never shown as a new file.
++fn contents_before(read: std::io::Result<String>) -> std::io::Result<String> {
++    match read {
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
++        read => read,
++    }
++}
++
+ /// Distinguishes our notification from others in the notification registry.
+ struct ClaudeDiffNotification;
+ 
+@@ -65,10 +74,15 @@ pub async fn open_diff(
+     let window =
+         window.ok_or_else(|| ProtocolError::internal("no window available to show a diff"))?;
+ 
+-    // The current on-disk contents are the diff base (the "old" side).
++    // The current on-disk contents are the diff base (the "old" side); only a file that
++    // does not exist yet has none.
+     let old_contents = {
+         let path = old_file_path.clone();
+-        smol::unblock(move || std::fs::read_to_string(&path).unwrap_or_default()).await
++        smol::unblock(move || contents_before(std::fs::read_to_string(&path)))
++            .await
++            .map_err(|error| {
++                ProtocolError::internal(format!("cannot read {old_file_path}: {error}"))
++            })?
+     };
+ 
+     let (decision_tx, decision_rx) = oneshot::channel::<DiffDecision>();
+@@ -392,6 +406,18 @@ fn rejected_answer(tab_name: &str) -> Value {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_a_missing_file_is_shown_as_new() {
++        use std::io::{Error, ErrorKind};
++        assert_eq!(contents_before(Ok("a".into())).unwrap(), "a");
++        assert_eq!(
++            contents_before(Err(ErrorKind::NotFound.into())).unwrap(),
++            ""
++        );
++        let denied: std::io::Result<String> = Err(Error::from(ErrorKind::PermissionDenied));
++        assert!(contents_before(denied).is_err());
++    }
++
+     fn texts(value: &Value) -> Vec<&str> {
+         value["content"]
+             .as_array()
+diff --git a/crates/claude_code_ide/src/server.rs b/crates/claude_code_ide/src/server.rs
+index 45ad2db..fa677d6 100644
+--- a/crates/claude_code_ide/src/server.rs
++++ b/crates/claude_code_ide/src/server.rs
+@@ -9,10 +9,13 @@
+ //! GPUI-aware layer implements.
+ 
+ use anyhow::{Context as _, Result};
+-use async_tungstenite::tungstenite::{
+-    Message,
+-    handshake::server::{ErrorResponse, Request, Response},
+-    http,
++use async_tungstenite::{
++    WebSocketStream,
++    tungstenite::{
++        Message,
++        handshake::server::{ErrorResponse, Request, Response},
++        http,
++    },
+ };
+ use futures::{
+     AsyncRead, AsyncWrite, StreamExt as _,
+@@ -150,6 +153,16 @@ where
+     S: AsyncRead + AsyncWrite + Unpin,
+     D: Dispatcher,
+     N: futures::Stream<Item = Value> + Unpin,
++{
++    let client = authenticate(stream, auth_token).await?;
++    serve_client(client, dispatcher, notifications).await
++}
++
++/// The handshake half of [`serve_connection`]: the connection of a client that presented
++/// `auth_token`.
++pub(crate) async fn authenticate<S>(stream: S, auth_token: String) -> Result<WebSocketStream<S>>
++where
++    S: AsyncRead + AsyncWrite + Unpin,
+ {
+     // The handshake callback runs during the HTTP upgrade. We reject the
+     // connection unless it presents the exact token we wrote into the lock file,
+@@ -183,10 +196,22 @@ where
+             }
+         };
+ 
+-    let websocket = async_tungstenite::accept_hdr_async(stream, authorize)
++    async_tungstenite::accept_hdr_async(stream, authorize)
+         .await
+-        .context("websocket handshake failed")?;
++        .context("websocket handshake failed")
++}
+ 
++/// The serving half of [`serve_connection`].
++pub(crate) async fn serve_client<S, D, N>(
++    websocket: WebSocketStream<S>,
++    dispatcher: D,
++    notifications: N,
++) -> Result<()>
++where
++    S: AsyncRead + AsyncWrite + Unpin,
++    D: Dispatcher,
++    N: futures::Stream<Item = Value> + Unpin,
++{
+     let (mut outgoing, incoming) = websocket.split();
+     let mut incoming = incoming.fuse();
+     let mut notifications = notifications.fuse();
+@@ -447,7 +472,7 @@ mod tests {
+     #[test]
+     fn a_cancelled_request_is_dropped_and_the_connection_goes_on() {
+         use async_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+-        use futures::{SinkExt as _, StreamExt as _};
++        use futures::StreamExt as _;
+         use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+ 
+         block_on(async {
+@@ -834,7 +859,7 @@ mod tests {
+     #[test]
+     fn the_frame_loop_answers_requests_and_pings() {
+         use async_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+-        use futures::{SinkExt as _, StreamExt as _};
++        use futures::StreamExt as _;
+ 
+         block_on(async {
+             let (listener, port) = bind().await.expect("binding the test listener");
