@@ -15,7 +15,7 @@ inherit xdg
 # module is: the aes crate's VAES backend, since 0.54.0). PROVENANCE.txt inside
 # the tarball names the commit, every patch with its sha256, the toolchains and
 # the flags.
-EGIT_COMMIT="82c2690b36cd26636791e73126b94597a82556b4"
+EGIT_COMMIT="424843ec7fd80495be12ed3d7daaa4f4dbc4dacf"
 
 DESCRIPTION="Zeo - the Zed editor, rebranded, with the bentoo patch series (binary)"
 HOMEPAGE="https://github.com/zeo-workspace/zeo https://zed.dev"
@@ -62,6 +62,7 @@ KEYWORDS="-* ~amd64"
 # app-editors/zeo requires.
 # claude-agent-acp-plus >= 0.45.0 since 0.64.0: the first release with session/rewind, which
 # takes an edited message's own thread back (0450), as app-editors/zeo requires.
+# kyomei >= 0.10.1 since 0.64.1: its exit code says whether a badge left the folder (0478).
 IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice gnome kde pdf"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
@@ -95,8 +96,8 @@ RDEPEND="
 		media-fonts/noto
 		media-fonts/ubuntu-font-family
 	)
-	kekkai? ( >=sys-apps/kekkai-3.7.1-r1 )
-	kyomei? ( >=app-crypt/kyomei-0.10.0 )
+	kekkai? ( >=sys-apps/kekkai-3.10.0 )
+	kyomei? ( >=app-crypt/kyomei-0.10.1 )
 	azukari? ( app-crypt/azukari )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.45.0 )
 	voice? ( app-accessibility/whisper-models[base] )
