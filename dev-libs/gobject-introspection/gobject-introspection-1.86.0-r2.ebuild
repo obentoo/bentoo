@@ -65,6 +65,7 @@ BDEPEND="
 
 PATCHES=(
 	"${FILESDIR}"/${PN}-1.86.0-tests-setuptools.patch
+	"${FILESDIR}"/${PN}-1.86.0-typeof.patch
 )
 
 pkg_setup() {
