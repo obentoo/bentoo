@@ -3,9 +3,11 @@
 
 EAPI=8
 
-# Mirrored from ::gentoo only to add python3_15: no code change is needed
-# for it. Drop this copy once ::gentoo lists python3_15.
+# Mirrored from ::gentoo's -r2 to add python3_15 and the CVE-2026-111269 fix.
+# Drop this copy once ::gentoo lists python3_15 and ships that fix (3.0.20 has
+# no upstream release with it; ::gentoo's 4.0.8 does, but is masked there).
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
+# BENTOO-DIVERGENCE: PATCHES - backport of the CVE-2026-111269 fix from 4.0.7.
 PYTHON_COMPAT=( python3_{11..15} )
 VALA_USE_DEPEND="vapigen"
 inherit cmake dot-a python-any-r1 toolchain-funcs vala
@@ -62,6 +64,7 @@ DOCS=(
 PATCHES=(
 	"${FILESDIR}/${PN}-3.0.11-pkgconfig-libdir.patch"
 	"${FILESDIR}/${P}-cmake-minreqver-3.20.patch" # bug 964491
+	"${FILESDIR}/${P}-CVE-2026-111269.patch"
 )
 
 python_check_deps() {
