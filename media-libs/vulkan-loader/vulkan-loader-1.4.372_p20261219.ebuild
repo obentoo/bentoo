@@ -13,7 +13,7 @@ if [[ ${PV} == *9999* ]]; then
 else
 	EGIT_COMMIT="90d565276cbc7d7b50cebe24882ca7ee6515f009"
 	SRC_URI="https://github.com/KhronosGroup/${MY_PN}/archive/${EGIT_COMMIT}.tar.gz -> ${P}.tar.gz"
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~x86"
+	KEYWORDS="~amd64"
 	S="${WORKDIR}"/${MY_PN}-${EGIT_COMMIT}
 fi
 
@@ -22,6 +22,7 @@ HOMEPAGE="https://github.com/KhronosGroup/Vulkan-Loader"
 
 LICENSE="Apache-2.0"
 SLOT="0"
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE - layers, a convenience flag pulling the validation
 # layers in as PDEPEND. ::gentoo leaves installing them to the user.
 IUSE="layers wayland X"

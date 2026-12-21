@@ -2,6 +2,7 @@
 # Distributed under the terms of the GNU General Public License v2
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - strict-aliasing patch merged upstream in 51.0
 EAPI=8
 
@@ -12,7 +13,7 @@ HOMEPAGE="https://apps.gnome.org/Calculator/"
 
 LICENSE="GPL-3+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="+introspection test"
 
 # gtksourceview vapi definitions in dev-lang/vala itself are too old, and newer vala removes them

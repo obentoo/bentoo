@@ -2,6 +2,7 @@
 # Distributed under the terms of the GNU General Public License v2
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE - cdr dropped: upstream removed the burn backend in 1.62
 # BENTOO-DIVERGENCE: DEPEND - burn backend removed upstream in 1.62
 # BENTOO-DIVERGENCE: RDEPEND - udisks? ( sys-process/lsof ) for the new busy_processes_command option
@@ -16,7 +17,7 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/gvfs"
 LICENSE="LGPL-2+"
 SLOT="0"
 
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~loong ~mips ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 IUSE="afp archive bluray cdda elogind fuse +gcr keyring gnome-online-accounts gphoto2 +http ios mtp nfs onedrive policykit samba +sftp systemd test +udev udisks zeroconf"
 RESTRICT="!test? ( test )"
 # elogind/systemd only relevant to udisks (in v1.38.1)

@@ -1,4 +1,5 @@
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - const-whoops patch merged upstream in 2.90.0
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
@@ -13,7 +14,7 @@ HOMEPAGE="https://gnome.pages.gitlab.gnome.org/glibmm/"
 
 LICENSE="LGPL-2.1+"
 SLOT="2.68"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 IUSE="gtk-doc debug test"
 RESTRICT="!test? ( test )"
 

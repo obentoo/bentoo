@@ -4,6 +4,7 @@
 EAPI=8
 
 MY_PN=Vulkan-Headers
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit cmake
 
 if [[ ${PV} == *9999* ]]; then
@@ -12,7 +13,7 @@ if [[ ${PV} == *9999* ]]; then
 else
 	EGIT_COMMIT="b32b336a4e540ca06c830c48deee337b6f5bca20"
 	SRC_URI="https://github.com/KhronosGroup/${MY_PN}/archive/${EGIT_COMMIT}.tar.gz -> ${P}.tar.gz"
-	KEYWORDS="~amd64 ~arm ~arm64 ~hppa ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
+	KEYWORDS="~amd64"
 	S="${WORKDIR}"/${MY_PN}-${EGIT_COMMIT}
 fi
 

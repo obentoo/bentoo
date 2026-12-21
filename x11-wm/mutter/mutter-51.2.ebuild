@@ -2,6 +2,7 @@
 # Distributed under the terms of the GNU General Public License v2
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: SLOT - libmutter_api_version jumped 18 -> 51, so subslot 0/51
 # BENTOO-DIVERGENCE: DEPEND - 51.0 floors (schemas, wayland, protocols, libinput); glycin dropped upstream
 # BENTOO-DIVERGENCE: RDEPEND - follows DEPEND; glycin dropped upstream
@@ -22,7 +23,7 @@ if [[ ${PV} == 9999 ]]; then
 	EGIT_REPO_URI="https://gitlab.gnome.org/GNOME/mutter.git"
 	SLOT="0/51" # This can get easily out of date, but better than 9967
 else
-	KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
+	KEYWORDS="~amd64"
 	# 0/libmutter_api_version (meson.build: tracks the major version since 51)
 	# 0/libmutter_api_version - ONLY gnome-shell or anything using mutter-clutter-<api_version>.pc
 	# should use the subslot

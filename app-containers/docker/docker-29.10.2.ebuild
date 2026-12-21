@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit go-module linux-info optfeature systemd toolchain-funcs udev
 
 GIT_COMMIT=d47b4722349508a1cdad9fe684a649feedec33de
@@ -14,7 +15,7 @@ S="${WORKDIR}/moby-${PN}-v${PV}"
 
 LICENSE="Apache-2.0"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="apparmor btrfs +container-init cuda +overlay2 seccomp selinux systemd"
 
 DEPEND="

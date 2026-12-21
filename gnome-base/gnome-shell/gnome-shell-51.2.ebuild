@@ -1,6 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: REQUIRED_USE - 51.0 always needs a libsystemd provider (systemd or elogind), so ?? became ^^
 # BENTOO-DIVERGENCE: DEPEND - 51.0 meson.build adds librsvg, glycin-2, cairo, json-glib>=1.6; mutter :0/51
 # BENTOO-DIVERGENCE: RDEPEND - follows DEPEND; gnome-session and gdm floors >=51
@@ -18,7 +19,7 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/gnome-shell"
 
 LICENSE="GPL-2+ LGPL-2+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
+KEYWORDS="~amd64"
 
 IUSE="elogind gtk-doc +ibus +networkmanager pipewire selinux systemd test xwayland"
 # 51.0 always needs a libsystemd provider (libsystemd or libelogind)

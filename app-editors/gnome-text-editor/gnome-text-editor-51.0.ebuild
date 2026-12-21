@@ -5,6 +5,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org gnome2-utils meson xdg
 
 DESCRIPTION="A simple text editor for the GNOME desktop"
@@ -14,7 +15,7 @@ S="${WORKDIR}/gnome-text-editor-${PV/_/.}"
 LICENSE="GPL-3+ CC-BY-SA-3.0"
 SLOT="0"
 
-KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 
 IUSE="+editorconfig"
 

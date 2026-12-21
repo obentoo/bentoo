@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 PYTHON_COMPAT=( python3_{12..15} )
 inherit edo optfeature python-any-r1 wine
 
@@ -22,7 +23,7 @@ else
 		https://dl.winehq.org/wine/source/${WINE_SDIR}/${WINE_P}.tar.xz
 		https://github.com/wine-staging/wine-staging/archive/v${MY_PV}.tar.gz -> ${P}.tar.gz
 	"
-	KEYWORDS="-* ~amd64 ~arm64 ~x86"
+	KEYWORDS="~amd64"
 fi
 
 DESCRIPTION="Free implementation of Windows(tm) on Unix, with Wine-Staging patchset"

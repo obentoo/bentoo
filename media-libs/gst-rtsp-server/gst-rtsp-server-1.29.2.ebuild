@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gstreamer-meson verify-sig
 
 DESCRIPTION="A GStreamer based RTSP server"
@@ -10,7 +11,7 @@ HOMEPAGE="https://gstreamer.freedesktop.org/modules/gst-rtsp-server.html"
 SRC_URI+=" verify-sig? ( https://gstreamer.freedesktop.org/src/${GST_ORG_MODULE}/${GST_ORG_MODULE}-${PV}.tar.xz.asc )"
 
 LICENSE="LGPL-2+"
-KEYWORDS="~amd64 ~arm64 ~x86"
+KEYWORDS="~amd64"
 IUSE="examples +introspection static-libs"
 
 # gst-plugins-base for many used elements and API

@@ -3,6 +3,7 @@
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
 EAPI=8
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org gnome2-utils meson virtualx xdg
 
 DESCRIPTION="Manage your calendars with simple and modern interface"
@@ -10,7 +11,7 @@ HOMEPAGE="https://apps.gnome.org/Calendar/"
 
 LICENSE="GPL-3+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm64 ~loong ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 
 DEPEND="
 	>=dev-libs/libical-1.0.1:0=

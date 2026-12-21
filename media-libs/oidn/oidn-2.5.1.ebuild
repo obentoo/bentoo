@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: BDEPEND - PYTHON_COMPAT widened to 3.15. Python only runs
 # scripts/blob_to_cpp.py at build time, which works on both; ::gentoo stopping
 # at 3.13 kept dev-lang/python:3.13 installed on newer-only systems via
@@ -26,7 +27,7 @@ if [[ ${PV} = *9999* ]]; then
 	inherit git-r3
 else
 	SRC_URI="https://github.com/RenderKit/${PN}/releases/download/v${PV}/${P}.src.tar.gz -> ${P}.tar.gz"
-	KEYWORDS="amd64 -arm ~arm64 -ppc ~ppc64 -x86" # 64-bit-only
+	KEYWORDS="~amd64" # 64-bit-only
 fi
 
 LICENSE="Apache-2.0"

@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE - llvm_slot_23. The slot is opt-in downstream:
 # above _LLVM_NEWEST_STABLE the eclass will not make it a default, so
 # exposing it costs nothing and gives the newer slot a way in.
@@ -47,7 +48,7 @@ if [[ ${PV} == 9999 ]]; then
 else
 	GIT_COMMIT="05a72d92000b03034952e0216239ebdf4abb4503"
 	SRC_URI="https://gitlab.freedesktop.org/${PN}/${PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> ${MY_P}.tar.gz"
-	KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~x64-solaris"
+	KEYWORDS="~amd64"
 fi
 
 # This should be {CARGO_CRATE_URIS//.crate/.tar.gz} to correspond to the wrap files,

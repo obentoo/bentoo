@@ -5,6 +5,7 @@ EAPI=8
 
 DOCS_BUILDER="doxygen"
 DOCS_DIR="doc"
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit cmake-multilib docs
 
 DESCRIPTION="A minimalistic plugin API for video effects"
@@ -14,7 +15,7 @@ S="${WORKDIR}/frei0r-${PV}"
 
 LICENSE="GPL-2"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~hppa ~loong ~ppc ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="doc +facedetect +scale0tilt"
 
 RDEPEND="x11-libs/cairo[${MULTILIB_USEDEP}]

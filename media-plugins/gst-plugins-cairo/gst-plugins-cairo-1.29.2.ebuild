@@ -4,10 +4,11 @@
 EAPI=8
 GST_ORG_MODULE=gst-plugins-good
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gstreamer-meson
 
 DESCRIPTION="Video overlay plugin based on cairo for GStreamer"
-KEYWORDS="~amd64 ~arm64"
+KEYWORDS="~amd64"
 
 RDEPEND=">=x11-libs/cairo-1.10[glib,${MULTILIB_USEDEP}]"
 DEPEND="${RDEPEND}"

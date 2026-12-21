@@ -3,6 +3,7 @@
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
 
 EAPI=8
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 PYTHON_COMPAT=( python3_{12..15} )
 GNOME_ORG_MODULE="glib"
 
@@ -15,7 +16,7 @@ LICENSE="LGPL-2.1+"
 SLOT="0" # /usr/bin utilities that can't be parallel installed by their nature
 REQUIRED_USE="${PYTHON_REQUIRED_USE}"
 
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~m68k ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~arm64-macos ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 
 RDEPEND="${PYTHON_DEPS}"
 DEPEND="${RDEPEND}"

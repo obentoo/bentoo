@@ -5,6 +5,7 @@
 EAPI=8
 GNOME_ORG_MODULE="sysprof"
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org
 
 DESCRIPTION="Static library for sysprof capture data generation"
@@ -12,7 +13,7 @@ HOMEPAGE="https://www.sysprof.com/"
 
 LICENSE="GPL-3+ GPL-2+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm64 ~loong ~x86"
+KEYWORDS="~amd64"
 
 src_install() {
 	insinto /usr/share/dbus-1/interfaces/

@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - unpacker, because series 10 ships a .deb where
 # the 7.x in ::gentoo is a .tar.gz.
 # BENTOO-DIVERGENCE: DEFINED_PHASES - unpack is exported by the unpacker eclass
@@ -21,7 +22,7 @@ S="${WORKDIR}/usr/share/NX/packages/server"
 
 LICENSE="nomachine"
 SLOT="0"
-KEYWORDS="-* ~amd64 ~x86"
+KEYWORDS="~amd64"
 
 RDEPEND="
 	|| (

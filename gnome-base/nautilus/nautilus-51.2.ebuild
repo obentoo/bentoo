@@ -1,6 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - optional-gstreamer patch rebased onto 51.0.1
 # BENTOO-DIVERGENCE: DEPEND - 51.1 meson.build raises gtk4 to >= 4.24.0
 # BENTOO-DIVERGENCE: RDEPEND - 51.1 meson.build raises gtk4 to >= 4.24.0
@@ -16,7 +17,7 @@ HOMEPAGE="https://apps.gnome.org/Nautilus/"
 LICENSE="GPL-3+ LGPL-2.1+"
 SLOT="0"
 
-KEYWORDS="~amd64 ~arm ~arm64 ~ppc ~riscv ~x86"
+KEYWORDS="~amd64"
 
 IUSE="+cloudproviders gtk-doc gnome +gstreamer +introspection +previewer selinux"
 REQUIRED_USE="gtk-doc? ( introspection )"

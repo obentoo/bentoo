@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: version - ahead-of-::gentoo mirror of 5.6.2 at 5.8.0.
 # BENTOO-DIVERGENCE: IUSE - opencv added (5.8.0 HDR bracket alignment, otherwise
 #   automagic); wayland now also drives USE_WAYLAND (5.8.0 colour management).
@@ -45,7 +46,7 @@ else
 			)
 		)"
 
-	KEYWORDS="~amd64 ~arm64 -x86"
+	KEYWORDS="~amd64"
 	LANGS=" af de fi fr hu ja nb nl pl pt-BR ru sk sl sv uk zh-CN zh-TW"
 fi
 

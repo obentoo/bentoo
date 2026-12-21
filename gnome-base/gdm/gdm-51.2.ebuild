@@ -4,6 +4,7 @@
 EAPI=8
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: RDEPEND - display-manager-init carries the OpenRC script that starts gdm
 
 inherit desktop gnome.org gnome2-utils meson pam readme.gentoo-r1 systemd xdg
@@ -22,7 +23,7 @@ LICENSE="
 
 SLOT="0"
 
-KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
+KEYWORDS="~amd64"
 
 IUSE="audit debug branding elogind fprint plymouth selinux systemd test video_cards_nvidia +X"
 

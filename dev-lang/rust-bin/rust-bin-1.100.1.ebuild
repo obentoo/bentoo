@@ -37,7 +37,7 @@ else
 			$(rust_arch_uri aarch64-unknown-none-softfloat "rust-std-${PV}")
 		)
 	"
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~s390 ~x86"
+	KEYWORDS="~amd64"
 fi
 
 GENTOO_BIN_BASEURI="https://github.com/projg2/rust-bootstrap/releases/download/${PVR}" # omit trailing slash

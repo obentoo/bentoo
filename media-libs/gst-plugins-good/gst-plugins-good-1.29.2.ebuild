@@ -4,6 +4,7 @@
 EAPI=8
 GST_ORG_MODULE="gst-plugins-good"
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - no virtualx in this ebuild's inherit line, where
 # ::gentoo lists it. Cosmetic, and checked rather than assumed: gstreamer-meson
 # .eclass does "inherit virtualx" itself, in the branch taken by a top-level
@@ -23,7 +24,7 @@ HOMEPAGE="https://gstreamer.freedesktop.org/"
 SRC_URI+=" verify-sig? ( https://gstreamer.freedesktop.org/src/${GST_ORG_MODULE}/${GST_ORG_MODULE}-${PV}.tar.xz.asc )"
 
 LICENSE="LGPL-2.1+"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 IUSE="+orc"
 
 # Old media-libs/gst-plugins-ugly blocker for xingmux moving from ugly->good

@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - go-env, which go-module already pulls in. It is
 # named here because src_unpack below calls go-env_set_compile_environment
 # directly; without the explicit inherit pkgcheck reports IndirectInherits.
@@ -26,7 +27,7 @@ SRC_URI="
 
 LICENSE="BSD MIT"
 SLOT="${PV}"
-KEYWORDS="~amd64 ~arm64"
+KEYWORDS="~amd64"
 
 RESTRICT="test" # tests require more work, but chromium needs esbuild already.
 

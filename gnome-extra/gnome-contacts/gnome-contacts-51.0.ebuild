@@ -4,6 +4,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org gnome2-utils meson vala xdg
 
 DESCRIPTION="GNOME contact management application"
@@ -11,7 +12,7 @@ HOMEPAGE="https://apps.gnome.org/Contacts/"
 
 LICENSE="GPL-2+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="+gnome-online-accounts"
 
 VALA_DEPEND="

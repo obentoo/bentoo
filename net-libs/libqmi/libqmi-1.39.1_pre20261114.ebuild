@@ -9,7 +9,7 @@ if [[ ${PV} == "9999" ]] ; then
 else
 	GIT_COMMIT="1cad48593c8335b9b18992f97bf5320b110a112a"
 	SRC_URI="https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/archive/${GIT_COMMIT}/libqmi-${GIT_COMMIT}.tar.gz"
-	KEYWORDS="amd64 arm arm64 ~loong ~mips ppc ppc64 ~riscv x86"
+	KEYWORDS="~amd64"
 	S="${WORKDIR}/libqmi-${GIT_COMMIT}"
 fi
 
@@ -30,6 +30,7 @@ LICENSE="LGPL-2"
 # The revision bump is not cosmetic. Correcting the subslot alone changes what
 # FUTURE consumers record; only a new revision makes portage re-emerge the ones
 # already installed against the wrong value.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: SLOT - subslot 0/5.12 where ::gentoo has 0/5.11. It tracks
 # the libqmi-glib soname, which moved in this snapshot. Follows the version.
 SLOT="0/5.12"

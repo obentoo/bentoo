@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit go-module linux-info
 
 # update on bump, look for commit ID on release tag.
@@ -15,7 +16,7 @@ SRC_URI="https://github.com/opencontainers/${PN}/archive/v${PV}.tar.gz -> ${P}.t
 
 LICENSE="Apache-2.0 BSD-2 BSD MIT"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="apparmor +seccomp selinux test"
 
 # tests need busybox binary, and portage namespace

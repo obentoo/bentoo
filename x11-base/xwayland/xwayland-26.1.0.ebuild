@@ -13,7 +13,7 @@ else
 	# BENTOO-DIVERGENCE: KEYWORDS - ::gentoo leaves release candidates
 	# (x.y.99.9xx) unkeyworded, so its copy of this same PV is uninstallable
 	# without "**". Shipping the 26 RC keyworded is why this mirror exists.
-	KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86"
+	KEYWORDS="~amd64"
 fi
 
 DESCRIPTION="Standalone X server running under Wayland"

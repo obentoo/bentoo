@@ -1,6 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: DEPEND - 4.24.0 meson.build raises gtk4 to >= 4.23.4 and glibmm to >= 2.89.0
 # BENTOO-DIVERGENCE: RDEPEND - 4.24.0 meson.build raises gtk4 to >= 4.23.4 and glibmm to >= 2.89.0
 # BENTOO-DIVERGENCE: PYTHON_COMPAT - python3_15 added (build-time python-any-r1 only)
@@ -15,7 +16,7 @@ HOMEPAGE="https://gtkmm.gnome.org/en/index.html"
 
 LICENSE="LGPL-2.1+"
 SLOT="4.0"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 IUSE="gtk-doc test vulkan"
 
 RESTRICT="!test? ( test )"

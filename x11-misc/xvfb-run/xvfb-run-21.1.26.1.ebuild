@@ -13,7 +13,8 @@ S="${WORKDIR}"/
 
 LICENSE="GPL-2+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~x86"
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
+KEYWORDS="~amd64"
 
 BDEPEND="dev-util/patchutils"
 RDEPEND="x11-apps/xauth

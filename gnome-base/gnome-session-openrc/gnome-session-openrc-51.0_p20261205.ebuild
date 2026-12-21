@@ -1,6 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 # Snapshot of upstream master named for the GNOME series it serves: upstream has no v51 tag yet.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: SRC_URI - pinned upstream master commit instead of the v50.0 tag
 # BENTOO-DIVERGENCE: PATCHES - the DCONF_PROFILE leader patch ::gentoo carries is already in this commit
 # BENTOO-DIVERGENCE: DEPEND - new pam_gnome_session_openrc module needs sys-libs/pam and librc
@@ -19,7 +20,7 @@ S="${WORKDIR}/${PN}-${COMMIT}"
 
 LICENSE="GPL-2+"
 SLOT="0"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 
 COMMON_DEPEND="
 	>=dev-libs/glib-2.82.0:2

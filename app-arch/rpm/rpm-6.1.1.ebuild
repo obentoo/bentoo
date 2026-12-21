@@ -4,6 +4,7 @@
 EAPI=8
 
 LUA_COMPAT=( lua5-{3,4} )
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PYTHON_COMPAT - python3_15 added: without it USE=python
 # cannot be satisfied on a python3_15-only profile (python_single_target).
 PYTHON_COMPAT=( python3_{11..15} )
@@ -19,7 +20,7 @@ SRC_URI="https://github.com/rpm-software-management/rpm/releases/download/${P}-r
 
 LICENSE="GPL-2 LGPL-2"
 SLOT="0"
-KEYWORDS="~alpha amd64 arm arm64 ~hppa ~loong ~mips ppc ppc64 ~riscv ~s390 ~sparc x86"
+KEYWORDS="~amd64"
 IUSE="acl audit bzip2 caps berkdb doc dbus iconv lzma nls openmp python
 	readline selinux +sequoia +sqlite +zstd"
 REQUIRED_USE="

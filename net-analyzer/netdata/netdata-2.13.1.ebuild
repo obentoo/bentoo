@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
 PYTHON_COMPAT=( python3_{12..15} )
 
@@ -24,7 +25,7 @@ else
 	S="${WORKDIR}/${PN}-v${PV}"
 	# No ~riscv: sci-libs/dlib, now a system dependency, is not keyworded there.
 	# The bundled-dlib build this replaced had it; ::gentoo never did.
-	KEYWORDS="~amd64 ~arm64 ~ppc64 ~x86"
+	KEYWORDS="~amd64"
 fi
 
 DESCRIPTION="Linux real time system monitoring, done right!"

@@ -115,7 +115,7 @@ BUMP_LIBRARIES=(
 
 LICENSE="BSD"
 SLOT="0/${PV}"
-KEYWORDS="~amd64 ~arm64"
+KEYWORDS="~amd64"
 IUSE="big-endian doc elfutils ghcbootstrap ghcmakebinary +gmp llvm numa profile test unregisterised"
 RESTRICT="!test? ( test )"
 
@@ -135,6 +135,7 @@ RDEPEND="
 "
 
 DEPEND="${RDEPEND}"
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: BDEPEND - dev-haskell/alex under ghcbootstrap, required to
 # bootstrap series 9.14; ::gentoo stops at 9.8.4 and needs no such entry.
 BDEPEND="

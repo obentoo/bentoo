@@ -12,6 +12,7 @@ CRATES="
 RUST_MIN_VER="1.92.0"
 RUST_MULTILIB=1
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - toolchain-funcs, which ::gentoo leaves out while
 # still calling tc-is-cross-compiler in multilib_src_configure; it only works there
 # because another eclass happens to inherit it. Declared here so the call does
@@ -30,7 +31,7 @@ LICENSE+="
 "
 
 SLOT="2"
-KEYWORDS="amd64 arm arm64 ~loong ppc ppc64 ~riscv ~s390 ~sparc x86"
+KEYWORDS="~amd64"
 
 IUSE="avif gtk-doc +introspection test +vala"
 RESTRICT="!test? ( test )"

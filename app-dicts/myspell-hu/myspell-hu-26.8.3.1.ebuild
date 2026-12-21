@@ -33,6 +33,7 @@ MYSPELL_THES=(
 # BDEPEND and triggered a QA notice at unpack time.
 RPM_COMPRESS_TYPE="xz"
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit rpm myspell-r2
 
 DESCRIPTION="Hungarian dictionaries for myspell/hunspell"
@@ -54,7 +55,7 @@ SRC_URI="
 
 LICENSE="GPL-3 GPL-2 LGPL-2.1 MPL-1.1"
 SLOT="0"
-KEYWORDS="~alpha amd64 arm arm64 ~hppa ~loong ~mips ppc ppc64 ~riscv ~sparc x86"
+KEYWORDS="~amd64"
 IUSE=""
 
 src_unpack() {

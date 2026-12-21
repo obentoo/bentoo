@@ -5,6 +5,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT (the build-time
 # defusedxml script runs on 3.15 unchanged).
 # BENTOO-DIVERGENCE: REQUIRED_USE - the same python3_15, through PYTHON_REQUIRED_USE.
@@ -32,7 +33,7 @@ LICENSE="NVIDIA-CUDA"
 SLOT="0/${PV}" # UNSLOTTED
 # SLOT="${PV}" # SLOTTED
 
-KEYWORDS="-* ~amd64 ~arm64"
+KEYWORDS="~amd64"
 # BENTOO-DIVERGENCE: IUSE - examples, which ::gentoo does not expose. The
 # runfile ships Demo_Suite (the CUDA sample binaries) and nvprof; ::gentoo
 # drops Demo_Suite unconditionally, so there is no way to get the samples from

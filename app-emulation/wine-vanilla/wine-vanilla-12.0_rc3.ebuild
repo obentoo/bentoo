@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit optfeature wine
 
 WINE_GECKO=2.47.4
@@ -18,7 +19,7 @@ else
 	(( $(ver_cut 2) )) && WINE_SDIR=$(ver_cut 1).x || WINE_SDIR=$(ver_cut 1).0
 	SRC_URI="https://dl.winehq.org/wine/source/${WINE_SDIR}/wine-${MY_PV}.tar.xz"
 	S=${WORKDIR}/wine-${MY_PV}
-	KEYWORDS="-* ~amd64 ~arm64 ~x86"
+	KEYWORDS="~amd64"
 fi
 
 DESCRIPTION="Free implementation of Windows(tm) on Unix, without external patchsets"

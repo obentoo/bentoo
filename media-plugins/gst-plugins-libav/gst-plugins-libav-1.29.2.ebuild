@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - no virtualx in this ebuild's inherit line, where
 # ::gentoo lists it. Cosmetic, and checked rather than assumed: gstreamer-meson
 # .eclass does "inherit virtualx" itself, in the branch taken by a top-level
@@ -26,7 +27,7 @@ S="${WORKDIR}/${MY_P}"
 
 LICENSE="LGPL-2+"
 SLOT="1.0"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 
 # 1.24.11 unconditionally used new audio channel layouts added in ffmpeg-4.4;
 # 1.24.12 will build time check first. As we don't have older in tree anymore, just dep on it.

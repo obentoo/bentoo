@@ -7,6 +7,7 @@ EAPI=8
 # (see https://gitweb.gentoo.org/proj/lua-patches.git).
 # Using upstream tarball; src_compile and src_install are custom
 # to handle shared library and slotted installation.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - toolchain-funcs where ::gentoo has libtool. No
 # Gentoo autotools-patched tarball exists for 5.5, so this drives upstream's
 # Makefile with tc-getCC and friends instead of running elibtoolize.
@@ -22,7 +23,7 @@ SRC_URI="https://www.lua.org/ftp/${P}.tar.gz"
 
 LICENSE="MIT"
 SLOT="5.5"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~m68k ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 IUSE="+deprecated readline"
 
 DEPEND="

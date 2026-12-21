@@ -16,7 +16,7 @@ SLOT="0"
 # an odd minor (1.15, 1.17, 1.19) and marks the GitHub releases as prereleases,
 # stabilising into the next even one (1.20). Keep it entirely ~arch: the stable
 # counterpart lives in flatpak-1.18.1.ebuild, released the same day.
-KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="doc introspection policykit seccomp systemd test X"
 RESTRICT="!test? ( test )"
 
@@ -84,6 +84,7 @@ pkg_setup() {
 	python-any-r1_pkg_setup
 }
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: tests/make-test-runtime.sh copies /usr/lib/locale/C.*
 # without a guard, so the test runtime build dies on a host where that glob
 # matches nothing. ::gentoo's flatpak-1.18.1-test.patch (files/${PN}-test-

@@ -22,7 +22,7 @@ else
 	SRC_URI="
 		https://github.com/AcademySoftwareFoundation/${PN}/archive/v${PV}.tar.gz -> ${P}.tar.gz
 	"
-	KEYWORDS="~amd64 ~arm ~arm64 ~ppc64 ~riscv ~x86"
+	KEYWORDS="~amd64"
 fi
 
 LICENSE="MPL-2.0"
@@ -47,6 +47,7 @@ CPU_FEATURES=(
 # default; this is 13.0.0 and offers abi14..abi11 with abi13 default. Identical
 # generative code, different input. Nothing here was hand-written, and aligning
 # any of it would mean un-bumping the package.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: DEPEND - dev-libs/c-blosc only under USE=blosc, and no
 # dev-libs/log4cplus: 14.0.0 removed log4cplus support (see PATCHES below).
 # BENTOO-DIVERGENCE: RDEPEND - the same c-blosc/log4cplus change.

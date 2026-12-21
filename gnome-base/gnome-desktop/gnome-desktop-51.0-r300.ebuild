@@ -4,6 +4,7 @@
 EAPI=8
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: SLOT - 51.0 compat_libversion 20 -> 21, so subslot 3/21
 # BENTOO-DIVERGENCE: IUSE - slot-3 vs ::gentoo slot-4 artifact; same as ::gentoo 44.5-r300
 # BENTOO-DIVERGENCE: DEPEND - slot-3 vs ::gentoo slot-4 artifact; same as ::gentoo 44.5-r300
@@ -16,7 +17,7 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/gnome-desktop/"
 
 LICENSE="GPL-2+ LGPL-2+ FDL-1.1+"
 SLOT="3/21" # subslot = libgnome-desktop-3 soname version
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 IUSE="debug +introspection seccomp systemd udev"
 
 COMMON_DEPEND="

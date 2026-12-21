@@ -5,6 +5,7 @@ EAPI=8
 
 GST_ORG_MODULE=gst-plugins-good
 PYTHON_COMPAT=( python3_{12..15} )
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - plain meson, not gstreamer-meson. This package
 # carves one plugin out of the gst-plugins-good tarball (GST_ORG_MODULE above);
 # the eclass would configure and build the whole module.
@@ -19,7 +20,7 @@ S="${WORKDIR}/${GST_ORG_MODULE}-${PV}"
 
 LICENSE="GPL-2"
 SLOT="1.0"
-KEYWORDS="~amd64 ~arm64 ~loong ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 IUSE="X"
 
 RESTRICT="test"

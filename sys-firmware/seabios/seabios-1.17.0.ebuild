@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: BDEPEND - PYTHON_COMPAT now matches ::gentoo's 1.16.3
 # ({12..15}); the build scripts (scripts/*.py) run fine on 3.15. What still
 # differs is sys-power/iasl, gone because 1.17.0 dropped the built-in DSDT and
@@ -21,7 +22,7 @@ if [[ ${PV} == *9999* || -n "${EGIT_COMMIT}" ]] ; then
 	inherit git-r3
 else
 	SRC_URI="https://www.seabios.org/downloads/${P}.tar.gz"
-	KEYWORDS="~alpha ~amd64 ~arm64 ~loong ~m68k ~mips ~ppc ~ppc64 ~x86"
+	KEYWORDS="~amd64"
 fi
 
 DESCRIPTION="Open Source implementation of a 16-bit x86 BIOS"

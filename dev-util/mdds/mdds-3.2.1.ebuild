@@ -10,7 +10,7 @@ else
 	# For 3.0.0, it mysteriously redirects to 2.0.0
 	#SRC_URI="https://kohei.us/files/${PN}/src/${P}.tar.xz"
 	SRC_URI="https://gitlab.com/api/v4/projects/mdds%2Fmdds/packages/generic/source/${PV}/${P}.tar.xz"
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~x86"
+	KEYWORDS="~amd64"
 fi
 inherit autotools toolchain-funcs
 
@@ -32,6 +32,7 @@ BDEPEND="
 	test? ( dev-util/dejagnu )
 "
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - the 3.0.0 buildsystem patch is byte-identical
 # to ::gentoo's and kept; the 3.2.1 one is ours, because ::gentoo has no
 # 3.2.1 to patch.

@@ -4,6 +4,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org gnome2-utils meson vala xdg
 
 DESCRIPTION="Clocks application for GNOME"
@@ -11,7 +12,7 @@ HOMEPAGE="https://apps.gnome.org/Clocks/"
 
 LICENSE="GPL-2+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm64 ~ppc64 ~riscv ~x86"
+KEYWORDS="~amd64"
 
 RDEPEND="
 	>=dev-libs/glib-2.72:2

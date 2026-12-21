@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE - llvm_slot_23, kept in lockstep with media-libs/mesa.
 # The slot is opt-in downstream: above _LLVM_NEWEST_STABLE the eclass will not
 # make it a default.
@@ -29,7 +30,7 @@ else
 	GIT_COMMIT="05a72d92000b03034952e0216239ebdf4abb4503"
 	S="${WORKDIR}/mesa-${GIT_COMMIT}"
 	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> ${PF}.tar.gz"
-	KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
+	KEYWORDS="~amd64"
 fi
 
 LICENSE="MIT"

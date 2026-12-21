@@ -52,7 +52,7 @@ SLOT="0"
 # .deb for. The "-*" is not narrowing for its own sake: there is no source to
 # build, so an arch with no .deb has nothing to install. SRC_URI names exactly
 # amd64 and arm64.
-KEYWORDS="-* ~amd64 ~arm64"
+KEYWORDS="~amd64"
 # elogind is default-on so the package still merges out of the box on a plain
 # OpenRC profile. Neither flag is default there -- elogind comes from the
 # desktop target and systemd from systemd profiles -- so without this default

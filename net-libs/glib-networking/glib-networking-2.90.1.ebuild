@@ -5,6 +5,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org gnome2-utils meson-multilib xdg
 
 DESCRIPTION="Network-related giomodules for glib"
@@ -12,7 +13,7 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/glib-networking"
 LICENSE="LGPL-2.1+"
 SLOT="0"
 
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 
 IUSE="+gnome +libproxy +ssl test"
 RESTRICT="!test? ( test )"

@@ -5,6 +5,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit font gnome.org meson
 
 DESCRIPTION="The typefaces for GNOME"
@@ -13,7 +14,7 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/adwaita-fonts"
 LICENSE="OFL-1.1"
 SLOT="0"
 
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 
 # This ebuild does not install any binaries
 RESTRICT="binchecks strip"

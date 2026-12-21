@@ -4,6 +4,7 @@
 EAPI=8
 
 MY_PN=SPIRV-Headers
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit cmake
 
 if [[ ${PV} == *9999* ]]; then
@@ -21,7 +22,7 @@ else
 	# revisions would fetch different content into one distfile name.
 	EGIT_COMMIT="ce4f29cd5a7b810166292fcf2bb0f7fb9918c60e"
 	SRC_URI="https://github.com/KhronosGroup/${MY_PN}/archive/${EGIT_COMMIT}.tar.gz -> ${PF}.tar.gz"
-	KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86"
+	KEYWORDS="~amd64"
 	S="${WORKDIR}"/${MY_PN}-${EGIT_COMMIT}
 fi
 

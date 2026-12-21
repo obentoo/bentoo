@@ -24,7 +24,7 @@ LICENSE="PHP-3.01
 SLOT="$(ver_cut 1-2)"
 # BENTOO-DIVERGENCE: KEYWORDS - 8.5.13's stable keywords made testing (~); a new .0 slot
 # is never stable, and uriparser-1.0.3 is ~amd64-only in ::gentoo (stable deps nonsolvable).
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~x64-macos"
+KEYWORDS="~amd64"
 
 # We can build the following SAPIs in the given order.
 ALL_SAPIS=( embed cli cgi fpm apache2 phpdbg )

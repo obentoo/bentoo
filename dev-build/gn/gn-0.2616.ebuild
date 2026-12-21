@@ -4,6 +4,7 @@
 EAPI=8
 PYTHON_COMPAT=( python3_{11..15} )
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - none, where ::gentoo carries
 # gn-0.2374-test-iwyu.patch. Verified 2026-09-07: it reverse-applies cleanly
 # against the 0.2501 tarball this overlay hosts, so the change is already in.
@@ -39,7 +40,7 @@ else
 	# PV swap: the tarball must be generated and published first, which is why
 	# the autoupdate record for this package carries hold = true.
 	SRC_URI="https://distfiles.obentoo.org/${P}.tar.xz"
-	KEYWORDS="~amd64 ~arm64 ~loong ~ppc64 ~riscv ~x86"
+	KEYWORDS="~amd64"
 fi
 
 LICENSE="BSD"

@@ -15,6 +15,7 @@ RUBY_FAKEGEM_EXTRADOC="README.md"
 RUBY_FAKEGEM_EXTRAINSTALL="libexec"
 RUBY_FAKEGEM_GEMSPEC="erb.gemspec"
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit ruby-fakegem
 
 DESCRIPTION="An easy to use but powerful templating system for Ruby"
@@ -23,7 +24,7 @@ SRC_URI="https://github.com/ruby/erb/archive/v${PV}.tar.gz -> ${P}.tar.gz"
 
 LICENSE="|| ( Ruby-BSD BSD-2 )"
 SLOT="$(ver_cut 1)"
-KEYWORDS="~alpha amd64 arm arm64 ~hppa ~loong ~mips ppc ppc64 ~riscv ~s390 ~sparc x86 ~arm64-macos ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 
 all_ruby_prepare() {
 	sed -e "s:_relative ': './:" \

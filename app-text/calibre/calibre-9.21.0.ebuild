@@ -7,6 +7,7 @@ EAPI=8
 # aborts on anything older, so the list cannot reach below 3.14. python3_15 is
 # in: Fedora rawhide builds this same 9.17.0 against Python 3.15 with no
 # 3.15-specific patch.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE_DEFAULTS - the single-target default comes from
 # python3_{14..15} alone: calibre 9.x sets requires-python = ">=3.14", so the
 # compat list below cannot reach down to ::gentoo's 3.12 and 3.13.
@@ -43,7 +44,7 @@ LICENSE="
 	PSF-2
 "
 SLOT="0"
-KEYWORDS="~amd64 ~arm64"
+KEYWORDS="~amd64"
 # BENTOO-DIVERGENCE: IUSE - no python_single_target_python3_12 or _13, which
 # ::gentoo's 8.15 still exposes. Same cause as the REQUIRED_USE tag below: the
 # calibre 9 series needs Python 3.14, so those two targets cannot build it and

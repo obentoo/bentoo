@@ -3,6 +3,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit edo flag-o-matic multilib-minimal
 
 DESCRIPTION="Full Database Encryption for SQLite"
@@ -14,7 +15,7 @@ SRC_URI="https://github.com/sqlcipher/${PN}/archive/v${PV}.tar.gz -> ${P}.tar.gz
 
 LICENSE="BSD"
 SLOT="0"
-KEYWORDS="amd64 ~arm64 x86"
+KEYWORDS="~amd64"
 IUSE="debug libedit readline tcl test"
 # Testsuite requires compilation with TCL, bug #582584
 REQUIRED_USE="

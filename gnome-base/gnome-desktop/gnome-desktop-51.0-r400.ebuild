@@ -4,6 +4,7 @@
 EAPI=8
 
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: LICENSE - qr? ( MIT ) for the qrcodegen subproject vendored in the 51.0 tarball
 # BENTOO-DIVERGENCE: IUSE - +qr builds libgnome-qr-gtk-4, hard-required by gnome-control-center 51
 inherit gnome.org meson xdg
@@ -13,7 +14,7 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/gnome-desktop/"
 
 LICENSE="GPL-2+ LGPL-2+ FDL-1.1+ qr? ( MIT )"
 SLOT="4/2" # subslot = libgnome-desktop-4 soname version
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
+KEYWORDS="~amd64"
 IUSE="debug gtk-doc +qr seccomp systemd udev"
 
 COMMON_DEPEND="

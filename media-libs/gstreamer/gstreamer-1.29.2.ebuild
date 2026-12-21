@@ -5,6 +5,7 @@ EAPI=8
 
 RUST_OPTIONAL=1
 RUST_MIN_VER=1.48
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: INHERIT - no virtualx in this ebuild's inherit line, where
 # ::gentoo lists it. Cosmetic, and checked rather than assumed: gstreamer-meson
 # .eclass does "inherit virtualx" itself, in the branch taken by a top-level
@@ -20,7 +21,7 @@ SRC_URI+=" verify-sig? ( https://${PN}.freedesktop.org/src/${PN}/${P}.tar.xz.asc
 
 LICENSE="LGPL-2+"
 SLOT="1.0"
-KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~sparc ~x86 ~x64-macos ~x64-solaris"
+KEYWORDS="~amd64"
 IUSE="+caps +introspection ptp unwind"
 
 # gstreamer-1.22.x requires 2.62, but 2.64 is strongly recommended

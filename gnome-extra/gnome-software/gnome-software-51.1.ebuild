@@ -1,6 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 # GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - flatpak self-test patch dropped: the test was rewritten upstream
 
 EAPI=8
@@ -12,7 +13,7 @@ HOMEPAGE="https://apps.gnome.org/Software"
 
 LICENSE="GPL-2+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm64 ~loong ~x86"
+KEYWORDS="~amd64"
 IUSE="dkms flatpak +firmware gtk-doc sysprof udev snap test"
 
 RDEPEND="

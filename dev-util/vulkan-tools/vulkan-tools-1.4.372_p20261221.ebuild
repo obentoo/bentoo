@@ -14,10 +14,11 @@ if [[ ${PV} == *9999* ]]; then
 else
 	EGIT_COMMIT="943972d034188d889c627165710fbc5db49c62f2"
 	SRC_URI="https://github.com/KhronosGroup/${MY_PN}/archive/${EGIT_COMMIT}.tar.gz -> ${PF}.tar.gz"
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv"
+	KEYWORDS="~amd64"
 	S="${WORKDIR}"/${MY_PN}-${EGIT_COMMIT}
 fi
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: PATCHES - none, where ::gentoo carries
 # vulkan-tools-1.4.357.0-libcxx-23.patch. That patch backports upstream commit
 # 462d9819 "vulkaninfo: add missing <ctime> include" onto their 1.4.357.0.

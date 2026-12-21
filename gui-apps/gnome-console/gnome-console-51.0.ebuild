@@ -4,6 +4,7 @@
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 inherit gnome.org gnome2-utils meson virtualx xdg
 
 DESCRIPTION="A simple user-friendly terminal emulator for the GNOME desktop"
@@ -11,7 +12,7 @@ HOMEPAGE="https://apps.gnome.org/Console/ https://gitlab.gnome.org/GNOME/console
 
 LICENSE="LGPL-3+"
 SLOT="0"
-KEYWORDS="~amd64 ~arm64 ~loong"
+KEYWORDS="~amd64"
 IUSE="test"
 RESTRICT="!test? ( test )"
 
