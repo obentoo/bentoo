@@ -1717,6 +1717,11 @@ KEYWORDS="~amd64"
 # claude-agent-acp-plus group (its wiring sits beside 0035's), so it needs that
 # flag, and nothing else.
 #
+# containers was added on 2026-12-21: patch 0489, a dock panel with the open
+# project's Docker Compose containers -- state, logs, start, stop, restart and
+# published ports. On by default (operator); it needs no other flag, and pulls in
+# nothing: it runs the docker or podman already installed, and says so when none is.
+#
 # voice was added on 2026-10-19 (story 044): patch 0067, dictation into the
 # agent composer -- a microphone button and ctrl-alt-v, transcribed on this
 # machine by whisper.cpp (whisper-rs), the text left unsent. On by default; it
@@ -1755,7 +1760,7 @@ KEYWORDS="~amd64"
 # `telemetry.diagnostics` and `telemetry.metrics` are false.
 # neovim only serves the vim tests, so it needs test.
 IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
-	+claude-code-ide +devtools-bridge +devtools-panel +epic +extensions-cli inspector
+	+claude-code-ide +containers +devtools-bridge +devtools-panel +epic +extensions-cli inspector
 	+azukari +kekkai +kyomei +mimalloc neovim +remote-server +system-node telemetry test tracy
 	+voice +wayland gnome kde pdf"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
@@ -2211,8 +2216,13 @@ src_prepare() {
 		"${FILESDIR}/0470-project-which-files-a-jailed-agent-writes-is-asked-without-the-jail.patch"
 		# 0481 (0.64.1): serde_json and wasmtime at the patch releases that fix published advisories.
 		"${FILESDIR}/0481-cargo-serde-json-1-0-157-and-wasmtime-48-0-12-carry-their-published-fixes.patch"
+		# 0482-0483 (zeo#1): hooks.json, hooks only the native agent runs, and a switch for Claude Code's.
+		"${FILESDIR}/0482-agent-hooks-json-the-hooks-only-zeo-s-own-agent-runs-and-a-switch-for-claude-code-s.patch"
+		"${FILESDIR}/0483-zeo-i18n-the-catalog-follows-the-hooks-file-s-notice-and-action-in-sixteen-languages.patch"
 		# 0486 (0.64.1): the search row Zed 424843ec added, in sixteen languages.
 		"${FILESDIR}/0486-zeo-i18n-the-catalog-follows-zed-424843ec-2-new-strings-in-sixteen-languages.patch"
+		# 0487: an ACP v2 session starts with an MCP server named by a bare program (npx, uvx).
+		"${FILESDIR}/0487-agent-servers-project-an-acp-v2-session-starts-with-an-mcp-server-named-by-a-bare-program.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2819,6 +2829,8 @@ src_prepare() {
 			# 0448 (r30 stage 5): on an empty thread the /btw card floats on the composer's toolbar.
 			"${FILESDIR}/0444-settings-ui-the-zeo-edit-badge-badges-in-the-navbar-and-a-guard-for-rows-without-one.patch"
 			"${FILESDIR}/0445-settings-ui-zeo-i18n-the-settings-that-lived-in-settings-json-only-get-their-rows.patch"
+			# 0484 (zeo#1): the Settings row of 0482's switch.
+			"${FILESDIR}/0484-settings-ui-zeo-i18n-a-row-for-claude-code-s-hooks-in-the-native-agent.patch"
 			# 0485 (0.64.1): links open with a browser picked from the installed ones, private if asked.
 			"${FILESDIR}/0485-settings-ui-workspace-open-links-with-lists-the-installed-browsers-and-opens-private-windows.patch"
 			"${FILESDIR}/0448-agent-ui-on-an-empty-thread-the-btw-card-floats-on-the-composer-s-toolbar.patch"
@@ -3232,6 +3244,8 @@ src_prepare() {
 			"${FILESDIR}/0307-project-an-mcp-server-entry-already-wrapped-in-azukari-is-not-wrapped-again.patch"
 			# 0311 (0.52.0): 0270's two reasons come from 0310's ZeoServerError, so they are translated.
 			"${FILESDIR}/0311-project-0270-s-azukari-reasons-come-from-zeoservererror.patch"
+			# 0488: an external agent's own copy of such a server is started through azukari too.
+			"${FILESDIR}/0488-agent-servers-project-an-external-agent-starts-an-mcp-server-with-secret-references-through-azukari.patch"
 		)
 	fi
 	if use azukari && use kekkai; then
@@ -3283,6 +3297,12 @@ src_prepare() {
 		PATCHES+=(
 			"${FILESDIR}/0480-settings-ui-secret-vault-a-key-moves-to-the-vault-beside-others-and-files-are-opened-checked.patch"
 		)
+	fi
+
+	# 0489 (operator, 2026-12-21): the Containers panel -- the open project's Docker Compose
+	# containers as cards, through the docker or podman command line. Its own group, last.
+	if use containers; then
+		PATCHES+=( "${FILESDIR}/0489-containers-panel-a-dock-panel-of-the-project-s-containers.patch" )
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary

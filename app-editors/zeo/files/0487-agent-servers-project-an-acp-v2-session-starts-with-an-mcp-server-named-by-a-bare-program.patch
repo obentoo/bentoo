@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zed-patches <zed-patches@localhost>
+Date: Mon, 21 Dec 2026 22:06:26 -0300
+Subject: [PATCH] agent_servers, project: an ACP v2 session starts with an MCP
+ server named by a bare program
+
+Operator, 2026-12-21: neither Zed's own Claude Agent nor Codex opened a
+thread, "MCP stdio command must be absolute". ACP v2 requires the command of
+a stdio MCP server to be an absolute path, and settings name it the way every
+MCP README does: `npx`, `uvx`. session_context refused the whole session for
+one such server. Zeo meets it because 0001 turns acp-beta on for everyone, so
+every agent is offered v2 first; Claude Agent 0.119.0 and Codex ACP 2.5.0
+accept it, Claude Agent (Plus) speaks v1, which has no such check. Upstream's
+main still has the refusal (2026-12-21).
+
+Now the program is found as a shell would -- the server's own PATH variable,
+else Zeo's, from the session's folder -- and its absolute path is sent. A
+server whose program is not found is left out with one warning in the log
+(event=mcp_server_left_out) and the session starts: the MCP Servers page
+already shows that server failing, since Zeo cannot start it either. In a
+remote project the agent runs on the other machine, so nothing is looked up
+here: a command that is not absolute there is left out.
+
+The step sits after session_context at its three callers, on a line no other
+patch of the series touches, so it applies with and without the jail.
+UNGROUPED: the refusal is upstream's, in every build.
+
+Tests (agent_servers, filter stdio_programs): a bare program becomes the path
+found; an absolute one is never looked up; only the server whose program is
+missing is left out; the server's own PATH wins; the lookup itself. The wire
+test is 0488's: it needs the test support 0149 adds to agent_servers.
+---
+ crates/agent_servers/src/acp/v2.rs            |  14 +--
+ .../src/acp/v2/stdio_programs.rs              |  86 +++++++++++++++
+ .../src/acp/v2/stdio_programs_tests.rs        | 100 ++++++++++++++++++
+ crates/project/src/context_server_store.rs    |  16 +++
+ 4 files changed, 209 insertions(+), 7 deletions(-)
+ create mode 100644 crates/agent_servers/src/acp/v2/stdio_programs.rs
+ create mode 100644 crates/agent_servers/src/acp/v2/stdio_programs_tests.rs
+
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 3952679..90b6bc9 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -38,6 +38,8 @@ use task::SpawnInTerminal;
+ use util::ResultExt as _;
+ use util::path_list::PathList;
+ 
++mod stdio_programs;
++
+ fn is_connection_closed(connection: &V2ConnectionTo<Agent>) -> bool {
+     connection.is_incoming_closed() || connection.termination().is_some()
+ }
+@@ -667,10 +669,8 @@ impl AcpV2Connection {
+                         .as_ref()
+                         .is_some_and(|mcp| mcp.stdio.is_some()) =>
+                 {
+-                    anyhow::ensure!(
+-                        is_absolute(&command.path),
+-                        "MCP stdio command must be absolute"
+-                    );
++                    // ACP v2 wants an absolute command: `stdio_programs::resolve` makes it one, or
++                    // leaves this server out, before the request is built.
+                     servers.push(acp::McpServer::Stdio(
+                         acp::McpServerStdio::new(name, command.path.clone())
+                             .args(command.args.clone())
+@@ -1035,7 +1035,7 @@ impl AcpV2Connection {
+             &work_dirs,
+             |path| path_style.is_absolute(path),
+         ) {
+-            Ok(context) => context,
++            Ok(context) => stdio_programs::resolve(context, &project, cx),
+             Err(error) => return Task::ready(Err(error)),
+         };
+         let existing = self.session_owners.borrow().get(&session_id).map(|owner| {
+@@ -1401,7 +1401,7 @@ impl AgentConnection for AcpV2Connection {
+             &work_dirs,
+             |path| path_style.is_absolute(path),
+         ) {
+-            Ok(context) => context,
++            Ok(context) => stdio_programs::resolve(context, &project, cx),
+             Err(error) => return Task::ready(Err(error)),
+         };
+         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
+@@ -1592,7 +1592,7 @@ impl AgentConnection for AcpV2Connection {
+             &work_dirs,
+             |path| path_style.is_absolute(path),
+         ) {
+-            Ok(context) => context,
++            Ok(context) => stdio_programs::resolve(context, project, cx),
+             Err(error) => return Task::ready(Err(error)),
+         };
+         // Updates for the new session are dropped until Zed opens it. Opening resumes it
+diff --git a/crates/agent_servers/src/acp/v2/stdio_programs.rs b/crates/agent_servers/src/acp/v2/stdio_programs.rs
+new file mode 100644
+index 0000000..b31c5be
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v2/stdio_programs.rs
+@@ -0,0 +1,86 @@
++//! ACP v2 requires the command of a stdio MCP server to be an absolute path, and the settings
++//! usually name a bare program (`npx`, `uvx`). Zed refused the whole session for one such server
++//! ("MCP stdio command must be absolute"); Zeo finds the program as a shell would and sends its
++//! path. A server whose program cannot be found is left out, and the session starts without it.
++
++use std::ffi::OsString;
++use std::path::{Path, PathBuf};
++
++use agent_client_protocol::v2::schema as acp;
++use gpui::{App, Entity};
++use project::Project;
++use project::context_server_store::find_program;
++
++use super::SessionContext;
++
++/// `context` with every stdio server's command absolute, less the servers whose program was not
++/// found. The agent of a remote project runs on the other machine, where this one's `PATH` says
++/// nothing: there a command that is not absolute is left out, never guessed.
++pub(super) fn resolve(
++    mut context: SessionContext,
++    project: &Entity<Project>,
++    cx: &App,
++) -> SessionContext {
++    let project = project.read(cx);
++    let path_style = project.path_style(cx);
++    let own_path = std::env::var_os("PATH");
++    let is_local = project.is_local();
++    let directory = context.cwd.0.clone();
++    context.mcp_servers = with_absolute_commands(
++        context.mcp_servers,
++        |path| path_style.is_absolute(path),
++        |server| {
++            if !is_local {
++                return None;
++            }
++            find_program(
++                &server.command.0,
++                search_path(server, own_path.clone()).as_deref(),
++                &directory,
++            )
++        },
++    );
++    context
++}
++
++/// The `PATH` a server is started with: its own `env` wins over Zeo's.
++fn search_path(server: &acp::McpServerStdio, own_path: Option<OsString>) -> Option<OsString> {
++    server
++        .env
++        .iter()
++        .find(|variable| variable.name == "PATH")
++        .map(|variable| OsString::from(&variable.value))
++        .or(own_path)
++}
++
++fn with_absolute_commands(
++    servers: Vec<acp::McpServer>,
++    is_absolute: impl Fn(&Path) -> bool,
++    find: impl Fn(&acp::McpServerStdio) -> Option<PathBuf>,
++) -> Vec<acp::McpServer> {
++    servers
++        .into_iter()
++        .filter_map(|server| {
++            let acp::McpServer::Stdio(mut server) = server else {
++                return Some(server);
++            };
++            if !is_absolute(&server.command.0) {
++                let Some(program) = find(&server) else {
++                    log::warn!(
++                        "agent_servers event=mcp_server_left_out server={:?} command={:?} \
++                         reason=program_not_found",
++                        server.name,
++                        server.command.0
++                    );
++                    return None;
++                };
++                server.command = program.into();
++            }
++            Some(acp::McpServer::Stdio(server))
++        })
++        .collect()
++}
++
++#[cfg(test)]
++#[path = "stdio_programs_tests.rs"]
++mod tests;
+diff --git a/crates/agent_servers/src/acp/v2/stdio_programs_tests.rs b/crates/agent_servers/src/acp/v2/stdio_programs_tests.rs
+new file mode 100644
+index 0000000..6d80b0e
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v2/stdio_programs_tests.rs
+@@ -0,0 +1,100 @@
++// The command of a stdio MCP server reaches an ACP v2 agent absolute, or the server is left out.
++// Filter: `stdio_programs`.
++
++use super::*;
++
++fn stdio(name: &str, command: &str) -> acp::McpServer {
++    acp::McpServer::Stdio(acp::McpServerStdio::new(name, PathBuf::from(command)))
++}
++
++fn commands(servers: &[acp::McpServer]) -> Vec<(String, PathBuf)> {
++    servers
++        .iter()
++        .filter_map(|server| match server {
++            acp::McpServer::Stdio(server) => Some((server.name.clone(), server.command.0.clone())),
++            _ => None,
++        })
++        .collect()
++}
++
++#[test]
++fn a_bare_program_becomes_the_path_that_was_found() {
++    let servers = with_absolute_commands(
++        vec![stdio("search", "npx")],
++        |path| path.starts_with("/"),
++        |server| Some(PathBuf::from("/tools/bin").join(&server.command.0)),
++    );
++    assert_eq!(
++        commands(&servers),
++        [("search".to_string(), PathBuf::from("/tools/bin/npx"))]
++    );
++}
++
++#[test]
++fn an_absolute_program_is_sent_as_written_and_never_looked_up() {
++    let servers = with_absolute_commands(
++        vec![stdio("figma", "/usr/bin/npx")],
++        |path| path.starts_with("/"),
++        |_| panic!("an absolute command needs no lookup"),
++    );
++    assert_eq!(
++        commands(&servers),
++        [("figma".to_string(), PathBuf::from("/usr/bin/npx"))]
++    );
++}
++
++/// Before, one server whose program was missing refused the whole session.
++#[test]
++fn only_the_server_whose_program_is_missing_is_left_out() {
++    let http = acp::McpServer::Http(acp::McpServerHttp::new("docs", "https://example.com/mcp"));
++    let servers = with_absolute_commands(
++        vec![stdio("gone", "gone"), http, stdio("search", "npx")],
++        |path| path.starts_with("/"),
++        |server| (server.name == "search").then(|| PathBuf::from("/usr/bin/npx")),
++    );
++    assert_eq!(servers.len(), 2);
++    assert!(matches!(&servers[0], acp::McpServer::Http(server) if server.name == "docs"));
++    assert_eq!(
++        commands(&servers),
++        [("search".to_string(), PathBuf::from("/usr/bin/npx"))]
++    );
++}
++
++#[test]
++fn a_server_s_own_path_variable_wins_over_zeo_s() {
++    let own_path = Some(OsString::from("/usr/bin"));
++    let bare = acp::McpServerStdio::new("bare", PathBuf::from("npx"));
++    assert_eq!(search_path(&bare, own_path.clone()), own_path);
++    let with_path = bare.env(vec![acp::EnvVariable::new("PATH", "/opt/node/bin")]);
++    assert_eq!(
++        search_path(&with_path, own_path),
++        Some(OsString::from("/opt/node/bin"))
++    );
++}
++
++#[cfg(unix)]
++#[test]
++fn a_program_is_found_on_the_search_path_or_from_the_session_s_folder() {
++    use std::os::unix::fs::PermissionsExt as _;
++
++    let folder = tempfile::tempdir().expect("temporary folder");
++    let program = folder.path().join("mcp-tool");
++    std::fs::write(&program, "").expect("write program");
++    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++    let elsewhere = Path::new("/");
++
++    let search_path = Some(folder.path().as_os_str());
++    assert_eq!(
++        find_program(Path::new("mcp-tool"), search_path, elsewhere),
++        Some(program.clone())
++    );
++    assert_eq!(
++        find_program(Path::new("./mcp-tool"), None, folder.path())
++            .and_then(|found| found.canonicalize().ok()),
++        program.canonicalize().ok()
++    );
++    assert_eq!(
++        find_program(Path::new("no-such-tool"), search_path, elsewhere),
++        None
++    );
++}
+diff --git a/crates/project/src/context_server_store.rs b/crates/project/src/context_server_store.rs
+index abbcea4..e79ee88 100644
+--- a/crates/project/src/context_server_store.rs
++++ b/crates/project/src/context_server_store.rs
+@@ -183,6 +183,22 @@ pub struct RemoteStdioLauncher {
+     pub stdin_prefix: StdinPrefix,
+ }
+ 
++/// Where `program` is on this machine: itself when it is already absolute, else what a shell in
++/// `directory` would run for it with `search_path` as its `PATH`. `None` when nothing executable
++/// is found.
++pub fn find_program(
++    program: &Path,
++    search_path: Option<&std::ffi::OsStr>,
++    directory: &Path,
++) -> Option<PathBuf> {
++    if program.is_absolute() {
++        return Some(program.to_path_buf());
++    }
++    which::which_in(program, search_path, directory)
++        .ok()
++        .filter(|found| found.is_absolute())
++}
++
+ impl ContextServerConfiguration {
+     pub fn command(&self) -> Option<&ContextServerCommand> {
+         match self {
+-- 
+2.98.0
+
