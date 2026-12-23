@@ -33,7 +33,7 @@ inherit kernel-build llvm-r2 rust toolchain-funcs verify-sig
 # not exist yet when CachyOS ships the series), every INTEL_PATCHES entry,
 # the ".autoupdate/packages.toml" pattern, and sys-kernel/bentoo-kernel-bin,
 # which has to be rebuilt from this ebuild (scripts/build-bentoo-kernel-bin.sh).
-CACHY_REL=1
+CACHY_REL=2
 MY_P=cachyos-${PV}-${CACHY_REL}
 # ::gentoo has no gentoo-kernel-7.4 yet, so neither a patchset nor a Fedora
 # config for the series: these are gentoo-kernel-7.3.10's. All eight patches
@@ -52,13 +52,15 @@ BORE_COMMIT=fa940361a8192a92a08a0b5199deb06b26955265
 # a bump, a patch that fails forward but applies with -R is already in.
 # Dropped: 0103 (Wa_22016122933), in 7.3.4; 0102, in 7.4; 0101, superseded
 # (7.4's xe_tlb_inval.c already captures a devcoredump on timeout).
+# Dropped in -r1: 0010 (an unreviewed RFC), as big-kernel did in 90029f7e. It
+# limits the Xe flush fallback to some Intel hybrid CPUs; mainline runs it on
+# every host, so an Arc card on an AMD CPU lost it.
 BIGK_COMMIT=8fecb932d064b416e3fa9aeaca27b8c7b109d8f5
 BIGK_DIR=linux-big74
 INTEL_PATCHES=(
 	0001-drm-i915-vrr-Check-TRANS_PUSH_SEND-after-DSB-commit.patch
 	0002-drm-xe-mcr-Wait-for-steering-semaphore-before-lock.patch
 	0003-drm-xe-mcr-Sanitize-steer-semaphore-on-resume.patch
-	0010-brost-scope-lnl-flush-wa.patch
 	0104-drm-xe-Map-Wa_22016122933-buffers-WC-on-the-CPU-side.patch
 )
 # When big-kernel has no directory for this series yet, a patch that no
