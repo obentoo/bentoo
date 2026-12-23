@@ -17,7 +17,7 @@ EAPI=8
 PYTHON_COMPAT=( python3_{11..15} )
 
 MY_P="${PN^}-v${PV}"
-inherit cmake python-single-r1 xdg
+inherit cmake flag-o-matic python-single-r1 xdg
 
 DESCRIPTION="A GTK+ RDP, SPICE, VNC and SSH client"
 HOMEPAGE="https://remmina.org/"
@@ -80,6 +80,7 @@ DOCS=( AUTHORS CHANGELOG.md README.md THANKS.md )
 
 PATCHES=(
 	"${FILESDIR}/${PN}-1.4.40-kf6wallet.patch" # bug 950750; TODO: upstream
+	"${FILESDIR}/${PN}-1.4.44-build-without-wayland-MR2840.patch"
 	# 1.4.44: the kde_output_order_v1 code generator writes into a directory
 	# that does not exist yet and ignores its own failure.
 	"${FILESDIR}/${PN}-1.4.44-kde-output-order-generated-dir.patch"
@@ -95,6 +96,10 @@ src_prepare() {
 }
 
 src_configure() {
+	# Prevent automagic use of backend-specific macros/symbols
+	use wayland || append-cppflags -DGENTOO_GTK_HIDE_WAYLAND
+	use X || append-cppflags -DGENTOO_GTK_HIDE_X11
+
 	local mycmakeargs=(
 		-DHAVE_LIBAPPINDICATOR=$(usex appindicator ON OFF)
 		-DWITH_AVAHI=$(usex zeroconf)

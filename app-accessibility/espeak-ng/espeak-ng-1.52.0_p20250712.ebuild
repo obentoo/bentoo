@@ -48,8 +48,9 @@ elif [[ ${PV} == *_p* ]]; then
 	SRC_URI="https://github.com/espeak-ng/espeak-ng/archive/${HASH_COMMIT}.tar.gz -> ${P}.tar.gz"
 	S="${WORKDIR}/${PN}-${HASH_COMMIT}"
 	# BENTOO-DIVERGENCE: KEYWORDS - ::gentoo's *_p* branch sets none (it has
-	# no snapshot in the tree); same list as its release branch below.
-	KEYWORDS="~amd64 ~arm ~arm64 ~hppa ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
+	# no snapshot in the tree); a version ahead of ::gentoo gets the overlay
+	# baseline (amd64 only).
+	KEYWORDS="~amd64"
 else
 	SRC_URI="https://github.com/espeak-ng/espeak-ng/archive/${PV}.tar.gz -> ${P}.tar.gz"
 	KEYWORDS="~amd64 ~arm ~arm64 ~hppa ~loong ~ppc ~ppc64 ~riscv ~sparc ~x86"
@@ -59,11 +60,6 @@ LICENSE="GPL-3+ unicode"
 SLOT="0"
 IUSE="+klatt mbrola sonic +sound test"
 IUSE+=" l10n_ru l10n_zh"
-# BENTOO-DIVERGENCE: REQUIRED_USE - media-libs/sonic has no ~loong keyword,
-# which ::gentoo's 9999 never meets because it sets no KEYWORDS at all. The
-# flag is off by default; pkgcheck's solver ignores REQUIRED_USE and still
-# reports NonsolvableDeps for loong, and an overlay cannot mask a flag per arch.
-REQUIRED_USE="loong? ( !sonic )"
 RESTRICT="!test? ( test )"
 
 DEPEND="
