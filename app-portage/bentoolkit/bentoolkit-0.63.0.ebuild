@@ -22,10 +22,10 @@ KEYWORDS="~amd64"
 # an underscore (pt-BR -> po/pt_BR.po).
 L10N_LOCALES=( es pt-BR ru zh-CN )
 IUSE="+secure kde +browser +system-snapshot systemd ${L10N_LOCALES[*]/#/l10n_}"
-# go.mod declares go 1.27.0 with toolchain go1.27.4, but the Go that builds
-# this package decides the standard library it links: 1.27.3 carries
-# GO-2026-6859 (net/http), fixed in 1.27.4.
-BDEPEND=">=dev-lang/go-1.27.4"
+# go.mod declares go 1.27.0 with toolchain go1.27.5, but the Go that builds
+# this package decides the standard library it links: 1.27.4 carries
+# GO-2026-7038, -7049, -7051 and -7052 (net/http, encoding/json), fixed in 1.27.5.
+BDEPEND=">=dev-lang/go-1.27.5"
 # msgfmt compiles the catalogs of the enabled languages.
 BDEPEND+="
 	l10n_es? ( sys-devel/gettext )
