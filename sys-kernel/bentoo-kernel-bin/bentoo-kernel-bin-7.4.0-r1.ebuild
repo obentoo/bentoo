@@ -26,7 +26,7 @@ inherit kernel-install toolchain-funcs unpacker verify-sig
 # for patch: keep CACHY_REL, PATCHSET, BORE_COMMIT, BIGK_COMMIT, BIGK_DIR,
 # INTEL_PATCHES and INTEL_PATCHES_REBASED (and the files/ they name)
 # identical to sys-kernel/bentoo-kernel-${PV}.
-CACHY_REL=1
+CACHY_REL=2
 MY_P=cachyos-${PV}-${CACHY_REL}
 PATCHSET=linux-gentoo-patches-7.3.8
 BORE_COMMIT=fa940361a8192a92a08a0b5199deb06b26955265
@@ -36,7 +36,6 @@ INTEL_PATCHES=(
 	0001-drm-i915-vrr-Check-TRANS_PUSH_SEND-after-DSB-commit.patch
 	0002-drm-xe-mcr-Wait-for-steering-semaphore-before-lock.patch
 	0003-drm-xe-mcr-Sanitize-steer-semaphore-on-resume.patch
-	0010-brost-scope-lnl-flush-wa.patch
 	0104-drm-xe-Map-Wa_22016122933-buffers-WC-on-the-CPU-side.patch
 )
 INTEL_PATCHES_REBASED=()
