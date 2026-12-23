@@ -1,0 +1,137 @@
+From 0fe83814af9f19e79f9993cf04e748a38177fee7 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:06:27 -0300
+Subject: [PATCH] gpui_renderer_wgpu: a window draws again after one failed
+ graphics allocation
+
+Zed PR #68023 by jaw-sh, head 2852b52a3f3e, open and unreviewed on 2026-12-23. GPUI issue #242 is the
+same defect, open too. Look there, and at `ensure_depth_texture` in GPUI's wgpu_renderer.rs, when a GPUI
+bump arrives: this patch goes once GPUI has a fix of its own.
+
+wgpu does not return an error from `create_texture`. When the graphics memory is full it hands back an
+invalid texture that still reports the size asked for. The renderer keeps a window's depth texture by its
+size alone, so it kept the invalid one, and every later frame of that size was refused. The window stayed
+blank, however much memory was freed meanwhile, and the log named a consequence instead of the cause.
+
+The texture is now created inside error scopes. One that failed is not kept, the frame fails with the
+real reason in the log, and the next frame asks again. Any other graphics error drops the texture too,
+which covers a browser, where the scopes answer late.
+
+Not done, as in the PR: the renderer does not ask for another frame by itself. Wayland tries again with
+the compositor's next frame, X11 with whatever redraws the window next. While memory stays short there is
+one log line per failed frame, and no attempt with a texture in ordinary memory (#242 suggests one).
+
+One line of the PR's test is changed. It was written for an older GPUI and asked the drawn image for its
+size with a method that is gone, so the test did not compile.
+
+Security review: the whole diff read, test included. One file, the renderer's: no `unsafe`, no
+dependency, no file, process or network access. The scopes are closed in reverse order, as wgpu asks, and
+natively they answer at once, so nothing waits.
+
+Test: headless_renderer_does_not_keep_a_depth_texture_it_failed_to_create, which fails without the change.
+It needs a graphics adapter, and `test.sh --gpui` does not run it: it names `gpui` and
+`gpui_platform_linux` only. This test and the one of 0523 were run by hand on the build host.
+---
+
+diff --git a/gpui/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs b/gpui/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+index 3440b98..eda06ad 100644
+--- a/gpui/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
++++ b/gpui/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+@@ -1167,6 +1167,9 @@ impl WgpuRenderer {
+                 "GPU error during frame (failure {} of 10): {error}",
+                 self.failed_frame_count
+             );
++            // The error may be the depth texture's own: recreate it rather than
++            // fail every later frame with it.
++            core.depth_texture = None;
+ 
+             // TBD. Does retrying more actually help?
+             if self.failed_frame_count > 10 {
+@@ -1462,7 +1465,7 @@ impl WgpuRendererCore {
+             bytemuck::bytes_of(&globals),
+         );
+         self.prepare_texture_bind_groups(scene);
+-        self.ensure_depth_texture(size);
++        self.ensure_depth_texture(size)?;
+         let depth_view = &self
+             .depth_texture
+             .as_ref()
+@@ -1624,15 +1627,26 @@ impl WgpuRendererCore {
+         Ok(())
+     }
+ 
+-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
++    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) -> Result<()> {
+         let width = size.width.0 as u32;
+         let height = size.height.0 as u32;
+         if let Some(depth_texture) = &self.depth_texture
+             && depth_texture.texture.width() == width
+             && depth_texture.texture.height() == height
+         {
+-            return;
++            return Ok(());
+         }
++        // A texture that could not be allocated is still returned, as an invalid
++        // handle that reports the requested size. Cached, it would fail every
++        // later frame of this size, so its creation is checked here.
++        self.depth_texture = None;
++        let device = &self.resources().device;
++        let scopes = [
++            wgpu::ErrorFilter::Validation,
++            wgpu::ErrorFilter::Internal,
++            wgpu::ErrorFilter::OutOfMemory,
++        ]
++        .map(|filter| device.push_error_scope(filter));
+         let usage = if self.transient_attachments {
+             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+         } else {
+@@ -1657,7 +1671,21 @@ impl WgpuRendererCore {
+                 texture_binding_view_dimension: None,
+             });
+         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++        let results = scopes
++            .into_iter()
++            .rev()
++            .map(|scope| Box::pin(scope.pop()))
++            .collect::<Vec<_>>();
++        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
++        for mut result in results {
++            // Where scopes resolve asynchronously (WebGPU in a browser), a failure
++            // is instead seen as a failed frame, which drops the texture.
++            if let std::task::Poll::Ready(Some(error)) = result.as_mut().poll(&mut context) {
++                anyhow::bail!("failed to create a {width}x{height} depth texture: {error}");
++            }
++        }
+         self.depth_texture = Some(DepthTexture { texture, view });
++        Ok(())
+     }
+ 
+     fn write_instances(
+@@ -3027,6 +3055,27 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn headless_renderer_does_not_keep_a_depth_texture_it_failed_to_create() -> anyhow::Result<()> {
++        let mut renderer = WgpuHeadlessRenderer::new()?;
++        renderer.render_scene(&Scene::default(), device_size(8, 8))?;
++        assert!(renderer.core.depth_texture.is_some());
++
++        let too_large = renderer.core.max_texture_size as i32 + 1;
++        let error = renderer
++            .core
++            .ensure_depth_texture(device_size(too_large, 8))
++            .expect_err("a depth texture above the device limit cannot be created");
++        assert!(error.to_string().contains("depth texture"), "{error}");
++        assert!(renderer.core.depth_texture.is_none());
++        renderer.check_gpu_errors()?;
++
++        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
++        assert_eq!(image.size(), device_size(4, 4));
++        Ok(())
++    }
++
+     #[test]
+     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
+         assert!(!WEBGL_SHADERS.contains("var<storage"));

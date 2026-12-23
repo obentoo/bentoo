@@ -1,0 +1,1260 @@
+From f54f1663afd431010da8d54857152deacf1bdd1f Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:31:00 -0300
+Subject: [PATCH] acp_thread, agent_servers, agent_ui: opening an old thread
+ opens none of the files its calls named
+
+Opening an old thread loaded every file its tool calls had ever named, all at once, and kept each
+of them until the thread closed, a file outside the project with a folder of its own: gigabytes in
+a long thread, and 72 open roots for 7 visible ones in this machine's Zeo (2026-12-22). On a
+remote project the same burst ended the SSH connection. A call that named a folder made Zed add
+the folder to the project and index it before finding out that it is not a file. And an agent that
+streams an edit replaces the diff with every update: the editor of each replaced one stayed, with
+both versions of the file, as long as the thread did.
+
+Now:
+- While an agent replays a saved session no location is opened, neither the thread's nor those of
+  the subagents it announces. ACP v1 ends the replay with the answer to `session/load`, whether
+  it worked or not; v2 also has a marker per session. A click on such a location opens the file at
+  the reported line, inside the project or not, as it always did for a file that was not loaded.
+- A live call still finds its line, and still moves the "follow the agent" cursor, but then lets
+  go of the file: the thread holds weak handles, and drops the text it had set aside as soon as
+  nothing else has the file open. A click then goes to the reported line, no longer to where later
+  edits pushed it.
+- Whether a path is a folder is asked before anything is opened. An agent that reads a folder as
+  a file is told so with an invalid-params error, which no longer goes to the log: some ask again
+  on every turn.
+- The editor of a replaced diff goes with the diff.
+
+Three Zed PRs that change the same function, all open and unmerged on 2026-12-23: #68220 (head
+fe33b715ee17, by Veykril, a Zed member) for the folders, #61293 (head 2ed20cb49c15, by maxm86545)
+for the weak handles and the diffs, #67409 (head 1292d071de13, by Ozodimgba) for the replay. The
+issues are zed #60134, #61702, #65845 and #64883. Zeo's part: subagents, whose replay #67409 left
+opening files; v2's own marker, so a thread that is live again does not wait for the answer; the
+last clean-up, without which the text of up to a whole search stayed until the next call; keeping
+the editors of the hunks that Zeo's patch cards show, which #61293's rule would have thrown away.
+#67409's flag is set where a v1 session is registered, not where its thread is made.
+
+What it does not do: the files the agent reads or edits through Zed's own file requests stay in
+the action log, which reviews its changes, until the thread closes. The built-in agent needs
+nothing: its replay reports no locations.
+
+Security review: the three diffs read line by line, tests included, and their bytes checked: ASCII
+only, no program, network, credential, setting, `unsafe`, dependency or build script, and tests
+that use the fake file system. The folder check goes through the project's own file system, as the
+open it replaces did, and refuses more than before, never less. Nothing suspicious.
+---
+
+diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
+index 3f7b288..82622c5 100644
+--- a/crates/acp_thread/src/acp_thread.rs
++++ b/crates/acp_thread/src/acp_thread.rs
+@@ -48,7 +48,7 @@ use markdown::{Markdown, MarkdownOptions};
+ pub use mention::*;
+ pub use message_rewind::RESTORE_FILES_CAPABILITY;
+ use project::lsp_store::{FormatTrigger, LspFormatTarget};
+-use project::{AgentLocation, Project};
++use project::{AgentLocation, Project, ProjectPath};
+ use serde::{Deserialize, Serialize};
+ use serde_json::to_string_pretty;
+ use settings::{Settings, SettingsStore};
+@@ -60,7 +60,12 @@ use std::ops::{Range, RangeInclusive};
+ use std::process::ExitStatus;
+ use std::rc::Rc;
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+-use std::{fmt::Display, mem, path::PathBuf, sync::Arc};
++use std::{
++    fmt::Display,
++    mem,
++    path::{Path, PathBuf},
++    sync::Arc,
++};
+ pub use submission::*;
+ use task::{Shell, ShellBuilder};
+ pub use terminal::*;
+@@ -2073,17 +2078,27 @@ impl ToolCall {
+         project: WeakEntity<Project>,
+         cx: &mut AsyncApp,
+     ) -> Option<ResolvedLocation> {
+-        let buffer = project
+-            .update(cx, |project, cx| {
+-                if let Some(path) = project.project_path_for_absolute_path(&location.path, cx) {
+-                    Some(project.open_buffer(path, cx))
+-                } else if project.path_style(cx).is_absolute(&location.path) {
+-                    Some(project.open_local_buffer(&location.path, cx))
+-                } else {
+-                    None
++        let (project_path, directory_check) = project
++            .read_with(cx, |project, cx| {
++                let project_path = project.project_path_for_absolute_path(&location.path, cx);
++                if project_path.is_none() && !project.path_style(cx).is_absolute(&location.path) {
++                    return None;
+                 }
++                let directory_check =
++                    check_path_is_directory(project, &location.path, project_path.as_ref(), cx);
++                Some((project_path, directory_check))
+             })
+             .ok()??;
++        // Opening an external path starts a worktree scan before the buffer is loaded.
++        if directory_check.await.log_err()? == Some(true) {
++            return None;
++        }
++        let buffer = project
++            .update(cx, |project, cx| match project_path {
++                Some(path) => project.open_buffer(path, cx),
++                None => project.open_local_buffer(&location.path, cx),
++            })
++            .ok()?;
+         let buffer = buffer.await.log_err()?;
+         let position = buffer.update(cx, |buffer, _| {
+             let snapshot = buffer.snapshot();
+@@ -2118,8 +2133,21 @@ impl ToolCall {
+     }
+ }
+ 
+-// Separate so we can hold a strong reference to the buffer
+-// for saving on the thread
++fn check_path_is_directory(
++    project: &Project,
++    path: &Path,
++    project_path: Option<&ProjectPath>,
++    cx: &App,
++) -> Task<Result<Option<bool>>> {
++    project.host_path_is_dir(path, cx).unwrap_or_else(|| {
++        Task::ready(Ok(project_path
++            .and_then(|path| project.entry_for_path(path, cx))
++            .map(|entry| entry.is_dir())))
++    })
++}
++
++// Holds the buffer alive until resolution finishes: `shared_buffers`
++// and `AgentLocation` only keep weak handles.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct ResolvedLocation {
+     buffer: Entity<Buffer>,
+@@ -4528,13 +4556,18 @@ pub struct AcpThread {
+     plan_change_count: u64,
+     project: Entity<Project>,
+     action_log: Entity<ActionLog>,
+-    shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
++    shared_buffers: HashMap<WeakEntity<Buffer>, BufferSnapshot>,
+     turn_id: u32,
+     running_turn: Option<RunningTurn>,
+     connection: Rc<dyn AgentConnection>,
+     submissions: SessionSubmissions,
+     activity: SessionActivity,
+     received_session_state: bool,
++    /// True while the agent replays a saved session's history. Replayed tool calls
++    /// already finished, so their locations are not opened: on a remote project each
++    /// one is a buffer (and sometimes a new worktree) on the server, and a long
++    /// history opens enough of them at once to stall the connection.
++    replaying_history: bool,
+     /// Each idle state a subagent reported, with how many entries it had then. The subagent
+     /// reports one state for all its work, so this is what shows the outcome of an earlier
+     /// message to it after it has received later ones.
+@@ -4931,6 +4964,7 @@ impl AcpThread {
+             ),
+             activity: SessionActivity::default(),
+             received_session_state: false,
++            replaying_history: false,
+             subagent_outcomes: Vec::new(),
+             reported_usage: None,
+             connection,
+@@ -5422,6 +5456,24 @@ impl AcpThread {
+         self.received_session_state
+     }
+ 
++    /// Marks the start or end of a history replay; see `replaying_history`.
++    pub fn set_replaying_history(&mut self, replaying_history: bool) {
++        self.replaying_history = replaying_history;
++    }
++
++    pub fn is_replaying_history(&self) -> bool {
++        self.replaying_history
++    }
++
++    /// Zeo: ends the replay of this thread and of the subagents announced during it, which
++    /// share the parent's response as the boundary between history and live updates.
++    pub fn finish_replaying_history(&mut self, cx: &mut Context<Self>) {
++        self.replaying_history = false;
++        for subagent in self.subagents.values() {
++            subagent.update(cx, |subagent, cx| subagent.finish_replaying_history(cx));
++        }
++    }
++
+     /// Restores the outcomes a subagent reported before it was saved, each with the entry
+     /// count when it was reported, after its entries have been replayed. The last one is
+     /// also its current state, unless entries followed it, as when Zed quit mid-run.
+@@ -8112,6 +8164,9 @@ impl AcpThread {
+     }
+ 
+     pub fn resolve_locations(&mut self, id: acp_v2::ToolCallId, cx: &mut Context<Self>) {
++        if self.replaying_history {
++            return;
++        }
+         let project = self.project.clone();
+         let should_update_agent_location = self.parent_session_id.is_none();
+         let Some((_, tool_call)) = self.tool_call_mut(&id) else {
+@@ -8131,9 +8186,12 @@ impl AcpThread {
+                 }
+                 let project = this.project.clone();
+ 
++                this.prune_dead_shared_buffers();
+                 for location in resolved_locations.iter().flatten() {
+-                    this.shared_buffers
+-                        .insert(location.buffer.clone(), location.buffer.read(cx).snapshot());
++                    this.shared_buffers.insert(
++                        location.buffer.downgrade(),
++                        location.buffer.read(cx).snapshot(),
++                    );
+                 }
+                 let Some((ix, tool_call)) = this.tool_call_mut(&id) else {
+                     return;
+@@ -8171,7 +8229,12 @@ impl AcpThread {
+                     tool_call.resolved_locations = resolved_locations;
+                     cx.emit(AcpThreadEvent::EntryUpdated(ix));
+                 }
+-            })
++            })?;
++
++            // Zeo: a file nobody else opened closes here, and its snapshot must not outlive it
++            // until the next tool call: a search can name hundreds of files.
++            drop(resolved_locations);
++            this.update(cx, |this, _| this.prune_dead_shared_buffers())
+         })
+         .detach();
+     }
+@@ -9688,6 +9751,11 @@ impl AcpThread {
+         })
+     }
+ 
++    fn prune_dead_shared_buffers(&mut self) {
++        self.shared_buffers
++            .retain(|buffer, _| buffer.is_upgradable());
++    }
++
+     pub fn read_text_file(
+         &self,
+         path: PathBuf,
+@@ -9703,21 +9771,32 @@ impl AcpThread {
+         let action_log = self.action_log.clone();
+         let should_update_agent_location = self.parent_session_id.is_none();
+         cx.spawn(async move |this, cx| {
+-            let load = project.update(cx, |project, cx| {
+-                let path = project
++            let (project_path, directory_check) = project.read_with(cx, |project, cx| {
++                let project_path = project
+                     .project_path_for_absolute_path(&path, cx)
+                     .ok_or_else(|| {
+                         acp_v1::Error::resource_not_found(Some(path.display().to_string()))
+                     })?;
+-                Ok::<_, acp_v1::Error>(project.open_buffer(path, cx))
++                let directory_check =
++                    check_path_is_directory(project, &path, Some(&project_path), cx);
++                Ok::<_, acp_v1::Error>((project_path, directory_check))
+             })?;
+ 
++            if directory_check.await? == Some(true) {
++                return Err(acp_v1::Error::invalid_params().data(format!(
++                    "Path is a directory, not a file: {}",
++                    path.display()
++                )));
++            }
++            let load = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+             let buffer = load.await?;
+ 
+             let snapshot = if reuse_shared_snapshot {
+-                this.read_with(cx, |this, _| this.shared_buffers.get(&buffer).cloned())
+-                    .log_err()
+-                    .flatten()
++                this.read_with(cx, |this, _| {
++                    this.shared_buffers.get(&buffer.downgrade()).cloned()
++                })
++                .log_err()
++                .flatten()
+             } else {
+                 None
+             };
+@@ -9731,7 +9810,9 @@ impl AcpThread {
+ 
+                 let snapshot = buffer.update(cx, |buffer, _| buffer.snapshot());
+                 this.update(cx, |this, _| {
+-                    this.shared_buffers.insert(buffer.clone(), snapshot.clone());
++                    this.prune_dead_shared_buffers();
++                    this.shared_buffers
++                        .insert(buffer.downgrade(), snapshot.clone());
+                 })?;
+                 snapshot
+             };
+@@ -9785,7 +9866,7 @@ impl AcpThread {
+             let buffer = load?.await?;
+             let snapshot = this.update(cx, |this, cx| {
+                 this.shared_buffers
+-                    .get(&buffer)
++                    .get(&buffer.downgrade())
+                     .cloned()
+                     .unwrap_or_else(|| buffer.read(cx).snapshot())
+             })?;
+@@ -18206,6 +18287,56 @@ mod tests {
+         request.await.unwrap();
+     }
+ 
++    #[gpui::test]
++    async fn test_shared_buffers_do_not_accumulate_dead_entries(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(path!("/tmp"), json!({"foo": "one\ntwo\n"}))
++            .await;
++        let project = Project::test(fs.clone(), [], cx).await;
++        project
++            .update(cx, |project, cx| {
++                project.find_or_create_worktree(path!("/tmp/foo"), true, cx)
++            })
++            .await
++            .unwrap();
++
++        let connection = Rc::new(FakeAgentConnection::new());
++        let thread = cx
++            .update(|cx| {
++                connection.new_session(project, PathList::new(&[Path::new(path!("/tmp"))]), cx)
++            })
++            .await
++            .unwrap();
++
++        let dead_buffer = cx.new(|cx| Buffer::local("stale", cx));
++        let snapshot = dead_buffer.read_with(cx, |buffer, _| buffer.snapshot());
++        thread.update(cx, |thread, _| {
++            thread
++                .shared_buffers
++                .insert(dead_buffer.downgrade(), snapshot);
++        });
++        drop(dead_buffer);
++
++        thread
++            .update(cx, |thread, cx| {
++                thread.read_text_file(path!("/tmp/foo").into(), None, None, false, cx)
++            })
++            .await
++            .unwrap();
++
++        thread.read_with(cx, |thread, _| {
++            assert_eq!(thread.shared_buffers.len(), 1);
++            assert!(
++                thread
++                    .shared_buffers
++                    .keys()
++                    .all(|buffer| buffer.is_upgradable())
++            );
++        });
++    }
++
+     #[gpui::test]
+     async fn test_reading_from_line(cx: &mut TestAppContext) {
+         init_test(cx);
+@@ -18394,6 +18525,55 @@ mod tests {
+         assert_eq!(err.code, acp_v1::ErrorCode::ResourceNotFound);
+     }
+ 
++    #[gpui::test]
++    async fn test_reading_directory(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(path!("/project"), json!({ "unscanned": {} }))
++            .await;
++        let project = Project::test(fs, [], cx).await;
++        let (worktree, _) = project
++            .update(cx, |project, cx| {
++                project.disable_worktree_scanner(cx);
++                project.find_or_create_worktree(path!("/project"), true, cx)
++            })
++            .await
++            .unwrap();
++        cx.run_until_parked();
++
++        let unscanned = path!("/project/unscanned");
++        project.read_with(cx, |project, cx| {
++            let project_path = project
++                .project_path_for_absolute_path(Path::new(unscanned), cx)
++                .unwrap();
++            assert_eq!(project_path.worktree_id, worktree.read(cx).id());
++            assert!(project.entry_for_path(&project_path, cx).is_none());
++        });
++
++        let connection = Rc::new(FakeAgentConnection::new());
++        let thread = cx
++            .update(|cx| {
++                connection.new_session(project, PathList::new(&[Path::new(path!("/project"))]), cx)
++            })
++            .await
++            .unwrap();
++
++        for path in [path!("/project"), unscanned] {
++            let error = thread
++                .update(cx, |thread, cx| {
++                    thread.read_text_file(path.into(), None, None, false, cx)
++                })
++                .await
++                .unwrap_err();
++            assert_eq!(error.code, acp_v1::ErrorCode::InvalidParams);
++            assert_eq!(
++                error.data,
++                Some(json!(format!("Path is a directory, not a file: {path}")))
++            );
++        }
++    }
++
+     #[gpui::test]
+     async fn test_succeeding_canceled_toolcall(cx: &mut TestAppContext) {
+         init_test(cx);
+@@ -20596,6 +20776,82 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    async fn test_replayed_tool_calls_do_not_open_location_buffers(cx: &mut TestAppContext) {
++        init_test(cx);
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(path!("/project"), json!({"file.rs": "first\nsecond\n"}))
++            .await;
++        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
++        let connection = Rc::new(FakeAgentConnection::new());
++        let thread = cx
++            .update(|cx| {
++                connection.new_session(
++                    project.clone(),
++                    PathList::new(&[Path::new(path!("/project"))]),
++                    cx,
++                )
++            })
++            .await
++            .expect("session");
++        let location = || {
++            vec![
++                acp_v2::ToolCallLocation::new(acp_v2::AbsolutePath::new(PathBuf::from(path!(
++                    "/project/file.rs"
++                ))))
++                .line(2),
++            ]
++        };
++
++        thread.update(cx, |thread, cx| {
++            thread.set_replaying_history(true);
++            thread
++                .upsert_wire_tool_call(
++                    acp_v2::ToolCallUpdate::new("replayed").locations(location()),
++                    cx,
++                )
++                .expect("replayed tool call");
++        });
++        cx.run_until_parked();
++        thread.read_with(cx, |thread, _| {
++            let (index, call) = thread
++                .tool_call(&acp_v2::ToolCallId::new("replayed"))
++                .expect("tool");
++            assert!(call.resolved_locations.is_empty());
++            let (location, resolved) = thread.entries[index].location(0).expect("location");
++            assert_eq!(
++                location.line,
++                Some(2),
++                "the line is kept for opening on click"
++            );
++            assert!(resolved.is_none());
++        });
++        project.read_with(cx, |project, _| {
++            assert!(
++                project.agent_location().is_none(),
++                "replay must not move the agent location"
++            );
++        });
++
++        thread.update(cx, |thread, cx| {
++            thread.set_replaying_history(false);
++            thread
++                .upsert_wire_tool_call(
++                    acp_v2::ToolCallUpdate::new("live").locations(location()),
++                    cx,
++                )
++                .expect("live tool call");
++        });
++        cx.run_until_parked();
++        thread.read_with(cx, |thread, _| {
++            let (_, call) = thread
++                .tool_call(&acp_v2::ToolCallId::new("live"))
++                .expect("tool");
++            assert!(call.resolved_locations.iter().all(Option::is_some));
++            assert_eq!(call.resolved_locations.len(), 1);
++        });
++    }
++
+     #[gpui::test]
+     async fn test_tool_locations_preserve_item_metadata_and_patch_semantics(
+         cx: &mut TestAppContext,
+@@ -21337,6 +21593,137 @@ mod tests {
+         }
+     }
+ 
++    #[gpui::test]
++    async fn test_tool_call_location_skips_directories_before_scanning(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(path!("/project"), json!({})).await;
++        fs.insert_tree(path!("/external"), json!({ "nested": { "file": "text" } }))
++            .await;
++        fs.insert_symlink(path!("/alias"), path!("/external").into())
++            .await;
++        let project = Project::test(fs.clone(), [], cx).await;
++        let _worktree = project
++            .update(cx, |project, cx| {
++                project.find_or_create_worktree(path!("/project"), true, cx)
++            })
++            .await
++            .unwrap();
++        let connection = Rc::new(FakeAgentConnection::new());
++        let thread = cx
++            .update(|cx| {
++                connection.new_session(
++                    project.clone(),
++                    PathList::new(&[Path::new(path!("/project"))]),
++                    cx,
++                )
++            })
++            .await
++            .unwrap();
++        cx.run_until_parked();
++
++        let _subscription = cx.update(|cx| {
++            cx.subscribe(&project, |_, event, _| {
++                assert!(
++                    !matches!(event, project::Event::WorktreeAdded(_)),
++                    "resolving a directory must not add a worktree"
++                );
++            })
++        });
++        let read_dir_calls = fs.read_dir_call_count();
++        let paths = [path!("/project"), path!("/external"), path!("/alias")];
++        thread
++            .update(cx, |thread, cx| {
++                thread.handle_session_update(
++                    acp_v1::SessionUpdate::ToolCall(
++                        acp_v1::ToolCall::new("list", "List directories")
++                            .status(acp_v1::ToolCallStatus::Completed)
++                            .locations(
++                                paths
++                                    .into_iter()
++                                    .map(acp_v1::ToolCallLocation::new)
++                                    .collect(),
++                            ),
++                    ),
++                    cx,
++                )
++            })
++            .unwrap();
++        cx.run_until_parked();
++
++        assert_eq!(fs.read_dir_call_count(), read_dir_calls);
++        thread.read_with(cx, |thread, _| {
++            for (index, path) in paths.into_iter().enumerate() {
++                let (reported_location, resolved_location) =
++                    thread.entries[0].location(index).unwrap();
++                assert_eq!(reported_location.path, Path::new(path));
++                assert!(resolved_location.is_none());
++            }
++        });
++    }
++
++    /// Zeo: every file a tool call named stayed open until the thread closed, and a file outside
++    /// the project kept the folder Zeo made for it.
++    #[gpui::test]
++    async fn test_located_files_do_not_stay_open(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(path!("/project"), json!({ "inside.rs": "one\ntwo\n" }))
++            .await;
++        fs.insert_tree(path!("/elsewhere"), json!({ "outside.rs": "one\ntwo\n" }))
++            .await;
++        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
++        let connection = Rc::new(FakeAgentConnection::new());
++        let thread = cx
++            .update(|cx| {
++                connection.new_session(
++                    project.clone(),
++                    PathList::new(&[Path::new(path!("/project"))]),
++                    cx,
++                )
++            })
++            .await
++            .unwrap();
++        let files = [path!("/project/inside.rs"), path!("/elsewhere/outside.rs")];
++        thread
++            .update(cx, |thread, cx| {
++                thread.handle_session_update(
++                    acp_v1::SessionUpdate::ToolCall(
++                        acp_v1::ToolCall::new("search", "Search").locations(
++                            files
++                                .into_iter()
++                                .map(|file| acp_v1::ToolCallLocation::new(file).line(2))
++                                .collect(),
++                        ),
++                    ),
++                    cx,
++                )
++            })
++            .unwrap();
++        cx.run_until_parked();
++
++        thread.read_with(cx, |thread, _| {
++            for index in 0..files.len() {
++                let (_, resolved) = thread.entries[0].location(index).expect("location");
++                assert!(resolved.is_some(), "a live location is still resolved");
++            }
++            assert!(
++                thread.shared_buffers.is_empty(),
++                "no snapshot is left either"
++            );
++        });
++        project.read_with(cx, |project, cx| {
++            assert_eq!(project.opened_buffers(cx).len(), 0);
++            assert_eq!(
++                project.worktrees(cx).count(),
++                1,
++                "only the project's own folder"
++            );
++        });
++    }
++
+     #[gpui::test]
+     async fn test_tool_call_location_resolves_external_file(cx: &mut TestAppContext) {
+         init_test(cx);
+@@ -21348,6 +21735,14 @@ mod tests {
+         )
+         .await;
+         let project = Project::test(fs, [], cx).await;
++        // Keeps the buffer alive: `shared_buffers` holds only weak handles,
++        // so it would drop as soon as resolution finishes.
++        let external_buffer = project
++            .update(cx, |project, cx| {
++                project.open_local_buffer(path!("/tmp/skills/test-skill/SKILL.md"), cx)
++            })
++            .await
++            .unwrap();
+         let connection = Rc::new(FakeAgentConnection::new());
+         let thread = cx
+             .update(|cx| {
+@@ -21386,7 +21781,8 @@ mod tests {
+             let buffer = agent_location
+                 .buffer
+                 .upgrade()
+-                .expect("resolved location should keep an open buffer");
++                .expect("resolved location should reference the opened buffer");
++            assert_eq!(buffer.entity_id(), external_buffer.entity_id());
+             assert_eq!(buffer.read(cx).text(), "skill body\nsecond line");
+             // ACP numbers lines from 1, so line 2 is the buffer's second row.
+             assert_eq!(
+diff --git a/crates/agent_servers/src/acp.rs b/crates/agent_servers/src/acp.rs
+index 9e4775c..374d393 100644
+--- a/crates/agent_servers/src/acp.rs
++++ b/crates/agent_servers/src/acp.rs
+@@ -1175,6 +1175,8 @@ fn apply_subagent_update(
+         .agent_owned()
+     });
+     subagent.update(cx, |subagent, cx| {
++        // Zeo: a subagent announced by the history replays its own history too.
++        subagent.set_replaying_history(replay.is_some());
+         subagent.update_subagent_association(update, cx)?;
+         subagent.inherit_subagent_work_dirs(parent_work_dirs.as_ref(), cx);
+         anyhow::Ok(())
+@@ -1240,7 +1242,10 @@ fn apply_v2_session_notification(
+                     replay.completed.insert(notification.session_id);
+                 }
+             }
+-            return Ok(());
++            // Zeo: what this session sends from here on is live, whatever its subagents
++            // still replay. Updating the thread runs effects that may need the sessions.
++            drop(sessions);
++            return thread.update(cx, |thread, _| thread.set_replaying_history(false));
+         }
+         (
+             session.subagent_root.is_some(),
+@@ -1563,6 +1568,9 @@ fn handle_v2_complete_elicitation(
+     })
+ }
+ 
++#[cfg(test)]
++mod file_open_counter;
++
+ #[cfg(test)]
+ fn set_acp_beta(enabled: bool, cx: &mut App) {
+     use gpui::UpdateGlobal as _;
+diff --git a/crates/agent_servers/src/acp/file_open_counter.rs b/crates/agent_servers/src/acp/file_open_counter.rs
+new file mode 100644
+index 0000000..dd5f384
+--- /dev/null
++++ b/crates/agent_servers/src/acp/file_open_counter.rs
+@@ -0,0 +1,52 @@
++//! Zeo: counts the files and folders a project opens, for tests that must prove it opened none.
++//! It counts the openings, not what is open at the end: a file that was opened and dropped again
++//! leaves no trace, and opening it is the cost.
++
++use std::{cell::Cell, rc::Rc};
++
++use gpui::{Entity, Subscription, TestAppContext};
++use project::{Project, buffer_store::BufferStoreEvent};
++
++pub(super) struct FileOpenCounter {
++    buffers: Rc<Cell<usize>>,
++    worktrees: Rc<Cell<usize>>,
++    _subscriptions: [Subscription; 2],
++}
++
++impl FileOpenCounter {
++    pub(super) fn new(project: &Entity<Project>, cx: &mut TestAppContext) -> Self {
++        let buffers = Rc::new(Cell::new(0));
++        let worktrees = Rc::new(Cell::new(0));
++        let subscriptions = cx.update(|cx| {
++            let buffer_store = project.read(cx).buffer_store().clone();
++            [
++                cx.subscribe(&buffer_store, {
++                    let buffers = buffers.clone();
++                    move |_, event, _| {
++                        if matches!(event, BufferStoreEvent::BufferAdded(_)) {
++                            buffers.set(buffers.get() + 1);
++                        }
++                    }
++                }),
++                cx.subscribe(project, {
++                    let worktrees = worktrees.clone();
++                    move |_, event, _| {
++                        if matches!(event, project::Event::WorktreeAdded(_)) {
++                            worktrees.set(worktrees.get() + 1);
++                        }
++                    }
++                }),
++            ]
++        });
++        Self {
++            buffers,
++            worktrees,
++            _subscriptions: subscriptions,
++        }
++    }
++
++    /// Buffers and worktrees opened since `new`, in this order.
++    pub(super) fn opened(&self) -> (usize, usize) {
++        (self.buffers.get(), self.worktrees.get())
++    }
++}
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 76c0a83..12cc5f8 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -1625,6 +1625,10 @@ impl AcpConnection {
+         cx: &mut App,
+     ) {
+         let session_id = thread.read(cx).session_id().clone();
++        // Before the request goes out: the agent replays while `session/load` is in flight.
++        thread.update(cx, |thread, _| {
++            thread.set_replaying_history(replay.is_some())
++        });
+         let release_subscription = cx.observe_release(thread, {
+             let session_id = session_id.clone();
+             let thread = thread.downgrade();
+@@ -2098,6 +2102,11 @@ impl AcpConnection {
+                         // Do not let replay from a failed load reach its replacement.
+                         drain_foreground_queue(&dispatch_tx).await.log_err();
+                     }
++                    // The response follows every replayed update, so live tool calls
++                    // from here on resolve their locations as usual.
++                    if let Some(thread) = thread.upgrade() {
++                        thread.update(cx, |thread, cx| thread.finish_replaying_history(cx));
++                    }
+                     let Some(connection_state) = this.upgrade() else {
+                         return Ok(());
+                     };
+@@ -4426,6 +4435,8 @@ pub mod test_support {
+ 
+ #[cfg(test)]
+ mod tests {
++    mod replayed_locations_tests;
++
+     use std::sync::Mutex;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+@@ -12634,7 +12645,13 @@ fn handle_read_text_file(
+             })
+             .await;
+ 
+-        respond_result(responder, result.map(acp::ReadTextFileResponse::new));
++        match result {
++            Err(error) if error.code == ErrorCode::InvalidParams => {
++                // Some agents retry directory reads on every turn.
++                responder.respond_with_error(error).log_err();
++            }
++            result => respond_result(responder, result.map(acp::ReadTextFileResponse::new)),
++        }
+     })
+     .detach();
+ }
+diff --git a/crates/agent_servers/src/acp/v1/tests/replayed_locations_tests.rs b/crates/agent_servers/src/acp/v1/tests/replayed_locations_tests.rs
+new file mode 100644
+index 0000000..0350fc3
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v1/tests/replayed_locations_tests.rs
+@@ -0,0 +1,113 @@
++//! Zeo: replaying a session's history opens none of the files its tool calls name (Zed #67409),
++//! the ones of a subagent that history announces included. The first tool call after the replay
++//! opens its file as always.
++
++use super::*;
++use crate::acp::file_open_counter::FileOpenCounter;
++
++const CALLS: usize = 100;
++
++/// Every other file is outside the project, each one in a folder of its own.
++fn file(index: usize) -> PathBuf {
++    if index.is_multiple_of(2) {
++        PathBuf::from(format!("/a/{index}/file.rs"))
++    } else {
++        PathBuf::from(format!("/elsewhere/{index}/file.rs"))
++    }
++}
++
++fn read_call(id: &str, index: usize) -> acp::SessionUpdate {
++    acp::SessionUpdate::ToolCall(
++        acp::ToolCall::new(format!("{id}-{index}"), "Read")
++            .status(acp::ToolCallStatus::Completed)
++            .locations(vec![acp::ToolCallLocation::new(file(index)).line(2)]),
++    )
++}
++
++#[gpui::test]
++async fn replaying_a_history_opens_no_file(cx: &mut gpui::TestAppContext) {
++    let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
++    let (connection, project, _, _, load_session_updates, load_session_gate, _keep_agent_alive) =
++        connect_fake_agent_with_new_session_behavior(
++            None,
++            Some(agent_sender),
++            None,
++            Some(SubagentLoadTestBehavior {
++                after_load_response: Vec::new(),
++            }),
++            cx,
++        )
++        .await;
++    let agent = agent_receiver.await.expect("fake agent");
++    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
++    for index in 0..CALLS {
++        let folder = file(index).parent().expect("folder").to_path_buf();
++        fs.insert_tree(folder, serde_json::json!({ "file.rs": "first\nsecond\n" }))
++            .await;
++    }
++    cx.run_until_parked();
++    let files = FileOpenCounter::new(&project, cx);
++
++    let mut history = vec![acp::SessionUpdate::SubagentUpdate(
++        acp::SubagentUpdate::new("child"),
++    )];
++    history.extend((0..CALLS).map(|index| read_call("replayed", index)));
++    *load_session_updates.lock().expect("load updates") = history;
++    let (release_load, gate) = async_channel::bounded::<()>(1);
++    *load_session_gate.lock().expect("load gate") = Some(gate);
++    let loading = cx.update(|cx| {
++        connection.clone().load_session(
++            acp_v2::SessionId::new("parent"),
++            project.clone(),
++            PathList::new(&[std::path::Path::new("/a")]),
++            None,
++            cx,
++        )
++    });
++    cx.run_until_parked();
++    // The subagent replays on its own stream, before the response as well.
++    for index in 0..CALLS {
++        agent
++            .send_notification(acp::SessionNotification::new(
++                "child",
++                read_call("replayed", index),
++            ))
++            .expect("subagent history");
++    }
++    cx.run_until_parked();
++    assert_eq!(files.opened(), (0, 0), "while the history replays");
++
++    release_load.send(()).await.expect("release the load");
++    let thread = loading.await.expect("loaded thread");
++    cx.run_until_parked();
++    assert_eq!(files.opened(), (0, 0), "once the history is complete");
++    let child = thread
++        .read_with(cx, |thread, _| thread.subagent(&"child".into()).cloned())
++        .expect("replayed subagent");
++    for thread in [&thread, &child] {
++        thread.read_with(cx, |thread, _| {
++            assert_eq!(thread.entries().len(), CALLS);
++            for (index, entry) in thread.entries().iter().enumerate() {
++                let (location, resolved) = entry.location(0).expect("location");
++                assert_eq!(location.path, file(index), "a click still knows the file");
++                assert_eq!(location.line, Some(2), "and its line");
++                assert!(resolved.is_none());
++            }
++        });
++    }
++
++    for (session_id, index) in [("parent", 0), ("child", 1)] {
++        agent
++            .send_notification(acp::SessionNotification::new(
++                session_id,
++                read_call("live", index),
++            ))
++            .expect("live tool call");
++    }
++    cx.run_until_parked();
++    assert_eq!(
++        files.opened(),
++        (2, 1),
++        "both live files, one of them outside the project"
++    );
++}
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 7fb0c54..741416e 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -1162,7 +1162,10 @@ impl AcpV2Connection {
+                 Ok(thread) => thread,
+                 Err(error) => return Task::ready(Err(error)),
+             };
+-        thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
++        thread.update(cx, |thread, cx| {
++            thread.mark_activity_unconfirmed(cx);
++            thread.set_replaying_history(replay_history);
++        });
+         let replay = if replay_history {
+             let replay = Rc::new(RefCell::new(super::SessionReplay::default()));
+             if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
+@@ -1193,6 +1196,7 @@ impl AcpV2Connection {
+                     let this = this.upgrade().context("Connection was released")?;
+                     let thread = thread.upgrade().context("Session was released")?;
+                     cx.update(|cx| {
++                        thread.update(cx, |thread, cx| thread.finish_replaying_history(cx));
+                         if let Some(replay) = replay {
+                             let mut replay = replay.borrow_mut();
+                             // For older agents that omit a marker, the response still
+@@ -1237,6 +1241,7 @@ impl AcpV2Connection {
+                         drain_foreground_queue(&dispatch_tx).await.log_err();
+                         if let Some(thread) = thread.upgrade() {
+                             thread.update(cx, |thread, cx| {
++                                thread.finish_replaying_history(cx);
+                                 thread.invalidate_replayed_subagent_state(cx)
+                             });
+                         }
+@@ -2288,6 +2293,8 @@ impl ReceiptSessionSubmissions for V2SessionSubmissions {
+ 
+ #[cfg(test)]
+ mod tests {
++    mod replayed_locations_tests;
++
+     use super::*;
+     use acp_thread::ElicitationStatus;
+     use agent_client_protocol::{
+diff --git a/crates/agent_servers/src/acp/v2/tests/replayed_locations_tests.rs b/crates/agent_servers/src/acp/v2/tests/replayed_locations_tests.rs
+new file mode 100644
+index 0000000..11639df
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v2/tests/replayed_locations_tests.rs
+@@ -0,0 +1,84 @@
++//! Zeo: replaying a session's history opens none of the files its tool calls name (Zed #67409).
++//! In ACP v2 each session ends its own history with a marker, so one session can be live while
++//! a subagent of it is still replaying.
++
++use super::*;
++use crate::acp::file_open_counter::FileOpenCounter;
++
++const CALLS: usize = 100;
++
++/// Every other file is outside the project, each one in a folder of its own.
++fn file(index: usize) -> std::path::PathBuf {
++    let root = if index.is_multiple_of(2) {
++        "a"
++    } else {
++        "elsewhere"
++    };
++    session_path(root).join(index.to_string()).join("file.rs")
++}
++
++fn read_call(id: &str, index: usize) -> acp::SessionUpdate {
++    acp::SessionUpdate::ToolCallUpdate(
++        acp::ToolCallUpdate::new(format!("{id}-{index}"))
++            .title("Read")
++            .status(acp::ToolCallStatus::Completed)
++            .locations(vec![
++                acp::ToolCallLocation::new(acp::AbsolutePath::new(file(index))).line(2),
++            ]),
++    )
++}
++
++#[gpui::test]
++async fn v2_replaying_a_history_opens_no_file(cx: &mut TestAppContext) {
++    let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
++    let fs = harness
++        .project
++        .read_with(cx, |project, _| project.fs().as_fake());
++    for index in 0..CALLS {
++        let folder = file(index).parent().expect("folder").to_path_buf();
++        fs.insert_tree(folder, json!({ "file.rs": "first\nsecond\n" }))
++            .await;
++    }
++    cx.run_until_parked();
++    let files = FileOpenCounter::new(&harness.project, cx);
++
++    let loading = harness.reopen(true, cx);
++    let (_, responder) = bounded(harness.resume_requests.recv(), cx)
++        .await
++        .expect("resume");
++    harness.send_update(
++        "saved",
++        acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("child")),
++    );
++    for index in 0..CALLS {
++        harness.send_update("saved", read_call("replayed", index));
++        harness.send_update("child", read_call("replayed", index));
++    }
++    harness.drain_updates(cx).await;
++    cx.run_until_parked();
++    assert_eq!(files.opened(), (0, 0), "while the history replays");
++
++    // The session's own marker ends its history and not the subagent's.
++    harness.send_update(
++        "saved",
++        acp::SessionUpdate::ReplayComplete(acp::ReplayComplete::new()),
++    );
++    harness.send_update("saved", read_call("live", 0));
++    harness.send_update("child", read_call("replayed-late", 1));
++    harness.drain_updates(cx).await;
++    cx.run_until_parked();
++    assert_eq!(files.opened(), (1, 0), "only the session's live file");
++
++    responder
++        .respond(acp::ResumeSessionResponse::new())
++        .expect("resumed");
++    let _thread = bounded(loading, cx).await.expect("resumed thread");
++    harness.send_update("child", read_call("live", 1));
++    harness.drain_updates(cx).await;
++    cx.run_until_parked();
++    assert_eq!(
++        files.opened(),
++        (2, 1),
++        "the response ends the subagent's history as well"
++    );
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index c2fef18..dc7265e 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -17933,6 +17933,8 @@ mod tests {
+ 
+     mod card_fade_out_tests;
+ 
++    mod replayed_location_tests;
++
+     use super::*;
+     use gpui::UpdateGlobal;
+     use project::{FakeFs, Project};
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/tests/replayed_location_tests.rs b/crates/agent_ui/src/conversation_view/thread_view/tests/replayed_location_tests.rs
+new file mode 100644
+index 0000000..96530e6
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/thread_view/tests/replayed_location_tests.rs
+@@ -0,0 +1,100 @@
++//! Zeo: a tool call read back from a session's history never has its file opened (Zed #67409),
++//! so a click on its title has only the reported path and line to go by.
++
++use super::*;
++
++#[gpui::test]
++async fn a_click_on_a_replayed_location_opens_the_file_at_its_line(cx: &mut gpui::TestAppContext) {
++    use agent_client_protocol::v1::schema as acp;
++
++    crate::conversation_view::tests::init_test(cx);
++    cx.update(|cx| {
++        agent::ThreadStore::init_global(cx);
++        language_model::LanguageModelRegistry::test(cx);
++    });
++
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(
++        path!("/project"),
++        json!({ "inside.txt": "first\nsecond\nthird\n" }),
++    )
++    .await;
++    fs.insert_tree(
++        path!("/elsewhere"),
++        json!({ "outside.txt": "first\nsecond\nthird\n" }),
++    )
++    .await;
++    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
++    let panel = workspace.update_in(cx, |workspace, window, cx| {
++        let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));
++        workspace.add_panel(panel.clone(), window, cx);
++        panel
++    });
++    let connection = acp_thread::StubAgentConnection::new();
++    crate::test_support::open_thread_with_connection(&panel, connection.clone(), cx);
++    let session_id = crate::test_support::active_session_id(&panel, cx);
++    let thread_view = panel.read_with(cx, |panel, cx| {
++        panel.active_thread_view(cx).expect("active thread view")
++    });
++    let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
++
++    let files = [
++        ("inside.txt", path!("/project/inside.txt"), 2),
++        ("outside.txt", path!("/elsewhere/outside.txt"), 3),
++    ];
++    thread.update(cx, |thread, _| thread.set_replaying_history(true));
++    for (name, path, line) in files {
++        cx.update(|_window, cx| {
++            connection.send_update(
++                session_id.clone(),
++                acp::SessionUpdate::ToolCall(
++                    acp::ToolCall::new(acp::ToolCallId::new(name), "Read")
++                        .kind(acp::ToolKind::Read)
++                        .status(acp::ToolCallStatus::Completed)
++                        .locations(vec![acp::ToolCallLocation::new(path).line(line)]),
++                ),
++                cx,
++            );
++        });
++    }
++    thread.update(cx, |thread, cx| thread.finish_replaying_history(cx));
++    cx.run_until_parked();
++    project.read_with(cx, |project, cx| {
++        assert_eq!(project.opened_buffers(cx).len(), 0, "history opens no file");
++    });
++
++    for (name, path, line) in files {
++        let entry_ix = thread.read_with(cx, |thread, _| {
++            let (entry_ix, _) = thread
++                .tool_call(&acp_v2::ToolCallId::new(name))
++                .expect("tool call");
++            let (_, resolved) = thread.entries()[entry_ix].location(0).expect("location");
++            assert!(resolved.is_none(), "history resolves no location");
++            entry_ix
++        });
++        thread_view.update_in(cx, |view, window, cx| {
++            view.open_tool_call_location(entry_ix, 0, window, cx);
++        });
++        cx.run_until_parked();
++        let item = workspace.read_with(cx, |workspace, cx| {
++            workspace.active_item(cx).expect("the file opens")
++        });
++        let opened = cx.read(|cx| {
++            let project_path = item.project_path(cx).expect("an opened file");
++            project.read(cx).absolute_path(&project_path, cx)
++        });
++        assert_eq!(opened.as_deref(), Some(Path::new(path)));
++        let editor = item.downcast::<Editor>().expect("text editor");
++        editor.update_in(cx, |editor, window, cx| {
++            let snapshot = editor.snapshot(window, cx);
++            assert_eq!(
++                editor.selections.newest::<Point>(&snapshot).head(),
++                Point::new(line - 1, 0),
++                "the cursor is on the reported line of {name}"
++            );
++        });
++    }
++}
+diff --git a/crates/agent_ui/src/entry_view_state.rs b/crates/agent_ui/src/entry_view_state.rs
+index 31f21c0..3de2b78 100644
+--- a/crates/agent_ui/src/entry_view_state.rs
++++ b/crates/agent_ui/src/entry_view_state.rs
+@@ -450,6 +450,15 @@ impl EntryViewState {
+                     ..
+                 } = tool_call_entry;
+ 
++                // A replaced diff leaves its editor here, with the files it shows.
++                let live_views = terminals
++                    .iter()
++                    .map(|terminal| terminal.entity_id())
++                    .chain(diffs.iter().map(|diff| diff.entity_id()))
++                    .chain(patch_hunk_ids.iter().copied())
++                    .collect::<HashSet<_>>();
++                views.retain(|entity_id, _| live_views.contains(entity_id));
++
+                 let is_tool_call_completed =
+                     matches!(tool_call.status(), acp_thread::ToolCallStatus::Completed);
+                 let emit_new_view_events = matches!(tool_call_sync, ToolCallSync::Live);
+@@ -1129,6 +1138,70 @@ mod tests {
+         }
+     }
+ 
++    /// Zeo: an agent that streams an edit replaces the diff with every update, and the editor of
++    /// each replaced one stayed, with both versions of the file, until the thread closed.
++    #[gpui::test]
++    async fn test_a_replaced_diff_does_not_keep_its_editor(cx: &mut TestAppContext) {
++        init_test(cx);
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(path!("/project"), json!({"hello.txt": "hi world"}))
++            .await;
++        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
++        let (multi_workspace, cx) =
++            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
++        let connection = Rc::new(StubAgentConnection::new());
++        let thread = cx
++            .update(|_, cx| {
++                connection.clone().new_session(
++                    project.clone(),
++                    PathList::new(&[Path::new(path!("/project"))]),
++                    cx,
++                )
++            })
++            .await
++            .unwrap();
++        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
++        let view_state = cx.new(|_cx| {
++            EntryViewState::new(
++                workspace.downgrade(),
++                project.downgrade(),
++                None,
++                Arc::new(RwLock::new(SessionCapabilities::default())),
++                "Test Agent".into(),
++            )
++        });
++        let mut edit_to = |new_text: &str| {
++            cx.update(|window, cx| {
++                connection.send_update(
++                    session_id.clone(),
++                    acp_v1::SessionUpdate::ToolCall(
++                        acp_v1::ToolCall::new("edit", "Edit")
++                            .status(acp_v1::ToolCallStatus::InProgress)
++                            .content(vec![acp_v1::ToolCallContent::Diff(
++                                acp_v1::Diff::new(path!("/project/hello.txt"), new_text)
++                                    .old_text("hi world"),
++                            )]),
++                    ),
++                    cx,
++                );
++                view_state.update(cx, |view_state, cx| {
++                    view_state.sync_entry(0, &thread, window, cx);
++                });
++                let diff = thread.read(cx).entries()[0].diffs().next().unwrap().clone();
++                let entry = view_state.read(cx).entry(0).unwrap();
++                entry.editor_for_diff(&diff).unwrap().downgrade()
++            })
++        };
++
++        let replaced = edit_to("hello");
++        let current = edit_to("hello world");
++        cx.run_until_parked();
++
++        assert!(current.upgrade().is_some());
++        assert!(replaced.upgrade().is_none(), "nothing shows it any more");
++    }
++
+     #[gpui::test]
+     async fn test_elicitation_preserves_entry_index(cx: &mut TestAppContext) {
+         init_test(cx);

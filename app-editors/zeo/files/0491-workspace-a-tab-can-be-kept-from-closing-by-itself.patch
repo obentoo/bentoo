@@ -1,0 +1,518 @@
+From bae3cf1f7cd4c174fbabf683ad849381585f5832 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 22 Dec 2026 17:26:40 -0300
+Subject: [PATCH] workspace: a tab can be kept from closing by itself
+
+"Never Close Automatically" in the menu of a tab, with a check when set: the exception per tab
+to `tabs.auto_close` (0490), asked for with it (operator, 2026-12-13).
+
+- It holds against `max_tabs` too, which also closes tabs on its own: the name promises it.
+  The entry shows only in a pane where one of the two is on.
+- It follows the tab through every move between panes (`zeo_tab_marks`), and turns a preview
+  tab into an ordinary one, as pinning does.
+- It outlives a restart. The marks are in the key-value store, one key per workspace, and not in
+  a column of `items`: a migration of our own could collide with a later one of Zed's. Item ids
+  are new on every start, so the list is written in the same save as the tabs, not at all while
+  a workspace is being restored, and each id is turned into the restored tab's.
+
+A tab closed by hand and reopened comes back without the mark.
+
+---
+
+diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
+index 8667102..facc5cb 100644
+--- a/crates/workspace/src/pane.rs
++++ b/crates/workspace/src/pane.rs
+@@ -348,6 +348,8 @@ pub enum Event {
+     },
+     ItemPinned,
+     ItemUnpinned,
++    /// Zeo: "Never Close Automatically" was set or cleared on a tab.
++    ItemKeptChanged,
+     JoinAll,
+     JoinIntoNext,
+     ChangeItemTitle,
+@@ -394,6 +396,7 @@ impl fmt::Debug for Event {
+                 .finish(),
+             Event::ItemPinned => f.write_str("ItemPinned"),
+             Event::ItemUnpinned => f.write_str("ItemUnpinned"),
++            Event::ItemKeptChanged => f.write_str("ItemKeptChanged"),
+         }
+     }
+ }
+@@ -1890,7 +1893,8 @@ impl Pane {
+                 continue;
+             }
+ 
+-            if self.is_tab_pinned(index) {
++            // Zeo: "Never Close Automatically" means this limit too.
++            if self.is_tab_pinned(index) || zeo_tab_marks::is_kept(entry.entity_id, cx) {
+                 continue;
+             }
+ 
+@@ -3259,7 +3263,7 @@ impl Pane {
+                             );
+ 
+                         let pin_tab_entries = |menu: ContextMenu| {
+-                            menu.separator().map(|this| {
++                            let menu = menu.separator().map(|this| {
+                                 if is_pinned {
+                                     this.entry(
+                                         "Unpin Tab",
+@@ -3282,7 +3286,8 @@ impl Pane {
+                                         }),
+                                     )
+                                 }
+-                            })
++                            });
++                            Pane::never_close_entry(menu, &pane, item_id, window, cx)
+                         };
+ 
+                         if can_toggle_read_only && capability != Capability::ReadOnly {
+diff --git a/crates/workspace/src/persistence/model.rs b/crates/workspace/src/persistence/model.rs
+index bce7d43..fb1da1d 100644
+--- a/crates/workspace/src/persistence/model.rs
++++ b/crates/workspace/src/persistence/model.rs
+@@ -454,6 +454,18 @@ impl SerializedPane {
+             pane.set_pinned_count(pinned_count);
+         })?;
+ 
++        // Zeo: before the tabs are added, so that `max_tabs` can't close a kept one.
++        pane.update(cx, |_, cx| {
++            let kept = crate::pane::zeo_tab_marks::saved_kept(workspace_id, cx);
++            for (saved, item) in self.children.iter().zip(&items) {
++                if let Some(item) = item
++                    && kept.contains(&saved.item_id)
++                {
++                    crate::pane::zeo_tab_marks::set_kept(item.as_ref(), true, cx);
++                }
++            }
++        })?;
++
+         for item_handle in items.iter().flatten() {
+             pane.update_in(cx, |pane, window, cx| {
+                 pane.add_item(item_handle.clone(), true, true, None, window, cx);
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 3bd6c2f..33e5d2b 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -6613,7 +6613,7 @@ impl Workspace {
+                 }
+                 cx.notify();
+             }
+-            pane::Event::ItemPinned | pane::Event::ItemUnpinned => {}
++            pane::Event::ItemPinned | pane::Event::ItemUnpinned | pane::Event::ItemKeptChanged => {}
+         }
+ 
+         if serialize_workspace {
+@@ -8230,9 +8230,16 @@ impl Workspace {
+                     path_style,
+                 };
+ 
++                // Zeo: while tabs are being restored, what is saved still names them.
++                let kept_tabs = (!self.restoring_workspace.get())
++                    .then(|| pane::zeo_tab_marks::kept_item_ids(&self.center.panes(), cx));
++
+                 let db = WorkspaceDb::global(cx);
+                 let kvp = db::kvp::KeyValueStore::global(cx);
+                 cx.background_spawn(async move {
++                    if let Some(kept_tabs) = kept_tabs {
++                        pane::zeo_tab_marks::save_kept(&kvp, database_id, kept_tabs).await;
++                    }
+                     if let Some(docks) = default_docks {
+                         persistence::write_default_dock_state(&kvp, docks)
+                             .await
+diff --git a/crates/workspace/src/zeo_tab_auto_close.rs b/crates/workspace/src/zeo_tab_auto_close.rs
+index 8a8a0e4..4801842 100644
+--- a/crates/workspace/src/zeo_tab_auto_close.rs
++++ b/crates/workspace/src/zeo_tab_auto_close.rs
+@@ -19,10 +19,11 @@
+ use std::time::{Duration, Instant};
+ 
+ use collections::HashMap;
+-use gpui::{Context, EntityId, Task, Window};
++use gpui::{App, Context, Entity, EntityId, Task, Window};
+ use settings::{RegisterSetting, Settings};
++use ui::{ContextMenu, IconPosition};
+ 
+-use super::{Pane, zeo_tab_marks};
++use super::{Event, Pane, zeo_tab_marks};
+ use crate::item::IdleClose;
+ 
+ /// Far past any use, and small enough to add to an `Instant`.
+@@ -113,7 +114,8 @@ impl Pane {
+             return;
+         }
+         let Some(first) = self
+-            .tabs_that_can_go_idle()
++            .tabs_that_can_go_idle(cx)
++            .into_iter()
+             .map(|(_, left_at)| left_at)
+             .min()
+         else {
+@@ -146,16 +148,68 @@ impl Pane {
+     /// The tabs whose time counts, with when each was left. What keeps a tab out of this list
+     /// ends with an event that calls `watch_idle_tabs`; what ends without one (a save, a program
+     /// that finishes) is looked at when the time runs out.
+-    fn tabs_that_can_go_idle(&self) -> impl Iterator<Item = (EntityId, Instant)> + '_ {
+-        self.items.iter().enumerate().filter_map(|(ix, item)| {
+-            let id = item.item_id();
+-            if ix == self.active_item_index
+-                || (self.is_tab_pinned(ix) && !self.idle_tabs.settings.pinned)
+-            {
+-                return None;
+-            }
+-            Some((id, *self.idle_tabs.left_at.get(&id)?))
+-        })
++    fn tabs_that_can_go_idle(&self, cx: &App) -> Vec<(EntityId, Instant)> {
++        self.items
++            .iter()
++            .enumerate()
++            .filter_map(|(ix, item)| {
++                let id = item.item_id();
++                if ix == self.active_item_index
++                    || (self.is_tab_pinned(ix) && !self.idle_tabs.settings.pinned)
++                    || zeo_tab_marks::is_kept(id, cx)
++                {
++                    return None;
++                }
++                Some((id, *self.idle_tabs.left_at.get(&id)?))
++            })
++            .collect()
++    }
++
++    /// Marks a tab as never to close by itself, or takes the mark away. A preview tab stops being
++    /// one, as when it is pinned: the next preview would replace it.
++    pub(super) fn set_tab_kept(
++        &mut self,
++        id: EntityId,
++        kept: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let Some(item) = self.items.iter().find(|item| item.item_id() == id) else {
++            return;
++        };
++        zeo_tab_marks::set_kept(item.as_ref(), kept, cx);
++        if kept {
++            self.unpreview_item_if_preview(id);
++        }
++        cx.emit(Event::ItemKeptChanged);
++        self.restart_idle_time(id, window, cx);
++        cx.notify();
++    }
++
++    /// The menu entry for that mark, in a pane where tabs close by themselves: by going unused,
++    /// or by `max_tabs`.
++    pub(super) fn never_close_entry(
++        menu: ContextMenu,
++        pane: &Entity<Self>,
++        id: EntityId,
++        window: &Window,
++        cx: &App,
++    ) -> ContextMenu {
++        let this = pane.read(cx);
++        let closes_idle = this.idle_tabs.closes && this.idle_tabs.settings.enabled;
++        if !closes_idle && this.max_tabs.is_none() {
++            return menu;
++        }
++        let kept = zeo_tab_marks::is_kept(id, cx);
++        menu.toggleable_entry(
++            "Never Close Automatically",
++            kept,
++            IconPosition::End,
++            None,
++            window.handler_for(pane, move |pane, window, cx| {
++                pane.set_tab_kept(id, !kept, window, cx);
++            }),
++        )
+     }
+ 
+     fn close_idle_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -167,7 +221,8 @@ impl Pane {
+         let now = cx.background_executor().now();
+         let settings = self.idle_tabs.settings;
+         let mut idle: Vec<(EntityId, Instant)> = self
+-            .tabs_that_can_go_idle()
++            .tabs_that_can_go_idle(cx)
++            .into_iter()
+             .filter(|(_, left_at)| *left_at + settings.timeout <= now)
+             .collect();
+         idle.sort_by_key(|(_, left_at)| *left_at);
+diff --git a/crates/workspace/src/zeo_tab_auto_close_tests.rs b/crates/workspace/src/zeo_tab_auto_close_tests.rs
+index 0cae2cf..1d69122 100644
+--- a/crates/workspace/src/zeo_tab_auto_close_tests.rs
++++ b/crates/workspace/src/zeo_tab_auto_close_tests.rs
+@@ -252,3 +252,47 @@ async fn test_a_pane_without_max_tabs_keeps_its_tabs(cx: &mut TestAppContext) {
+     wait(600 * MINUTE, cx);
+     assert_open(&pane, &["A", "B"], cx);
+ }
++
++fn keep(pane: &Entity<Pane>, item: &Entity<TestItem>, kept: bool, cx: &mut VisualTestContext) {
++    pane.update_in(cx, |pane, window, cx| {
++        pane.set_tab_kept(item.entity_id(), kept, window, cx)
++    });
++}
++
++#[gpui::test]
++async fn test_a_kept_tab_stays_until_the_mark_is_cleared(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    let a = open(&pane, "A", |item| item, cx);
++    open(&pane, "B", |item| item, cx);
++    open(&pane, "C", |item| item, cx);
++    keep(&pane, &a, true, cx);
++    wait(600 * MINUTE, cx);
++    assert_open(&pane, &["A", "C"], cx);
++
++    keep(&pane, &a, false, cx);
++    wait(4 * MINUTE, cx);
++    assert_open(&pane, &["A", "C"], cx);
++    wait(MINUTE, cx);
++    assert_open(&pane, &["C"], cx);
++}
++
++#[gpui::test]
++async fn test_a_kept_tab_is_no_preview_and_outlives_max_tabs(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    let a = open(&pane, "A", |item| item, cx);
++    pane.update(cx, |pane, cx| {
++        pane.set_preview_item_id(Some(a.entity_id()), cx)
++    });
++    keep(&pane, &a, true, cx);
++    pane.read_with(cx, |pane, _| assert_eq!(pane.preview_item_id(), None));
++
++    open(&pane, "B", |item| item, cx);
++    open(&pane, "C", |item| item, cx);
++    cx.update_global(|store: &mut SettingsStore, cx| {
++        store.update_user_settings(cx, |settings| {
++            settings.workspace.max_tabs = std::num::NonZero::new(2);
++        });
++    });
++    cx.run_until_parked();
++    assert_open(&pane, &["A", "C"], cx);
++}
+diff --git a/crates/workspace/src/zeo_tab_marks.rs b/crates/workspace/src/zeo_tab_marks.rs
+index 17f8082..6bffb65 100644
+--- a/crates/workspace/src/zeo_tab_marks.rs
++++ b/crates/workspace/src/zeo_tab_marks.rs
+@@ -2,16 +2,29 @@
+ //!
+ //! Kept by item, not by pane: a tab changes pane in many ways (dragged, split, joined, put back
+ //! after a restore), and what is said about it has to go along through all of them.
++//!
++//! The user's "Never Close Automatically" outlives a restart. It is stored apart from the
++//! workspace's tables, in the key-value store: a column of our own in `items` would be a
++//! migration that a later one of Zed's could collide with. Item ids are new on every start, so
++//! the ids are written in the same save as the tabs, and turned into the new tabs' as each one
++//! is restored.
+ 
+ use collections::HashSet;
+-use gpui::{App, EntityId, Global};
++use db::kvp::KeyValueStore;
++use gpui::{App, Entity, EntityId, Global};
++use util::ResultExt as _;
++
++use crate::{ItemHandle, ItemId, Pane, WorkspaceId};
+ 
+-use crate::ItemHandle;
++/// Namespace of the stored marks, one key per workspace.
++const KEPT_TABS_NAMESPACE: &str = "zeo_kept_tabs";
+ 
+ #[derive(Default)]
+ struct TabMarks {
+     /// Tabs something waits on, which reads their closing as an answer.
+     held: HashSet<EntityId>,
++    /// Tabs the user marked as never to close by themselves.
++    kept: HashSet<EntityId>,
+ }
+ 
+ impl Global for TabMarks {}
+@@ -35,3 +48,70 @@ pub(crate) fn is_held(id: EntityId, cx: &App) -> bool {
+     cx.try_global::<TabMarks>()
+         .is_some_and(|marks| marks.held.contains(&id))
+ }
++
++/// Sets or clears the user's "Never Close Automatically".
++pub fn set_kept(item: &dyn ItemHandle, kept: bool, cx: &mut App) {
++    let id = item.item_id();
++    let marks = cx.default_global::<TabMarks>();
++    if !kept {
++        marks.kept.remove(&id);
++    } else if marks.kept.insert(id) {
++        item.on_release(
++            cx,
++            Box::new(move |cx| {
++                cx.default_global::<TabMarks>().kept.remove(&id);
++            }),
++        )
++        .detach();
++    }
++}
++
++pub fn is_kept(id: EntityId, cx: &App) -> bool {
++    cx.try_global::<TabMarks>()
++        .is_some_and(|marks| marks.kept.contains(&id))
++}
++
++/// The kept tabs of these panes, by the ids the workspace saves its tabs under.
++pub(crate) fn kept_item_ids(panes: &[&Entity<Pane>], cx: &App) -> Vec<ItemId> {
++    panes
++        .iter()
++        .flat_map(|pane| pane.read(cx).items())
++        .map(|item| item.item_id())
++        .filter(|id| is_kept(*id, cx))
++        .map(|id| id.as_u64())
++        .collect()
++}
++
++pub(crate) async fn save_kept(store: &KeyValueStore, workspace: WorkspaceId, kept: Vec<ItemId>) {
++    let scope = store.scoped(KEPT_TABS_NAMESPACE);
++    let key = i64::from(workspace).to_string();
++    let Some(saved) = scope.read(&key).log_err() else {
++        return;
++    };
++    if kept.is_empty() {
++        if saved.is_some() {
++            scope.delete(key).await.log_err();
++        }
++        return;
++    }
++    let Some(value) = serde_json::to_string(&kept).log_err() else {
++        return;
++    };
++    if saved.as_ref() != Some(&value) {
++        scope.write(key, value).await.log_err();
++    }
++}
++
++pub(crate) fn saved_kept(workspace: WorkspaceId, cx: &App) -> HashSet<ItemId> {
++    KeyValueStore::global(cx)
++        .scoped(KEPT_TABS_NAMESPACE)
++        .read(&i64::from(workspace).to_string())
++        .log_err()
++        .flatten()
++        .and_then(|value| serde_json::from_str(&value).log_err())
++        .unwrap_or_default()
++}
++
++#[cfg(test)]
++#[path = "zeo_tab_marks_tests.rs"]
++mod zeo_tab_marks_tests;
+diff --git a/crates/workspace/src/zeo_tab_marks_tests.rs b/crates/workspace/src/zeo_tab_marks_tests.rs
+new file mode 100644
+index 0000000..5fc9a6f
+--- /dev/null
++++ b/crates/workspace/src/zeo_tab_marks_tests.rs
+@@ -0,0 +1,112 @@
++use super::*;
++use crate::{
++    SerializableItem as _, Workspace, WorkspaceDb,
++    item::test::TestItem,
++    persistence::model::{SerializedItem, SerializedPane},
++    register_serializable_item,
++};
++use gpui::{AppContext as _, TestAppContext, VisualTestContext};
++use project::{FakeFs, Project};
++
++async fn workspace_with_id(
++    cx: &mut TestAppContext,
++) -> (Entity<Workspace>, WorkspaceId, &mut VisualTestContext) {
++    crate::tests::init_test(cx);
++    cx.update(register_serializable_item::<TestItem>);
++    let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
++    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
++    let database = cx.update(|_, cx| WorkspaceDb::global(cx));
++    let id = database.next_id().await.unwrap();
++    workspace.update(cx, |workspace, _| workspace.set_database_id(id));
++    (workspace, id, cx)
++}
++
++fn add_tab(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TestItem> {
++    workspace.update_in(cx, |workspace, window, cx| {
++        let item = cx.new(TestItem::new);
++        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
++        item
++    })
++}
++
++async fn keep(
++    workspace: &Entity<Workspace>,
++    item: &Entity<TestItem>,
++    kept: bool,
++    cx: &mut VisualTestContext,
++) {
++    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
++    pane.update_in(cx, |pane, window, cx| {
++        pane.set_tab_kept(item.entity_id(), kept, window, cx)
++    });
++    let saved = workspace.update_in(cx, |workspace, window, cx| {
++        workspace.flush_serialization(window, cx)
++    });
++    saved.await;
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn test_mark_is_saved_and_cleared(cx: &mut TestAppContext) {
++    let (workspace, id, cx) = workspace_with_id(cx).await;
++    let a = add_tab(&workspace, cx);
++    let b = add_tab(&workspace, cx);
++    keep(&workspace, &b, true, cx).await;
++    let saved = cx.update(|_, cx| saved_kept(id, cx));
++    assert_eq!(saved, HashSet::from_iter([b.entity_id().as_u64()]));
++
++    keep(&workspace, &a, true, cx).await;
++    keep(&workspace, &b, false, cx).await;
++    let saved = cx.update(|_, cx| saved_kept(id, cx));
++    assert_eq!(saved, HashSet::from_iter([a.entity_id().as_u64()]));
++
++    keep(&workspace, &a, false, cx).await;
++    assert!(cx.update(|_, cx| saved_kept(id, cx)).is_empty());
++}
++
++#[gpui::test]
++async fn test_what_is_saved_stands_while_tabs_are_restored(cx: &mut TestAppContext) {
++    let (workspace, id, cx) = workspace_with_id(cx).await;
++    let a = add_tab(&workspace, cx);
++    keep(&workspace, &a, true, cx).await;
++    workspace.update(cx, |workspace, _| workspace.set_restoring_workspace(true));
++    keep(&workspace, &a, false, cx).await;
++    let saved = cx.update(|_, cx| saved_kept(id, cx));
++    assert_eq!(saved, HashSet::from_iter([a.entity_id().as_u64()]));
++}
++
++#[gpui::test]
++async fn test_mark_goes_to_the_restored_tab(cx: &mut TestAppContext) {
++    let (workspace, id, cx) = workspace_with_id(cx).await;
++    let store = cx.update(|_, cx| KeyValueStore::global(cx));
++    save_kept(&store, id, vec![12, 13]).await;
++
++    // 11 fails to restore, so the tabs that follow it move up by one.
++    let kind = TestItem::serialized_item_kind();
++    let serialized = SerializedPane::new(
++        vec![
++            SerializedItem::new("Unrestorable", 11, false, false),
++            SerializedItem::new(kind, 12, false, false),
++            SerializedItem::new(kind, 14, true, false),
++        ],
++        true,
++        0,
++    );
++    let (pane, restored) = workspace.update_in(cx, |workspace, window, cx| {
++        let pane = workspace.active_pane().clone();
++        let weak_pane = pane.downgrade();
++        let project = workspace.project().clone();
++        let workspace = cx.entity().downgrade();
++        let restored = window.spawn(cx, async move |cx| {
++            serialized
++                .deserialize_to(&project, &weak_pane, id, workspace, cx)
++                .await
++        });
++        (pane, restored)
++    });
++    restored.await.unwrap();
++    pane.read_with(cx, |pane, cx| {
++        let kept: Vec<bool> = pane.items().map(|i| is_kept(i.item_id(), cx)).collect();
++        assert_eq!(kept, [true, false]);
++    });
++}

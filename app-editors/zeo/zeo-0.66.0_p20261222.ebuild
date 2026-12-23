@@ -1611,7 +1611,7 @@ declare -A GIT_CRATES=(
 # rewrites the date and EGIT_COMMIT; a second version variable it could not
 # keep current would leave a new tarball under an old, already-manifested name).
 
-EGIT_COMMIT="424843ec7fd80495be12ed3d7daaa4f4dbc4dacf"
+EGIT_COMMIT="f8d55a03a6e2e625a8e26b69aee45035e07a6e0f"
 # GPUI left the Zed repository at 2b464f8ca (2026-12-09): gpui, its platform
 # crates, http_client, refineable, scheduler and sum_tree are now a git
 # dependency on zed-industries/gpui. Zeo patches six of those crates, so the
@@ -1635,7 +1635,7 @@ WEBRTC_COMMIT="0001d84-4"
 # slot to build; 1.14 in ::gentoo does not.
 # BENTOO-DIVERGENCE: PATCHES - overlay-only, all of them wiring the
 # claude-agent-acp integrations; ::gentoo carries none.
-inherit cargo check-reqs desktop flag-o-matic llvm-r2 toolchain-funcs xdg
+inherit cargo check-reqs desktop flag-o-matic llvm-r2 systemd toolchain-funcs xdg
 
 # BENTOO-DIVERGENCE: metadata.xml - a <use> block describing sixteen flags,
 # where ::gentoo's file has none. Every one of them is a flag this overlay adds
@@ -1759,10 +1759,15 @@ KEYWORDS="~amd64"
 # telemetry keeps Zed's usage reports (to api.zed.dev); without it the defaults
 # `telemetry.diagnostics` and `telemetry.metrics` are false.
 # neovim only serves the vim tests, so it needs test.
+#
+# spell and jupyter were added on 2026-12-23 (operator). Both only pull a program
+# in; the code that uses it is always built. spell (on) is hunspell, whose L10N
+# flags bring the dictionaries the message box checks spelling with. jupyter
+# (off, some 40 packages) is the Python kernel a notebook runs on.
 IUSE="+X +browser-extension +claude-agent-acp-plus +claude-agent-acp-tui
 	+claude-code-ide +containers +devtools-bridge +devtools-panel +epic +extensions-cli inspector
-	+azukari +kekkai +kyomei +mimalloc neovim +remote-server +system-node telemetry test tracy
-	+voice +wayland gnome kde pdf"
+	jupyter +azukari +kekkai +kyomei +mimalloc neovim +remote-server +spell +system-node telemetry
+	test tracy +voice +wayland gnome kde pdf"
 # BENTOO-DIVERGENCE: REQUIRED_USE - the || ( X wayland ) clause, which follows
 # from the X and wayland flags this overlay adds (see the IUSE tag). ::gentoo
 # exposes neither, so it has nothing to constrain. kekkai? requires the agent
@@ -1871,8 +1876,12 @@ DEPEND="
 # pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
 # inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
 # neither -> mupdf.
+# dev-vcs/git (2026-12-23): the git panel, blame, branches, worktrees and the agents'
+# file checkpoints all run the git command; without it they fail one by one.
+# direnv and uv stay out, and are named in pkg_postinst: Zeo works without either.
 RDEPEND="
 	${DEPEND}
+	dev-vcs/git
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
@@ -1883,6 +1892,8 @@ RDEPEND="
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.45.0 )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
+	jupyter? ( dev-python/ipykernel )
+	spell? ( app-text/hunspell )
 	pdf? (
 		kde? ( kde-apps/okular )
 		gnome? ( app-text/papers )
@@ -2223,6 +2234,117 @@ src_prepare() {
 		"${FILESDIR}/0486-zeo-i18n-the-catalog-follows-zed-424843ec-2-new-strings-in-sixteen-languages.patch"
 		# 0487: an ACP v2 session starts with an MCP server named by a bare program (npx, uvx).
 		"${FILESDIR}/0487-agent-servers-project-an-acp-v2-session-starts-with-an-mcp-server-named-by-a-bare-program.patch"
+		# 0490 (Zed discussion #68126): tabs.auto_close, off by default -- a tab left unused closes by
+		# itself, never one with unsaved changes or something running in it. UNGROUPED: upstream files
+		# only.
+		"${FILESDIR}/0490-workspace-settings-tabs-left-unused-close-by-themselves.patch"
+		# 0491: "Never Close Automatically" in a tab's menu, kept across restarts. UNGROUPED, on 0490.
+		"${FILESDIR}/0491-workspace-a-tab-can-be-kept-from-closing-by-itself.patch"
+		# 0492: tabs.auto_close.terminal_tabs, for terminals with nothing running. UNGROUPED, on
+		# 0490/0491.
+		"${FILESDIR}/0492-terminal-terminal-view-workspace-idle-terminals-close-too-when-asked.patch"
+		# 0493: the catalog follows 0491 in sixteen languages.
+		"${FILESDIR}/0493-zeo-i18n-the-catalog-follows-the-tab-menu-s-new-entry-in-sixteen-languages.patch"
+		# 0496 (Zed PR #68252): checkout, reset and stash take the panel's paths as names, not as
+		# patterns. UNGROUPED: upstream files only.
+		"${FILESDIR}/0496-git-an-action-on-id-txt-no-longer-reaches-i-txt.patch"
+		# 0497 (Zed #52265): diff.autoRefreshIndex=false on every git command; the branch diff refreshes a
+		# copy of the index. UNGROUPED: upstream files and a module of its own.
+		"${FILESDIR}/0497-git-reading-a-diff-no-longer-makes-a-git-add-fail-in-a-terminal.patch"
+		# 0498 (Zed PR #63406, its first half): a repository reloads the diff bases of its own files only.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0498-project-files-of-a-nested-repository-keep-their-diff-when-the-repository-around-it-changes.patch"
+		# 0499 (Zed #61904): four repository scans at a time in the whole app; an action never waits for a
+		# turn. UNGROUPED: upstream files and a module of its own.
+		"${FILESDIR}/0499-project-at-most-four-repositories-are-scanned-at-once-and-no-action-waits-for-the-scans-of-others.patch"
+		# 0500 (Zed PR #68487): the expanded commit editor survives an error message and a change of
+		# window. UNGROUPED: upstream files only.
+		"${FILESDIR}/0500-git-ui-the-expanded-commit-editor-stays-open-when-an-error-or-another-window-takes-the-focus.patch"
+		# 0501 (Zed PR #63347): discard tracked changes reaches what is not staged; conflicts are left
+		# alone. UNGROUPED: upstream files only.
+		"${FILESDIR}/0501-git-ui-discard-tracked-changes-discards-changes-that-are-not-staged-too.patch"
+		# 0502: repositories inside the opened folders do not count when a new worktree is offered.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0502-git-ui-core-sidebar-a-repository-inside-the-project-no-longer-takes-away-named-worktrees.patch"
+		# 0503 (Zed PR #68468, with a limit): repositories inside ignored folders are found and watched.
+		# Last of its lane and needed by none: it can be dropped alone. UNGROUPED: upstream files and a
+		# module of its own.
+		"${FILESDIR}/0503-worktree-the-git-panel-sees-the-changes-of-a-repository-inside-a-folder-the-outer-one-ignores.patch"
+		# 0506 (Zed PR #65827): on Linux the folder is watched in place of the file, so a program that
+		# saves by a rename (`sed -i`, an editor, Zeo itself) no longer ends the reloading. UNGROUPED:
+		# upstream files only.
+		"${FILESDIR}/0506-fs-settings-settings-and-open-files-keep-reloading-after-a-program-replaces-the-file-by-a-rename.patch"
+		# 0507 (Zed #67603): a deleted .zed/settings.json stops applying at once, not at the next start.
+		# UNGROUPED: upstream files only; 0277 depends on it (0508).
+		"${FILESDIR}/0507-settings-a-deleted-zed-settings-json-stops-applying-at-once.patch"
+		# 0509 (Zed #66805, #65630, #50355, #51212): the login shell and direnv get 30 seconds each, then
+		# they are stopped and the status bar says so, in sixteen languages. UNGROUPED: upstream files and
+		# its own.
+		"${FILESDIR}/0509-project-util-a-login-shell-or-direnv-that-never-ends-is-given-up-after-30-seconds.patch"
+		# 0510 (Zed #65675, #61628): a new file saved outside the open folder is a hidden root, and an
+		# agent does not get the folder it is in. UNGROUPED: upstream files only.
+		"${FILESDIR}/0510-workspace-project-a-new-file-saved-outside-the-open-folder-does-not-become-part-of-the-project.patch"
+		# 0511 (Zed #60833): of several projects in a window, only the one shown takes a lost focus back.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0511-workspace-closing-a-dock-gives-the-keyboard-to-the-project-shown-not-to-a-hidden-one.patch"
+		# 0512 (Zed PR #68454): what is typed where a late code action or import inserts stays. UNGROUPED:
+		# upstream files only.
+		"${FILESDIR}/0512-project-an-edit-from-a-language-server-no-longer-deletes-what-was-typed-where-it-inserts.patch"
+		# 0513 (Zed PR #68451): an on-type formatting answer is dropped when the text it replaces has
+		# changed. UNGROUPED: upstream files only.
+		"${FILESDIR}/0513-project-a-late-on-type-formatting-answer-is-dropped-when-the-text-under-it-has-changed.patch"
+		# 0514 (Zed #63724): terminals, agents and the other programs Zeo starts get oom_score_adj +100 on
+		# Linux. UNGROUPED: upstream files and its own, and one line on 0441.
+		"${FILESDIR}/0514-util-terminal-when-memory-runs-out-what-zeo-started-goes-before-the-editor-does.patch"
+		# 0520-0525 (0.66.0): GPUI fixes that are not in the revision Zed uses (ae352876). No Zeo code in
+		# them, so UNGROUPED; each header names the upstream place that lets a GPUI bump drop it. 0520
+		# (Zed PR #68023, GPUI issue #242): a depth texture that could not be allocated is not kept.
+		"${FILESDIR}/0520-gpui-renderer-wgpu-a-window-draws-again-after-one-failed-graphics-allocation.patch"
+		# 0521 (GPUI PR #494): Wayland keys and modifiers before a usable keymap are ignored and kept, not
+		# unwrapped. UNGROUPED. No @platform line, as 0275 and 0284: not compiled on Windows, it applies.
+		"${FILESDIR}/0521-gpui-platform-linux-a-key-that-arrives-before-the-wayland-keyboard-layout-no-longer-crashes-zeo.patch"
+		# 0522 (GPUI PR #362): the Linux clipboard gives the files of text/uri-list as ExternalPaths, and
+		# dropped files go through the same parser. UNGROUPED: the code that takes them is upstream's.
+		"${FILESDIR}/0522-gpui-gpui-platform-linux-files-copied-in-the-file-manager-can-be-pasted.patch"
+		# 0523 (GPUI 86601094a, #703): merged upstream after our revision. UNGROUPED.
+		"${FILESDIR}/0523-gpui-renderer-wgpu-after-a-graphics-reset-images-follow-the-size-limit-of-the-new-device.patch"
+		# 0524 (GPUI 3adaec0ef, #645): merged upstream after our revision. UNGROUPED.
+		"${FILESDIR}/0524-gpui-platform-linux-on-wayland-a-new-window-has-its-name-and-icon-from-the-first-moment.patch"
+		# 0525 (GPUI 4d6992de2, #755): merged upstream after our revision; without its deprecation of
+		# ScrollDelta::coalesce, which Zed's editor still calls. UNGROUPED; 0274 and 0275 make the case
+		# common.
+		"${FILESDIR}/0525-gpui-a-list-applies-every-scroll-event-between-two-paints-so-a-flick-loses-no-distance.patch"
+		# 0526: a ^C in a file name breaks out of the quotes the path is typed in. Found reviewing 0522,
+		# holds for drops too, and stays when a GPUI bump drops 0522. UNGROUPED: upstream code.
+		"${FILESDIR}/0526-terminal-view-a-file-name-with-control-characters-in-it-is-not-typed-into-a-terminal.patch"
+		# 0527: the first bytes of a pasted file say whether it is an image. Found reviewing 0522, and
+		# stays when a GPUI bump drops it. UNGROUPED: upstream code.
+		"${FILESDIR}/0527-agent-ui-a-big-file-pasted-into-the-message-box-is-not-read-whole-to-see-if-it-is-an-image.patch"
+		# 0566 (Zed #63724): the units KDE and GNOME start Zeo in keep running when the kernel kills one
+		# of their processes for lack of memory. Two text files the packages install.
+		"${FILESDIR}/0566-zed-a-systemd-drop-in-keeps-the-editor-open-when-the-kernel-kills-a-child.patch"
+		# 0562 (0.66.0): the script of the first ready-made hook, with its bats tests: a push, a pull
+		# request, a release or a workflow run is followed to its end, then the agent gets the result.
+		# UNGROUPED: files of its own.
+		"${FILESDIR}/0562-hooks-a-script-waits-for-the-github-actions-an-agent-started-and-wakes-it-with-the-result.patch"
+		# 0556 (Zed PR #68371): outputs, moved cells and a picked kernel count as unsaved, opening a
+		# notebook does not, and autosave hears of its edits. UNGROUPED: upstream files only, on 0326 and
+		# 0459.
+		"${FILESDIR}/0556-repl-a-notebook-s-new-outputs-are-unsaved-work-and-opening-one-is-not.patch"
+		# 0557: what a running cell prints waits for its end, and what is typed meanwhile does not.
+		# UNGROUPED, on 0556.
+		"${FILESDIR}/0557-repl-an-autosave-writes-a-cell-s-outputs-once-when-the-cell-ends.patch"
+		# 0558: a change on disk is shown, or is a conflict when something is unsaved, as in a text file.
+		# UNGROUPED, on 0556 and 0557.
+		"${FILESDIR}/0558-repl-a-notebook-follows-its-file-and-no-save-writes-over-somebody-else-s-change-unasked.patch"
+		# 0559: attachments, unknown keys, the format's version and the layout of the file outlive a save.
+		# UNGROUPED, on 0558.
+		"${FILESDIR}/0559-repl-a-save-changes-only-the-parts-of-a-notebook-s-file-that-were-changed.patch"
+		# 0560: metadata.kernelspec decides which kernel starts, in sixteen languages when there is none.
+		# UNGROUPED, on 0401 (a restricted project) and 0558.
+		"${FILESDIR}/0560-repl-a-notebook-starts-the-kernel-it-was-made-for-or-says-that-it-is-missing.patch"
+		# 0561: the catalog follows 0556 in sixteen languages.
+		"${FILESDIR}/0561-zeo-i18n-the-catalog-follows-the-notebook-s-menu-in-sixteen-languages.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2833,7 +2955,49 @@ src_prepare() {
 			"${FILESDIR}/0484-settings-ui-zeo-i18n-a-row-for-claude-code-s-hooks-in-the-native-agent.patch"
 			# 0485 (0.64.1): links open with a browser picked from the installed ones, private if asked.
 			"${FILESDIR}/0485-settings-ui-workspace-open-links-with-lists-the-installed-browsers-and-opens-private-windows.patch"
+			# 0494: the Settings rows of tabs.auto_close (0490, 0492). On 0445.
+			"${FILESDIR}/0494-settings-ui-zeo-i18n-five-rows-for-the-tabs-that-close-by-themselves.patch"
 			"${FILESDIR}/0448-agent-ui-on-an-empty-thread-the-btw-card-floats-on-the-composer-s-toolbar.patch"
+			# 0568 (0.66.0): the search of the Settings window compares the text on screen besides the
+			# English one, without case or accents, and its "nothing found" is translated. On 0381, 0382
+			# and 0485.
+			"${FILESDIR}/0568-settings-ui-zeo-i18n-the-settings-search-finds-the-text-on-screen-not-only-the-english-one.patch"
+			# 0569 (0.66.0): "Edit Description…", "Sub-thread of a deleted thread" and "Edit Cards" had a
+			# translation made by a pattern or with the wrong meaning. Catalog only.
+			"${FILESDIR}/0569-zeo-i18n-three-labels-of-the-thread-s-menus-are-said-whole-and-right-in-every-language.patch"
+			# 0528 (Zed #68220, #61293, #67409): no file is opened while an agent replays a thread's
+			# history, a live tool call lets go of the file it located, a folder is never opened as a
+			# file, and a replaced diff loses its editor. Upstream files, at the end of the group because
+			# 0204 and 0393 changed the lines beside it.
+			"${FILESDIR}/0528-acp-thread-agent-servers-agent-ui-opening-an-old-thread-opens-none-of-the-files-its-calls-named.patch"
+			# 0529 (Zed issue #62828): a connection whose agent's process has ended is not handed out
+			# again, so a new thread opens after a crash or Stop Agent without Reload Agent. On 0528's
+			# place only.
+			"${FILESDIR}/0529-acp-thread-agent-servers-agent-ui-a-new-thread-opens-after-the-agent-s-process-has-ended.patch"
+			# 0530 (Zed issues #63868, #66725): a thread without messages is opened again with a new
+			# session and the text in its composer, and New Thread opens the panel's new thread again when
+			# that one failed. On 0529 (its tests' fake agent) and 0285.
+			"${FILESDIR}/0530-agent-ui-an-empty-thread-whose-agent-died-or-was-reloaded-starts-again-and-keeps-its-text.patch"
+			# 0531 (Zed #66535): messages queued behind a turn are kept in the key-value store (no table
+			# changes) and come back paused. On 0530, 0116 and 0279.
+			"${FILESDIR}/0531-agent-ui-messages-queued-for-the-agent-survive-a-restart-and-come-back-paused.patch"
+			# 0538 (0.66.0): archiving asks first, from the sidebar's button, menu and shortcut and from
+			# History; `agent.confirm_archive` leaves it to the threads with work running. On 0389 and
+			# 0445.
+			"${FILESDIR}/0538-agent-ui-sidebar-archiving-a-thread-always-asks-first-in-the-sidebar-and-in-history.patch"
+			# 0539 (0.66.0): the Settings row of 0538 in sixteen languages. On 0538.
+			"${FILESDIR}/0539-zeo-i18n-the-catalog-follows-the-question-before-archiving-in-sixteen-languages.patch"
+			# 0540 (0.66.0): Tab and Ctrl+Right (Alt+Right on macOS) take the grey word in every field,
+			# Escape only dismisses it and Right only moves the caret. On 0385, 0425 and 0458.
+			"${FILESDIR}/0540-agent-ui-the-predicted-word-is-taken-with-tab-or-ctrl-right-and-right-only-moves-the-caret.patch"
+			# 0541 (0.66.0): the two descriptions that name the keys of 0540. On 0540.
+			"${FILESDIR}/0541-zeo-i18n-the-catalog-follows-the-predicted-word-s-keys-in-sixteen-languages.patch"
+			# 0563 (0.66.0): "Wait for GitHub Actions" in the Hooks view, with Add and Remove; the script
+			# is kept Zeo's in a project's own Claude folder. On 0337, 0339, 0463 and 0562.
+			"${FILESDIR}/0563-agent-ui-zeo-hooks-the-hooks-view-offers-a-ready-made-hook-that-waits-for-github-actions.patch"
+			# 0564 (0.66.0): the texts of 0563 in the fifteen other languages, and a test that none is
+			# missing. On 0563.
+			"${FILESDIR}/0564-zeo-i18n-the-catalog-follows-the-hooks-view-s-ready-made-hooks-in-fifteen-more-languages.patch"
 		)
 	fi
 
@@ -2917,6 +3081,9 @@ src_prepare() {
 			"${FILESDIR}/0190-agent-sandbox-git-a-repository-a-jailed-agent-can-write-runs-none-of-its.patch"
 			# 0277: project config a jailed agent can write is held back (nested .zed, .vscode).
 			"${FILESDIR}/0277-project-agent-sandbox-project-config-a-jailed-agent-can-write-is-held-back.patch"
+			# 0508: a test for 0277 -- a file held back after it had applied takes its values along. On
+			# 0507.
+			"${FILESDIR}/0508-project-a-configuration-that-is-held-back-later-takes-its-earlier-values-along.patch"
 			# 0206: a secret declares the variable a jail sees and the hosts its value may reach.
 			"${FILESDIR}/0206-secret-vault-settings-ui-a-secret-declares-the-variable-a-jail-sees.patch"
 			"${FILESDIR}/0207-agent-sandbox-a-jail-receives-the-vault-secrets-its-project-chose.patch"
@@ -3121,6 +3288,9 @@ src_prepare() {
 			# 0478 (0.64.1): a start waits for kyomei to say the account; a badge kyomei 0.10.1 could not
 			# take out is said and starts nothing; a swap that does not apply says so. On 0400.
 			"${FILESDIR}/0478-zeo-kyomei-a-start-waits-for-kyomei-and-a-badge-left-behind-is-said.patch"
+			# 0532: 0395's test stops a thread that has a message, since 0530 gives an empty one a new
+			# session. Tests only. On 0395.
+			"${FILESDIR}/0532-agent-ui-the-test-of-a-thread-stopped-for-a-change-of-account-gives-it-a-message-first.patch"
 		)
 	fi
 
@@ -3222,6 +3392,14 @@ src_prepare() {
 	# 0454: the kyomei program's path gets a row in Settings, reachable before kyomei is found.
 	if use kyomei; then
 		PATCHES+=( "${FILESDIR}/0454-settings-ui-zeo-kyomei-the-kyomei-program-s-path-gets-a-row-reachable-before-kyomei-is-found.patch" )
+		# 0542 (0.66.0): the active account is the first row, with a bar and a badge, and the page follows
+		# an automatic swap. On 0377 and 0454.
+		PATCHES+=( "${FILESDIR}/0542-settings-ui-the-ai-accounts-page-shows-the-active-account-first-marked.patch" )
+		# 0543 (0.66.0): "Follow the Active Account (...)" in the agent menu, and the mark on it. On 0378.
+		PATCHES+=( "${FILESDIR}/0543-agent-ui-the-agent-menu-says-a-project-follows-the-active-account-and-marks-that-account.patch" )
+		# 0544 (0.66.0): `claude_accounts.swap` goes to the host's Claude folder, where kyomei applies it
+		# to the active account, and not to each project that follows it. On 0478 and 0454.
+		PATCHES+=( "${FILESDIR}/0544-zeo-kyomei-settings-ui-the-automatic-swap-s-limits-reach-the-active-account.patch" )
 	fi
 
 	# 0050 and 0051 change tests only -- nothing in them reaches the binary -- so
@@ -3284,18 +3462,30 @@ src_prepare() {
 	if use claude-code-ide; then
 		PATCHES+=(
 			"${FILESDIR}/0477-claude-code-ide-the-server-keeps-accepting-and-serves-only-authenticated-clients.patch"
+			# 0495: a proposed diff is not closed for going unused, which would reject the edit. On 0490.
+			"${FILESDIR}/0495-claude-code-ide-a-proposed-diff-does-not-close-for-going-unused.patch"
 		)
 	fi
 	# 0479: a jail's account is delivered, checked and recorded as an unjailed one's.
 	if use kyomei && use kekkai; then
 		PATCHES+=(
 			"${FILESDIR}/0479-agent-sandbox-settings-ui-a-jail-s-account-is-delivered-checked-and-recorded-as-an-unjailed-one-s.patch"
+			# 0545 (0.66.0): 0544 from a jailed start: the test, in the group that has both. On 0479 and
+			# 0544.
+			"${FILESDIR}/0545-agent-sandbox-a-jailed-project-that-follows-the-active-account-hands-that-account-the-limits.patch"
+			# 0554 (0.66.0): tests only. 0548 asks before Codex starts in a jailed project; the test of
+			# 0479 that starts it says yes in its settings.
+			"${FILESDIR}/0554-agent-sandbox-the-account-tests-let-their-agent-run-outside-the-jail.patch"
 		)
 	fi
 	# 0480: a key moves to the vault beside others, and its file is opened checked.
 	if use azukari && use kekkai; then
 		PATCHES+=(
 			"${FILESDIR}/0480-settings-ui-secret-vault-a-key-moves-to-the-vault-beside-others-and-files-are-opened-checked.patch"
+			# 0567: the look for plain keys (0299, 0302) asks for the file system only when there is one
+			# to move: tests of other crates that start the settings pages have none, and all of Vim's
+			# failed. On 0480.
+			"${FILESDIR}/0567-settings-ui-with-no-key-to-move-to-the-vault-starting-the-settings-pages-needs-no-file-system.patch"
 		)
 	fi
 
@@ -3303,6 +3493,25 @@ src_prepare() {
 	# containers as cards, through the docker or podman command line. Its own group, last.
 	if use containers; then
 		PATCHES+=( "${FILESDIR}/0489-containers-panel-a-dock-panel-of-the-project-s-containers.patch" )
+		# @platform: linux,macos 0548 (0.66.0, operator 2026-12-23): in a project whose jail is on, an
+		# external agent Zeo cannot jail (Codex today) asks before it starts, background starts included;
+		# the yes is per agent and project and can be taken back on the jail page. On 0057, 0158 and 0211.
+		PATCHES+=( "${FILESDIR}/0548-agent-sandbox-agent-ui-an-agent-zeo-cannot-jail-asks-before-it-starts-in-a-jailed-project.patch" )
+		# 0549 (0.66.0, operator 2026-12-23): EXPOSED PROJECT, in the panel, the lock's menu and the jail
+		# page, with the agent and when it ran, until marked as reviewed. On 0548.
+		PATCHES+=( "${FILESDIR}/0549-agent-sandbox-agent-ui-a-project-an-agent-ran-in-outside-its-jail-stays-marked-until-reviewed.patch" )
+		# 0550 (0.66.0, operator 2026-12-23): Allowed Private Hosts on the project's jail page, kekkai's
+		# --allow-private-host (3.10.0). Only programs that use the jail's proxy get there.
+		PATCHES+=( "${FILESDIR}/0550-agent-sandbox-settings-ui-a-project-s-jail-can-reach-the-private-hosts-its-page-lists.patch" )
+		# 0551 (0.66.0, operator 2026-12-23): Files Denied to the Agent on the project's jail page, names,
+		# patterns and paths that Zeo looks up as the agent starts, for kekkai's --deny-path.
+		PATCHES+=( "${FILESDIR}/0551-agent-sandbox-settings-ui-a-project-s-jail-hides-the-files-its-page-denies-to-the-agent.patch" )
+		# 0552 (0.66.0): a jailed agent's ACP requests to read, write or run something on the host are
+		# refused; they went around the jail, the denied files of 0551 included. On 0057, 0150 and 0471.
+		PATCHES+=( "${FILESDIR}/0552-agent-servers-zeo-does-not-read-write-or-run-on-the-host-for-a-jailed-agent.patch" )
+		# 0553 (0.66.0): the .env masks of 0297 reach a folder named like a pattern (`apps/[tenant]`). On
+		# 0297 and 0551, whose spelling it uses.
+		PATCHES+=( "${FILESDIR}/0553-agent-sandbox-a-env-file-is-hidden-also-where-a-folder-s-name-looks-like-a-pattern.patch" )
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary
@@ -3464,6 +3673,24 @@ src_prepare() {
 		grep -q '"metrics": false' "${S}/assets/settings/default.json" ||
 			die "telemetry defaults not found in default.json"
 	fi
+
+	# `zed: open licenses` reads assets/licenses.md out of the binary and brings the
+	# editor down when it is not there. Upstream writes it with cargo-about, which
+	# ::gentoo does not package; the prebuilt releases carry that full file. This one
+	# has the texts the tree itself ships and names every crate from Cargo.lock.
+	{
+		printf '# ###### THEME LICENSES ######\n\n' &&
+		cat assets/themes/LICENSES &&
+		printf '\n# ###### ICON LICENSES ######\n\n' &&
+		cat assets/icons/LICENSES &&
+		printf '\n# ###### CODE LICENSES ######\n\n' &&
+		printf 'Zeo is distributed under the GNU GPL version 3 or later, with parts under\n' &&
+		printf 'the Apache License 2.0. Both texts follow, then the crates this build links;\n' &&
+		printf 'the source archive of each one carries its licence.\n\n' &&
+		cat LICENSE-GPL LICENSE-APACHE &&
+		printf '\n## Crates\n\n' &&
+		awk -F'"' '/^name = /{n=$2} /^version = /{print "- " n " " $2}' Cargo.lock
+	} > assets/licenses.md || die "Failed to write assets/licenses.md"
 }
 
 src_compile() {
@@ -3550,6 +3777,12 @@ src_install() {
 	newicon -s 512 crates/zed/resources/app-icon-zeo.png "${APP_ID}.png"
 	newicon -s 1024 crates/zed/resources/app-icon-zeo@2x.png "${APP_ID}.png"
 	domenu "${S}/${APP_ID}.desktop"
+
+	# 0566: the units KDE and GNOME start Zeo in keep running when the kernel kills
+	# one of their processes for lack of memory. Without systemd nothing reads them.
+	local units="$(systemd_get_userunitdir)"
+	insinto "${units#"${EPREFIX}"}"
+	doins -r crates/zed/resources/systemd/user/*
 
 	if use remote-server; then
 		# Beside zeo-editor: 0124 uploads the server found next to the editor's
@@ -3665,5 +3898,14 @@ pkg_postinst() {
 		elog "The 'claude' CLI it talks to comes from dev-util/claude-code,"
 		elog "which this USE flag pulls in."
 		elog "Verify the connection by running /ide inside 'claude'."
+	fi
+
+	elog ""
+	elog "Zeo also uses these when they are installed, and works without them:"
+	elog "  direnv  loads a project's .envrc into its terminals, tasks and servers"
+	elog "  uv      (dev-python/uv) installs the notebook kernel into a uv project"
+	if ! use jupyter; then
+		elog "To run Python notebooks, set USE=jupyter or install ipykernel in the"
+		elog "project's own virtual environment."
 	fi
 }

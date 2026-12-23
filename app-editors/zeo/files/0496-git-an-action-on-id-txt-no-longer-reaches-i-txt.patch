@@ -1,0 +1,209 @@
+From c10b2112b1322d0a547b485f41353694cc7d846b Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 01:25:17 -0300
+Subject: [PATCH] git: an action on [id].txt no longer reaches i.txt
+
+Git reads a path as a pattern, and the pattern `[id].txt` also matches `i.txt` and `d.txt`. Such
+names are common (`app/[id]/page.tsx` in Next.js). The git panel passed them on as they are:
+unstaging `[id].txt` unstaged `i.txt` too, and discarding its changes threw away the edits of
+`i.txt`, which nobody had asked for and nothing brings back.
+
+Port of Zed PR #68252: `checkout` and `reset` run with `--literal-pathspecs`, so a path means itself
+and nothing else.
+
+Changed here:
+
+- `git stash push` gets the option too. It also took away the untracked files that matched.
+- The option stands ahead of the subcommand, and what the command builder does by the subcommand's
+  name looked at the first word: `--no-ext-diff` for `diff` in an untrusted project, and the jail's
+  checks further down the series. The builder now puts this one option first and finds the
+  subcommand behind it. Other options stay where they were, because some take the next word with
+  them (`--git-dir .`).
+
+Staging was never affected (`git update-index` takes names), and commands that only read still take
+patterns.
+
+Security review: the whole diff was read, one file: two argument lists and a test that works in a
+temporary directory. It starts no other program, opens no connection, touches no setting or
+credential, adds no dependency and has no byte outside ASCII. Nothing found.
+
+Tests: test_unstage_and_checkout_treat_paths_literally (the PR's),
+test_stash_treats_paths_literally, test_build_command_finds_the_subcommand_behind_an_option. Each
+fails without the change.
+---
+
+diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
+index 61944cf..d2a7022 100644
+--- a/crates/git/src/repository.rs
++++ b/crates/git/src/repository.rs
+@@ -1646,7 +1646,7 @@ impl GitRepository for RealGitRepository {
+                 return Ok(());
+             }
+ 
+-            let mut args = vec!["checkout"];
++            let mut args = vec!["--literal-pathspecs", "checkout"];
+             args.extend(commit.as_deref());
+             args.push("--");
+ 
+@@ -2752,7 +2752,7 @@ impl GitRepository for RealGitRepository {
+                 let git = git?;
+                 if !paths.is_empty() {
+                     let output = git
+-                        .build_command(&["reset", "--quiet", "--"])
++                        .build_command(&["--literal-pathspecs", "reset", "--quiet", "--"])
+                         .envs(env.iter())
+                         .args(paths.iter().map(|p| p.as_std_path()))
+                         .output()
+@@ -2779,7 +2779,13 @@ impl GitRepository for RealGitRepository {
+         self.executor
+             .spawn(async move {
+                 let git = git?;
+-                let mut args = vec!["stash", "push", "--quiet", "--include-untracked"];
++                let mut args = vec![
++                    "--literal-pathspecs",
++                    "stash",
++                    "push",
++                    "--quiet",
++                    "--include-untracked",
++                ];
+                 if let Some(message) = message.as_deref() {
+                     args.extend_from_slice(&["--message", message]);
+                 }
+@@ -3965,6 +3971,15 @@ impl GitBinary {
+         command.arg("--no-optional-locks");
+         // Internal commands must be non-interactive so background tasks never block on user input.
+         command.arg("--no-pager");
++        // Zeo: this option comes ahead of the subcommand. It goes in here, so that whatever looks for
++        // the subcommand below still finds it first. Only this one: others take the next word with
++        // them (`--git-dir .`).
++        let options = args
++            .iter()
++            .take_while(|arg| arg.as_ref() == "--literal-pathspecs")
++            .count();
++        let (options, args) = args.split_at(options);
++        command.args(options);
+ 
+         if !self.is_trusted {
+             command.args(["-c", "core.hooksPath=/dev/null"]);
+@@ -4816,6 +4831,121 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    async fn test_unstage_and_checkout_treat_paths_literally(cx: &mut TestAppContext) {
++        disable_git_global_config();
++        cx.executor().allow_parking();
++
++        let directory = tempfile::tempdir().unwrap();
++        let root = directory.path();
++        git_init_repo(root);
++        let selected = root.join("[id].txt");
++        let unselected = root.join("i.txt");
++        fs::write(&selected, "original").unwrap();
++        fs::write(&unselected, "original").unwrap();
++        git_command(root, ["add", "."]);
++        git_command(root, ["commit", "-m", "initial"]);
++
++        let repository =
++            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
++                .unwrap();
++        let paths = vec![repo_path("[id].txt")];
++        fs::write(&selected, "staged").unwrap();
++        fs::write(&unselected, "staged").unwrap();
++        git_command(root, ["add", "."]);
++        fs::write(&unselected, "edited").unwrap();
++
++        repository
++            .unstage_paths(paths.clone(), Arc::default())
++            .await
++            .unwrap();
++        assert_eq!(git_command_output(root, ["show", ":[id].txt"]), "original");
++        assert_eq!(git_command_output(root, ["show", ":i.txt"]), "staged");
++        assert_eq!(fs::read_to_string(&unselected).unwrap(), "edited");
++
++        for commit in [None, Some("HEAD".into())] {
++            fs::write(&selected, "edited").unwrap();
++            repository
++                .checkout_files(commit, paths.clone(), Arc::default())
++                .await
++                .unwrap();
++            assert_eq!(fs::read_to_string(&selected).unwrap(), "original");
++            assert_eq!(fs::read_to_string(&unselected).unwrap(), "edited");
++            assert_eq!(git_command_output(root, ["show", ":i.txt"]), "staged");
++        }
++    }
++
++    /// Zeo: the third action that hands git the paths of the panel.
++    #[gpui::test]
++    async fn test_stash_treats_paths_literally(cx: &mut TestAppContext) {
++        disable_git_global_config();
++        cx.executor().allow_parking();
++
++        let directory = tempfile::tempdir().unwrap();
++        let root = directory.path();
++        git_init_repo(root);
++        // `git stash` makes a commit, and asks the repository who its author is.
++        git_command(root, ["config", "user.name", "test"]);
++        git_command(root, ["config", "user.email", "test"]);
++        let selected = root.join("[id].txt");
++        let unselected = root.join("i.txt");
++        let untracked = root.join("d.txt");
++        fs::write(&selected, "original").unwrap();
++        fs::write(&unselected, "original").unwrap();
++        git_command(root, ["add", "."]);
++        git_command(root, ["commit", "-m", "initial"]);
++        fs::write(&selected, "edited").unwrap();
++        fs::write(&unselected, "edited").unwrap();
++        fs::write(&untracked, "new").unwrap();
++
++        let repository =
++            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
++                .unwrap();
++        repository
++            .stash_paths(vec![repo_path("[id].txt")], None, Arc::default())
++            .await
++            .unwrap();
++
++        assert_eq!(fs::read_to_string(&selected).unwrap(), "original");
++        assert_eq!(fs::read_to_string(&unselected).unwrap(), "edited");
++        assert_eq!(fs::read_to_string(&untracked).unwrap(), "new");
++    }
++
++    /// Zeo: what the builder does for a subcommand must not depend on it being the first word.
++    #[gpui::test]
++    async fn test_build_command_finds_the_subcommand_behind_an_option(cx: &mut TestAppContext) {
++        let git = GitBinary::new(
++            PathBuf::from("git"),
++            PathBuf::from("/code"),
++            PathBuf::from("/code/.git"),
++            cx.executor(),
++            false,
++        );
++        let build = |args: &[&str]| {
++            let command = git.build_command(args);
++            let args = command.get_args();
++            args.map(|arg| arg.to_string_lossy().into_owned())
++                .collect::<Vec<_>>()
++        };
++
++        let args = build(&["--literal-pathspecs", "diff", "--", "[id].txt"]);
++        assert!(
++            args.ends_with(&["diff", "--no-ext-diff", "--", "[id].txt"].map(String::from)),
++            "{args:?}"
++        );
++        assert!(
++            args.contains(&"--literal-pathspecs".to_string()),
++            "{args:?}"
++        );
++
++        // An option whose value is the next word keeps it.
++        let args = build(&["--git-dir", ".", "config"]);
++        assert!(
++            args.ends_with(&["--git-dir", ".", "config"].map(String::from)),
++            "{args:?}"
++        );
++    }
++
+     #[gpui::test]
+     async fn test_checkout_files_from_index_keeps_staged_changes(cx: &mut TestAppContext) {
+         disable_git_global_config();

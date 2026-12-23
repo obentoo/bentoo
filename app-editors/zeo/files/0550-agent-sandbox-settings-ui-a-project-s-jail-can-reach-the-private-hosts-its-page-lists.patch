@@ -1,0 +1,1722 @@
+From 3b14761ba7e9b7cc847237e8b5fb0a6c3d6d04b5 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:14:20 -0300
+Subject: [PATCH] agent_sandbox, settings_ui: a project's jail can reach the
+ private hosts its page lists
+
+The jail's proxy refuses every private address, also behind a name in the allowed hosts, so an
+agent could not call an API on the machine next to it. kekkai 3.10.0 can open one address at a
+time (`--allow-private-host HOST[:PORT]`), and Zeo had no way to ask for it.
+
+Asked for by the operator (2026-12-23): "Allowed Private Hosts" on the project's jail page, empty
+by default and per project only (`allow_private_hosts` of the project's entry, in the user's
+settings alone).
+
+- An entry is a full host name or an IP address of the user's own network, with a port, or without
+  one for 80 and 443. The page refuses the rest and says why: a scheme, a path, a range, a
+  wildcard, a name of one word (kekkai opens a name with every name under it), an address of the
+  internet, and what stays closed, which is this computer itself, link-local and cloud metadata.
+  kekkai would open the metadata addresses that lie in a private range (Alibaba's, and AWS's,
+  Google's and Scaleway's over IPv6), so Zeo refuses those by itself. A start checks the list
+  again, since the file can be edited by hand.
+- A wrong entry, or a kekkai without the option, refuses the start.
+- A change asks running agents for a restart, as the page's other fields do.
+- The jailed kernel of the project's notebooks gets the list too: it is the same jail.
+
+The page says that only programs that use the jail's proxy get there, and that a database client
+does not: a program that opens its own TCP connection finds the network unreachable (measured on
+kekkai 3.10.0). Zeo always starts the jail with that filtered network. In kekkai's other modes,
+`--network` and `--browser`, the option is refused, and Zeo passes neither.
+
+An open address is open to whatever runs in the jail, and so to what the agent reads: a page can
+tell it to call the router. A name opens the address its DNS server gives at that moment, so an IP
+address says more than a name. An entry can be this computer's own address on the network, and then
+its services answer on the ports listed. The card for a blocked connection (0225) still offers the
+plain list, which opens no private address.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 59e578b..4e13e00 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -3475,6 +3475,8 @@
+     // "/home/me/src/app": { "enabled": true, "rw_maps": [], "allow_hosts": [] }
+     // An entry's "unjailed_agents" are the external agents, by id, you let run outside its jail:
+     // Zeo can jail only the Claude agents, and asks before any other starts in a jailed project.
++    // Its "allow_private_hosts" are addresses of your own network the jail may reach through its
++    // HTTP proxy, such as "192.168.0.20:8080"; no other setting opens one.
+     "projects": {},
+   },
+   // The ai-memory server the agents talk to. Read from the user settings file only.
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 4ec8b35..26d7675 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -32,6 +32,7 @@ pub mod memory;
+ pub mod memory_watch;
+ pub mod outside_jail;
+ pub mod platform_defaults;
++pub mod private_hosts;
+ pub mod probe;
+ mod project_keys;
+ mod relink;
+@@ -143,6 +144,8 @@ mod outside_jail_tests;
+ #[cfg(test)]
+ mod platform_defaults_tests;
+ #[cfg(test)]
++mod private_hosts_tests;
++#[cfg(test)]
+ mod probe_tests;
+ #[cfg(test)]
+ mod relink_tests;
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 514996c..d8f95a9 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -318,6 +318,8 @@ pub enum LaunchCause {
+     },
+     InvalidMap(RwMapError),
+     InvalidHost(HostError),
++    /// 0550: an address of the user's network the project lists is not one the jail can open.
++    InvalidPrivateHost(crate::private_hosts::PrivateHostError),
+     Limit(LimitError),
+     NestedMap {
+         inner: PathBuf,
+@@ -372,6 +374,9 @@ pub enum LaunchCause {
+     /// An allowed host names a port (`github.com:22`, §6.9) and the installed ai-jail reads
+     /// `HOST:PORT` as a host name: refused rather than open nothing, or every port.
+     HostPortsUnsupported,
++    /// 0550: the project lists private hosts and the installed kekkai has no
++    /// `--allow-private-host`: refused rather than started without the address it needs.
++    PrivateHostsUnsupported,
+     /// `agent_sandbox.ssh_agent_socket` cannot be handed to a jail (§6.9).
+     SshSocket {
+         socket: PathBuf,
+@@ -400,6 +405,7 @@ impl LaunchCause {
+             Self::ClaudeDirMissing { .. } => "claude_dir_missing",
+             Self::InvalidMap(_) => "invalid_map",
+             Self::InvalidHost(_) => "invalid_host",
++            Self::InvalidPrivateHost(_) => "invalid_private_host",
+             Self::Limit(_) => "limit",
+             Self::NestedMap { .. } => "nested_map",
+             Self::NestedReadOnly { .. } => "nested_read_only",
+@@ -413,6 +419,7 @@ impl LaunchCause {
+             Self::SyscallViewUnsupported => "syscall_view_unsupported",
+             Self::MinimalEtcUnsupported => "minimal_etc_unsupported",
+             Self::StateRootCreate { .. } => "state_root_create",
++            Self::PrivateHostsUnsupported => "private_hosts_unsupported",
+             Self::SecretsUnsupported => "secrets_unsupported",
+             Self::SecretUnavailable { .. } => "secret_unavailable",
+             Self::HostPortsUnsupported => "host_ports_unsupported",
+@@ -482,6 +489,7 @@ impl fmt::Display for LaunchCause {
+             )),
+             Self::InvalidMap(error) => write!(f, "{error}"),
+             Self::InvalidHost(error) => write!(f, "{error}"),
++            Self::InvalidPrivateHost(error) => write!(f, "{error}"),
+             Self::Limit(error) => write!(f, "{error}"),
+             Self::NestedMap { inner, outer } => f.write_str(&t!(
+                 "agent-jail-launch-nested-map",
+@@ -536,6 +544,7 @@ impl fmt::Display for LaunchCause {
+             Self::HostPortsUnsupported => {
+                 f.write_str(&t!("agent-jail-launch-host-ports-unsupported"))
+             }
++            Self::PrivateHostsUnsupported => f.write_str(&t!("private-hosts-unsupported")),
+             Self::SshSocket { socket, problem } => f.write_str(&t!(
+                 "agent-jail-launch-ssh-socket",
+                 socket = socket.display().to_string(),
+@@ -1037,6 +1046,8 @@ struct Checked {
+     supports_secrets: bool,
+     /// Whether ai-jail writes the per-launch reports the jail log keeps (batch 3).
+     supports_run_logs: bool,
++    /// Whether kekkai can open an address of the user's network (0550).
++    supports_private_hosts: bool,
+     /// The operator's ssh-agent socket and its folder, checked (§6.9).
+     ssh_agent: Option<(PathBuf, PathBuf)>,
+     skipped_defaults: Vec<crate::platform_defaults::SkippedDefault>,
+@@ -1126,7 +1137,7 @@ impl LocalLaunch {
+         // §6.64 step 2: a project that turns Zeo's skills off gets neither their maps here nor
+         // their plugins at session/new (`agent_servers`' jail filter).
+         let skills = self.sandbox.skills_for_key(key.as_deref());
+-        let checked = match self
++        let mut checked = match self
+             .check(
+                 &root,
+                 &policy,
+@@ -1151,6 +1162,16 @@ impl LocalLaunch {
+                 return self.refuse(Some(root), &policy, cause, version);
+             }
+         };
++        // 0550: the addresses of the user's network the project lists, the jailed kernel of its
++        // notebooks included.
++        let private_hosts = self.sandbox.private_hosts_for_key(key.as_deref());
++        match crate::private_hosts::launch_args(private_hosts, checked.supports_private_hosts) {
++            Ok(args) => checked.host_args.extend(args),
++            Err(cause) => {
++                let version = Some(checked.version.clone());
++                return self.refuse(Some(root), &policy, cause, version);
++            }
++        }
+         // §6.53 step 3: the project's vault secrets, read now; any that cannot be handed over
+         // refuses the start.
+         let chosen = self.sandbox.secrets_for_key(key.as_deref()).to_vec();
+@@ -1881,6 +1902,7 @@ impl LocalLaunch {
+             env_names,
+             supports_secrets: binary.supports_secrets,
+             supports_run_logs: binary.supports_run_logs,
++            supports_private_hosts: binary.supports_private_hosts,
+             ssh_agent,
+             skipped_defaults,
+         })
+@@ -2245,6 +2267,8 @@ fn settings_fingerprint(
+     policy.rw_maps.hash(&mut hasher);
+     policy.ro_maps.hash(&mut hasher);
+     policy.allow_hosts.hash(&mut hasher);
++    // 0550: the jail's proxy learns its list when the agent starts.
++    sandbox.private_hosts_for_key(key).hash(&mut hasher);
+     sandbox.claude_config_dir.hash(&mut hasher);
+     sandbox.ai_jail_path.hash(&mut hasher);
+     policy.limits.hash(&mut hasher);
+diff --git a/crates/agent_sandbox/src/private_hosts.rs b/crates/agent_sandbox/src/private_hosts.rs
+new file mode 100644
+index 0000000..88d4ab2
+--- /dev/null
++++ b/crates/agent_sandbox/src/private_hosts.rs
+@@ -0,0 +1,297 @@
++//! The addresses of the user's own network a project's jail may reach (0550, operator,
++//! 2026-12-23): `allow_private_hosts` of the project's entry, handed to kekkai as
++//! `--allow-private-host HOST[:PORT]` (kekkai 3.10.0).
++//!
++//! The jail's proxy refuses every private address, also behind a name in `allow_hosts`: a page or
++//! a package the agent fetches could otherwise send it to the router. An entry of this list opens
++//! one address, on the port it names, or on 80 and 443. This computer itself, link-local and
++//! cloud metadata addresses stay closed: that is kekkai's rule, and an entry for one of them is
++//! refused here so nobody waits for it to work. The metadata addresses inside a private range
++//! are refused here alone, since kekkai would open them ([`is_cloud_metadata`]).
++//!
++//! Only what goes through the jail's proxy gets there. HTTP clients do; a program that opens its
++//! own TCP connection, as a database client does, finds no network at all (measured on kekkai
++//! 3.10.0, 2026-12-23).
++
++use std::fmt;
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++
++use zeo_i18n::t;
++
++use crate::launch::LaunchCause;
++use crate::settings::AgentSandboxSettings;
++use crate::validate::{self, HostError};
++
++/// kekkai's option, one per entry.
++pub const PRIVATE_HOST_OPTION: &str = "--allow-private-host";
++/// Most private hosts one project may list, as many as its allowed hosts.
++pub const MAX_PRIVATE_HOSTS: usize = validate::MAX_ALLOWED_HOSTS;
++
++impl AgentSandboxSettings {
++    /// The private hosts of the project under `key`. There is no default for every project: an
++    /// address of the user's network is opened for the one project that needs it.
++    pub fn private_hosts_for_key(&self, key: Option<&str>) -> &[String] {
++        key.and_then(|key| self.projects.get(key))
++            .map_or(&[], |entry| &entry.allow_private_hosts)
++    }
++}
++
++/// The rule a refused entry breaks.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PrivateHostRule {
++    Empty,
++    TooLong,
++    Scheme,
++    Path,
++    /// `192.168.0.0/24`: kekkai opens one address at a time.
++    Range,
++    Wildcard,
++    Port,
++    /// `nas`: a name opens every name under it, so one word would open a whole top level.
++    SingleLabel,
++    /// This computer, link-local, cloud metadata: closed whatever the list says.
++    NeverOpened,
++    /// An address of the internet, which this list is not for.
++    NotPrivate,
++    Malformed,
++}
++
++impl PrivateHostRule {
++    /// The `$rule` the message selects on (locales/*/private-hosts.ftl).
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::Empty => "empty",
++            Self::TooLong => "too_long",
++            Self::Scheme => "scheme",
++            Self::Path => "path",
++            Self::Range => "range",
++            Self::Wildcard => "wildcard",
++            Self::Port => "port",
++            Self::SingleLabel => "single_label",
++            Self::NeverOpened => "never_opened",
++            Self::NotPrivate => "not_private",
++            Self::Malformed => "malformed",
++        }
++    }
++}
++
++/// Why the project's private hosts are refused. Its `Display` is what the page and a refused
++/// start both show.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum PrivateHostError {
++    Entry {
++        entry: String,
++        rule: PrivateHostRule,
++    },
++    TooMany {
++        count: usize,
++    },
++}
++
++impl fmt::Display for PrivateHostError {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Entry { entry, rule } => formatter.write_str(&t!(
++                "private-hosts-refused",
++                rule = rule.as_str(),
++                entry = entry.as_str()
++            )),
++            Self::TooMany { count } => formatter.write_str(&t!(
++                "private-hosts-too-many",
++                max = MAX_PRIVATE_HOSTS,
++                count = *count
++            )),
++        }
++    }
++}
++
++impl std::error::Error for PrivateHostError {}
++
++/// `raw` as kekkai is given it: `host`, `host:port`, `address`, `address:port` or
++/// `[address]:port`, the name in lower case.
++pub fn validate_private_host(raw: &str) -> Result<String, PrivateHostError> {
++    parse_entry(raw).map_err(|rule| PrivateHostError::Entry {
++        entry: raw.to_string(),
++        rule,
++    })
++}
++
++fn parse_entry(raw: &str) -> Result<String, PrivateHostRule> {
++    if raw.is_empty() {
++        return Err(PrivateHostRule::Empty);
++    }
++    if raw.contains("://") {
++        return Err(PrivateHostRule::Scheme);
++    }
++    if let Some((before, after)) = raw.split_once('/') {
++        let prefix_length = after.parse::<u8>().is_ok();
++        return Err(if prefix_length && before.parse::<IpAddr>().is_ok() {
++            PrivateHostRule::Range
++        } else {
++            PrivateHostRule::Path
++        });
++    }
++    if raw.contains('*') {
++        return Err(PrivateHostRule::Wildcard);
++    }
++    let (host, port) = split_port(raw)?;
++    let host = match host.parse::<IpAddr>().map(|address| address.to_canonical()) {
++        Ok(address) => {
++            check_address(address)?;
++            match address {
++                IpAddr::V6(address) if port.is_some() => format!("[{address}]"),
++                address => address.to_string(),
++            }
++        }
++        Err(_) => check_name(host)?,
++    };
++    Ok(match port {
++        Some(port) => format!("{host}:{port}"),
++        None => host,
++    })
++}
++
++/// The host and the port of `raw`. An IPv6 address takes a port only in brackets: without them
++/// kekkai, too, reads the last group as part of the address.
++fn split_port(raw: &str) -> Result<(&str, Option<u16>), PrivateHostRule> {
++    if let Some(rest) = raw.strip_prefix('[') {
++        let (host, after) = rest.split_once(']').ok_or(PrivateHostRule::Malformed)?;
++        if host.parse::<Ipv6Addr>().is_err() {
++            return Err(PrivateHostRule::Malformed);
++        }
++        return match after.strip_prefix(':') {
++            Some(port) => Ok((host, Some(parse_port(port)?))),
++            None if after.is_empty() => Ok((host, None)),
++            None => Err(PrivateHostRule::Malformed),
++        };
++    }
++    if raw.parse::<Ipv6Addr>().is_ok() {
++        return Ok((raw, None));
++    }
++    match raw.rsplit_once(':') {
++        Some((host, _)) if host.contains(':') => Err(PrivateHostRule::Malformed),
++        Some((host, port)) => Ok((host, Some(parse_port(port)?))),
++        None => Ok((raw, None)),
++    }
++}
++
++/// Digits alone: `u16::from_str` also reads `+80`, which kekkai would be handed as written.
++fn parse_port(text: &str) -> Result<u16, PrivateHostRule> {
++    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
++        return Err(PrivateHostRule::Port);
++    }
++    match text.parse::<u16>() {
++        Ok(port) if port != 0 => Ok(port),
++        _ => Err(PrivateHostRule::Port),
++    }
++}
++
++/// The ranges kekkai opens for an entry, and no other: 10/8, 172.16/12, 192.168/16, 100.64/10
++/// (carrier-grade NAT, which some VPNs number their machines from) and fc00::/7.
++fn check_address(address: IpAddr) -> Result<(), PrivateHostRule> {
++    if is_cloud_metadata(address) {
++        return Err(PrivateHostRule::NeverOpened);
++    }
++    let (own_network, never_opened) = match address {
++        IpAddr::V4(address) => (
++            address.is_private() || is_carrier_grade_nat(address),
++            address.is_loopback()
++                || address.is_unspecified()
++                || address.is_link_local()
++                || address.is_multicast()
++                || address.is_broadcast(),
++        ),
++        IpAddr::V6(address) => (
++            address.is_unique_local(),
++            address.is_loopback()
++                || address.is_unspecified()
++                || address.is_unicast_link_local()
++                || address.is_multicast(),
++        ),
++    };
++    if own_network {
++        Ok(())
++    } else if never_opened {
++        Err(PrivateHostRule::NeverOpened)
++    } else {
++        Err(PrivateHostRule::NotPrivate)
++    }
++}
++
++/// Where a cloud hands a machine its credentials, inside the ranges above: Alibaba, then AWS,
++/// Google and Scaleway over IPv6. kekkai knows only the link-local one, 169.254.169.254.
++fn is_cloud_metadata(address: IpAddr) -> bool {
++    const ADDRESSES: [IpAddr; 4] = [
++        IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
++        IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
++        IpAddr::V6(Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)),
++        IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042)),
++    ];
++    ADDRESSES.contains(&address)
++}
++
++fn is_carrier_grade_nat(address: Ipv4Addr) -> bool {
++    let [first, second, ..] = address.octets();
++    first == 100 && second & 0b1100_0000 == 64
++}
++
++/// The rules of an allowed host ([`validate::validate_host`]), which also keep a leading `-` and
++/// the numeric spellings of an address (`192.168.1`, `0x7f.1`) out.
++fn check_name(name: &str) -> Result<String, PrivateHostRule> {
++    let name = name.to_ascii_lowercase();
++    let name = name.strip_suffix('.').unwrap_or(&name);
++    if name != "localhost" && is_one_label(name) {
++        return Err(PrivateHostRule::SingleLabel);
++    }
++    validate::validate_host(name).map_err(|error| match error {
++        HostError::Localhost { .. } => PrivateHostRule::NeverOpened,
++        HostError::TooLong { .. } => PrivateHostRule::TooLong,
++        HostError::Empty
++        | HostError::IpLiteral { .. }
++        | HostError::NotDnsName { .. }
++        | HostError::NumericLastLabel { .. }
++        | HostError::PatternUnavailable { .. } => PrivateHostRule::Malformed,
++    })
++}
++
++/// `nas`, `raspberry-pi4`: a machine's short name, unlike `-nas` or the number `3232235540`.
++fn is_one_label(name: &str) -> bool {
++    name.starts_with(|first: char| first.is_ascii_alphabetic())
++        && !name.ends_with('-')
++        && name
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
++}
++
++/// kekkai's options for `entries` as they are written, for the page's preview of the command.
++pub fn private_host_args<'a>(entries: impl IntoIterator<Item = &'a String>) -> Vec<String> {
++    entries
++        .into_iter()
++        .flat_map(|entry| [PRIVATE_HOST_OPTION.to_string(), entry.clone()])
++        .collect()
++}
++
++/// The options a start adds for the project's `entries`, each checked again: `settings.json` can
++/// be edited by hand. An entry that is wrong, or a kekkai without the option (`supported`),
++/// refuses the start, as a wrong allowed host does.
++pub(crate) fn launch_args(entries: &[String], supported: bool) -> Result<Vec<String>, LaunchCause> {
++    if entries.is_empty() {
++        return Ok(Vec::new());
++    }
++    if !supported {
++        return Err(LaunchCause::PrivateHostsUnsupported);
++    }
++    let mut hosts: Vec<String> = Vec::with_capacity(entries.len());
++    for entry in entries {
++        let host = validate_private_host(entry).map_err(LaunchCause::InvalidPrivateHost)?;
++        if !hosts.contains(&host) {
++            hosts.push(host);
++        }
++    }
++    if hosts.len() > MAX_PRIVATE_HOSTS {
++        return Err(LaunchCause::InvalidPrivateHost(PrivateHostError::TooMany {
++            count: hosts.len(),
++        }));
++    }
++    Ok(private_host_args(&hosts))
++}
+diff --git a/crates/agent_sandbox/src/private_hosts_tests.rs b/crates/agent_sandbox/src/private_hosts_tests.rs
+new file mode 100644
+index 0000000..eea5e77
+--- /dev/null
++++ b/crates/agent_sandbox/src/private_hosts_tests.rs
+@@ -0,0 +1,254 @@
++//! 0550: an address of the user's network reaches the jail only in a form kekkai opens, only for
++//! the project that lists it, and never as an option of kekkai's. Filter: `private_hosts`.
++
++use gpui::TestAppContext;
++use serde_json::{Value, json};
++use settings::Settings as _;
++
++use crate::AgentSandboxSettings;
++use crate::launch::{drifted, plan_kernel};
++use crate::launch_tests::*;
++use crate::private_hosts::{
++    MAX_PRIVATE_HOSTS, PRIVATE_HOST_OPTION, PrivateHostError, PrivateHostRule,
++    validate_private_host,
++};
++
++/// A kekkai whose `--help` lists the option.
++const WITH_OPTION: &str = "case \"$1\" in --help) printf '    --exec  Direct execution mode\\n    --allow-private-host <HOST[:PORT]>\\n' ;; *) echo 'kekkai 3.10.0' ;; esac";
++
++fn listed(f: &Fixture, entries: Value) -> Value {
++    sandbox(
++        f,
++        true,
++        json!({ "allow_private_hosts": entries }),
++        memory_off(),
++    )
++}
++
++/// A fixture whose kekkai has the option, with `entries` as the project's list.
++fn start(entries: Value, cx: &mut TestAppContext) -> Fixture {
++    init(cx);
++    let f = fixture("kekkai 3.10.0");
++    write_script(&f.ai_jail, WITH_OPTION);
++    set_user_settings(listed(&f, entries), cx);
++    f
++}
++
++/// Every value given to the option, in order.
++fn private_hosts_of(args: &[String]) -> Vec<&str> {
++    args.windows(2)
++        .filter(|pair| pair[0] == PRIVATE_HOST_OPTION)
++        .map(|pair| pair[1].as_str())
++        .collect()
++}
++
++#[test]
++fn private_hosts_take_an_address_of_the_users_network_or_a_full_name() {
++    for (raw, stored) in [
++        ("192.168.0.20:8080", "192.168.0.20:8080"),
++        ("192.168.0.20", "192.168.0.20"),
++        ("10.1.2.3:443", "10.1.2.3:443"),
++        ("172.16.0.1", "172.16.0.1"),
++        ("172.31.255.254:65535", "172.31.255.254:65535"),
++        ("100.64.0.1", "100.64.0.1"),
++        ("100.127.255.254", "100.127.255.254"),
++        ("fd00::1", "fd00::1"),
++        ("[fd00::1]", "fd00::1"),
++        ("[FD00:0:0::1]:8080", "[fd00::1]:8080"),
++        ("::ffff:192.168.0.20", "192.168.0.20"),
++        ("nas.local:5000", "nas.local:5000"),
++        ("NAS.Local.", "nas.local"),
++        ("git.example.com", "git.example.com"),
++    ] {
++        assert_eq!(
++            validate_private_host(raw),
++            Ok(stored.to_string()),
++            "{raw:?}"
++        );
++    }
++}
++
++#[test]
++fn private_hosts_refuse_what_the_jail_does_not_open_and_say_why() {
++    use PrivateHostRule::*;
++    let long = format!("{}.local", "a.".repeat(130));
++    for (raw, rule) in [
++        ("", Empty),
++        (long.as_str(), TooLong),
++        ("http://192.168.0.20", Scheme),
++        ("192.168.0.20/admin", Path),
++        ("nas.local/", Path),
++        ("192.168.0.0/24", Range),
++        ("fc00::/7", Range),
++        ("*.local", Wildcard),
++        ("192.168.0.*", Wildcard),
++        ("192.168.0.20:", Port),
++        ("192.168.0.20:0", Port),
++        ("192.168.0.20:65536", Port),
++        ("192.168.0.20:+80", Port),
++        ("nas.local:http", Port),
++        ("[fd00::1]:", Port),
++        ("nas", SingleLabel),
++        ("raspberry-pi4:8080", SingleLabel),
++        ("localhost", NeverOpened),
++        ("localhost:3000", NeverOpened),
++        ("app.localhost", NeverOpened),
++        ("127.0.0.1:5432", NeverOpened),
++        ("::1", NeverOpened),
++        ("[::1]:80", NeverOpened),
++        ("::ffff:127.0.0.1", NeverOpened),
++        ("0.0.0.0", NeverOpened),
++        ("169.254.169.254", NeverOpened),
++        ("169.254.1.1:80", NeverOpened),
++        // Cloud metadata inside a private range, which kekkai itself would open.
++        ("100.100.100.200", NeverOpened),
++        ("[fd00:ec2::254]:80", NeverOpened),
++        ("fd20:ce::254", NeverOpened),
++        ("fd00:42::42", NeverOpened),
++        ("fe80::1", NeverOpened),
++        ("224.0.0.1", NeverOpened),
++        ("255.255.255.255", NeverOpened),
++        ("8.8.8.8", NotPrivate),
++        ("172.32.0.1", NotPrivate),
++        ("100.128.0.1", NotPrivate),
++        ("[2001:db8::1]:443", NotPrivate),
++        // Spellings of an address the system's resolver takes and `IpAddr` does not.
++        ("192.168.1", Malformed),
++        ("0x7f.1", Malformed),
++        ("3232235540", Malformed),
++        ("192.168.0.020", Malformed),
++        // Nothing here becomes an option, a second argument or a second port.
++        ("--network", Malformed),
++        ("-nas.local", Malformed),
++        ("--allow-host=example.com", Malformed),
++        ("nas.local --network", Malformed),
++        ("nas.local\n", Malformed),
++        ("nas.local:80:81", Malformed),
++        ("user@nas.local", Malformed),
++        (":8080", Malformed),
++        ("[nas.local]:80", Malformed),
++        ("[fd00::1", Malformed),
++        ("[fd00::1]8080", Malformed),
++    ] {
++        assert_eq!(
++            validate_private_host(raw),
++            Err(PrivateHostError::Entry {
++                entry: raw.to_string(),
++                rule
++            }),
++            "{raw:?}"
++        );
++    }
++}
++
++#[gpui::test]
++async fn private_hosts_reach_the_jail_of_the_project_that_lists_them(cx: &mut TestAppContext) {
++    let f = start(
++        json!([
++            "192.168.0.20:8080",
++            "NAS.local",
++            "nas.local.",
++            "192.168.0.20:8080"
++        ]),
++        cx,
++    );
++    let project = project(&f, cx).await;
++    let (record, cmd) =
++        jailed(run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await);
++    assert_eq!(
++        private_hosts_of(&cmd.args),
++        ["192.168.0.20:8080", "nas.local"],
++        "{:?}",
++        cmd.args
++    );
++    // The list opens nothing else: neither the plain list nor kekkai's network switch.
++    assert_eq!(record.allow_hosts, ["anthropic.com", "platform.claude.com"]);
++    assert!(!cmd.args.iter().any(|arg| arg == "--network"));
++    let separator = cmd.args.iter().position(|arg| arg == "--").expect("a `--`");
++    let last = cmd
++        .args
++        .iter()
++        .rposition(|arg| arg == PRIVATE_HOST_OPTION)
++        .expect("the option");
++    assert!(last < separator, "kekkai reads it, not the agent");
++}
++
++/// Off by default, and nothing of another project's list.
++#[gpui::test]
++async fn private_hosts_of_another_project_open_nothing_here(cx: &mut TestAppContext) {
++    let f = start(json!([]), cx);
++    let mut settings = listed(&f, json!([]));
++    settings["agent_sandbox"]["projects"]["/somewhere/else"] =
++        json!({ "allow_private_hosts": ["192.168.0.20"] });
++    set_user_settings(settings, cx);
++    let project = project(&f, cx).await;
++    let (_, cmd) = jailed(run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await);
++    assert!(private_hosts_of(&cmd.args).is_empty(), "{:?}", cmd.args);
++}
++
++/// The settings file can be edited by hand, so the page's checks are made again.
++#[gpui::test]
++async fn private_hosts_written_by_hand_are_checked_when_the_agent_starts(cx: &mut TestAppContext) {
++    let f = start(json!([]), cx);
++    let project = project(&f, cx).await;
++    for entry in ["127.0.0.1:5432", "--network", "192.168.0.0/24"] {
++        set_user_settings(listed(&f, json!(["nas.local", entry])), cx);
++        let decision = run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await;
++        let (text, cause) = refusal(decision);
++        assert_eq!(cause, "invalid_private_host", "{entry}");
++        assert!(text.contains(entry), "{text}");
++    }
++    let many: Vec<String> = (0..=MAX_PRIVATE_HOSTS)
++        .map(|last| format!("10.0.0.{last}"))
++        .collect();
++    set_user_settings(listed(&f, json!(many)), cx);
++    let decision = run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await;
++    let (text, cause) = refusal(decision);
++    assert_eq!(cause, "invalid_private_host");
++    assert!(text.contains(&MAX_PRIVATE_HOSTS.to_string()), "{text}");
++}
++
++/// Started without the address, the agent would fail with no word of why.
++#[gpui::test]
++async fn private_hosts_need_a_kekkai_that_can_open_them(cx: &mut TestAppContext) {
++    let f = start(json!(["192.168.0.20:8080"]), cx);
++    write_script(&f.ai_jail, "echo 'kekkai 3.9.0'");
++    let project = project(&f, cx).await;
++    let decision = run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await;
++    let (text, cause) = refusal(decision);
++    assert_eq!(cause, "private_hosts_unsupported");
++    assert!(text.contains(PRIVATE_HOST_OPTION), "{text}");
++
++    set_user_settings(listed(&f, json!([])), cx);
++    jailed(run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await);
++}
++
++#[gpui::test]
++async fn private_hosts_changes_ask_for_a_restart(cx: &mut TestAppContext) {
++    let f = start(json!(["192.168.0.20:8080"]), cx);
++    let project = project(&f, cx).await;
++    let (record, _) = jailed(run(&project, agent_cmd("/usr/bin/claude-agent-acp-plus"), cx).await);
++    let changed = |cx: &mut TestAppContext| {
++        cx.update(|cx| drifted(&record, AgentSandboxSettings::get_global(cx)))
++    };
++    assert!(!changed(cx));
++    for entries in [json!([]), json!(["192.168.0.20:8081"])] {
++        set_user_settings(listed(&f, entries.clone()), cx);
++        assert!(changed(cx), "{entries}");
++    }
++    set_user_settings(listed(&f, json!(["192.168.0.20:8080"])), cx);
++    assert!(!changed(cx), "back to what the agent started with");
++}
++
++/// A notebook's kernel runs in the same jail as the project's agent, with the same list.
++#[gpui::test]
++async fn private_hosts_reach_the_jailed_kernel_too(cx: &mut TestAppContext) {
++    let f = start(json!(["192.168.0.20:8080"]), cx);
++    let project = project(&f, cx).await;
++    let kernel = plain_cmd("/usr/bin/python3", &["-m", "ipykernel_launcher"]);
++    let (cmd, _) = plan_kernel(project, kernel, Vec::new(), cx.to_async())
++        .await
++        .expect("not refused")
++        .expect("jailed");
++    assert_eq!(private_hosts_of(&cmd.args), ["192.168.0.20:8080"]);
++}
+diff --git a/crates/agent_sandbox/src/probe.rs b/crates/agent_sandbox/src/probe.rs
+index 8953cb6..d7248e4 100644
+--- a/crates/agent_sandbox/src/probe.rs
++++ b/crates/agent_sandbox/src/probe.rs
+@@ -68,6 +68,9 @@ pub struct JailBinary {
+     /// `--kernel-release <STRING>` (kekkai 3.7.1, round 0.40.0): the release `uname(2)` reports
+     /// under `--syscall-view`, when the operator fixes one (`agent_sandbox.kernel_release`).
+     pub supports_kernel_release: bool,
++    /// `--allow-private-host HOST[:PORT]` (kekkai 3.10.0): one address of the user's network past
++    /// the proxy's rule against private ones (0550, `private_hosts`).
++    pub supports_private_hosts: bool,
+ }
+ 
+ /// What `--help` listed, cached with the version.
+@@ -88,6 +91,7 @@ struct HelpFlags {
+     host_ports: bool,
+     run_logs: bool,
+     kernel_release: bool,
++    private_hosts: bool,
+ }
+ 
+ impl HelpFlags {
+@@ -109,6 +113,7 @@ impl HelpFlags {
+             run_logs: help_lists_option(help, "--egress-log")
+                 && help_lists_option(help, "--run-summary"),
+             kernel_release: help_lists_option(help, crate::host_view::KERNEL_RELEASE_OPTION),
++            private_hosts: help_lists_option(help, crate::private_hosts::PRIVATE_HOST_OPTION),
+         }
+     }
+ 
+@@ -133,6 +138,7 @@ impl HelpFlags {
+             supports_host_ports: self.host_ports,
+             supports_run_logs: self.run_logs,
+             supports_kernel_release: self.kernel_release,
++            supports_private_hosts: self.private_hosts,
+         }
+     }
+ }
+diff --git a/crates/agent_sandbox/src/settings.rs b/crates/agent_sandbox/src/settings.rs
+index 8602c7e..bdfbb73 100644
+--- a/crates/agent_sandbox/src/settings.rs
++++ b/crates/agent_sandbox/src/settings.rs
+@@ -216,6 +216,8 @@ pub struct AgentSandboxProjectSettings {
+     pub allow_hosts: Vec<String>,
+     /// The agents the user lets run outside this project's jail, by id (0548, `outside_jail`).
+     pub unjailed_agents: Vec<String>,
++    /// Addresses of the user's network this project's jail may reach (0550, `private_hosts`).
++    pub allow_private_hosts: Vec<String>,
+     /// Limits replacing the defaults they name.
+     pub limits: SandboxLimits,
+     /// `None` follows `agent_sandbox.mask_host`.
+@@ -717,6 +719,7 @@ impl Settings for AgentSandboxSettings {
+                         ro_maps: project.ro_maps.unwrap_or_default(),
+                         allow_hosts: project.allow_hosts.unwrap_or_default(),
+                         unjailed_agents: project.unjailed_agents.unwrap_or_default(),
++                        allow_private_hosts: project.allow_private_hosts.unwrap_or_default(),
+                         limits: project
+                             .limits
+                             .as_ref()
+diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
+index 2d0230c..0f52438 100644
+--- a/crates/settings_content/src/settings_content.rs
++++ b/crates/settings_content/src/settings_content.rs
+@@ -770,6 +770,13 @@ pub struct AgentSandboxProjectSettingsContent {
+     ///
+     /// Default: [] (each asks)
+     pub unjailed_agents: Option<Vec<String>>,
++    /// Addresses of your own network this project's jail may reach: each a host name or an IP
++    /// address, with a port or without one for 80 and 443 (`192.168.0.20:8080`). Only programs
++    /// that use the jail's HTTP proxy get there; a database client does not. This computer
++    /// itself, link-local and cloud metadata addresses stay closed.
++    ///
++    /// Default: []
++    pub allow_private_hosts: Option<Vec<String>>,
+     /// Limits for this project, each replacing the default it names.
+     pub limits: Option<AgentSandboxLimitsContent>,
+     /// This project's choice of `agent_sandbox.mask_host`. Unset follows the default.
+diff --git a/crates/settings_ui/src/pages/agent_jail_page.rs b/crates/settings_ui/src/pages/agent_jail_page.rs
+index af7f647..603a72a 100644
+--- a/crates/settings_ui/src/pages/agent_jail_page.rs
++++ b/crates/settings_ui/src/pages/agent_jail_page.rs
+@@ -52,6 +52,8 @@ pub(crate) enum EntryKind {
+     /// writable ones are.
+     RoMap,
+     AllowHost,
++    /// Addresses of the user's network (0550), the project's own alone.
++    PrivateHost,
+ }
+ 
+ impl EntryKind {
+@@ -62,6 +64,7 @@ impl EntryKind {
+             Self::RwMap => "rw_map",
+             Self::RoMap => "ro_map",
+             Self::AllowHost => "allow_host",
++            Self::PrivateHost => "private_host",
+         }
+     }
+ 
+@@ -70,6 +73,7 @@ impl EntryKind {
+             Self::RwMap => "rw_maps",
+             Self::RoMap => "ro_maps",
+             Self::AllowHost => "allow_hosts",
++            Self::PrivateHost => "allow_private_hosts",
+         }
+     }
+ 
+@@ -78,6 +82,7 @@ impl EntryKind {
+             Self::RwMap => "rw-map",
+             Self::RoMap => "ro-map",
+             Self::AllowHost => "allow-host",
++            Self::PrivateHost => "private-host",
+         }
+     }
+ 
+@@ -86,6 +91,7 @@ impl EntryKind {
+             Self::RwMap => &entry.rw_maps,
+             Self::RoMap => &entry.ro_maps,
+             Self::AllowHost => &entry.allow_hosts,
++            Self::PrivateHost => &entry.allow_private_hosts,
+         }
+     }
+ 
+@@ -94,6 +100,7 @@ impl EntryKind {
+             Self::RwMap => &sandbox.rw_maps,
+             Self::RoMap => &sandbox.ro_maps,
+             Self::AllowHost => &sandbox.allow_hosts,
++            Self::PrivateHost => &[],
+         }
+     }
+ 
+@@ -102,6 +109,16 @@ impl EntryKind {
+             Self::RwMap => entry.rw_maps.get_or_insert_default(),
+             Self::RoMap => entry.ro_maps.get_or_insert_default(),
+             Self::AllowHost => entry.allow_hosts.get_or_insert_default(),
++            Self::PrivateHost => entry.allow_private_hosts.get_or_insert_default(),
++        }
++    }
++
++    /// What a typed entry is written as: a private host in the form kekkai is given it (0550).
++    fn stored_form(self, raw: String) -> Result<String, String> {
++        match self {
++            Self::RwMap | Self::RoMap | Self::AllowHost => Ok(raw),
++            Self::PrivateHost => agent_sandbox::private_hosts::validate_private_host(&raw)
++                .map_err(|error| error.to_string()),
+         }
+     }
+ }
+@@ -302,11 +319,14 @@ pub(crate) fn add_entry_in(
+     let check = cx.background_spawn({
+         let root = root.to_path_buf();
+         let raw = raw.to_string();
+-        async move { check_new_entry(kind, &root, &raw, &sandbox, &env) }
++        async move {
++            let raw = kind.stored_form(raw)?;
++            let resolved = check_new_entry(kind, &root, &raw, &sandbox, &env)?;
++            Ok::<_, String>((resolved, raw))
++        }
+     });
+-    let raw = raw.to_string();
+     cx.spawn(async move |cx| {
+-        let resolved = check.await?;
++        let (resolved, raw) = check.await?;
+         write_list(kind, root_text, resolved, ListEdit::Add(raw), cx).await
+     })
+ }
+@@ -362,6 +382,10 @@ fn check_new_entry(
+                 return Err(already_listed());
+             }
+         }
++        EntryKind::PrivateHost => {
++            let own = sandbox.private_hosts_for_key(resolved.as_deref());
++            agent_jail_private_hosts::check_new_private_host(raw, own)?;
++        }
+         EntryKind::RoMap => {
+             let set = ProtectedSet::from_env(&env.home, &env.config_dir);
+             let map =
+@@ -458,6 +482,9 @@ fn check_removal(
+             field = kind.field()
+         ));
+     }
++    if kind == EntryKind::PrivateHost {
++        return Err(t!("private-hosts-not-listed", entry = raw));
++    }
+     Err(t!(
+         "agent-sandbox-entry-not-listed",
+         kind = kind.select(),
+@@ -688,6 +715,7 @@ struct JailPageState {
+     rw_map_error: Option<String>,
+     ro_map_error: Option<String>,
+     host_error: Option<String>,
++    private_host_error: Option<String>,
+     /// The last path refused under each path field (0449).
+     path_errors: HashMap<agent_jail_paths::JailPath, String>,
+     /// The last limit refused or not saved, and which (§6.54): shown under that limit's input.
+@@ -728,6 +756,7 @@ impl JailPageState {
+             rw_map_error: None,
+             ro_map_error: None,
+             host_error: None,
++            private_host_error: None,
+             path_errors: HashMap::default(),
+             limit_error: None,
+             pending_limits: HashMap::default(),
+@@ -841,6 +870,7 @@ impl JailPageState {
+             EntryKind::RwMap => &mut self.rw_map_error,
+             EntryKind::RoMap => &mut self.ro_map_error,
+             EntryKind::AllowHost => &mut self.host_error,
++            EntryKind::PrivateHost => &mut self.private_host_error,
+         }
+     }
+ 
+@@ -1082,6 +1112,10 @@ pub(crate) fn render_agent_jail_page(
+                     {
+                         args.extend(agent_sandbox::host_view::kernel_release_args(release, true));
+                     }
++                    // 0550: as they are listed; a start checks each one again.
++                    args.extend(agent_sandbox::private_hosts::private_host_args(
++                        &own.allow_private_hosts,
++                    ));
+                     args
+                 },
+             };
+@@ -1184,6 +1218,8 @@ pub(crate) fn render_agent_jail_page(
+                 )
+             })
+             .collect::<Vec<_>>();
++            let private_hosts =
++                agent_jail_private_hosts::render_private_hosts(&own, &state, scroll_handle, cx);
+             let project_switch = SwitchField::new(
+                 "agent-jail-project-enabled",
+                 Some(t!("agent-sandbox-project-enabled")),
+@@ -1252,6 +1288,7 @@ pub(crate) fn render_agent_jail_page(
+                     )
+                 })
+                 .children(lists)
++                .child(private_hosts)
+                 .child(limits)
+                 .child(host)
+                 .child(capabilities)
+@@ -2025,6 +2062,8 @@ fn client_for(
+ 
+ #[path = "agent_jail_outside.rs"]
+ mod agent_jail_outside;
++#[path = "agent_jail_private_hosts.rs"]
++mod agent_jail_private_hosts;
+ #[path = "agent_jail_root_git.rs"]
+ mod agent_jail_root_git;
+ 
+diff --git a/crates/settings_ui/src/pages/agent_jail_private_hosts.rs b/crates/settings_ui/src/pages/agent_jail_private_hosts.rs
+new file mode 100644
+index 0000000..f68912c
+--- /dev/null
++++ b/crates/settings_ui/src/pages/agent_jail_private_hosts.rs
+@@ -0,0 +1,73 @@
++//! The project's private hosts on the Agent Sandbox page (0550): the addresses of the user's own
++//! network its jail may reach. A list as the page's others are; what an entry may be, and why
++//! one is refused, is `agent_sandbox::private_hosts`'.
++
++use agent_sandbox::AgentSandboxProjectSettings;
++use agent_sandbox::private_hosts::{MAX_PRIVATE_HOSTS, PrivateHostError, validate_private_host};
++
++use super::*;
++
++/// Whether `host`, already in the form a start uses, may join the project's `own` entries.
++pub(super) fn check_new_private_host(host: &str, own: &[String]) -> Result<(), String> {
++    // An entry written by hand may be spelled another way.
++    if own
++        .iter()
++        .any(|entry| validate_private_host(entry).is_ok_and(|entry| entry == host))
++    {
++        return Err(t!("private-hosts-already-listed", entry = host));
++    }
++    let count = own.len() + 1;
++    if count > MAX_PRIVATE_HOSTS {
++        return Err(PrivateHostError::TooMany { count }.to_string());
++    }
++    Ok(())
++}
++
++pub(super) fn render_private_hosts(
++    own: &AgentSandboxProjectSettings,
++    state: &Entity<JailPageState>,
++    scroll_handle: &ScrollHandle,
++    cx: &mut App,
++) -> AnyElement {
++    let error = state.read(cx).private_host_error.clone();
++    let list = render_list(
++        EntryKind::PrivateHost,
++        ListText {
++            title: t!("private-hosts-list"),
++            description: t!("private-hosts-list.note"),
++            placeholder: t!("private-hosts-list.placeholder"),
++        },
++        own.allow_private_hosts.clone(),
++        &own.allow_private_hosts,
++        error,
++        state,
++        scroll_handle,
++        cx,
++    );
++    v_flex()
++        .debug_selector(|| "agent-jail-private-hosts".into())
++        .gap_1p5()
++        .child(list)
++        .child(
++            h_flex()
++                .gap_1p5()
++                .items_start()
++                .child(
++                    div().pt_0p5().child(
++                        Icon::new(IconName::Warning)
++                            .size(IconSize::XSmall)
++                            .color(Color::Warning),
++                    ),
++                )
++                .child(
++                    Label::new(t!("private-hosts-list.warning"))
++                        .size(LabelSize::Small)
++                        .color(Color::Warning),
++                ),
++        )
++        .into_any_element()
++}
++
++#[cfg(test)]
++#[path = "agent_jail_private_hosts_tests.rs"]
++mod agent_jail_private_hosts_tests;
+diff --git a/crates/settings_ui/src/pages/agent_jail_private_hosts_tests.rs b/crates/settings_ui/src/pages/agent_jail_private_hosts_tests.rs
+new file mode 100644
+index 0000000..8288199
+--- /dev/null
++++ b/crates/settings_ui/src/pages/agent_jail_private_hosts_tests.rs
+@@ -0,0 +1,139 @@
++//! 0550: This Project › Allowed Private Hosts. Filter: `agent_jail_private_hosts`.
++
++use std::path::Path;
++use std::sync::Arc;
++
++use agent_sandbox::AgentSandboxSettings;
++use fs::{FakeFs, Fs};
++use gpui::{App, Modifiers, Task, TestAppContext, UpdateGlobal as _, px, size};
++use serde_json::{Value, json};
++use settings::{Settings as _, SettingsStore};
++
++use super::super::agent_jail_page_harness::open_jail_sub_page;
++use super::super::agent_jail_page_tests::init;
++use super::super::{EntryKind, add_entry, remove_entry, render_agent_jail_page};
++
++const ROOT: &str = "/w/app";
++
++/// The settings file's text, read back into the store as Zeo's watcher would.
++async fn written(fs: &Arc<FakeFs>, cx: &mut TestAppContext) -> Value {
++    let text = fs
++        .load(paths::settings_file())
++        .await
++        .expect("the settings file");
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&text, cx)
++                .result()
++                .expect("settings");
++        })
++    });
++    serde_json_lenient::from_str(&text).expect("JSON")
++}
++
++async fn outcome(
++    cx: &mut TestAppContext,
++    edit: impl FnOnce(&mut App) -> Task<Result<(), String>>,
++) -> Result<(), String> {
++    let task = cx.update(edit);
++    cx.run_until_parked();
++    assert!(!cx.has_pending_prompt(), "a list never asks");
++    task.await
++}
++
++#[gpui::test]
++async fn agent_jail_private_hosts_are_saved_as_the_jail_is_given_them(cx: &mut TestAppContext) {
++    let root = Path::new(ROOT);
++    let fs = init(
++        json!({ "agent_sandbox": { "projects": { ROOT: { "enabled": true } } } }),
++        cx,
++    )
++    .await;
++    outcome(cx, |cx| {
++        add_entry(EntryKind::PrivateHost, root, "NAS.Local:8080", cx)
++    })
++    .await
++    .expect("a full name with a port");
++    let settings = written(&fs, cx).await;
++    let project = &settings["agent_sandbox"]["projects"][ROOT];
++    assert_eq!(project["allow_private_hosts"], json!(["nas.local:8080"]));
++    assert_eq!(project["enabled"], json!(true), "the jail stays on");
++    assert!(
++        project["allow_hosts"].is_null() && settings["agent_sandbox"]["allow_hosts"].is_null(),
++        "the plain list is not touched: {settings}"
++    );
++
++    for (typed, rule) in [
++        ("nas.local:8080", "already in the list"),
++        ("127.0.0.1:5432", "never reaches"),
++        ("http://192.168.0.20", "a scheme"),
++        ("--network", "not a host name"),
++    ] {
++        let error = outcome(cx, |cx| add_entry(EntryKind::PrivateHost, root, typed, cx))
++            .await
++            .expect_err(typed);
++        assert!(error.contains(typed) && error.contains(rule), "{error}");
++    }
++    assert_eq!(written(&fs, cx).await, settings, "a refusal writes nothing");
++
++    let gone = outcome(cx, |cx| {
++        remove_entry(EntryKind::PrivateHost, root, "10.0.0.1", cx)
++    });
++    let error = gone.await.expect_err("it was never there");
++    assert!(error.contains("not in this project's list"), "{error}");
++    outcome(cx, |cx| {
++        remove_entry(EntryKind::PrivateHost, root, "nas.local:8080", cx)
++    })
++    .await
++    .expect("the entry goes");
++    let settings = written(&fs, cx).await;
++    let project = &settings["agent_sandbox"]["projects"][ROOT];
++    assert_eq!(project["allow_private_hosts"], json!([]));
++}
++
++#[gpui::test]
++async fn agent_jail_private_hosts_are_shown_with_their_warning_and_in_the_command(
++    cx: &mut TestAppContext,
++) {
++    let user = json!({ "agent_sandbox": {
++        "enabled": true,
++        "ai_jail_path": "/nonexistent/ai-jail",
++        "projects": { "/project": { "allow_private_hosts": ["192.168.0.20:8080"] } },
++    } });
++    let (_window, cx) = open_jail_sub_page(
++        user,
++        "Agent Sandbox (kekkai)",
++        zed_actions::AGENT_JAIL_SETTINGS_PATH,
++        render_agent_jail_page,
++        size(px(900.), px(5000.)),
++        cx,
++    )
++    .await;
++    for selector in [
++        "agent-jail-private-hosts",
++        "agent-jail-private-host-remove-0",
++        "agent-jail-private-host-new",
++    ] {
++        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
++    }
++
++    let copy = cx
++        .debug_bounds("agent-jail-copy-command")
++        .expect("Copy, under the command");
++    cx.simulate_click(copy.center(), Modifiers::none());
++    let command = cx
++        .read_from_clipboard()
++        .and_then(|item| item.text())
++        .expect("the command");
++    assert!(
++        command.contains("--allow-private-host 192.168.0.20:8080"),
++        "{command}"
++    );
++    let listed = cx.update(|_, cx| {
++        AgentSandboxSettings::get_global(cx)
++            .private_hosts_for_key(Some("/project"))
++            .to_vec()
++    });
++    assert_eq!(listed, ["192.168.0.20:8080"]);
++}
+diff --git a/crates/zeo_i18n/locales/cs/private-hosts.ftl b/crates/zeo_i18n/locales/cs/private-hosts.ftl
+new file mode 100644
+index 0000000..6fc7e05
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Czech (cs).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Povolení soukromí hostitelé
++    .note = Adresy ve vaší vlastní síti, ke kterým se agent v jailu smí připojit, například 192.168.0.20:8080; bez portu platí 80 a 443. Jen pro programy, které používají proxy jailu (HTTP): databázový klient se tam nedostane.
++    .placeholder = Přidat hostitele nebo hostitel:port
++    .warning = Agent získá přístup k této adrese ve vaší síti.
++private-hosts-refused = { $rule ->
++    [empty] Položka soukromého hostitele je prázdná.
++    [too_long] Soukromý hostitel „{ $entry }“ je delší, než název hostitele může být.
++    [scheme] Soukromý hostitel „{ $entry }“ obsahuje schéma; zadat je třeba jen hostitele a jeho port.
++    [path] Soukromý hostitel „{ $entry }“ obsahuje cestu; zadat je třeba jen hostitele a jeho port.
++    [range] Soukromý hostitel „{ $entry }“ je rozsah adres; každou adresu je třeba přidat zvlášť.
++    [wildcard] Soukromý hostitel „{ $entry }“ je zástupný znak; název už zahrnuje všechny názvy pod ním.
++    [port] Soukromý hostitel „{ $entry }“ potřebuje za dvojtečkou port od 1 do 65535.
++    [single_label] Soukromý hostitel „{ $entry }“ je jediné slovo; zadat je třeba celý název, například nas.local, nebo IP adresu.
++    [never_opened] Soukromý hostitel „{ $entry }“ je adresa, ke které se jail nikdy nepřipojí: tento počítač, adresa link-local nebo metadata cloudu.
++    [not_private] „{ $entry }“ není adresa ve vaší vlastní síti (10.x, 172.16.x až 172.31.x, 192.168.x, 100.64.x až 100.127.x nebo fc00::/7).
++   *[malformed] Soukromý hostitel „{ $entry }“ není název hostitele ani IP adresa.
++}
++private-hosts-too-many = Počet soukromých hostitelů v tomto projektu překračuje limit { $max } (nastaveno: { $count }).
++private-hosts-already-listed = Soukromý hostitel „{ $entry }“ už v seznamu je.
++private-hosts-not-listed = Soukromý hostitel „{ $entry }“ není v seznamu tohoto projektu.
++private-hosts-unsupported = Tento projekt uvádí soukromé hostitele a nainstalovaný kekkai je neumí otevřít (nemá --allow-private-host). Je třeba nainstalovat sys-apps/kekkai 3.10.0 nebo novější, nebo je odebrat na stránce Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/de/private-hosts.ftl b/crates/zeo_i18n/locales/de/private-hosts.ftl
+new file mode 100644
+index 0000000..a49eb79
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in German (de).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Zulässige private Hosts
++    .note = Adressen in Ihrem eigenen Netzwerk, die der Agent im Jail erreichen darf, etwa 192.168.0.20:8080; ohne Port gelten 80 und 443. Nur für Programme, die den Proxy des Jails (HTTP) verwenden: Ein Datenbank-Client kommt dort nicht hin.
++    .placeholder = Host oder Host:Port hinzufügen
++    .warning = Der Agent erhält Zugang zu dieser Adresse in Ihrem Netzwerk.
++private-hosts-refused = { $rule ->
++    [empty] Ein Eintrag für einen privaten Host ist leer.
++    [too_long] Der private Host „{ $entry }“ ist länger, als ein Hostname sein kann.
++    [scheme] Der private Host „{ $entry }“ enthält ein Schema; geben Sie nur den Host und seinen Port an.
++    [path] Der private Host „{ $entry }“ enthält einen Pfad; geben Sie nur den Host und seinen Port an.
++    [range] Der private Host „{ $entry }“ ist ein Adressbereich; fügen Sie jede Adresse einzeln hinzu.
++    [wildcard] Der private Host „{ $entry }“ ist ein Platzhalter; ein Name schließt bereits jeden Namen darunter ein.
++    [port] Der private Host „{ $entry }“ braucht nach dem Doppelpunkt einen Port von 1 bis 65535.
++    [single_label] Der private Host „{ $entry }“ ist ein einzelnes Wort; geben Sie den vollständigen Namen an, etwa nas.local, oder die IP-Adresse.
++    [never_opened] Der private Host „{ $entry }“ ist eine Adresse, die der Jail nie erreicht: dieser Computer selbst, Link-Local oder Cloud-Metadaten.
++    [not_private] „{ $entry }“ ist keine Adresse in Ihrem eigenen Netzwerk (10.x, 172.16.x bis 172.31.x, 192.168.x, 100.64.x bis 100.127.x oder fc00::/7).
++   *[malformed] Der private Host „{ $entry }“ ist weder ein Hostname noch eine IP-Adresse.
++}
++private-hosts-too-many = Dieses Projekt führt mehr private Hosts auf als das Limit von { $max } ({ $count } konfiguriert).
++private-hosts-already-listed = Der private Host „{ $entry }“ steht bereits in der Liste.
++private-hosts-not-listed = Der private Host „{ $entry }“ steht nicht in der Liste dieses Projekts.
++private-hosts-unsupported = Dieses Projekt führt private Hosts auf, und das installierte kekkai kann sie nicht öffnen (es hat kein --allow-private-host). Installieren Sie sys-apps/kekkai 3.10.0 oder neuer, oder entfernen Sie sie auf der Seite Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/en-US/private-hosts.ftl b/crates/zeo_i18n/locales/en-US/private-hosts.ftl
+new file mode 100644
+index 0000000..9ee523e
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/private-hosts.ftl
+@@ -0,0 +1,24 @@
++# Zeo 0550: the addresses of the user's own network a project's jail may reach, on the Agent
++# Sandbox page, and why one is refused. `proxy` is the jail's own HTTP proxy.
++
++private-hosts-list = Allowed Private Hosts
++    .note = Addresses of your own network the jailed agent may reach, such as 192.168.0.20:8080; without a port, 80 and 443. Only for programs that use the jail's proxy (HTTP): a database client does not get there.
++    .placeholder = Add a host or host:port
++    .warning = The agent gets to reach this address on your network.
++private-hosts-refused = { $rule ->
++    [empty] A private host entry is empty.
++    [too_long] Private host "{ $entry }" is longer than a host name can be.
++    [scheme] Private host "{ $entry }" carries a scheme; write only the host and its port.
++    [path] Private host "{ $entry }" carries a path; write only the host and its port.
++    [range] Private host "{ $entry }" is a range of addresses; add each address on its own.
++    [wildcard] Private host "{ $entry }" is a wildcard; a name already includes every name under it.
++    [port] Private host "{ $entry }" needs a port from 1 to 65535 after the colon.
++    [single_label] Private host "{ $entry }" is a single word; write the full name, such as nas.local, or the IP address.
++    [never_opened] Private host "{ $entry }" is an address the jail never reaches: this computer itself, link-local or cloud metadata.
++    [not_private] "{ $entry }" is not an address of your own network (10.x, 172.16.x to 172.31.x, 192.168.x, 100.64.x to 100.127.x or fc00::/7).
++   *[malformed] Private host "{ $entry }" is not a host name or an IP address.
++}
++private-hosts-too-many = This project lists more private hosts than the limit of { $max } ({ $count } configured).
++private-hosts-already-listed = Private host "{ $entry }" is already in the list.
++private-hosts-not-listed = Private host "{ $entry }" is not in this project's list.
++private-hosts-unsupported = This project lists private hosts, and the installed kekkai cannot open them (it has no --allow-private-host). Install sys-apps/kekkai 3.10.0 or later, or remove them on the Agent Sandbox page.
+diff --git a/crates/zeo_i18n/locales/es/private-hosts.ftl b/crates/zeo_i18n/locales/es/private-hosts.ftl
+new file mode 100644
+index 0000000..ebd74a2
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Spanish (es).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Hosts privados permitidos
++    .note = Direcciones de tu propia red a las que puede acceder el agente en el jail, como 192.168.0.20:8080; sin puerto, 80 y 443. Solo para programas que usan el proxy del jail (HTTP): un cliente de base de datos no llega hasta ahí.
++    .placeholder = Añadir host o host:puerto
++    .warning = El agente pasa a tener acceso a esta dirección de tu red.
++private-hosts-refused = { $rule ->
++    [empty] Una entrada de host privado está vacía.
++    [too_long] El host privado «{ $entry }» es más largo de lo que puede ser un nombre de host.
++    [scheme] El host privado «{ $entry }» incluye un esquema; escribe solo el host y su puerto.
++    [path] El host privado «{ $entry }» incluye una ruta; escribe solo el host y su puerto.
++    [range] El host privado «{ $entry }» es un rango de direcciones; añade cada dirección por separado.
++    [wildcard] El host privado «{ $entry }» es un comodín; un nombre ya incluye todos los nombres que hay debajo.
++    [port] El host privado «{ $entry }» necesita un puerto del 1 al 65535 después de los dos puntos.
++    [single_label] El host privado «{ $entry }» es una sola palabra; escribe el nombre completo, como nas.local, o la dirección IP.
++    [never_opened] El host privado «{ $entry }» es una dirección a la que el jail nunca accede: este mismo equipo, link-local o metadatos de la nube.
++    [not_private] «{ $entry }» no es una dirección de tu propia red (10.x, de 172.16.x a 172.31.x, 192.168.x, de 100.64.x a 100.127.x o fc00::/7).
++   *[malformed] El host privado «{ $entry }» no es un nombre de host ni una dirección IP.
++}
++private-hosts-too-many = Este proyecto indica más hosts privados que el límite de { $max } ({ $count } configurados).
++private-hosts-already-listed = El host privado «{ $entry }» ya está en la lista.
++private-hosts-not-listed = El host privado «{ $entry }» no está en la lista de este proyecto.
++private-hosts-unsupported = Este proyecto indica hosts privados, y el kekkai instalado no puede abrirlos (no tiene --allow-private-host). Instala sys-apps/kekkai 3.10.0 o posterior, o quítalos en la página Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/fr/private-hosts.ftl b/crates/zeo_i18n/locales/fr/private-hosts.ftl
+new file mode 100644
+index 0000000..83de270
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in French (fr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Hôtes privés autorisés
++    .note = Adresses de votre propre réseau que l'agent dans le jail peut atteindre, comme 192.168.0.20:8080 ; sans port, 80 et 443. Seulement pour les programmes qui utilisent le proxy du jail (HTTP) : un client de base de données n'y parvient pas.
++    .placeholder = Ajouter un hôte ou hôte:port
++    .warning = L'agent obtient l'accès à cette adresse de votre réseau.
++private-hosts-refused = { $rule ->
++    [empty] Une entrée d'hôte privé est vide.
++    [too_long] L'hôte privé « { $entry } » est plus long que ne peut l'être un nom d'hôte.
++    [scheme] L'hôte privé « { $entry } » contient un schéma ; saisissez seulement l'hôte et son port.
++    [path] L'hôte privé « { $entry } » contient un chemin ; saisissez seulement l'hôte et son port.
++    [range] L'hôte privé « { $entry } » est une plage d'adresses ; ajoutez chaque adresse séparément.
++    [wildcard] L'hôte privé « { $entry } » est un caractère générique ; un nom comprend déjà tous les noms situés en dessous.
++    [port] L'hôte privé « { $entry } » doit indiquer, après les deux-points, un port de 1 à 65535.
++    [single_label] L'hôte privé « { $entry } » est un seul mot ; saisissez le nom complet, comme nas.local, ou l'adresse IP.
++    [never_opened] L'hôte privé « { $entry } » est une adresse que le jail n'atteint jamais : cet ordinateur lui-même, link-local ou métadonnées de cloud.
++    [not_private] « { $entry } » n'est pas une adresse de votre propre réseau (10.x, 172.16.x à 172.31.x, 192.168.x, 100.64.x à 100.127.x ou fc00::/7).
++   *[malformed] L'hôte privé « { $entry } » n'est ni un nom d'hôte ni une adresse IP.
++}
++private-hosts-too-many = Ce projet indique plus d'hôtes privés que la limite de { $max } ({ $count } configurés).
++private-hosts-already-listed = L'hôte privé « { $entry } » figure déjà dans la liste.
++private-hosts-not-listed = L'hôte privé « { $entry } » ne figure pas dans la liste de ce projet.
++private-hosts-unsupported = Ce projet indique des hôtes privés, et le kekkai installé ne sait pas les ouvrir (il n'a pas --allow-private-host). Installez sys-apps/kekkai 3.10.0 ou ultérieur, ou retirez-les sur la page Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/it/private-hosts.ftl b/crates/zeo_i18n/locales/it/private-hosts.ftl
+new file mode 100644
+index 0000000..4cfa2d2
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Italian (it).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Host privati consentiti
++    .note = Indirizzi della tua rete che l'agente nel jail può raggiungere, come 192.168.0.20:8080; senza porta, 80 e 443. Solo per i programmi che usano il proxy del jail (HTTP): un client di database non ci arriva.
++    .placeholder = Aggiungi host o host:porta
++    .warning = L'agente ottiene l'accesso a questo indirizzo della tua rete.
++private-hosts-refused = { $rule ->
++    [empty] Una voce degli host privati è vuota.
++    [too_long] L'host privato "{ $entry }" è più lungo di quanto possa esserlo un nome host.
++    [scheme] L'host privato "{ $entry }" contiene uno schema; scrivi solo l'host e la sua porta.
++    [path] L'host privato "{ $entry }" contiene un percorso; scrivi solo l'host e la sua porta.
++    [range] L'host privato "{ $entry }" è un intervallo di indirizzi; aggiungi ogni indirizzo separatamente.
++    [wildcard] L'host privato "{ $entry }" è un carattere jolly; un nome comprende già tutti i nomi sotto di esso.
++    [port] L'host privato "{ $entry }" richiede una porta da 1 a 65535 dopo i due punti.
++    [single_label] L'host privato "{ $entry }" è una sola parola; scrivi il nome completo, come nas.local, o l'indirizzo IP.
++    [never_opened] L'host privato "{ $entry }" è un indirizzo che il jail non raggiunge mai: questo stesso computer, link-local o metadati del cloud.
++    [not_private] "{ $entry }" non è un indirizzo della tua rete (10.x, da 172.16.x a 172.31.x, 192.168.x, da 100.64.x a 100.127.x o fc00::/7).
++   *[malformed] L'host privato "{ $entry }" non è né un nome host né un indirizzo IP.
++}
++private-hosts-too-many = Questo progetto elenca più host privati del limite di { $max } ({ $count } configurati).
++private-hosts-already-listed = L'host privato "{ $entry }" è già nell'elenco.
++private-hosts-not-listed = L'host privato "{ $entry }" non è nell'elenco di questo progetto.
++private-hosts-unsupported = Questo progetto elenca host privati e il kekkai installato non sa aprirli (non ha --allow-private-host). Installa sys-apps/kekkai 3.10.0 o successivo, oppure toglili nella pagina Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/ja/private-hosts.ftl b/crates/zeo_i18n/locales/ja/private-hosts.ftl
+new file mode 100644
+index 0000000..bc5b3b5
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Japanese (ja).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = 許可プライベートホスト
++    .note = jail 内のエージェントが接続できる、自分のネットワーク内のアドレスです (例: 192.168.0.20:8080)。ポートを省略すると 80 と 443 になります。jail のプロキシ (HTTP) を使うプログラムだけが対象で、データベースクライアントは接続できません。
++    .placeholder = ホストまたはホスト:ポートを追加
++    .warning = エージェントがネットワーク内のこのアドレスに接続できるようになります。
++private-hosts-refused = { $rule ->
++    [empty] プライベートホストのエントリーが空です。
++    [too_long] プライベートホスト「{ $entry }」はホスト名として長すぎます。
++    [scheme] プライベートホスト「{ $entry }」にスキームが含まれています。ホストとポートだけを入力してください。
++    [path] プライベートホスト「{ $entry }」にパスが含まれています。ホストとポートだけを入力してください。
++    [range] プライベートホスト「{ $entry }」はアドレスの範囲です。アドレスを 1 つずつ追加してください。
++    [wildcard] プライベートホスト「{ $entry }」はワイルドカードです。名前には、その下位の名前がすべて含まれます。
++    [port] プライベートホスト「{ $entry }」には、コロンの後に 1 から 65535 までのポートが必要です。
++    [single_label] プライベートホスト「{ $entry }」は 1 語だけです。nas.local のような完全な名前か、IP アドレスを入力してください。
++    [never_opened] プライベートホスト「{ $entry }」は jail が決して接続しないアドレスです (このコンピューター自体、リンクローカル、クラウドのメタデータ)。
++    [not_private] 「{ $entry }」は自分のネットワーク内のアドレスではありません (10.x、172.16.x から 172.31.x、192.168.x、100.64.x から 100.127.x、fc00::/7)。
++   *[malformed] プライベートホスト「{ $entry }」はホスト名でも IP アドレスでもありません。
++}
++private-hosts-too-many = このプロジェクトのプライベートホストは上限 { $max } 個を超えています (設定数 { $count })。
++private-hosts-already-listed = プライベートホスト「{ $entry }」はすでにリストにあります。
++private-hosts-not-listed = プライベートホスト「{ $entry }」はこのプロジェクトのリストにありません。
++private-hosts-unsupported = このプロジェクトにはプライベートホストが指定されていますが、インストールされている kekkai はそれらを開けません (--allow-private-host がありません)。sys-apps/kekkai 3.10.0 以降をインストールするか、Agent Sandbox ページで削除してください。
+diff --git a/crates/zeo_i18n/locales/ko/private-hosts.ftl b/crates/zeo_i18n/locales/ko/private-hosts.ftl
+new file mode 100644
+index 0000000..f0b630d
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Korean (ko).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = 허용된 사설 호스트
++    .note = jail 안의 에이전트가 접근할 수 있는 내 네트워크의 주소입니다(예: 192.168.0.20:8080). 포트를 쓰지 않으면 80과 443입니다. jail의 프록시(HTTP)를 사용하는 프로그램에만 적용되며, 데이터베이스 클라이언트는 접근할 수 없습니다.
++    .placeholder = 호스트 또는 호스트:포트 추가
++    .warning = 에이전트가 네트워크의 이 주소에 접근할 수 있게 됩니다.
++private-hosts-refused = { $rule ->
++    [empty] 사설 호스트 항목이 비어 있습니다.
++    [too_long] 사설 호스트 "{ $entry }"은(는) 호스트 이름으로 너무 깁니다.
++    [scheme] 사설 호스트 "{ $entry }"에 스킴이 포함되어 있습니다. 호스트와 포트만 입력하세요.
++    [path] 사설 호스트 "{ $entry }"에 경로가 포함되어 있습니다. 호스트와 포트만 입력하세요.
++    [range] 사설 호스트 "{ $entry }"은(는) 주소 범위입니다. 주소를 하나씩 추가하세요.
++    [wildcard] 사설 호스트 "{ $entry }"은(는) 와일드카드입니다. 이름에는 그 아래의 모든 이름이 이미 포함됩니다.
++    [port] 사설 호스트 "{ $entry }"에는 콜론 뒤에 1에서 65535 사이의 포트가 필요합니다.
++    [single_label] 사설 호스트 "{ $entry }"은(는) 한 단어입니다. nas.local처럼 전체 이름이나 IP 주소를 입력하세요.
++    [never_opened] 사설 호스트 "{ $entry }"은(는) jail이 절대 접근하지 않는 주소입니다(이 컴퓨터 자체, 링크 로컬, 클라우드 메타데이터).
++    [not_private] "{ $entry }"은(는) 내 네트워크의 주소가 아닙니다(10.x, 172.16.x에서 172.31.x, 192.168.x, 100.64.x에서 100.127.x, fc00::/7).
++   *[malformed] 사설 호스트 "{ $entry }"은(는) 호스트 이름도 IP 주소도 아닙니다.
++}
++private-hosts-too-many = 이 프로젝트의 사설 호스트가 한도 { $max }개를 넘습니다({ $count }개 구성됨).
++private-hosts-already-listed = 사설 호스트 "{ $entry }"은(는) 이미 목록에 있습니다.
++private-hosts-not-listed = 사설 호스트 "{ $entry }"이(가) 이 프로젝트의 목록에 없습니다.
++private-hosts-unsupported = 이 프로젝트에 사설 호스트가 지정되어 있지만, 설치된 kekkai는 이를 열 수 없습니다(--allow-private-host가 없음). sys-apps/kekkai 3.10.0 이상을 설치하거나 Agent Sandbox 페이지에서 제거하세요.
+diff --git a/crates/zeo_i18n/locales/pl/private-hosts.ftl b/crates/zeo_i18n/locales/pl/private-hosts.ftl
+new file mode 100644
+index 0000000..f9f99ad
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Polish (pl).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Dozwolone hosty prywatne
++    .note = Adresy we własnej sieci, z którymi agent w jailu może się łączyć, na przykład 192.168.0.20:8080; bez portu obowiązują 80 i 443. Tylko dla programów, które używają proxy jaila (HTTP): klient bazy danych się tam nie dostanie.
++    .placeholder = Dodaj host lub host:port
++    .warning = Agent uzyska dostęp do tego adresu w Twojej sieci.
++private-hosts-refused = { $rule ->
++    [empty] Wpis hosta prywatnego jest pusty.
++    [too_long] Host prywatny „{ $entry }” jest dłuższy, niż może być nazwa hosta.
++    [scheme] Host prywatny „{ $entry }” zawiera schemat; należy podać sam host i jego port.
++    [path] Host prywatny „{ $entry }” zawiera ścieżkę; należy podać sam host i jego port.
++    [range] Host prywatny „{ $entry }” to zakres adresów; każdy adres należy dodać osobno.
++    [wildcard] Host prywatny „{ $entry }” zawiera symbol wieloznaczny; nazwa obejmuje już wszystkie nazwy pod nią.
++    [port] Host prywatny „{ $entry }” wymaga po dwukropku portu od 1 do 65535.
++    [single_label] Host prywatny „{ $entry }” to jedno słowo; należy podać pełną nazwę, na przykład nas.local, albo adres IP.
++    [never_opened] Host prywatny „{ $entry }” to adres, z którym jail nigdy się nie łączy: ten komputer, adres link-local lub metadane chmury.
++    [not_private] „{ $entry }” nie jest adresem we własnej sieci (10.x, od 172.16.x do 172.31.x, 192.168.x, od 100.64.x do 100.127.x lub fc00::/7).
++   *[malformed] Host prywatny „{ $entry }” nie jest nazwą hosta ani adresem IP.
++}
++private-hosts-too-many = Liczba hostów prywatnych w tym projekcie przekracza limit: { $max } (skonfigurowano: { $count }).
++private-hosts-already-listed = Host prywatny „{ $entry }” jest już na liście.
++private-hosts-not-listed = Hosta prywatnego „{ $entry }” nie ma na liście tego projektu.
++private-hosts-unsupported = Ten projekt podaje hosty prywatne, a zainstalowany kekkai nie umie ich otworzyć (nie ma --allow-private-host). Należy zainstalować sys-apps/kekkai 3.10.0 lub nowszy albo usunąć je na stronie Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/pt-BR/private-hosts.ftl b/crates/zeo_i18n/locales/pt-BR/private-hosts.ftl
+new file mode 100644
+index 0000000..de717e4
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Hosts privados liberados
++    .note = Endereços da sua rede que o agente no jail pode alcançar, como 192.168.0.20:8080; sem porta, valem a 80 e a 443. Só para programas que usam o proxy do jail (HTTP): um cliente de banco de dados não chega lá.
++    .placeholder = Adicionar host ou host:porta
++    .warning = O agente passa a alcançar esse endereço da sua rede.
++private-hosts-refused = { $rule ->
++    [empty] Uma entrada de host privado está vazia.
++    [too_long] O host privado "{ $entry }" é mais longo do que um nome de host pode ser.
++    [scheme] O host privado "{ $entry }" traz um esquema; escreva só o host e a porta.
++    [path] O host privado "{ $entry }" traz um caminho; escreva só o host e a porta.
++    [range] O host privado "{ $entry }" é uma faixa de endereços; adicione cada endereço separadamente.
++    [wildcard] O host privado "{ $entry }" é um curinga; um nome já inclui todos os nomes abaixo dele.
++    [port] O host privado "{ $entry }" precisa de uma porta de 1 a 65535 depois dos dois-pontos.
++    [single_label] O host privado "{ $entry }" é uma palavra só; escreva o nome completo, como nas.local, ou o endereço IP.
++    [never_opened] O host privado "{ $entry }" é um endereço que o jail nunca alcança: este próprio computador, link-local ou metadados de nuvem.
++    [not_private] "{ $entry }" não é um endereço da sua rede (10.x, 172.16.x a 172.31.x, 192.168.x, 100.64.x a 100.127.x ou fc00::/7).
++   *[malformed] O host privado "{ $entry }" não é um nome de host nem um endereço IP.
++}
++private-hosts-too-many = Este projeto lista mais hosts privados do que o limite de { $max } ({ $count } configurados).
++private-hosts-already-listed = O host privado "{ $entry }" já está na lista.
++private-hosts-not-listed = O host privado "{ $entry }" não está na lista deste projeto.
++private-hosts-unsupported = Este projeto lista hosts privados, e o kekkai instalado não consegue abri-los (não tem --allow-private-host). Instale o sys-apps/kekkai 3.10.0 ou posterior, ou remova-os na página Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/pt-PT/private-hosts.ftl b/crates/zeo_i18n/locales/pt-PT/private-hosts.ftl
+new file mode 100644
+index 0000000..a89d159
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in European Portuguese (pt-PT).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Hosts privados permitidos
++    .note = Endereços da sua rede a que o agente no jail pode aceder, como 192.168.0.20:8080; sem porta, valem a 80 e a 443. Só para programas que usam o proxy do jail (HTTP): um cliente de base de dados não chega lá.
++    .placeholder = Adicionar host ou host:porta
++    .warning = O agente passa a ter acesso a este endereço da sua rede.
++private-hosts-refused = { $rule ->
++    [empty] Uma entrada de host privado está vazia.
++    [too_long] O host privado "{ $entry }" é mais longo do que um nome de host pode ser.
++    [scheme] O host privado "{ $entry }" inclui um esquema; escreva só o host e a porta.
++    [path] O host privado "{ $entry }" inclui um caminho; escreva só o host e a porta.
++    [range] O host privado "{ $entry }" é um intervalo de endereços; adicione cada endereço em separado.
++    [wildcard] O host privado "{ $entry }" é um carácter universal; um nome já inclui todos os nomes abaixo dele.
++    [port] O host privado "{ $entry }" precisa de uma porta de 1 a 65535 depois dos dois pontos.
++    [single_label] O host privado "{ $entry }" é uma única palavra; escreva o nome completo, como nas.local, ou o endereço IP.
++    [never_opened] O host privado "{ $entry }" é um endereço a que o jail nunca acede: este próprio computador, link-local ou metadados da nuvem.
++    [not_private] "{ $entry }" não é um endereço da sua rede (10.x, 172.16.x a 172.31.x, 192.168.x, 100.64.x a 100.127.x ou fc00::/7).
++   *[malformed] O host privado "{ $entry }" não é um nome de host nem um endereço IP.
++}
++private-hosts-too-many = Este projeto indica mais hosts privados do que o limite de { $max } ({ $count } configurados).
++private-hosts-already-listed = O host privado "{ $entry }" já está na lista.
++private-hosts-not-listed = O host privado "{ $entry }" não está na lista deste projeto.
++private-hosts-unsupported = Este projeto indica hosts privados, e o kekkai instalado não consegue abri-los (não tem --allow-private-host). Instale o sys-apps/kekkai 3.10.0 ou posterior, ou remova-os na página Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/ru/private-hosts.ftl b/crates/zeo_i18n/locales/ru/private-hosts.ftl
+new file mode 100644
+index 0000000..3c69c07
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Russian (ru).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Разрешенные частные хосты
++    .note = Адреса вашей собственной сети, к которым может обращаться агент в jail, например 192.168.0.20:8080; без порта — 80 и 443. Только для программ, которые используют прокси jail (HTTP): клиент базы данных туда не попадет.
++    .placeholder = Добавить хост или хост:порт
++    .warning = Агент получит доступ к этому адресу в вашей сети.
++private-hosts-refused = { $rule ->
++    [empty] Запись частного хоста пуста.
++    [too_long] Частный хост «{ $entry }» длиннее, чем может быть имя хоста.
++    [scheme] Частный хост «{ $entry }» содержит схему; укажите только хост и его порт.
++    [path] Частный хост «{ $entry }» содержит путь; укажите только хост и его порт.
++    [range] Частный хост «{ $entry }» — это диапазон адресов; добавьте каждый адрес отдельно.
++    [wildcard] Частный хост «{ $entry }» — это шаблон с подстановкой; имя уже включает все имена под ним.
++    [port] Частному хосту «{ $entry }» нужен порт от 1 до 65535 после двоеточия.
++    [single_label] Частный хост «{ $entry }» — одно слово; укажите полное имя, например nas.local, или IP-адрес.
++    [never_opened] Частный хост «{ $entry }» — адрес, к которому jail никогда не обращается: сам этот компьютер, link-local или метаданные облака.
++    [not_private] «{ $entry }» — не адрес вашей собственной сети (10.x, от 172.16.x до 172.31.x, 192.168.x, от 100.64.x до 100.127.x или fc00::/7).
++   *[malformed] Частный хост «{ $entry }» не является ни именем хоста, ни IP-адресом.
++}
++private-hosts-too-many = Число частных хостов в этом проекте превышает лимит: { $max } (настроено: { $count }).
++private-hosts-already-listed = Частный хост «{ $entry }» уже есть в списке.
++private-hosts-not-listed = Частного хоста «{ $entry }» нет в списке этого проекта.
++private-hosts-unsupported = В этом проекте указаны частные хосты, а установленный kekkai не умеет их открывать (у него нет --allow-private-host). Установите sys-apps/kekkai 3.10.0 или новее либо уберите их на странице Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/tr/private-hosts.ftl b/crates/zeo_i18n/locales/tr/private-hosts.ftl
+new file mode 100644
+index 0000000..bd861a2
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Turkish (tr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = İzin verilen özel host'lar
++    .note = Jail'deki ajanın ulaşabileceği, kendi ağınızdaki adresler (ör. 192.168.0.20:8080); port yazılmazsa 80 ve 443 geçerlidir. Yalnızca jail'in proxy'sini (HTTP) kullanan programlar için: bir veritabanı istemcisi oraya ulaşamaz.
++    .placeholder = Host veya host:port ekle
++    .warning = Ajan, ağınızdaki bu adrese erişebilir hale gelir.
++private-hosts-refused = { $rule ->
++    [empty] Özel host girdilerinden biri boş.
++    [too_long] Özel host "{ $entry }" bir host adının olabileceğinden uzun.
++    [scheme] Özel host "{ $entry }" bir şema içeriyor; yalnızca host'u ve portunu yazın.
++    [path] Özel host "{ $entry }" bir yol içeriyor; yalnızca host'u ve portunu yazın.
++    [range] Özel host "{ $entry }" bir adres aralığı; her adresi ayrı ayrı ekleyin.
++    [wildcard] Özel host "{ $entry }" bir joker karakter; bir ad, altındaki tüm adları zaten kapsar.
++    [port] Özel host "{ $entry }" iki noktadan sonra 1 ile 65535 arasında bir port gerektiriyor.
++    [single_label] Özel host "{ $entry }" tek bir sözcük; nas.local gibi tam adı ya da IP adresini yazın.
++    [never_opened] Özel host "{ $entry }", jail'in hiçbir zaman ulaşmadığı bir adres: bu bilgisayarın kendisi, link-local ya da bulut meta verileri.
++    [not_private] "{ $entry }" kendi ağınızdaki bir adres değil (10.x, 172.16.x ile 172.31.x arası, 192.168.x, 100.64.x ile 100.127.x arası veya fc00::/7).
++   *[malformed] Özel host "{ $entry }" bir host adı ya da IP adresi değil.
++}
++private-hosts-too-many = Bu proje, { $max } özel host sınırından fazlasını listeliyor ({ $count } yapılandırılmış).
++private-hosts-already-listed = Özel host "{ $entry }" zaten listede.
++private-hosts-not-listed = Özel host "{ $entry }" bu projenin listesinde yok.
++private-hosts-unsupported = Bu proje özel host'lar listeliyor, ancak kurulu kekkai bunları açamıyor (--allow-private-host seçeneği yok). sys-apps/kekkai 3.10.0 veya sonrasını kurun ya da bunları Agent Sandbox sayfasından kaldırın.
+diff --git a/crates/zeo_i18n/locales/uk/private-hosts.ftl b/crates/zeo_i18n/locales/uk/private-hosts.ftl
+new file mode 100644
+index 0000000..077c5e9
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Ukrainian (uk).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = Дозволені приватні хости
++    .note = Адреси вашої власної мережі, до яких може звертатися агент у jail, наприклад 192.168.0.20:8080; без порту — 80 і 443. Лише для програм, які використовують проксі jail (HTTP): клієнт бази даних туди не дістанеться.
++    .placeholder = Додати хост або хост:порт
++    .warning = Агент отримає доступ до цієї адреси у вашій мережі.
++private-hosts-refused = { $rule ->
++    [empty] Запис приватного хоста порожній.
++    [too_long] Приватний хост «{ $entry }» довший, ніж може бути ім’я хоста.
++    [scheme] Приватний хост «{ $entry }» містить схему; вкажіть лише хост і його порт.
++    [path] Приватний хост «{ $entry }» містить шлях; вкажіть лише хост і його порт.
++    [range] Приватний хост «{ $entry }» — це діапазон адрес; додайте кожну адресу окремо.
++    [wildcard] Приватний хост «{ $entry }» — шаблон із підстановкою; ім’я вже охоплює всі імена під ним.
++    [port] Приватному хосту «{ $entry }» потрібен порт від 1 до 65535 після двокрапки.
++    [single_label] Приватний хост «{ $entry }» — одне слово; вкажіть повне ім’я, наприклад nas.local, або IP-адресу.
++    [never_opened] Приватний хост «{ $entry }» — адреса, до якої jail ніколи не звертається: сам цей комп’ютер, link-local або метадані хмари.
++    [not_private] «{ $entry }» — не адреса вашої власної мережі (10.x, від 172.16.x до 172.31.x, 192.168.x, від 100.64.x до 100.127.x або fc00::/7).
++   *[malformed] Приватний хост «{ $entry }» не є ні іменем хоста, ні IP-адресою.
++}
++private-hosts-too-many = Кількість приватних хостів у цьому проєкті перевищує ліміт: { $max } (налаштовано: { $count }).
++private-hosts-already-listed = Приватний хост «{ $entry }» уже є в списку.
++private-hosts-not-listed = Приватного хоста «{ $entry }» немає в списку цього проєкту.
++private-hosts-unsupported = У цьому проєкті вказано приватні хости, а встановлений kekkai не вміє їх відкривати (він не має --allow-private-host). Встановіть sys-apps/kekkai 3.10.0 або новішу версію чи приберіть їх на сторінці Agent Sandbox.
+diff --git a/crates/zeo_i18n/locales/zh-CN/private-hosts.ftl b/crates/zeo_i18n/locales/zh-CN/private-hosts.ftl
+new file mode 100644
+index 0000000..c5e8479
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = 允许的私有主机
++    .note = jail中的智能体可以访问的、你自己网络中的地址，例如192.168.0.20:8080；不写端口则为80和443。仅适用于使用jail代理（HTTP）的程序：数据库客户端无法由此连接。
++    .placeholder = 添加主机或主机:端口
++    .warning = 智能体将可以访问你网络中的这个地址。
++private-hosts-refused = { $rule ->
++    [empty] 有一个私有主机条目为空。
++    [too_long] 私有主机“{ $entry }”超出了主机名的最大长度。
++    [scheme] 私有主机“{ $entry }”带有协议；请只填写主机及其端口。
++    [path] 私有主机“{ $entry }”带有路径；请只填写主机及其端口。
++    [range] 私有主机“{ $entry }”是一个地址范围；请逐个添加地址。
++    [wildcard] 私有主机“{ $entry }”是通配符；一个名称已包含其下的所有名称。
++    [port] 私有主机“{ $entry }”的冒号后需要1到65535之间的端口。
++    [single_label] 私有主机“{ $entry }”只有一个单词；请填写完整名称（例如nas.local）或IP地址。
++    [never_opened] 私有主机“{ $entry }”是jail永远不会访问的地址：本机、链路本地地址或云元数据。
++    [not_private] “{ $entry }”不是你自己网络中的地址（10.x、172.16.x至172.31.x、192.168.x、100.64.x至100.127.x或fc00::/7）。
++   *[malformed] 私有主机“{ $entry }”既不是主机名，也不是IP地址。
++}
++private-hosts-too-many = 此项目列出的私有主机超出了{ $max }个的上限（已配置{ $count }个）。
++private-hosts-already-listed = 私有主机“{ $entry }”已在列表中。
++private-hosts-not-listed = 私有主机“{ $entry }”不在此项目的列表中。
++private-hosts-unsupported = 此项目列出了私有主机，但已安装的kekkai无法开放它们（没有--allow-private-host）。请安装sys-apps/kekkai 3.10.0或更新版本，或在Agent Sandbox页面上将其移除。
+diff --git a/crates/zeo_i18n/locales/zh-TW/private-hosts.ftl b/crates/zeo_i18n/locales/zh-TW/private-hosts.ftl
+new file mode 100644
+index 0000000..207a589
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/private-hosts.ftl
+@@ -0,0 +1,26 @@
++### Zeo UI strings (private-hosts.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail, kekkai, sys-apps/kekkai, Agent Sandbox, --allow-private-host, the
++### addresses and the placeables ($entry, the entry as it was typed). `proxy` is the jail's own.
++
++private-hosts-list = 允許的私人主機
++    .note = jail中的代理程式可以連線的、你自己網路中的位址，例如192.168.0.20:8080；不寫連接埠則為80和443。僅適用於使用jail代理伺服器（HTTP）的程式：資料庫用戶端無法由此連線。
++    .placeholder = 新增主機或主機:連接埠
++    .warning = 代理程式將可以連線到你網路中的這個位址。
++private-hosts-refused = { $rule ->
++    [empty] 有一個私人主機項目為空。
++    [too_long] 私人主機「{ $entry }」超出了主機名稱的長度上限。
++    [scheme] 私人主機「{ $entry }」帶有通訊協定；請只填寫主機及其連接埠。
++    [path] 私人主機「{ $entry }」帶有路徑；請只填寫主機及其連接埠。
++    [range] 私人主機「{ $entry }」是一個位址範圍；請逐一新增位址。
++    [wildcard] 私人主機「{ $entry }」是萬用字元；一個名稱已包含其下的所有名稱。
++    [port] 私人主機「{ $entry }」的冒號後需要1到65535之間的連接埠。
++    [single_label] 私人主機「{ $entry }」只有一個單字；請填寫完整名稱（例如nas.local）或IP位址。
++    [never_opened] 私人主機「{ $entry }」是jail永遠不會連線的位址：本機、連結本機位址或雲端中繼資料。
++    [not_private] 「{ $entry }」不是你自己網路中的位址（10.x、172.16.x至172.31.x、192.168.x、100.64.x至100.127.x或fc00::/7）。
++   *[malformed] 私人主機「{ $entry }」既不是主機名稱，也不是IP位址。
++}
++private-hosts-too-many = 此專案列出的私人主機超出了{ $max }個的上限（已設定{ $count }個）。
++private-hosts-already-listed = 私人主機「{ $entry }」已在清單中。
++private-hosts-not-listed = 私人主機「{ $entry }」不在此專案的清單中。
++private-hosts-unsupported = 此專案列出了私人主機，但已安裝的kekkai無法開放它們（沒有--allow-private-host）。請安裝sys-apps/kekkai 3.10.0或更新版本，或在Agent Sandbox頁面上將其移除。

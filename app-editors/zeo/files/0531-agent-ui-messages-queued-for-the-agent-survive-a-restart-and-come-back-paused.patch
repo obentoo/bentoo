@@ -1,0 +1,944 @@
+From 9d4414f3d88b65977966b3a6e61f933860b50543 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:31:00 -0300
+Subject: [PATCH] agent_ui: messages queued for the agent survive a restart and
+ come back paused
+
+A message sent while the agent works waits in a queue above the composer, and the queue lived only
+in the window: quitting Zeo, updating it, closing the project or reloading the agent threw away
+what the user had written, without a word. Zeo 0285 does the same service for the text still in
+the composer; this is the other half.
+
+Now the queue is written down a quarter of a second after each change, and at once when Zeo quits
+or the thread closes. When the thread is opened again the messages are back in their order, and
+paused: the turn they waited for is gone, perhaps for days, and sending them unasked could start
+work the user no longer wants. They go out the way a queue paused by Stop does: with Send Now, or
+after the next message the user sends. Enter in an empty composer, which sends a message queued a
+moment ago, does not send them.
+
+It is Zed PR #66535 (head 6eb5978c32ff, by eumaninho54), open and unmerged on 2026-12-23. The
+messages go to the key-value store, next to the composer's text and under a namespace of their own
+(`agent_queued_messages`): no table changes and no migration, so nothing can clash with a later one
+of Zed's. They are kept for a thread that has a row in the list of threads and go with that row.
+
+Changed from the PR:
+- A message that is on its way stays written down until the agent has it: until the turn it
+  interrupts has ended, or the agent has taken a steered message (Zeo 0116). The PR removed it as
+  soon as it left the queue, and lost it when the agent died in between.
+- Zeo's two other ways out of the queue, steering (0116) and asking on the side (0279), are written
+  down as well; without that the message would come back after it was answered.
+- A queue the store holds but Zeo cannot read is reported by position. The PR logged serde's error,
+  which quotes the text.
+- A thread that was deleted while open writes nothing any more; one closed right after a change
+  writes that change.
+- Left out: Send Now on a paused queue also set the rest going. The button names one message, and
+  after a restart that would send old ones the user did not pick.
+
+What it does not do: the steer mark of a message is not kept, since there is no turn to steer, and
+neither is the list of open files it mentions, which only marks them as read for the review of the
+agent's changes. The queue of a subagent is not kept either.
+
+Security review: the diff read line by line, tests included, and its bytes checked: ASCII only, no
+program, network, credential, setting, `unsafe`, dependency or build script, and tests that use an
+in-memory database. The text is stored where the composer's already is, in the clear in the user's
+own database, reaches no log, and is removed when the message is sent, taken back or cleared, or
+the thread deleted. Nothing suspicious.
+---
+
+diff --git a/crates/acp_thread/src/connection.rs b/crates/acp_thread/src/connection.rs
+index 7b96a87..a256099 100644
+--- a/crates/acp_thread/src/connection.rs
++++ b/crates/acp_thread/src/connection.rs
+@@ -1405,6 +1405,8 @@ mod test_support {
+         prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
+         /// Zeo §6.81: `Some` once `with_side_questions` opts in; the questions asked, in order.
+         side_questions: Option<Arc<Mutex<Vec<String>>>>,
++        /// Zeo: `Some` once `with_steering` opts in.
++        steering: Option<SteerOutcome>,
+     }
+ 
+     /// Zeo 0452: what a stub that copies the turns before a message (0113) was asked.
+@@ -1487,9 +1489,16 @@ mod test_support {
+                         .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                 ),
+                 side_questions: None,
++                steering: None,
+             }
+         }
+ 
++        /// Zeo: takes steering, and answers every steer with `outcome`.
++        pub fn with_steering(mut self, outcome: SteerOutcome) -> Self {
++            self.steering = Some(outcome);
++            self
++        }
++
+         /// Zeo §6.81: answers side questions (`/btw`), the n-th with "answer n", and records
+         /// each question as sent. Opt-in, so every other stub user keeps the refusing default.
+         pub fn with_side_questions(mut self) -> Self {
+@@ -1902,6 +1911,19 @@ mod test_support {
+             }))
+         }
+ 
++        fn supports_steering(&self) -> bool {
++            self.steering.is_some()
++        }
++
++        fn steer(
++            self: Rc<Self>,
++            _session_id: &acp_v2::SessionId,
++            _prompt: Vec<acp_v2::ContentBlock>,
++            _cx: &mut App,
++        ) -> Task<Result<SteerOutcome>> {
++            Task::ready(self.steering.context("Steering is not supported"))
++        }
++
+         fn supports_fork_session(&self) -> bool {
+             // Zeo: opt-in through `with_fork_support`, so the stub keeps the trait's refusing
+             // default for the sub-thread tests; upstream's fork test opts in.
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 403d0b5..cc45ef2 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -1811,6 +1811,12 @@ impl ConversationView {
+                             current.update(cx, |view, cx| {
+                                 view.restore_recovery(recovery, window, cx);
+                             });
++                        } else if let Some(queued) =
++                            crate::draft_prompt_store::read_queued_messages(this.thread_id, cx)
++                        {
++                            current.update(cx, |view, cx| {
++                                view.restore_persisted_queue(queued, window, cx);
++                            });
+                         }
+ 
+                         if this.has_pending_selections() {
+@@ -4885,6 +4891,8 @@ pub(crate) mod tests {
+ 
+     mod empty_thread_tests;
+ 
++    mod queue_persistence_tests;
++
+     mod field_spelling_tests;
+ 
+     mod tool_card_display_tests;
+diff --git a/crates/agent_ui/src/conversation_view/message_queue.rs b/crates/agent_ui/src/conversation_view/message_queue.rs
+index 5984ffd..92c9f79 100644
+--- a/crates/agent_ui/src/conversation_view/message_queue.rs
++++ b/crates/agent_ui/src/conversation_view/message_queue.rs
+@@ -17,6 +17,18 @@ pub struct QueueEntry {
+     pub _subscription: Subscription,
+ }
+ 
++impl QueueEntry {
++    /// The entry's content including any edits not yet saved back to `content`.
++    pub fn latest_content(&self, cx: &App) -> Vec<acp_v2::ContentBlock> {
++        let editor = self.editor.read(cx);
++        if editor.editor().read(cx).read_only(cx) {
++            self.content.clone()
++        } else {
++            editor.draft_content_blocks_snapshot(cx)
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum ProcessingState {
+     AutoProcess,
+@@ -202,6 +214,13 @@ impl MessageQueue {
+         self.processing_state = ProcessingState::Paused;
+     }
+ 
++    /// Zeo: paused, and Enter in an empty composer sends nothing either: that is meant for a
++    /// message queued a moment ago, not for one from before a restart.
++    pub fn hold(&mut self) {
++        self.pause();
++        self.can_fast_track = false;
++    }
++
+     /// Called when the user sends a new message, re-enabling auto-processing.
+     /// This is what un-freezes the queue after a manual stop.
+     pub fn resume(&mut self) {
+diff --git a/crates/agent_ui/src/conversation_view/tests/queue_persistence_tests.rs b/crates/agent_ui/src/conversation_view/tests/queue_persistence_tests.rs
+new file mode 100644
+index 0000000..a557f71
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/tests/queue_persistence_tests.rs
+@@ -0,0 +1,294 @@
++//! Zeo: queued messages outlive Zeo, their window and their agent (Zed #66535, whose tests are
++//! the ones named `test_*`).
++//!
++//! Wiring: inside `conversation_view.rs`'s `mod tests { .. }`, `mod queue_persistence_tests;`
++//! resolves to this file.
++
++use super::*;
++use crate::conversation_view::thread_view::queue_persistence::QUEUED_MESSAGES_PERSIST_DEBOUNCE;
++use crate::draft_prompt_store::read_queued_messages;
++use crate::test_support::FakeProcessAgentServer;
++
++type Messages = Vec<Vec<acp_v2::ContentBlock>>;
++
++fn messages(texts: &[&str]) -> Messages {
++    texts.iter().map(|text| vec![(*text).into()]).collect()
++}
++
++fn queue(view: &Entity<ConversationView>, texts: &[&str], cx: &mut VisualTestContext) {
++    active_thread(view, cx).update_in(cx, |view, window, cx| {
++        for message in messages(texts) {
++            view.add_to_queue(message, Vec::new(), window, cx);
++        }
++    });
++}
++
++fn wait_for_the_write(cx: &mut VisualTestContext) {
++    cx.executor()
++        .advance_clock(QUEUED_MESSAGES_PERSIST_DEBOUNCE);
++    cx.run_until_parked();
++}
++
++fn stored(thread_id: ThreadId, cx: &mut VisualTestContext) -> Option<Messages> {
++    cx.update(|_, cx| read_queued_messages(thread_id, cx))
++}
++
++fn queued(view: &Entity<ConversationView>, cx: &mut VisualTestContext) -> Messages {
++    active_thread(view, cx).read_with(cx, |view, _| {
++        view.message_queue
++            .iter()
++            .map(|entry| entry.content.clone())
++            .collect()
++    })
++}
++
++/// The end of a turn sends the next queued message, unless the queue is paused.
++fn assert_paused(view: &Entity<ConversationView>, cx: &mut VisualTestContext) {
++    active_thread(view, cx).update_in(cx, |view, window, cx| {
++        assert!(
++            !view.send_queued_message_after_generation_stopped(false, window, cx),
++            "restored messages must wait for the user"
++        );
++    });
++}
++
++fn reopen_conversation(
++    conversation_view: &Entity<ConversationView>,
++    connection: StubAgentConnection,
++    cx: &mut VisualTestContext,
++) -> Entity<ConversationView> {
++    let (session_id, thread_id, workspace, project) = conversation_view.read_with(cx, |view, _| {
++        (
++            view.root_session_id.clone(),
++            view.thread_id,
++            view.workspace.clone(),
++            view.project.clone(),
++        )
++    });
++    let reopened = cx.update(|window, cx| {
++        let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
++        cx.new(|cx| {
++            ConversationView::new(
++                Rc::new(StubAgentServer::new(connection)),
++                connection_store,
++                Agent::Custom { id: "Test".into() },
++                session_id.map(ExistingSession::ById),
++                Some(thread_id),
++                None,
++                None,
++                None,
++                workspace,
++                project,
++                None,
++                AgentThreadSource::AgentPanel,
++                window,
++                cx,
++            )
++        })
++    });
++    cx.run_until_parked();
++    reopened
++}
++
++#[gpui::test]
++async fn test_queued_messages_are_restored_paused_after_reopening(cx: &mut TestAppContext) {
++    init_test(cx);
++    let connection = StubAgentConnection::new()
++        .with_receipt_submissions(true)
++        .with_supports_load_session(true);
++    let (view, cx) = setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
++    let thread_id = view.read_with(cx, |view, _| view.thread_id);
++    queue(&view, &["first queued", "second queued"], cx);
++    wait_for_the_write(cx);
++
++    let reopened = reopen_conversation(&view, connection.clone(), cx);
++
++    assert_eq!(
++        queued(&reopened, cx),
++        messages(&["first queued", "second queued"])
++    );
++    assert_paused(&reopened, cx);
++    // Enter in an empty composer sends a message that was queued a moment ago, not these.
++    active_thread(&reopened, cx).update_in(cx, |view, window, cx| view.send(window, cx));
++    cx.run_until_parked();
++    assert!(connection.take_receipt_prompt().is_none());
++    assert_eq!(queued(&reopened, cx).len(), 2);
++
++    active_thread(&reopened, cx).update(cx, |view, cx| {
++        let first_id = view.message_queue.first_id().expect("restored entry");
++        view.remove_from_queue(first_id, cx);
++    });
++    wait_for_the_write(cx);
++    assert_eq!(stored(thread_id, cx), Some(messages(&["second queued"])));
++
++    active_thread(&reopened, cx).update(cx, |view, cx| view.clear_queue(cx));
++    wait_for_the_write(cx);
++    assert_eq!(stored(thread_id, cx), None);
++}
++
++#[gpui::test]
++async fn sending_one_restored_message_leaves_the_others_waiting(cx: &mut TestAppContext) {
++    init_test(cx);
++    let (view, cx) = setup_conversation_view(
++        StubAgentServer::new(StubAgentConnection::new().with_supports_load_session(true)),
++        cx,
++    )
++    .await;
++    let thread_id = view.read_with(cx, |view, _| view.thread_id);
++    queue(&view, &["first", "second"], cx);
++    wait_for_the_write(cx);
++    let connection = StubAgentConnection::new().with_supports_load_session(true);
++    let turn = connection.defer_next_prompt_response();
++    let reopened = reopen_conversation(&view, connection.clone(), cx);
++
++    active_thread(&reopened, cx).update_in(cx, |view, window, cx| {
++        let first_id = view.message_queue.first_id().expect("restored entry");
++        view.send_queued_message_now(first_id, window, cx);
++    });
++    wait_for_the_write(cx);
++    assert_eq!(stored(thread_id, cx), Some(messages(&["second"])));
++    turn.send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
++        .expect("the turn runs");
++    cx.run_until_parked();
++
++    assert_eq!(queued(&reopened, cx), messages(&["second"]));
++    let session_id = active_thread(&reopened, cx).read_with(cx, |view, cx| {
++        assert_eq!(view.thread.read(cx).status(), ThreadStatus::Idle);
++        view.session_id.clone()
++    });
++
++    // A message of the user's own sets the queue going again, as it does after Stop.
++    message_editor(&reopened, cx).update_in(cx, |editor, window, cx| {
++        editor.set_text("go on", window, cx);
++    });
++    active_thread(&reopened, cx).update_in(cx, |view, window, cx| view.send(window, cx));
++    cx.run_until_parked();
++    assert_eq!(queued(&reopened, cx), messages(&["second"]));
++    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
++    cx.run_until_parked();
++    assert!(queued(&reopened, cx).is_empty());
++}
++
++#[gpui::test]
++async fn an_agent_that_died_gets_its_thread_back_with_the_queue_paused(cx: &mut TestAppContext) {
++    init_test(cx);
++    for reported_activity in [false, true] {
++        let agent = FakeProcessAgentServer::new(move || {
++            StubAgentConnection::new()
++                .with_supports_load_session(true)
++                .with_receipt_submissions(reported_activity)
++        });
++        let (view, cx) = setup_conversation_view(agent.clone(), cx).await;
++        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
++        thread.update(cx, |thread, cx| {
++            thread.push_user_content_block(None, "Hello".into(), cx);
++        });
++        queue(&view, &["queued just before"], cx);
++
++        agent.process().end_process();
++        thread.update(cx, |_, cx| {
++            cx.emit(AcpThreadEvent::LoadError(LoadError::Other(
++                "the process ended".into(),
++            )));
++        });
++        drop(thread);
++        cx.run_until_parked();
++        view.update_in(cx, |view, window, cx| {
++            assert!(view.load_error().is_some());
++            view.retry_connection(window, cx);
++        });
++        cx.run_until_parked();
++
++        assert_eq!(agent.starts(), 2);
++        assert_eq!(queued(&view, cx), messages(&["queued just before"]));
++        assert_paused(&view, cx);
++    }
++}
++
++#[gpui::test]
++async fn closing_a_thread_right_after_queueing_a_message_keeps_it(cx: &mut TestAppContext) {
++    init_test(cx);
++    let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
++    let thread_id = view.read_with(cx, |view, _| view.thread_id);
++    queue(&view, &["queued just before"], cx);
++    let thread = active_thread(&view, cx).downgrade();
++
++    drop(view);
++    release_dropped_entities(cx);
++
++    assert!(thread.upgrade().is_none(), "the thread is closed");
++    assert_eq!(
++        stored(thread_id, cx),
++        Some(messages(&["queued just before"]))
++    );
++}
++
++#[gpui::test]
++async fn test_quitting_flushes_pending_queued_message_write(cx: &mut TestAppContext) {
++    init_test(cx);
++    let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
++    let thread_id = view.read_with(cx, |view, _| view.thread_id);
++    queue(&view, &["queued right before quitting"], cx);
++
++    cx.update(|_, cx| cx.defer(|cx| cx.shutdown()));
++    cx.run_until_parked();
++
++    assert_eq!(
++        cx.read(|cx| read_queued_messages(thread_id, cx)),
++        Some(messages(&["queued right before quitting"])),
++    );
++}
++
++#[gpui::test]
++async fn test_subagent_queue_does_not_overwrite_root_queue(cx: &mut TestAppContext) {
++    init_test(cx);
++    let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
++    let thread_id = view.read_with(cx, |view, _| view.thread_id);
++    let (root_session_id, conversation) = active_thread(&view, cx).read_with(cx, |view, cx| {
++        (
++            view.thread.read(cx).session_id().clone(),
++            view.conversation.clone(),
++        )
++    });
++    let child_view = view.update_in(cx, |view, window, cx| {
++        let child = create_test_acp_thread(
++            Some(root_session_id),
++            "child",
++            Rc::new(StubAgentConnection::new()),
++            view.project.clone(),
++            cx,
++        );
++        conversation.update(cx, |conversation, cx| {
++            conversation.register_thread(child.clone(), cx);
++        });
++        view.new_thread_view(child, conversation.clone(), false, None, window, cx)
++    });
++
++    child_view.update_in(cx, |view, window, cx| {
++        view.add_to_queue(vec!["queued for subagent".into()], vec![], window, cx);
++    });
++    wait_for_the_write(cx);
++
++    assert_eq!(stored(thread_id, cx), None);
++}
++
++#[gpui::test]
++async fn test_deleting_thread_deletes_persisted_queue(cx: &mut TestAppContext) {
++    init_test(cx);
++    let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
++    let thread_id = view.read_with(cx, |view, _| view.thread_id);
++    queue(&view, &["queued"], cx);
++    wait_for_the_write(cx);
++    assert!(stored(thread_id, cx).is_some());
++
++    // One more change is waiting to be written when the thread is deleted.
++    queue(&view, &["queued just before"], cx);
++    cx.update(|_, cx| {
++        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
++    });
++    cx.run_until_parked();
++    assert_eq!(stored(thread_id, cx), None);
++
++    wait_for_the_write(cx);
++    assert_eq!(stored(thread_id, cx), None, "still open, it writes nothing");
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 057af70..8c957b5 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -606,6 +606,7 @@ mod message_history_card;
+ pub(crate) mod message_rewind;
+ mod pinned_message;
+ mod plan_completed_filter;
++pub(super) mod queue_persistence;
+ mod queue_side_question;
+ mod queue_steering;
+ pub(crate) mod scroll_animation;
+@@ -833,6 +834,7 @@ pub struct ThreadView {
+     pub should_be_following: bool,
+     pub editing_message: Option<usize>,
+     pub message_queue: MessageQueue,
++    queue_persist_task: Option<Task<()>>,
+     /// 0384: the Message History card, while Up in the composer has it open.
+     message_history_card: Option<message_history_card::MessageHistoryCard>,
+     pub turn_fields: TurnFields,
+@@ -1111,16 +1113,9 @@ impl ThreadView {
+             queued: self
+                 .message_queue
+                 .iter()
+-                .map(|entry| {
+-                    let editor = entry.editor.read(cx);
+-                    QueuedMessageRecovery {
+-                        content: if editor.editor().read(cx).read_only(cx) {
+-                            entry.content.clone()
+-                        } else {
+-                            editor.draft_content_blocks_snapshot(cx)
+-                        },
+-                        tracked_buffers: entry.tracked_buffers.clone(),
+-                    }
++                .map(|entry| QueuedMessageRecovery {
++                    content: entry.latest_content(cx),
++                    tracked_buffers: entry.tracked_buffers.clone(),
+                 })
+                 .collect(),
+         })
+@@ -1174,6 +1169,7 @@ impl ThreadView {
+ 
+         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
++        subscriptions.extend(Self::write_queue_down_on_exit(cx));
+         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
+             if matches!(
+                 event,
+@@ -1518,6 +1514,7 @@ impl ThreadView {
+             should_be_following: false,
+             editing_message: None,
+             message_queue: MessageQueue::default(),
++            queue_persist_task: None,
+             message_history_card: None,
+             turn_fields: TurnFields::default(),
+             discarded_partial_edits: HashSet::default(),
+@@ -3549,6 +3546,7 @@ impl ThreadView {
+             _subscription: subscription,
+         });
+         self.sync_queue_flag_to_native_thread(cx);
++        self.schedule_queue_persist(cx);
+         cx.notify();
+     }
+ 
+@@ -3614,6 +3612,7 @@ impl ThreadView {
+                     }
+                     entry.content = content;
+                     entry.tracked_buffers = tracked_buffers;
++                    this.schedule_queue_persist(cx);
+                 }
+                 cx.notify();
+             })?;
+@@ -3631,6 +3630,7 @@ impl ThreadView {
+         let removed = self.message_queue.remove(id);
+         if removed.is_some() {
+             self.sync_queue_flag_to_native_thread(cx);
++            self.schedule_queue_persist(cx);
+         }
+         removed
+     }
+@@ -3765,11 +3765,15 @@ impl ThreadView {
+                 this.update(cx, |this, cx| {
+                     this.message_queue.restore_after_failed_send(entry);
+                     this.sync_queue_flag_to_native_thread(cx);
++                    this.schedule_queue_persist(cx);
+                     cx.notify();
+                 })
+                 .log_err();
+                 return Err(error);
+             }
++            // Only now, not when it left the queue: until the turn it interrupts has ended it is
++            // in nobody's hands, and lost if Zeo or the agent goes meanwhile.
++            this.update(cx, |this, cx| this.schedule_queue_persist(cx))?;
+             if should_be_following {
+                 workspace
+                     .update_in(cx, |workspace, window, cx| {
+@@ -5785,9 +5789,10 @@ impl ThreadView {
+             .into_any_element()
+     }
+ 
+-    fn clear_queue(&mut self, cx: &mut Context<Self>) {
++    pub(super) fn clear_queue(&mut self, cx: &mut Context<Self>) {
+         self.message_queue.clear();
+         self.sync_queue_flag_to_native_thread(cx);
++        self.schedule_queue_persist(cx);
+         cx.notify();
+     }
+ 
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/queue_persistence.rs b/crates/agent_ui/src/conversation_view/thread_view/queue_persistence.rs
+new file mode 100644
+index 0000000..15aa4ec
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/thread_view/queue_persistence.rs
+@@ -0,0 +1,100 @@
++//! Zeo: the messages queued in a thread are written down, and come back when it is opened again
++//! (Zed #66535).
++//!
++//! They come back paused: the turn they waited for is gone, perhaps for days, and sending them
++//! unasked could start work the user no longer wants.
++
++use std::time::Duration;
++
++use agent_client_protocol::v2::schema as acp_v2;
++use anyhow::Result;
++use gpui::{App, Context, Subscription, Task, TaskExt as _, Window};
++use util::ResultExt as _;
++
++use super::ThreadView;
++use crate::draft_prompt_store;
++use crate::thread_metadata_store::ThreadMetadataStore;
++
++pub(crate) const QUEUED_MESSAGES_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
++
++impl ThreadView {
++    pub(in crate::conversation_view) fn restore_persisted_queue(
++        &mut self,
++        queued: Vec<Vec<acp_v2::ContentBlock>>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        for content in queued {
++            self.add_to_queue(content, Vec::new(), window, cx);
++        }
++        self.message_queue.hold();
++    }
++
++    /// Writes the queue down a moment after a change to it.
++    pub(super) fn schedule_queue_persist(&mut self, cx: &mut Context<Self>) {
++        if self.is_subagent() {
++            return;
++        }
++        self.queue_persist_task = Some(cx.spawn(async move |this, cx| {
++            cx.background_executor()
++                .timer(QUEUED_MESSAGES_PERSIST_DEBOUNCE)
++                .await;
++            // An error means the thread is gone; it wrote its queue down when it went.
++            let Ok(persist) = this.update(cx, |this, cx| this.persist_queue(cx)) else {
++                return;
++            };
++            persist.await.log_err();
++            this.update(cx, |this, _| this.queue_persist_task = None)
++                .ok();
++        }));
++    }
++
++    /// A change that still waits to be written is written when the thread goes: with Zeo, with
++    /// its window, or because it is opened again.
++    pub(super) fn write_queue_down_on_exit(cx: &mut Context<Self>) -> [Subscription; 2] {
++        [
++            cx.on_app_quit(|this, cx| {
++                let persist = this.persist_waiting_change(cx);
++                async move {
++                    if let Some(persist) = persist {
++                        persist.await.log_err();
++                    }
++                }
++            }),
++            cx.on_release(|this, cx| {
++                if let Some(persist) = this.persist_waiting_change(cx) {
++                    persist.detach_and_log_err(cx);
++                }
++            }),
++        ]
++    }
++
++    fn persist_waiting_change(&mut self, cx: &App) -> Option<Task<Result<()>>> {
++        self.queue_persist_task
++            .take()
++            .map(|_| self.persist_queue(cx))
++    }
++
++    /// Only for a thread that has a row in the store of threads: what is written goes with that
++    /// row, so a thread that was just deleted must not leave its messages behind.
++    fn persist_queue(&self, cx: &App) -> Task<Result<()>> {
++        let thread_id = self.root_thread_id;
++        let has_row = ThreadMetadataStore::try_global(cx)
++            .is_some_and(|store| store.read(cx).entry(thread_id).is_some());
++        let messages = self
++            .message_queue
++            .iter()
++            .filter(|_| has_row)
++            .map(|entry| entry.latest_content(cx))
++            .collect::<Vec<_>>();
++        if messages.is_empty() {
++            draft_prompt_store::delete_queued_messages(thread_id, cx)
++        } else {
++            draft_prompt_store::write_queued_messages(thread_id, messages, cx)
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "queue_persistence_tests.rs"]
++mod tests;
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/queue_persistence_tests.rs b/crates/agent_ui/src/conversation_view/thread_view/queue_persistence_tests.rs
+new file mode 100644
+index 0000000..1e005c7
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/thread_view/queue_persistence_tests.rs
+@@ -0,0 +1,131 @@
++//! Zeo: a queued message that leaves the queue another way than by its turn: sent now, steered
++//! into the running turn, or asked on the side.
++
++use acp_thread::{SteerOutcome, StubAgentConnection};
++use agent_client_protocol::v1::schema as acp_v1;
++use fs::FakeFs;
++use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
++use project::Project;
++use serde_json::json;
++use util::path;
++use workspace::MultiWorkspace;
++
++use super::*;
++use crate::AgentPanel;
++use crate::test_support::{open_thread_with_connection, send_message};
++
++/// A thread with a running turn and two messages queued behind it, both written down.
++async fn two_messages_behind_a_turn(
++    connection: StubAgentConnection,
++    cx: &mut TestAppContext,
++) -> (Entity<ThreadView>, &mut VisualTestContext) {
++    crate::conversation_view::tests::init_test(cx);
++    cx.update(|cx| {
++        agent::ThreadStore::init_global(cx);
++        language_model::LanguageModelRegistry::test(cx);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/project"), json!({})).await;
++    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
++    let panel = workspace.update_in(cx, |workspace, window, cx| {
++        let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
++        workspace.add_panel(panel.clone(), window, cx);
++        panel
++    });
++    open_thread_with_connection(&panel, connection, cx);
++    send_message(&panel, cx);
++    let view = panel.read_with(cx, |panel, cx| {
++        panel.active_thread_view(cx).expect("an open thread")
++    });
++    view.update_in(cx, |view, window, cx| {
++        for text in ["first", "second"] {
++            view.add_to_queue(vec![text.into()], Vec::new(), window, cx);
++        }
++    });
++    wait_for_the_write(cx);
++    assert_eq!(stored(&view, cx), ["first", "second"]);
++    (view, cx)
++}
++
++fn wait_for_the_write(cx: &mut VisualTestContext) {
++    cx.executor()
++        .advance_clock(QUEUED_MESSAGES_PERSIST_DEBOUNCE);
++    cx.run_until_parked();
++}
++
++fn stored(view: &Entity<ThreadView>, cx: &mut VisualTestContext) -> Vec<String> {
++    view.read_with(cx, |view, cx| {
++        draft_prompt_store::read_queued_messages(view.root_thread_id, cx)
++            .unwrap_or_default()
++            .into_iter()
++            .flatten()
++            .map(|block| match block {
++                acp_v2::ContentBlock::Text(text) => text.text,
++                other => panic!("only text was queued: {other:?}"),
++            })
++            .collect()
++    })
++}
++
++fn steer_the_first(view: &Entity<ThreadView>, cx: &mut VisualTestContext) {
++    view.update(cx, |view, cx| {
++        let first_id = view.message_queue.first_id().expect("a queued message");
++        view.toggle_queue_entry_steer(first_id, cx);
++    });
++    wait_for_the_write(cx);
++}
++
++#[gpui::test]
++async fn a_message_sent_now_stays_written_down_until_the_turn_it_interrupts_ends(
++    cx: &mut TestAppContext,
++) {
++    let connection = StubAgentConnection::new();
++    let turn = connection.defer_next_prompt_response();
++    let (view, cx) = two_messages_behind_a_turn(connection, cx).await;
++
++    view.update_in(cx, |view, window, cx| {
++        let first_id = view.message_queue.first_id().expect("a queued message");
++        view.send_queued_message_now(first_id, window, cx);
++    });
++    wait_for_the_write(cx);
++    assert_eq!(stored(&view, cx), ["first", "second"]);
++
++    turn.send(Ok(acp_v1::PromptResponse::new(
++        acp_v1::StopReason::Cancelled,
++    )))
++    .expect("the agent is still stopping");
++    cx.run_until_parked();
++    wait_for_the_write(cx);
++    assert_eq!(stored(&view, cx), ["second"]);
++}
++
++#[gpui::test]
++async fn a_steered_message_is_forgotten_once_the_agent_has_it(cx: &mut TestAppContext) {
++    let connection = StubAgentConnection::new().with_steering(SteerOutcome::Delivered);
++    let (view, cx) = two_messages_behind_a_turn(connection, cx).await;
++    steer_the_first(&view, cx);
++    assert_eq!(stored(&view, cx), ["second"]);
++}
++
++#[gpui::test]
++async fn a_message_the_agent_did_not_take_stays_written_down(cx: &mut TestAppContext) {
++    let connection = StubAgentConnection::new().with_steering(SteerOutcome::PromptRequired);
++    let (view, cx) = two_messages_behind_a_turn(connection, cx).await;
++    steer_the_first(&view, cx);
++    assert_eq!(stored(&view, cx), ["first", "second"]);
++}
++
++#[gpui::test]
++async fn a_message_asked_on_the_side_is_forgotten(cx: &mut TestAppContext) {
++    let connection = StubAgentConnection::new().with_side_questions();
++    let (view, cx) = two_messages_behind_a_turn(connection, cx).await;
++    view.update_in(cx, |view, window, cx| {
++        let first_id = view.message_queue.first_id().expect("a queued message");
++        assert!(view.ask_queued_entry_aside(first_id, window, cx));
++    });
++    wait_for_the_write(cx);
++    assert_eq!(stored(&view, cx), ["second"]);
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/queue_side_question.rs b/crates/agent_ui/src/conversation_view/thread_view/queue_side_question.rs
+index bf14e34..1bdf3b7 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view/queue_side_question.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view/queue_side_question.rs
+@@ -79,6 +79,7 @@ impl ThreadView {
+         if self.message_queue.remove(id).is_none() {
+             return false;
+         }
++        self.schedule_queue_persist(cx);
+         log::info!("side question from queue: chars={}", text.chars().count());
+         self.show_side_question(queued_side_question(&text), window, cx);
+         true
+diff --git a/crates/agent_ui/src/conversation_view/thread_view/queue_steering.rs b/crates/agent_ui/src/conversation_view/thread_view/queue_steering.rs
+index c13c8cf..b057f7a 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view/queue_steering.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view/queue_steering.rs
+@@ -58,6 +58,8 @@ impl ThreadView {
+                         this.handle_thread_error(error, cx);
+                     }
+                 }
++                // Only now: while the agent answers, the message stays written down.
++                this.schedule_queue_persist(cx);
+                 cx.notify();
+             })
+             .ok();
+diff --git a/crates/agent_ui/src/draft_prompt_store.rs b/crates/agent_ui/src/draft_prompt_store.rs
+index 4f76a2c..5f0c8e7 100644
+--- a/crates/agent_ui/src/draft_prompt_store.rs
++++ b/crates/agent_ui/src/draft_prompt_store.rs
+@@ -4,6 +4,10 @@
+ //! but their unsent prompt text is kept separately here so we don't have to
+ //! plumb draft-prompt storage through the native agent's thread database.
+ //!
++//! Messages queued while the agent is generating are also unsent user input,
++//! so they live here too, under their own namespace. Unlike draft prompts they
++//! outlive draft promotion, since queueing requires a turn to already be running.
++//!
+ //! The display-label helpers ([`display_label_for_draft`] and friends) live
+ //! alongside the storage so the sidebar's preview rendering can't drift from
+ //! the format we persist.
+@@ -23,6 +27,7 @@ use crate::AgentPanel;
+ use crate::thread_metadata_store::ThreadId;
+ 
+ const NAMESPACE: &str = "agent_draft_prompts";
++const QUEUED_MESSAGES_NAMESPACE: &str = "agent_queued_messages";
+ 
+ /// Maximum length (in characters) of a draft label rendered in the sidebar.
+ const MAX_LABEL_CHARS: usize = 250;
+@@ -57,6 +62,53 @@ pub fn delete(thread_id: ThreadId, cx: &App) -> Task<anyhow::Result<()>> {
+     cx.background_spawn(async move { kvp.scoped(NAMESPACE).delete(key).await })
+ }
+ 
++pub fn read_queued_messages(
++    thread_id: ThreadId,
++    cx: &App,
++) -> Option<Vec<Vec<acp_v2::ContentBlock>>> {
++    let kvp = KeyValueStore::global(cx);
++    let raw = kvp
++        .scoped(QUEUED_MESSAGES_NAMESPACE)
++        .read(&thread_id.to_key_string())
++        .log_err()
++        .flatten()?;
++    parse_queued_messages(&raw).log_err()
++}
++
++/// The error goes to the log, so it says where reading stopped and not what stands there, as
++/// serde's own message would: that is what the user wrote.
++fn parse_queued_messages(raw: &str) -> anyhow::Result<Vec<Vec<acp_v2::ContentBlock>>> {
++    serde_json::from_str(raw).map_err(|error| {
++        anyhow::anyhow!(
++            "reading queued messages: {:?} error at line {}, column {}",
++            error.classify(),
++            error.line(),
++            error.column()
++        )
++    })
++}
++
++pub fn write_queued_messages(
++    thread_id: ThreadId,
++    messages: Vec<Vec<acp_v2::ContentBlock>>,
++    cx: &App,
++) -> Task<anyhow::Result<()>> {
++    let kvp = KeyValueStore::global(cx);
++    let key = thread_id.to_key_string();
++    cx.background_spawn(async move {
++        let payload = serde_json::to_string(&messages).context("serializing queued messages")?;
++        kvp.scoped(QUEUED_MESSAGES_NAMESPACE)
++            .write(key, payload)
++            .await
++    })
++}
++
++pub fn delete_queued_messages(thread_id: ThreadId, cx: &App) -> Task<anyhow::Result<()>> {
++    let kvp = KeyValueStore::global(cx);
++    let key = thread_id.to_key_string();
++    cx.background_spawn(async move { kvp.scoped(QUEUED_MESSAGES_NAMESPACE).delete(key).await })
++}
++
+ pub fn draft_has_user_content<'a>(
+     thread_id: ThreadId,
+     workspaces: impl IntoIterator<Item = &'a Entity<Workspace>>,
+@@ -222,4 +274,18 @@ mod tests {
+         // Empty input.
+         assert_eq!(clean_mention_links(""), "");
+     }
++
++    #[test]
++    fn an_unreadable_queue_is_reported_without_its_text() {
++        for raw in [
++            r#"["a private plan"]"#,
++            r#"[[{"type":"text","text":{"a private plan":1}}]]"#,
++            r#"[[{"type":"text","text":"a private plan"#,
++        ] {
++            let error = parse_queued_messages(raw).expect_err("not a queue");
++            let logged = format!("{error:?}");
++            assert!(logged.contains("reading queued messages"), "{logged}");
++            assert!(!logged.contains("private"), "{logged}");
++        }
++    }
+ }
+diff --git a/crates/agent_ui/src/thread_metadata_store.rs b/crates/agent_ui/src/thread_metadata_store.rs
+index 815decd..c4bfaf7 100644
+--- a/crates/agent_ui/src/thread_metadata_store.rs
++++ b/crates/agent_ui/src/thread_metadata_store.rs
+@@ -1360,6 +1360,7 @@ impl ThreadMetadataStore {
+             .try_send(DbOperation::Delete(thread_id))
+             .log_err();
+         crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
++        crate::draft_prompt_store::delete_queued_messages(thread_id, cx).detach_and_log_err(cx);
+         // The recorded config is keyed by agent and session, the same pair
+         // the connection writes it under. A draft has no session yet, so it
+         // owns no record.

@@ -1,0 +1,593 @@
+From 270b17eda2de505533360eea21ec724ee4c2ac6d Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:06:27 -0300
+Subject: [PATCH] gpui, gpui_platform_linux: files copied in the file manager
+ can be pasted
+
+GPUI PR #362 by AlvaroParker, head 46ddbc158498, open and unreviewed on 2026-12-23 (first sent as Zed PR
+#66625). It goes with the GPUI bump that brings it: look for `parse_uri_list` in GPUI's linux/platform.rs.
+
+A file copied in Dolphin or Nautilus reached Zeo as the text `file:///...`. The list of files that travels
+beside that text (`text/uri-list`) was never asked for on Linux. On macOS and Windows it is, and the code that
+uses it was already here. Now, on Wayland and X11:
+
+- the project panel copies the files in, asking before it replaces one;
+- the message box mentions them, and attaches the ones that are images;
+- a terminal gets their paths, quoted, as when they are dropped on it;
+- a text editor still gets the text that came with them.
+
+An image with no file behind it, such as a screenshot, is still pasted as an image. When the clipboard has
+both, the file wins.
+
+Dropped files go through the same parser. It decodes percent signs, keeps names that are not UTF-8, and skips
+comments, relative paths, other schemes and other machines, without giving up the rest of the list.
+
+Changed here from the PR:
+
+- A path with a NUL in it (`%00`) is skipped: no file has that name.
+- The log says why a line was skipped and not what it was. A copied link can hold a token.
+- X11 sends no drop when the list names no local file, as Wayland does. Text dragged from another program
+  arrived as a drop of zero files, and with dropped folders opening as projects in new windows (0018) that
+  opened an empty window.
+
+Not covered: files that were CUT in the file manager are copied, not moved. In a remote project the message
+box takes only images, so any other file pastes nothing, as on macOS; it was the `file:///` text before.
+
+Security review: the whole diff read, tests included. No `unsafe`, no dependency (`url` was there), no
+process, no network. What is new is that Zeo reads a list another program wrote, when the user pastes or
+drops. It is only parsed; nothing is opened until the paste says where. Two places the pasted paths can now
+reach on Linux were not ready for any file name or size, and are closed in 0526 (terminal) and 0527
+(message box).
+
+Tests, run by `test.sh --gpui`: test_parse_uri_list, with cases added to the PR's;
+file_lists_keep_optional_text_and_allow_fallback_for_non_file_uris;
+test_clipboard_item_text_joins_paths_with_newlines. That X11 sends no empty drop has no test: it takes an X
+server.
+---
+
+diff --git a/gpui/crates/gpui/src/platform.rs b/gpui/crates/gpui/src/platform.rs
+index c8278a4..aaf0ee2 100644
+--- a/gpui/crates/gpui/src/platform.rs
++++ b/gpui/crates/gpui/src/platform.rs
+@@ -3461,14 +3461,16 @@ impl ClipboardItem {
+         }
+ 
+         if answer.is_empty() {
+-            for entry in self.entries.iter() {
+-                if let ClipboardEntry::ExternalPaths(paths) = entry {
+-                    for path in &paths.0 {
+-                        use std::fmt::Write as _;
+-                        _ = write!(answer, "{}", path.display());
+-                    }
+-                }
+-            }
++            answer = self
++                .entries
++                .iter()
++                .flat_map(|entry| match entry {
++                    ClipboardEntry::ExternalPaths(paths) => paths.paths(),
++                    ClipboardEntry::String(_) | ClipboardEntry::Image(_) => &[],
++                })
++                .map(|path| path.display().to_string())
++                .collect::<Vec<_>>()
++                .join("\n");
+         }
+ 
+         if !answer.is_empty() {
+@@ -3841,6 +3843,25 @@ mod frame_signal_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod clipboard_tests {
++    use super::*;
++    use crate::ExternalPaths;
++    use std::path::PathBuf;
++
++    #[test]
++    fn test_clipboard_item_text_joins_paths_with_newlines() {
++        let item = ClipboardItem {
++            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
++                [PathBuf::from("first.txt"), PathBuf::from("second.txt")]
++                    .into_iter()
++                    .collect(),
++            ))],
++        };
++        assert_eq!(item.text().as_deref(), Some("first.txt\nsecond.txt"));
++    }
++}
++
+ #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+ mod tests {
+     use super::*;
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/platform.rs b/gpui/crates/gpui_platform_linux/src/linux/platform.rs
+index 99a5538..779f292 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/platform.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/platform.rs
+@@ -22,6 +22,10 @@ use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
+ use futures::channel::oneshot;
+ use gpui_util::{ResultExt as _, new_std_command};
+ #[cfg(any(feature = "wayland", feature = "x11"))]
++use http_client::Url;
++#[cfg(any(feature = "wayland", feature = "x11"))]
++use smallvec::SmallVec;
++#[cfg(any(feature = "wayland", feature = "x11"))]
+ use xkbcommon::xkb::{self, Keycode, Keysym, State};
+ 
+ use crate::linux::{
+@@ -1315,6 +1319,53 @@ pub(super) fn read_fd_with_timeout(
+     }
+ }
+ 
++/// The local files that a `text/uri-list` names. Another program wrote the list, so a line that
++/// is not the URI of a local file is skipped and the others still count.
++///
++/// Zeo: a skipped line is never logged. It can be a copied link with a token in it.
++#[cfg(any(feature = "wayland", feature = "x11"))]
++pub(super) fn parse_uri_list(mut bytes: &[u8]) -> SmallVec<[PathBuf; 2]> {
++    while let Some(rest) = bytes.strip_suffix(b"\0") {
++        bytes = rest;
++    }
++
++    bytes
++        .split(|&byte| byte == b'\n')
++        .filter_map(|line| {
++            let line = line.strip_suffix(b"\r").unwrap_or(line);
++            if line.is_empty() || line.starts_with(b"#") {
++                return None;
++            }
++            let line = match std::str::from_utf8(line) {
++                Ok(line) => line,
++                Err(error) => {
++                    log::debug!("Skipping non-UTF-8 URI list line: {error}");
++                    return None;
++                }
++            };
++            let url = match Url::parse(line) {
++                Ok(url) => url,
++                Err(error) => {
++                    log::debug!("Skipping malformed URI list line: {error}");
++                    return None;
++                }
++            };
++            if url.scheme() != "file" {
++                log::debug!("Skipping non-file URI list line");
++                return None;
++            }
++            match url.to_file_path() {
++                // Zeo: `%00` decodes to a NUL, which no file has in its name.
++                Ok(path) if !path.as_os_str().as_encoded_bytes().contains(&0) => Some(path),
++                Ok(_) | Err(()) => {
++                    log::debug!("Skipping URI list line that is not a local file path");
++                    None
++                }
++            }
++        })
++        .collect()
++}
++
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ pub(super) const DEFAULT_CURSOR_ICON_NAME: &str = "left_ptr";
+ 
+@@ -1718,6 +1769,42 @@ mod tests {
+     use super::*;
+     use gpui::{Point, px};
+ 
++    #[cfg(any(feature = "wayland", feature = "x11"))]
++    #[test]
++    fn test_parse_uri_list() {
++        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
++
++        let cases: &[(&[u8], &[&[u8]])] = &[
++            (
++                b"# Copied files\r\nfile:///tmp/first\r\n\nfile:///tmp/second\n\0\0",
++                &[b"/tmp/first", b"/tmp/second"],
++            ),
++            (
++                b"file:///tmp/space%20and%23hash\0",
++                &[b"/tmp/space and#hash"],
++            ),
++            (b"file:///tmp/non-utf8-%FF", &[b"/tmp/non-utf8-\xff"]),
++            (b"file://localhost/tmp/local", &[b"/tmp/local"]),
++            (b"file://server/tmp/remote\ntrash:///foo", &[]),
++            (b"/tmp/no-scheme\nrelative\n../relative", &[]),
++            (
++                b"file:///tmp/nul-%00\nfile:///tmp/line%0Abreak",
++                &[b"/tmp/line\nbreak"],
++            ),
++            (
++                b"not a URI\nfile:///tmp/valid\nfile:///tmp/invalid-\xff\nfile:///tmp/also-valid",
++                &[b"/tmp/valid", b"/tmp/also-valid"],
++            ),
++        ];
++        for &(input, expected) in cases {
++            let expected: SmallVec<[PathBuf; 2]> = expected
++                .iter()
++                .map(|path| PathBuf::from(OsStr::from_bytes(path)))
++                .collect();
++            assert_eq!(parse_uri_list(input), expected, "input: {input:?}");
++        }
++    }
++
+     #[test]
+     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
+         let event_loop = EventLoop::<()>::try_new()?;
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs b/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
+index 7778fcd..ba43d8a 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
+@@ -23,7 +23,6 @@ use calloop_wayland_source::WaylandSource;
+ use filedescriptor::Pipe;
+ use gpui_util::{ResultExt as _, collections::FxHashMap};
+ use http_client::Url;
+-use smallvec::SmallVec;
+ use wayland_backend::client::ObjectId;
+ use wayland_backend::protocol::WEnum;
+ use wayland_client::event_created_child;
+@@ -92,7 +91,7 @@ use crate::linux::{
+     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
+     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
+     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
+-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
++    open_uri_internal, parse_uri_list, read_fd_with_timeout, reveal_path_internal,
+     wayland::{
+         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+         cursor::Cursor,
+@@ -3130,11 +3129,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                         .borrow()
+                         .foreground_executor
+                         .background_executor();
+-                    let read_task = executor.spawn(async {
+-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
+-                        let text = String::from_utf8(buffer)?;
+-                        anyhow::Ok(text)
+-                    });
++                    let read_task =
++                        executor.spawn(async { read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) });
+ 
+                     let this = this.clone();
+                     state
+@@ -3151,17 +3147,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                                 }
+                             };
+ 
+-                            let paths: SmallVec<[_; 2]> = file_list
+-                                .lines()
+-                                .filter_map(|path| Url::parse(path).log_err())
+-                                .filter_map(|url| match url.to_file_path() {
+-                                    Ok(url) => Some(url),
+-                                    Err(()) => {
+-                                        log::error!("Failed turn {url:?} into a file path");
+-                                        None
+-                                    }
+-                                })
+-                                .collect();
++                            let paths = parse_uri_list(&file_list);
+                             let position = Point::new(x.into(), y.into());
+ 
+                             // Prevent dropping text from other programs.
+@@ -3412,6 +3398,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
+ 
+ #[cfg(test)]
+ mod tests {
++    use smallvec::SmallVec;
+     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
+ 
+     use super::*;
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs b/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
+index d36944e..6c3b4ac 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
+@@ -9,8 +9,10 @@ use filedescriptor::Pipe;
+ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+ 
+-use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
++use crate::linux::platform::{PIPE_READ_TIMEOUT, parse_uri_list, read_fd_with_timeout};
++use gpui::{
++    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
++};
+ 
+ /// Text mime types that we'll offer to other programs.
+ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
+@@ -97,6 +99,15 @@ impl<T: ReceiveData> DataOffer<T> {
+         }
+     }
+ 
++    fn read_paths(&self, connection: &Connection) -> Option<ExternalPaths> {
++        if !self.has_mime_type(FILE_LIST_MIME_TYPE) {
++            return None;
++        }
++        let bytes = self.read_bytes(connection, FILE_LIST_MIME_TYPE)?;
++        let paths = parse_uri_list(&bytes);
++        (!paths.is_empty()).then(|| ExternalPaths(paths))
++    }
++
+     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+         let mime_type = self.mime_types.iter().find(|&mime_type| {
+             ALLOWED_TEXT_MIME_TYPES
+@@ -218,9 +229,17 @@ impl Clipboard {
+             return self.contents.clone();
+         }
+ 
+-        let item = offer
+-            .read_text(&self.connection)
+-            .or_else(|| offer.read_image(&self.connection, preferences))?;
++        let item = if let Some(paths) = offer.read_paths(&self.connection) {
++            let mut entries = vec![ClipboardEntry::ExternalPaths(paths)];
++            if let Some(text) = offer.read_text(&self.connection) {
++                entries.extend(text.into_entries());
++            }
++            ClipboardItem { entries }
++        } else {
++            offer
++                .read_text(&self.connection)
++                .or_else(|| offer.read_image(&self.connection, preferences))?
++        };
+ 
+         self.cached_read = Some(item.clone());
+         Some(item)
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs b/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs
+index 53c8e33..9d3b9b2 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs
+@@ -4,15 +4,12 @@ use calloop::{
+     LoopHandle, RegistrationToken,
+     generic::{FdWrapper, Generic},
+ };
+-use core::str;
+ use gpui::{Capslock, GraphicalEnvironment};
+ use gpui_util::{
+     ResultExt as _,
+     collections::{FxHashMap, FxHashSet},
+ };
+-use http_client::Url;
+ use log::Level;
+-use smallvec::SmallVec;
+ use std::{
+     cell::{RefCell, RefMut},
+     collections::BTreeMap,
+@@ -54,7 +51,7 @@ use crate::linux::{
+     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
+     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
+     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
++    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES, parse_uri_list},
+     reveal_path_internal,
+     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
+ };
+@@ -1054,26 +1051,18 @@ impl X11Client {
+                 let Some(reply) = reply else {
+                     return Some(());
+                 };
+-                if let Ok(file_list) = str::from_utf8(&reply.value) {
+-                    let paths: SmallVec<[_; 2]> = file_list
+-                        .lines()
+-                        .filter_map(|path| Url::parse(path).log_err())
+-                        .filter_map(|url| match url.to_file_path() {
+-                            Ok(url) => Some(url),
+-                            Err(()) => {
+-                                log::error!("Failed turn {url:?} into a file path");
+-                                None
+-                            }
+-                        })
+-                        .collect();
+-                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+-                        position: state.xdnd_state.position,
++                let paths = parse_uri_list(&reply.value);
++                let position = state.xdnd_state.position;
++                drop(state);
++                // Zeo: as on Wayland, text dragged from another program is not a file drop. An
++                // empty list would open an empty window when dropped folders open as projects.
++                if !paths.is_empty() {
++                    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered {
++                        position,
+                         paths: gpui::ExternalPaths(paths),
+-                    });
+-                    drop(state);
+-                    window.handle_input(input);
+-                    self.0.borrow_mut().xdnd_state.retrieved = true;
++                    }));
+                 }
++                self.0.borrow_mut().xdnd_state.retrieved = true;
+             }
+             Event::ConfigureNotify(event) => {
+                 let bounds = Bounds {
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs b/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
+index ff05e60..1b2c765 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
+@@ -47,7 +47,10 @@ use x11rb::{
+     wrapper::ConnectionExt as _,
+ };
+ 
+-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
++use crate::linux::platform::parse_uri_list;
++use gpui::{
++    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
++};
+ use gpui_util::collections::{FxHashMap, FxHashSet};
+ 
+ type Result<T, E = Error> = std::result::Result<T, E>;
+@@ -78,7 +81,7 @@ x11rb::atom_manager! {
+         TEXT_MIME_UNKNOWN: b"text/plain",
+ 
+         // HTML: b"text/html",
+-        // URI_LIST: b"text/uri-list",
++        URI_LIST: b"text/uri-list",
+ 
+         // This is just some random name for the property on our window, into which
+         // the clipboard owner writes the data we requested.
+@@ -198,6 +201,7 @@ struct ClipboardData {
+ enum ReadData {
+     Image(Image),
+     Text(ClipboardData),
++    Files(ExternalPaths, Option<ClipboardData>),
+ }
+ 
+ enum ReadSelNotifyResult {
+@@ -316,6 +320,17 @@ impl Inner {
+             Ok(_) | Err(_) => None,
+         };
+ 
++        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
++        if let Some(files) = read_files(
++            self.atoms.URI_LIST,
++            text_formats,
++            targets.as_deref(),
++            deadline,
++            |atom| self.read_single(&reader, selection, atom, deadline),
++        ) {
++            return Ok(files);
++        }
++
+         let canonical = preferences
+             .formats()
+             .iter()
+@@ -360,6 +375,7 @@ impl Inner {
+                     self.atoms.ATOM,
+                     self.atoms.INCR,
+                     self.atoms.ARBOARD_CLIPBOARD,
++                    self.atoms.URI_LIST,
+                 ],
+                 preferences,
+                 |atom| {
+@@ -377,7 +393,7 @@ impl Inner {
+             &images,
+             text_formats,
+             targets.as_deref(),
+-            Instant::now() + LONG_TIMEOUT_DUR,
++            deadline,
+             |atom, deadline| self.read_single(&reader, selection, atom, deadline),
+         )
+     }
+@@ -889,6 +905,40 @@ fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
+     candidates
+ }
+ 
++fn read_files(
++    uri_list: Atom,
++    text_formats: &[Atom],
++    advertised: Option<&[Atom]>,
++    deadline: Instant,
++    mut convert: impl FnMut(Atom) -> Result<ClipboardData>,
++) -> Option<ReadData> {
++    let offered = |atom| advertised.is_none_or(|targets| targets.contains(&atom));
++    if !offered(uri_list) || Instant::now() >= deadline {
++        return None;
++    }
++    let data = convert(uri_list).ok()?;
++    if data.format != uri_list {
++        return None;
++    }
++    let paths = parse_uri_list(&data.bytes);
++    if paths.is_empty() {
++        return None;
++    }
++
++    // Keep the paths even if the optional text conversion fails.
++    let text = text_formats
++        .iter()
++        .copied()
++        .filter(|atom| offered(*atom))
++        .take_while(|_| Instant::now() < deadline)
++        .find_map(|atom| {
++            convert(atom)
++                .ok()
++                .filter(|data| text_formats.contains(&data.format))
++        });
++    Some(ReadData::Files(ExternalPaths(paths), text))
++}
++
+ fn read_representations(
+     images: &[(Atom, ImageFormat)],
+     text_formats: &[Atom],
+@@ -1156,8 +1206,19 @@ impl Clipboard {
+         let result = match self.inner.read(selection, preferences, text_format_atoms)? {
+             ReadData::Image(image) => return Ok(image.into()),
+             ReadData::Text(data) => data,
++            ReadData::Files(paths, text) => {
++                let mut entries = vec![ClipboardEntry::ExternalPaths(paths)];
++                if let Some(text) = text.and_then(|data| self.text_from_data(data).ok()) {
++                    entries.extend(text.into_entries());
++                }
++                return Ok(ClipboardItem { entries });
++            }
+         };
+ 
++        self.text_from_data(result)
++    }
++
++    fn text_from_data(&self, result: ClipboardData) -> Result<ClipboardItem> {
+         let text = if result.format == self.inner.atoms.STRING {
+             // ISO Latin-1
+             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
+@@ -1432,6 +1493,38 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn file_lists_keep_optional_text_and_allow_fallback_for_non_file_uris() {
++        let read = |uris: &[u8], targets: &[Atom]| {
++            read_files(
++                1,
++                &[2],
++                Some(targets),
++                Instant::now() + LONG_TIMEOUT_DUR,
++                |format| {
++                    Ok(ClipboardData {
++                        bytes: match format {
++                            1 => uris.to_vec(),
++                            2 => b"label".to_vec(),
++                            _ => unreachable!(),
++                        },
++                        format,
++                    })
++                },
++            )
++        };
++        let Some(ReadData::Files(paths, Some(text))) = read(b"file:///tmp/a", &[1, 2]) else {
++            panic!("expected files and text");
++        };
++        assert_eq!(paths.paths(), &[std::path::PathBuf::from("/tmp/a")]);
++        assert_eq!(text.bytes, b"label");
++        assert!(matches!(
++            read(b"file:///tmp/a", &[1]),
++            Some(ReadData::Files(_, None))
++        ));
++        assert!(read(b"https://example.org", &[1, 2]).is_none());
++    }
++
+     #[test]
+     fn declined_and_empty_images_retry_before_text() {
+         let images = [
+diff --git a/gpui/release_notes/added/linux-clipboard-file-lists.md b/gpui/release_notes/added/linux-clipboard-file-lists.md
+new file mode 100644
+index 0000000..a98f865
+--- /dev/null
++++ b/gpui/release_notes/added/linux-clipboard-file-lists.md
+@@ -0,0 +1,3 @@
++gpui_platform_linux: Reading the clipboard on X11 and Wayland returns files
++copied in a file manager (`text/uri-list`) as `ClipboardEntry::ExternalPaths`,
++followed by any text the clipboard also offers.
+diff --git a/gpui/release_notes/changed/clipboard-path-separator.md b/gpui/release_notes/changed/clipboard-path-separator.md
+new file mode 100644
+index 0000000..51b636f
+--- /dev/null
++++ b/gpui/release_notes/changed/clipboard-path-separator.md
+@@ -0,0 +1,2 @@
++gpui: `ClipboardItem::text` joins file paths with newlines when it falls back
++to an item's paths. Before, the paths were joined with no separator.
+diff --git a/gpui/release_notes/changed/linux-file-drop-uri-lists.md b/gpui/release_notes/changed/linux-file-drop-uri-lists.md
+new file mode 100644
+index 0000000..b30cf5f
+--- /dev/null
++++ b/gpui/release_notes/changed/linux-file-drop-uri-lists.md
+@@ -0,0 +1,6 @@
++gpui_platform_linux: File drag and drop on X11 and Wayland now uses the same
++URI list parser as the clipboard. It skips comments, accepts CRLF line endings,
++and skips lines that aren't valid local file URIs. On X11, a dropped list
++with invalid UTF-8 now sends `FileDropEvent::Entered` with the paths that
++could be read. Before, it sent no event. A list that names no local file sends
++no event on X11 either, as on Wayland.

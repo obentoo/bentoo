@@ -1,0 +1,392 @@
+From 9abad09894ff96843af85b9bfb9cf36974e73739 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 01:25:17 -0300
+Subject: [PATCH] project: at most four repositories are scanned at once, and
+ no action waits for the scans of others
+
+Each repository of each window has its own queue of git jobs, and one scan runs up to five git
+commands together. A folder with many repositories, or a branch switched under many worktrees,
+started them all in the same moment: 36 git processes were counted with ten worktrees (Zed #61904).
+
+A scan now takes a turn, and there are four turns in the whole app.
+
+Decided here:
+
+- What a person asks for never waits for a turn. A repository runs its jobs in the order they came,
+  so a commit behind a waiting scan would wait for the scans of other repositories. As soon as
+  anything but background work is in the queue, the scan goes ahead without a turn. The commit still
+  waits for the scan of its own repository, as before.
+- A turn ends after ten seconds, whether the scan did or not. Repositories did not depend on each
+  other before: one on a network disk that went away must not stop the rest.
+- A barrier (what creating a worktree and archiving a thread wait for) is background work. It goes
+  to every repository of a project, and would otherwise start all their scans at once.
+- The time spent waiting shows as `wait_time` in `dev: show git job queue`.
+
+Zed PRs #61905 and #64323 were read for ideas and not used: both wait inside the job, where a commit
+queued behind it waits too.
+
+Tests: twelve repositories changed together scan four at a time and all end up right; a scan waits
+for a turn and gives it back; one that hangs gives it back after ten seconds; staging a file does
+not wait.
+---
+
+diff --git a/crates/project/src/git_store.rs b/crates/project/src/git_store.rs
+index 4470ce1..b6d5965 100644
+--- a/crates/project/src/git_store.rs
++++ b/crates/project/src/git_store.rs
+@@ -3,6 +3,7 @@ pub mod diff_buffer_list;
+ pub mod git_traversal;
+ pub mod job_debug_queue;
+ pub mod pending_op;
++mod scan_limit;
+ 
+ use crate::{
+     Project, ProjectEnvironment, ProjectItem, ProjectPath,
+@@ -1113,6 +1114,8 @@ enum GitJobKey {
+     ReloadBufferDiffBases,
+     RefreshStatuses,
+     ReloadGitState,
++    /// Zeo: never equal to another, so that every barrier is answered.
++    Barrier(JobId),
+ }
+ 
+ impl GitStore {
+@@ -10499,11 +10502,17 @@ impl Repository {
+                 .await;
+             }
+             let state = RepositoryState::Local(state);
++            let scan_limit = cx.update(scan_limit::ScanLimit::global);
++            let mut scan_turn = None;
+             let mut jobs = VecDeque::new();
+             loop {
+                 while let Ok(next_job) = job_rx.try_recv() {
+                     jobs.push_back(next_job);
+                 }
++                // Zeo: a scan that was replaced while it waited leaves its turn to the next one.
++                if scan_turn.is_none() {
++                    scan_turn = scan_limit.turn(&mut jobs, &mut job_rx).await;
++                }
+ 
+                 if let Some(job) = jobs.pop_front() {
+                     if let Some(current_key) = &job.key
+@@ -10521,7 +10530,8 @@ impl Repository {
+                         .ok();
+                         continue;
+                     }
+-                    (job.job)(state.clone(), cx).await;
++                    let job = (job.job)(state.clone(), cx);
++                    scan_limit::run(job, scan_turn.take(), cx.background_executor()).await;
+                 } else if let Some(job) = job_rx.next().await {
+                     jobs.push_back(job);
+                 } else {
+@@ -10899,7 +10909,8 @@ impl Repository {
+     }
+ 
+     pub fn barrier(&mut self) -> oneshot::Receiver<()> {
+-        self.send_job("barrier", None, |_, _| async {})
++        let key = GitJobKey::Barrier(self.job_id);
++        self.send_keyed_job("barrier", Some(key), None, |_, _| async {})
+     }
+ 
+     fn spawn_job_with_tracking<AsyncFn>(
+@@ -11004,6 +11015,7 @@ fn format_job_key(key: &GitJobKey) -> SharedString {
+         GitJobKey::ReloadBufferDiffBases => "ReloadBufferDiffBases".into(),
+         GitJobKey::RefreshStatuses => "RefreshStatuses".into(),
+         GitJobKey::ReloadGitState => "ReloadGitState".into(),
++        GitJobKey::Barrier(_) => "Barrier".into(),
+     }
+ }
+ 
+diff --git a/crates/project/src/git_store/scan_limit.rs b/crates/project/src/git_store/scan_limit.rs
+new file mode 100644
+index 0000000..3f7285e
+--- /dev/null
++++ b/crates/project/src/git_store/scan_limit.rs
+@@ -0,0 +1,287 @@
++//! Zeo: how many repositories are scanned at once, in the whole app.
++//!
++//! Every repository of every window has a job queue of its own, and one scan runs up to five git
++//! commands together. A folder with twenty repositories, or a branch switched under as many
++//! worktrees, started a hundred processes at the same moment (Zed #61904). A scan now takes a turn.
++//!
++//! What a person asked for never waits for one. A repository runs its jobs in the order they came,
++//! so a commit queued behind a scan without a turn would wait for the scans of other repositories.
++//! As soon as anything but background work is in the queue, the scan goes ahead without a turn.
++//!
++//! Repositories did not depend on each other before, and one that hangs (a network disk that went
++//! away) must not stop the others now: a turn ends after a while even when its scan does not.
++
++use super::{GitJob, GitJobKey};
++use async_lock::{Semaphore, SemaphoreGuardArc};
++use futures::{FutureExt as _, StreamExt as _, channel::mpsc, select_biased};
++use gpui::{App, BackgroundExecutor, Task};
++use std::{collections::VecDeque, pin::pin, sync::Arc, time::Duration};
++
++/// Repositories, not processes.
++const MAX_CONCURRENT_SCANS: usize = 4;
++
++/// Far more than a scan takes, unless the repository is huge or its disk does not answer.
++const MAX_TURN: Duration = Duration::from_secs(10);
++
++#[derive(Clone)]
++pub(super) struct ScanLimit(Arc<Semaphore>);
++
++impl Default for ScanLimit {
++    fn default() -> Self {
++        Self(Arc::new(Semaphore::new(MAX_CONCURRENT_SCANS)))
++    }
++}
++
++impl gpui::Global for ScanLimit {}
++
++impl ScanLimit {
++    pub(super) fn global(cx: &mut App) -> Self {
++        cx.default_global::<Self>().clone()
++    }
++
++    /// Waits for the turn of the scan at the head of `jobs`, which lasts until the guard is
++    /// dropped. `None` when there is no scan there, or when it must not wait. Jobs that arrive
++    /// meanwhile are moved from `incoming` to `jobs`.
++    pub(super) async fn turn(
++        &self,
++        jobs: &mut VecDeque<GitJob>,
++        incoming: &mut mpsc::UnboundedReceiver<GitJob>,
++    ) -> Option<SemaphoreGuardArc> {
++        if !jobs.front().is_some_and(GitJob::is_scan) {
++            return None;
++        }
++        let mut turn = pin!(self.0.acquire_arc().fuse());
++        while jobs.iter().all(GitJob::is_background) {
++            select_biased! {
++                turn = turn => return Some(turn),
++                job = incoming.next() => jobs.push_back(job?),
++            }
++        }
++        None
++    }
++}
++
++/// Waits for `job`, and gives `turn` back when it ends or when the turn has lasted long enough.
++pub(super) async fn run(
++    job: Task<()>,
++    turn: Option<SemaphoreGuardArc>,
++    executor: &BackgroundExecutor,
++) {
++    let mut job = job.fuse();
++    if let Some(turn) = turn {
++        let mut turn_is_over = pin!(executor.timer(MAX_TURN).fuse());
++        select_biased! {
++            _ = job => return,
++            _ = turn_is_over => drop(turn),
++        }
++    }
++    job.await
++}
++
++impl GitJob {
++    fn is_scan(&self) -> bool {
++        matches!(
++            self.key,
++            Some(GitJobKey::RefreshStatuses | GitJobKey::ReloadGitState)
++        )
++    }
++
++    /// Work nobody is waiting for. A barrier counts: it waits for the scans ahead of it, whenever
++    /// their turn comes, and some callers send one to every repository of a project.
++    fn is_background(&self) -> bool {
++        self.is_scan()
++            || matches!(
++                self.key,
++                Some(GitJobKey::ReloadBufferDiffBases | GitJobKey::Barrier(_))
++            )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Project, git_store::Repository};
++    use fs::FakeFs;
++    use git::repository::repo_path;
++    use gpui::{Entity, TestAppContext};
++    use serde_json::json;
++    use settings::SettingsStore;
++    use std::path::{Path, PathBuf};
++    use util::path;
++
++    fn dot_git(index: usize) -> PathBuf {
++        Path::new(path!("/root")).join(format!("repo_{index}/.git"))
++    }
++
++    /// `count` repositories in one folder, in their order, each with an untracked `a.txt`.
++    async fn repositories(
++        count: usize,
++        cx: &mut TestAppContext,
++    ) -> (Arc<FakeFs>, Entity<Project>, Vec<Entity<Repository>>) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.executor());
++        let tree = (0..count)
++            .map(|index| {
++                (
++                    format!("repo_{index}"),
++                    json!({ ".git": {}, "a.txt": "a", "b.txt": "b" }),
++                )
++            })
++            .collect::<serde_json::Map<_, _>>();
++        fs.insert_tree(path!("/root"), tree.into()).await;
++        for index in 0..count {
++            fs.set_head_and_index_for_repo(&dot_git(index), &[("b.txt", "b".into())]);
++        }
++        let project = Project::test(fs.clone(), [Path::new(path!("/root"))], cx).await;
++        cx.run_until_parked();
++        let mut repositories = project.read_with(cx, |project, cx| {
++            project
++                .repositories(cx)
++                .values()
++                .cloned()
++                .collect::<Vec<_>>()
++        });
++        repositories.sort_by_key(|repository| {
++            repository.read_with(cx, |repository, _| {
++                let path = repository.work_directory_abs_path.to_string_lossy();
++                (path.len(), path.into_owned())
++            })
++        });
++        assert_eq!(repositories.len(), count);
++        (fs, project, repositories)
++    }
++
++    /// Commits `a.txt` as another program would: the watcher tells, and a scan is queued.
++    fn commit_outside(fs: &FakeFs, index: usize) {
++        fs.set_head_and_index_for_repo(
++            &dot_git(index),
++            &[("a.txt", "a".into()), ("b.txt", "b".into())],
++        );
++    }
++
++    fn is_clean(repository: &Entity<Repository>, cx: &TestAppContext) -> bool {
++        repository.read_with(cx, |repository, _| repository.status().next().is_none())
++    }
++
++    fn running_scans(repository: &Entity<Repository>, cx: &TestAppContext) -> usize {
++        let queue = repository.read_with(cx, |repository, _| {
++            repository.job_debug_queue().to_debug_value()
++        });
++        let entries = queue["entries"].as_array().unwrap();
++        entries
++            .iter()
++            .filter(|job| {
++                job["status"] == "Running"
++                    && ["ReloadGitState", "RefreshStatuses"]
++                        .contains(&job["key"].as_str().unwrap_or(""))
++            })
++            .count()
++    }
++
++    #[gpui::test(iterations = 5)]
++    async fn test_every_repository_is_scanned_a_few_at_a_time(cx: &mut TestAppContext) {
++        let count = 3 * MAX_CONCURRENT_SCANS;
++        let (fs, _project, repositories) = repositories(count, cx).await;
++        for index in 0..count {
++            assert!(!is_clean(&repositories[index], cx));
++            commit_outside(&fs, index);
++        }
++
++        let mut most_at_once = 0;
++        while cx.executor().tick() {
++            let running = repositories
++                .iter()
++                .map(|repository| running_scans(repository, cx))
++                .sum::<usize>();
++            most_at_once = most_at_once.max(running);
++        }
++        cx.run_until_parked();
++
++        assert_eq!(most_at_once, MAX_CONCURRENT_SCANS);
++        for repository in &repositories {
++            assert!(is_clean(repository, cx));
++        }
++    }
++
++    #[gpui::test]
++    async fn test_a_scan_waits_for_its_turn(cx: &mut TestAppContext) {
++        let (fs, _project, repositories) = repositories(1, cx).await;
++        let limit = cx.update(ScanLimit::global);
++        let mut turns = std::iter::from_fn(|| limit.0.try_acquire_arc()).collect::<Vec<_>>();
++        assert_eq!(turns.len(), MAX_CONCURRENT_SCANS);
++
++        commit_outside(&fs, 0);
++        cx.run_until_parked();
++        let mut barrier = repositories[0].update(cx, |repository, _| repository.barrier());
++        cx.run_until_parked();
++        assert!(!is_clean(&repositories[0], cx));
++        assert_eq!(barrier.try_recv(), Ok(None));
++
++        turns.pop();
++        cx.run_until_parked();
++        assert!(is_clean(&repositories[0], cx));
++        assert_eq!(barrier.try_recv(), Ok(Some(())));
++        assert!(
++            limit.0.try_acquire_arc().is_some(),
++            "the turn is given back when the scan ends"
++        );
++    }
++
++    #[gpui::test]
++    async fn test_a_scan_that_hangs_gives_its_turn_back(cx: &mut TestAppContext) {
++        let limit = ScanLimit::default();
++        let free_turns = || {
++            let turns = std::iter::from_fn(|| limit.0.try_acquire_arc()).collect::<Vec<_>>();
++            turns.len()
++        };
++        let turn = limit.0.try_acquire_arc();
++        let (finish, finished) = futures::channel::oneshot::channel::<()>();
++        let executor = cx.executor();
++        let scan = executor.spawn({
++            let executor = executor.clone();
++            async move {
++                let job = executor.spawn(async move { finished.await.unwrap() });
++                run(job, turn, &executor).await
++            }
++        });
++
++        cx.run_until_parked();
++        assert_eq!(free_turns(), MAX_CONCURRENT_SCANS - 1);
++        executor.advance_clock(MAX_TURN);
++        cx.run_until_parked();
++        assert_eq!(free_turns(), MAX_CONCURRENT_SCANS);
++
++        finish.send(()).unwrap();
++        scan.await;
++    }
++
++    #[gpui::test]
++    async fn test_an_action_does_not_wait_for_the_scans_of_others(cx: &mut TestAppContext) {
++        let (fs, _project, repositories) = repositories(1, cx).await;
++        let limit = cx.update(ScanLimit::global);
++        let turns = std::iter::from_fn(|| limit.0.try_acquire_arc()).collect::<Vec<_>>();
++        assert_eq!(turns.len(), MAX_CONCURRENT_SCANS);
++
++        commit_outside(&fs, 0);
++        cx.run_until_parked();
++        assert!(!is_clean(&repositories[0], cx));
++
++        fs.insert_file(path!("/root/repo_0/c.txt"), b"c".to_vec())
++            .await;
++        let staging = repositories[0].update(cx, |repository, cx| {
++            repository.stage_entries(vec![repo_path("c.txt")], cx)
++        });
++        cx.run_until_parked();
++        assert!(staging.is_ready(), "staging waits for a turn");
++        staging.await.unwrap();
++        let staged = fs
++            .with_git_state(&dot_git(0), false, |state| {
++                state.index_contents.contains_key(&repo_path("c.txt"))
++            })
++            .unwrap();
++        assert!(staged);
++    }
++}

@@ -1,0 +1,518 @@
+From 4c1d3dbb816b4e6b985a271102bfa809e9dd4c18 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:31:00 -0300
+Subject: [PATCH] acp_thread, agent_servers, agent_ui: a new thread opens after
+ the agent's process has ended
+
+One process serves every thread an agent has in a project, and the panel keeps the connection to
+it. When that process ended (a crash, Stop Agent, the memory limit of the jail) the panel went on
+handing out the dead connection: every new thread failed, and so did opening an old one, renaming
+one in the sidebar or deleting one, until somebody pressed Reload Agent or Retry in a thread that
+was open when it died. It is zed #62828, open on 2026-12-23, and the fault Zeo's own notes call
+"after Stop Agent a new thread fails until Retry".
+
+A connection now says whether its agent is gone (`AgentConnection::is_closed`), and the panel
+forgets one that is when somebody asks for it: that request starts a new process. Both versions of
+ACP answer from the state of the transport and from the process itself, because a program the agent
+started can hold its output open after the agent ended.
+
+Nothing starts by itself. Only a request looks, so an agent that dies as soon as it starts is
+started once for each thing the user does, never in a loop.
+
+What it does not do: the threads that were open keep their error and their Retry, and each Retry
+starts a process of its own, as before. The connection they hold stays with the panel, which shuts
+it down with the rest.
+---
+
+diff --git a/crates/acp_thread/src/connection.rs b/crates/acp_thread/src/connection.rs
+index 681e908..7b96a87 100644
+--- a/crates/acp_thread/src/connection.rs
++++ b/crates/acp_thread/src/connection.rs
+@@ -191,6 +191,12 @@ pub trait AgentConnection {
+         AgentDescriptionFormat::PlainText
+     }
+ 
++    /// Zeo: whether the agent behind this connection is gone, so that nothing sent on it can be
++    /// answered any more (Zed #62828). An agent that is only slow is not closed.
++    fn is_closed(&self) -> bool {
++        false
++    }
++
+     /// Initiate shutdown of connection-owned resources when their shared UI owner ends.
+     /// This is independent of session close and may leave retained models alive.
+     /// It does not wait for process exit or a complete protocol drain.
+@@ -1298,7 +1304,7 @@ mod test_support {
+     //! - `create_test_png_base64` for generating test images
+ 
+     use std::sync::Arc;
+-    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+     use action_log::ActionLog;
+     use anyhow::Context as _;
+@@ -1377,6 +1383,8 @@ mod test_support {
+         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
+         next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
+         fork_session_calls: Arc<Mutex<Vec<(acp_v2::SessionId, Option<acp_v2::CursorId>)>>>,
++        /// Zeo: set by `end_process`.
++        closed: Arc<AtomicBool>,
+         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+         shutdown_calls: Arc<AtomicUsize>,
+         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
+@@ -1453,6 +1461,7 @@ mod test_support {
+                 set_title_calls: Default::default(),
+                 next_title_response: Default::default(),
+                 fork_session_calls: Default::default(),
++                closed: Default::default(),
+                 cancel_calls: Default::default(),
+                 shutdown_calls: Default::default(),
+                 next_cancel_error: Default::default(),
+@@ -1504,6 +1513,11 @@ mod test_support {
+             self.shutdown_calls.load(Ordering::SeqCst)
+         }
+ 
++        /// Zeo: the agent process ends: the connection is closed and opens no session any more.
++        pub fn end_process(&self) {
++            self.closed.store(true, Ordering::SeqCst);
++        }
++
+         pub fn set_next_prompt_updates(&self, updates: Vec<acp_v1::SessionUpdate>) {
+             *self.next_prompt_updates.lock() = updates
+                 .into_iter()
+@@ -1818,6 +1832,10 @@ mod test_support {
+             self.description_format
+         }
+ 
++        fn is_closed(&self) -> bool {
++            self.closed.load(Ordering::SeqCst)
++        }
++
+         fn shutdown(&self) {
+             self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+         }
+@@ -1847,6 +1865,9 @@ mod test_support {
+             work_dirs: PathList,
+             cx: &mut gpui::App,
+         ) -> Task<gpui::Result<Entity<AcpThread>>> {
++            if self.is_closed() {
++                return Task::ready(Err(anyhow::Error::msg("The agent process ended")));
++            }
+             let session_id = acp_v2::SessionId::new(StubSessionCounter::next(cx).to_string());
+             let thread = self.create_session(session_id, project, work_dirs, None, cx);
+             Task::ready(Ok(thread))
+@@ -2017,6 +2038,9 @@ mod test_support {
+                 return Task::ready(Err(anyhow::Error::msg("Loading sessions is not supported")));
+             }
+ 
++            if self.is_closed() {
++                return Task::ready(Err(anyhow::Error::msg("The agent process ended")));
++            }
+             if let Some(error) = self.next_load_error.lock().take() {
+                 return Task::ready(Err(error));
+             }
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 12cc5f8..8763b8d 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -2764,6 +2764,13 @@ impl AgentConnection for AcpConnection {
+         self.agent_version.clone()
+     }
+ 
++    fn is_closed(&self) -> bool {
++        // The process counts by itself: what it started can hold its output open after it ended.
++        self.connection.is_incoming_closed()
++            || self.connection.termination().is_some()
++            || (self._child.is_some() && self._wait_task.is_ready())
++    }
++
+     fn new_session(
+         self: Rc<Self>,
+         project: Entity<Project>,
+@@ -4435,6 +4442,7 @@ pub mod test_support {
+ 
+ #[cfg(test)]
+ mod tests {
++    mod closed_connection_tests;
+     mod replayed_locations_tests;
+ 
+     use std::sync::Mutex;
+@@ -9739,6 +9747,10 @@ exit 7
+                 );
+             }
+             cx.run_until_parked();
++            assert!(
++                connection.is_closed(),
++                "whoever still holds the output open"
++            );
+             let final_transcript = thread.read_with(cx, |thread, cx| thread.to_markdown(cx));
+             assert!(
+                 final_transcript.contains("final answer before exit"),
+diff --git a/crates/agent_servers/src/acp/v1/tests/closed_connection_tests.rs b/crates/agent_servers/src/acp/v1/tests/closed_connection_tests.rs
+new file mode 100644
+index 0000000..09666f8
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v1/tests/closed_connection_tests.rs
+@@ -0,0 +1,16 @@
++//! Zeo: a connection says when its agent is gone (Zed #62828), so that the next thread starts
++//! another one. A process that ends while something it started holds its output open is covered
++//! by `agent_exit_with_inherited_handles_preserves_final_output`.
++
++use super::*;
++
++#[gpui::test]
++async fn a_connection_is_closed_once_its_agent_is_gone(cx: &mut gpui::TestAppContext) {
++    let (connection, _project, _, _, _, _, agent) = connect_fake_agent(None, cx).await;
++    cx.run_until_parked();
++    assert!(!connection.is_closed(), "its agent is there");
++
++    drop(agent);
++    cx.run_until_parked();
++    assert!(connection.is_closed());
++}
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 741416e..adc8147 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -1457,6 +1457,15 @@ impl AgentConnection for AcpV2Connection {
+         (!version.is_empty()).then(|| version.clone().into())
+     }
+ 
++    fn is_closed(&self) -> bool {
++        // The process counts by itself: what it started can hold its output open after it ended.
++        let process_ended = match self.runtime.borrow().as_ref() {
++            Some(runtime) => runtime._wait_task.as_ref().is_some_and(Task::is_ready),
++            None => true,
++        };
++        process_ended || is_connection_closed(&self.connection)
++    }
++
+     fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
+         acp_thread::AgentDescriptionFormat::Markdown
+     }
+@@ -2293,6 +2302,7 @@ impl ReceiptSessionSubmissions for V2SessionSubmissions {
+ 
+ #[cfg(test)]
+ mod tests {
++    mod closed_connection_tests;
+     mod replayed_locations_tests;
+ 
+     use super::*;
+diff --git a/crates/agent_servers/src/acp/v2/tests/closed_connection_tests.rs b/crates/agent_servers/src/acp/v2/tests/closed_connection_tests.rs
+new file mode 100644
+index 0000000..bc1e7e6
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v2/tests/closed_connection_tests.rs
+@@ -0,0 +1,47 @@
++//! Zeo: a connection says when its agent is gone (Zed #62828), so that the next thread starts
++//! another one.
++
++use super::*;
++
++#[gpui::test]
++async fn v2_a_connection_is_closed_once_its_agent_is_gone(cx: &mut TestAppContext) {
++    let SessionHarness {
++        client,
++        _agent_task: agent,
++        ..
++    } = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
++    cx.run_until_parked();
++    assert!(!client.is_closed(), "its agent is there");
++
++    drop(agent);
++    cx.run_until_parked();
++    assert!(client.is_closed());
++}
++
++#[gpui::test]
++async fn v2_a_connection_is_closed_once_its_process_ended_or_it_was_shut_down(
++    cx: &mut TestAppContext,
++) {
++    let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
++    let client = &harness.client;
++    // What `stdio` leaves here once the process ended, while a program it started still holds
++    // its output open.
++    client
++        .runtime
++        .borrow_mut()
++        .as_mut()
++        .expect("live runtime")
++        ._wait_task = Some(Task::ready(()));
++    assert!(!is_connection_closed(&client.connection), "output is open");
++    assert!(client.is_closed(), "but the process ended");
++
++    client
++        .runtime
++        .borrow_mut()
++        .as_mut()
++        .expect("runtime")
++        ._wait_task = None;
++    assert!(!client.is_closed());
++    client.shutdown();
++    assert!(client.is_closed(), "shut down by its owner");
++}
+diff --git a/crates/agent_ui/src/agent_connection_store.rs b/crates/agent_ui/src/agent_connection_store.rs
+index 74a3576..a6e7d14 100644
+--- a/crates/agent_ui/src/agent_connection_store.rs
++++ b/crates/agent_ui/src/agent_connection_store.rs
+@@ -13,6 +13,7 @@ use watch::Receiver;
+ 
+ use crate::Agent;
+ 
++mod closed_agent;
+ mod zeo_companion;
+ 
+ pub enum AgentConnectionEntry {
+@@ -222,6 +223,16 @@ impl AgentConnectionStore {
+     }
+ 
+     pub fn request_connection(
++        &mut self,
++        key: Agent,
++        agent_server: Rc<dyn AgentServer>,
++        cx: &mut Context<Self>,
++    ) -> Entity<AgentConnectionEntry> {
++        self.forget_closed_connection(&key, cx);
++        self.request_open_connection(key, agent_server, cx)
++    }
++
++    fn request_open_connection(
+         &mut self,
+         key: Agent,
+         server: Rc<dyn AgentServer>,
+diff --git a/crates/agent_ui/src/agent_connection_store/closed_agent.rs b/crates/agent_ui/src/agent_connection_store/closed_agent.rs
+new file mode 100644
+index 0000000..f4f4467
+--- /dev/null
++++ b/crates/agent_ui/src/agent_connection_store/closed_agent.rs
+@@ -0,0 +1,148 @@
++//! Zeo: a cached connection whose agent is gone is not handed out again (Zed #62828).
++//!
++//! One connection serves every thread an agent has in a project, and the store went on handing
++//! it out after the agent's process had ended: a crash, Stop Agent, the jail's memory limit.
++//! Every new thread then failed until somebody pressed Reload Agent.
++
++use gpui::Context;
++
++use super::{AgentConnectionEntry, AgentConnectionStore};
++use crate::Agent;
++
++impl AgentConnectionStore {
++    /// Drops the cached connection of `key` when its agent is gone, so that the request being
++    /// answered starts a new one. Only a request looks: an agent that dies as soon as it starts
++    /// is started once for each thing the user does, never in a loop. A thread still open on the
++    /// old connection keeps it, and the store goes on owning it for as long.
++    pub(super) fn forget_closed_connection(&mut self, key: &Agent, cx: &Context<Self>) {
++        let closed =
++            self.entries
++                .get(key)
++                .is_some_and(|entry| match entry.read(cx) {
++                    AgentConnectionEntry::Connected(state) => state.connection.is_closed(),
++                    AgentConnectionEntry::Connecting { .. }
++                    | AgentConnectionEntry::Error { .. } => false,
++                });
++        if closed {
++            log::info!(
++                "agent_ui event=adapter_replaced agent={} reason=process_ended",
++                key.id().0
++            );
++            self.entries.remove(key);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::conversation_view::tests::init_test;
++    use crate::test_support::{FakeProcessAgentServer, StubAgentServer, send_message};
++    use crate::{AgentPanel, NewExternalAgentThread};
++    use acp_thread::StubAgentConnection;
++    use fs::FakeFs;
++    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
++    use project::Project;
++    use std::{path::Path, rc::Rc, time::Duration};
++    use workspace::MultiWorkspace;
++
++    async fn test_project(cx: &mut TestAppContext) -> Entity<Project> {
++        init_test(cx);
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree("/project", serde_json::json!({})).await;
++        Project::test(fs, [Path::new("/project")], cx).await
++    }
++
++    fn request(
++        store: &Entity<AgentConnectionStore>,
++        agent: &FakeProcessAgentServer,
++        cx: &mut TestAppContext,
++    ) -> Entity<AgentConnectionEntry> {
++        let entry = store.update(cx, |store, cx| {
++            store.request_connection(Agent::Stub, Rc::new(agent.clone()), cx)
++        });
++        cx.run_until_parked();
++        entry
++    }
++
++    #[gpui::test]
++    async fn a_request_after_the_agent_died_starts_it_again(cx: &mut TestAppContext) {
++        let project = test_project(cx).await;
++        let store = cx.new(|cx| AgentConnectionStore::new(project, cx));
++        let agent = FakeProcessAgentServer::new(StubAgentConnection::new);
++
++        let first = request(&store, &agent, cx);
++        assert_eq!(request(&store, &agent, cx), first, "one serves them all");
++        assert_eq!(agent.starts(), 1);
++
++        agent.process().end_process();
++        cx.run_until_parked();
++        assert_eq!(agent.starts(), 1, "its death alone starts none");
++
++        let second = request(&store, &agent, cx);
++        assert_ne!(second, first);
++        assert_eq!(request(&store, &agent, cx), second, "the new one serves on");
++        assert_eq!(agent.starts(), 2);
++    }
++
++    #[gpui::test]
++    async fn an_agent_that_dies_at_once_is_started_once_for_each_request(cx: &mut TestAppContext) {
++        let project = test_project(cx).await;
++        let store = cx.new(|cx| AgentConnectionStore::new(project, cx));
++        let agent = FakeProcessAgentServer::new(|| {
++            let process = StubAgentConnection::new();
++            process.end_process();
++            process
++        });
++        for requests in 1..=3 {
++            request(&store, &agent, cx);
++            cx.executor().advance_clock(Duration::from_secs(60));
++            cx.run_until_parked();
++            assert_eq!(agent.starts(), requests);
++        }
++    }
++
++    #[gpui::test]
++    async fn a_new_thread_opens_after_the_agent_died(cx: &mut TestAppContext) {
++        let project = test_project(cx).await;
++        cx.update(|cx| {
++            agent::ThreadStore::init_global(cx);
++            language_model::LanguageModelRegistry::test(cx);
++        });
++        let (multi_workspace, cx) =
++            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++        let workspace = multi_workspace.read_with(cx, |windows, _| windows.workspace().clone());
++        let panel = workspace.update_in(cx, |workspace, window, cx| {
++            cx.new(|cx| AgentPanel::new(workspace, window, cx))
++        });
++        let process = StubAgentConnection::new();
++        panel.update(cx, |panel, cx| {
++            panel.connection_store().update(cx, |store, cx| {
++                let server = Rc::new(StubAgentServer::new(process.clone()));
++                store.request_connection(Agent::Stub, server, cx);
++            });
++        });
++        let action = NewExternalAgentThread {
++            agent: Agent::Stub.id(),
++        };
++        let new_thread = |cx: &mut VisualTestContext| {
++            panel.update_in(cx, |panel, window, cx| {
++                panel.new_external_agent_thread(&action, window, cx);
++            });
++            cx.run_until_parked();
++        };
++
++        new_thread(cx);
++        send_message(&panel, cx);
++        process.end_process();
++        new_thread(cx);
++
++        panel.read_with(cx, |panel, cx| {
++            let view = panel.active_conversation_view().expect("a thread").read(cx);
++            assert!(view.load_error().is_none(), "no Reload Agent needed");
++            let thread = view.root_thread(cx).expect("an open thread").read(cx);
++            assert!(thread.is_draft_thread(), "a new one");
++            assert!(!thread.connection().is_closed());
++        });
++    }
++}
+diff --git a/crates/agent_ui/src/test_support.rs b/crates/agent_ui/src/test_support.rs
+index e0d07cf..1223dcc 100644
+--- a/crates/agent_ui/src/test_support.rs
++++ b/crates/agent_ui/src/test_support.rs
+@@ -18,6 +18,9 @@ use workspace::{MultiWorkspace, Sidebar as WorkspaceSidebar, SidebarEvent, Sideb
+ use crate::AgentPanel;
+ use crate::agent_panel;
+ 
++mod fake_process_agent;
++pub use fake_process_agent::FakeProcessAgentServer;
++
+ thread_local! {
+     static STUB_AGENT_CONNECTION: RefCell<Option<StubAgentConnection>> = const { RefCell::new(None) };
+ }
+diff --git a/crates/agent_ui/src/test_support/fake_process_agent.rs b/crates/agent_ui/src/test_support/fake_process_agent.rs
+new file mode 100644
+index 0000000..fb11763
+--- /dev/null
++++ b/crates/agent_ui/src/test_support/fake_process_agent.rs
+@@ -0,0 +1,63 @@
++//! Zeo: stands in for an agent on the user's machine, each start of which is a new process.
++//! `StubAgentServer` hands out one connection for ever, so nothing survives its end.
++
++use std::{any::Any, rc::Rc, sync::Arc};
++
++use acp_thread::{AgentConnection, StubAgentConnection};
++use agent_servers::{AgentServer, AgentServerDelegate};
++use anyhow::Result;
++use gpui::{App, Entity, Task};
++use parking_lot::Mutex;
++use project::{AgentId, Project};
++
++#[derive(Clone)]
++pub struct FakeProcessAgentServer {
++    start: Arc<dyn Fn() -> StubAgentConnection + Send + Sync>,
++    started: Arc<Mutex<Vec<StubAgentConnection>>>,
++}
++
++impl FakeProcessAgentServer {
++    /// `start` makes the connection to each new process.
++    pub fn new(start: impl Fn() -> StubAgentConnection + Send + Sync + 'static) -> Self {
++        Self {
++            start: Arc::new(start),
++            started: Arc::default(),
++        }
++    }
++
++    /// How many processes were started.
++    pub fn starts(&self) -> usize {
++        self.started.lock().len()
++    }
++
++    /// The process started last.
++    pub fn process(&self) -> StubAgentConnection {
++        let started = self.started.lock();
++        started.last().expect("a started process").clone()
++    }
++}
++
++impl AgentServer for FakeProcessAgentServer {
++    fn logo(&self) -> ui::IconName {
++        ui::IconName::ZedAgent
++    }
++
++    fn agent_id(&self) -> AgentId {
++        "fake-process".into()
++    }
++
++    fn connect(
++        &self,
++        _delegate: AgentServerDelegate,
++        _project: Entity<Project>,
++        _cx: &mut App,
++    ) -> Task<Result<Rc<dyn AgentConnection>>> {
++        let process = (self.start)();
++        self.started.lock().push(process.clone());
++        Task::ready(Ok(Rc::new(process)))
++    }
++
++    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
++        self
++    }
++}

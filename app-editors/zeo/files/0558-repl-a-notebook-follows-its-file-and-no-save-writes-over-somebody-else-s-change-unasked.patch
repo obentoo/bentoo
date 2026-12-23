@@ -1,0 +1,1298 @@
+From 7927575596f50cb069006206f997466037d64769 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:21:16 -0300
+Subject: [PATCH] repl: a notebook follows its file, and no save writes over
+ somebody else's change unasked
+
+A notebook read its file once and then only wrote it. What somebody else wrote there meanwhile,
+an agent that edits the `.ipynb` for one, was not shown, and the next save wrote over it without
+a word. Since 0556 an autosave would have done that too. Seen in a failing test first.
+
+The notebook now keeps the project's buffer of its file for as long as it is open, as a text
+editor does, and does the same with it:
+
+- With nothing unsaved it shows what the file says now. A cell whose id is still there stays the
+  same cell, with its cursor and its history, and the view does not jump.
+- With unsaved changes, or while a cell runs, the tab shows a conflict. No autosave writes over
+  it. A save asks, and either overwrites the file or discards the changes. Nothing is merged.
+- A file that cannot be read, half written for one, is a conflict too: what is shown stays until
+  the file changes again.
+- A renamed file is followed. A deleted one is struck out in the tab, and only a save by hand
+  brings it back. After a save that failed the notebook is still unsaved.
+
+Upstream's "discard" made cells whose edits did not count and whose Run button did nothing, and
+a split showed the notebook as it was first opened, so saving it undid every save since. Both
+read the file and its cells the ordinary way now.
+
+A notebook older than format 4.5 has no cell ids, so there every cell is made again when the file
+changes.
+
+Tests: `zeo_notebook_sync` (12). Red: ten of them with a notebook that does not follow its file.
+The other two are about the names in the prompt and what the log may say.
+---
+
+diff --git a/crates/repl/src/notebook/cell.rs b/crates/repl/src/notebook/cell.rs
+index 7b3e466..50243da 100644
+--- a/crates/repl/src/notebook/cell.rs
++++ b/crates/repl/src/notebook/cell.rs
+@@ -22,6 +22,10 @@ use crate::{
+     repl_settings::ReplSettings,
+ };
+ 
++#[path = "zeo_cell_reload.rs"]
++mod zeo_cell_reload;
++pub(super) use zeo_cell_reload::replace_changed_text;
++
+ #[derive(Copy, Clone, PartialEq, PartialOrd)]
+ pub enum CellPosition {
+     First,
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index aeb05dd..6f43240 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -48,6 +48,8 @@ use crate::repl_store::ReplStore;
+ 
+ #[path = "zeo_notebook_autosave.rs"]
+ mod zeo_notebook_autosave;
++#[path = "zeo_notebook_sync.rs"]
++mod zeo_notebook_sync;
+ 
+ use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
+ use picker::Picker;
+@@ -151,6 +153,10 @@ pub struct NotebookEditor {
+     kernel_trust_wait: Option<gpui::Subscription>,
+     /// Zeo: what an autosave has to know of the cells that are running.
+     running_cells: zeo_notebook_autosave::RunningCells,
++    /// Zeo: the saves that have not ended, or not well.
++    saves: zeo_notebook_sync::Saves,
++    /// Zeo: reads the file again after somebody else wrote it.
++    catching_up: Task<()>,
+ }
+ 
+ enum SaveDestination {
+@@ -279,6 +285,8 @@ impl NotebookEditor {
+             kernel_picker_handle: PopoverMenuHandle::default(),
+             kernel_trust_wait: None,
+             running_cells: Default::default(),
++            saves: Default::default(),
++            catching_up: Task::ready(()),
+         };
+         editor.launch_kernel(window, cx);
+         editor.refresh_language(cx);
+@@ -290,6 +298,7 @@ impl NotebookEditor {
+         .detach();
+ 
+         Self::autosave_runs_ended_away(window, cx);
++        editor.follow_file(window, cx);
+ 
+         // Zeo: a notebook's kernel is its own and ends with its tab. Dropping a local one kills
+         // its process; one on another machine has to be told, and an SSH one's tunnel killed.
+@@ -417,17 +426,14 @@ impl NotebookEditor {
+         cx: &mut Context<Self>,
+     ) -> Task<Result<()>> {
+         let notebook = self.to_notebook(cx);
+-        let project_path = self.notebook_item.read(cx).project_path.clone();
++        let writing = self
++            .notebook_item
++            .update(cx, |item, cx| item.write(notebook, cx));
+ 
+         self.mark_as_saved(cx);
+ 
+-        cx.spawn(async move |this, cx| {
+-            let json =
+-                serde_json::to_string_pretty(&notebook).context("Failed to serialize notebook")?;
+-            let buffer = project
+-                .update(cx, |project, cx| project.open_buffer(project_path, cx))
+-                .await?;
+-            buffer.update(cx, |buffer, cx| buffer.set_text(json, cx));
++        let saving = cx.spawn(async move |_, cx| {
++            let buffer = writing.await?;
+ 
+             match destination {
+                 SaveDestination::CurrentPath => {
+@@ -435,29 +441,17 @@ impl NotebookEditor {
+                         .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                         .await
+                 }
++                // The buffer now lives at the new path, and the notebook follows it.
+                 SaveDestination::NewPath(new_path) => {
+                     project
+                         .update(cx, |project, cx| {
+-                            project.save_buffer_as(buffer, new_path.clone(), cx)
++                            project.save_buffer_as(buffer, new_path, cx)
+                         })
+-                        .await?;
+-
+-                    // The buffer now lives at the new path, so the notebook has
+-                    // to follow it or the next save writes to the old file.
+-                    let entry_id = project.read_with(cx, |project, cx| {
+-                        project.entry_for_path(&new_path, cx).map(|entry| entry.id)
+-                    });
+-                    this.update(cx, |this, cx| {
+-                        this.notebook_item.update(cx, |notebook_item, _| {
+-                            notebook_item.project_path = new_path;
+-                            if let Some(entry_id) = entry_id {
+-                                notebook_item.id = entry_id;
+-                            }
+-                        })
+-                    })
++                        .await
+                 }
+             }
+-        })
++        });
++        self.follow_save(saving, cx)
+     }
+ 
+     fn launch_kernel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -1890,8 +1884,13 @@ pub struct NotebookItem {
+     languages: Arc<LanguageRegistry>,
+     // Raw notebook data
+     notebook: nbformat::v4::Notebook,
+-    // Store our version of the notebook in memory (cell_order, cell_map)
+-    id: ProjectEntryId,
++    /// Zeo: the file, for as long as the notebook is open, and what of it the notebook knows.
++    buffer: Entity<language::Buffer>,
++    synced: zeo_notebook_sync::SyncedFile,
++    /// Zeo: the writes to `buffer`, which may end in another order.
++    writes: zeo_notebook_sync::Writes,
++    /// Zeo: whether the notebook was unsaved when `for_each_project_item` last asked.
++    dirty: std::cell::Cell<bool>,
+ }
+ 
+ impl project::ProjectItem for NotebookItem {
+@@ -1915,54 +1914,20 @@ impl project::ProjectItem for NotebookItem {
+ 
+         if is_notebook {
+             Some(cx.spawn(async move |cx| {
+-                // todo: watch for changes to the file
+                 let buffer = project
+                     .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+                     .await?;
+-                let file_content = buffer.read_with(cx, |buffer, _| buffer.text());
+-
+-                let notebook = if file_content.trim().is_empty() {
+-                    nbformat::v4::Notebook {
+-                        nbformat: 4,
+-                        nbformat_minor: 5,
+-                        cells: vec![],
+-                        metadata: serde_json::from_str("{}").unwrap(),
+-                    }
+-                } else {
+-                    let notebook = match nbformat::parse_notebook(&file_content) {
+-                        Ok(nb) => nb,
+-                        Err(_) => {
+-                            // Pre-process to ensure IDs exist
+-                            let mut json: serde_json::Value = serde_json::from_str(&file_content)?;
+-                            if let Some(cells) =
+-                                json.get_mut("cells").and_then(|c| c.as_array_mut())
+-                            {
+-                                for cell in cells {
+-                                    if cell.get("id").is_none() {
+-                                        cell["id"] =
+-                                            serde_json::Value::String(Uuid::new_v4().to_string());
+-                                    }
+-                                }
+-                            }
+-                            let file_content = serde_json::to_string(&json)?;
+-                            nbformat::parse_notebook(&file_content)?
+-                        }
+-                    };
+-
+-                    upgrade_notebook(notebook)?
+-                };
+-
+-                let id = project
+-                    .update(cx, |project, cx| {
+-                        project.entry_for_path(&path, cx).map(|entry| entry.id)
+-                    })
+-                    .context("Entry not found")?;
++                let text = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
++                let (notebook, synced) = zeo_notebook_sync::SyncedFile::read(text, cx).await?;
+ 
+                 Ok(cx.new(|_| NotebookItem {
+                     project_path: path,
+                     languages,
+                     notebook,
+-                    id,
++                    buffer,
++                    synced,
++                    writes: Default::default(),
++                    dirty: Default::default(),
+                 }))
+             }))
+         } else {
+@@ -1970,8 +1935,9 @@ impl project::ProjectItem for NotebookItem {
+         }
+     }
+ 
+-    fn entry_id(&self, _: &App) -> Option<ProjectEntryId> {
+-        Some(self.id)
++    fn entry_id(&self, cx: &App) -> Option<ProjectEntryId> {
++        // Zeo: none once the file is deleted, and then no autosave brings it back.
++        project::ProjectItem::entry_id(self.buffer.read(cx), cx)
+     }
+ 
+     fn project_path(&self, _: &App) -> Option<ProjectPath> {
+@@ -1979,8 +1945,7 @@ impl project::ProjectItem for NotebookItem {
+     }
+ 
+     fn is_dirty(&self) -> bool {
+-        // TODO: Track if notebook metadata or structure has changed
+-        false
++        self.dirty.get()
+     }
+ }
+ 
+@@ -2097,9 +2062,19 @@ impl Item for NotebookEditor {
+     where
+         Self: Sized,
+     {
+-        Task::ready(Some(cx.new(|cx| {
+-            Self::new(self.project.clone(), self.notebook_item.clone(), window, cx)
+-        })))
++        // Zeo: a view of the file, which each of the two then follows. The item of this one holds
++        // the cells it was opened with, and saving those would undo every save since.
++        let project = self.project.clone();
++        let path = self.notebook_item.read(cx).project_path.clone();
++        let Some(opening) = <NotebookItem as project::ProjectItem>::try_open(&project, &path, cx)
++        else {
++            return Task::ready(None);
++        };
++        cx.spawn_in(window, async move |_, cx| {
++            let item = opening.await.log_err()?;
++            cx.new_window_entity(|window, cx| Self::new(project, item, window, cx))
++                .log_err()
++        })
+     }
+ 
+     fn buffer_kind(&self, _: &App) -> workspace::item::ItemBufferKind {
+@@ -2111,7 +2086,9 @@ impl Item for NotebookEditor {
+         cx: &App,
+         f: &mut dyn FnMut(gpui::EntityId, &dyn project::ProjectItem),
+     ) {
+-        f(self.notebook_item.entity_id(), self.notebook_item.read(cx))
++        let item = self.notebook_item.read(cx);
++        item.dirty.set(self.is_dirty(cx));
++        f(self.notebook_item.entity_id(), item)
+     }
+ 
+     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+@@ -2130,6 +2107,7 @@ impl Item for NotebookEditor {
+             .single_line()
+             .color(params.text_color())
+             .when(params.preview, |this| this.italic())
++            .when(self.has_deleted_file(cx), |this| this.strikethrough())
+             .into_any_element()
+     }
+ 
+@@ -2193,62 +2171,17 @@ impl Item for NotebookEditor {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> Task<Result<()>> {
+-        let project_path = self.notebook_item.read(cx).project_path.clone();
+-        let languages = self.languages.clone();
+-        let notebook_language = self.notebook_language.clone();
+-
+-        cx.spawn_in(window, async move |this, cx| {
+-            let buffer = this
+-                .update(cx, |this, cx| {
+-                    this.project
+-                        .update(cx, |project, cx| project.open_buffer(project_path, cx))
+-                })?
+-                .await?;
+-
+-            let file_content = buffer.read_with(cx, |buffer, _| buffer.text());
+-
+-            let mut json: serde_json::Value = serde_json::from_str(&file_content)?;
+-            if let Some(cells) = json.get_mut("cells").and_then(|c| c.as_array_mut()) {
+-                for cell in cells {
+-                    if cell.get("id").is_none() {
+-                        cell["id"] = serde_json::Value::String(Uuid::new_v4().to_string());
+-                    }
+-                }
+-            }
+-            let file_content = serde_json::to_string(&json)?;
+-
+-            let notebook = nbformat::parse_notebook(&file_content)
+-                .context("Failed to parse notebook")
+-                .and_then(upgrade_notebook)?;
+-
+-            this.update_in(cx, |this, window, cx| {
+-                let mut cell_order = vec![];
+-                let mut cell_map = HashMap::default();
+-
+-                for cell in notebook.cells.iter() {
+-                    let cell_id = cell.id();
+-                    cell_order.push(cell_id.clone());
+-                    let cell_entity =
+-                        Cell::load(cell, &languages, notebook_language.clone(), window, cx);
+-                    cell_map.insert(cell_id.clone(), cell_entity);
+-                }
++        self.reload_file(project, window, cx)
++    }
+ 
+-                this.cell_order = cell_order.clone();
+-                this.original_cell_order = cell_order;
+-                this.cell_map = cell_map;
+-                reset_cell_list_state(&mut this.cell_list, this.cell_order.len());
+-                // Zeo: a kernel picked and the outputs of a run are discarded too.
+-                this.notebook_item
+-                    .update(cx, |item, _| item.notebook.metadata = notebook.metadata);
+-                this.has_metadata_changes = false;
+-                this.has_output_changes = false;
+-                this.running_cells.saved();
+-                cx.emit(NotebookEditorEvent::TabChanged);
+-                cx.notify();
+-            })?;
++    /// Zeo: somebody else changed the file, and the notebook cannot show it without losing work.
++    fn has_conflict(&self, cx: &App) -> bool {
++        self.conflicts_with_file(cx)
++    }
+ 
+-            Ok(())
+-        })
++    fn has_deleted_file(&self, cx: &App) -> bool {
++        let file = self.notebook_item.read(cx).buffer.read(cx).file();
++        file.is_some_and(|file| file.disk_state().is_deleted())
+     }
+ 
+     fn is_dirty(&self, cx: &App) -> bool {
+@@ -2256,6 +2189,7 @@ impl Item for NotebookEditor {
+             || self.has_output_changes
+             || self.has_structural_changes()
+             || self.has_content_changes(cx)
++            || self.saves.unfinished()
+     }
+ 
+     /// Zeo: a notebook's kernel ends with its tab, and every variable in it.
+@@ -2351,6 +2285,10 @@ mod zeo_notebook_kernel_lifecycle_tests;
+ #[path = "zeo_notebook_test_support.rs"]
+ mod zeo_notebook_test_support;
+ 
++#[cfg(test)]
++#[path = "zeo_notebook_sync_tests.rs"]
++mod zeo_notebook_sync_tests;
++
+ #[cfg(test)]
+ #[path = "zeo_notebook_unsaved_tests.rs"]
+ mod zeo_notebook_unsaved_tests;
+diff --git a/crates/repl/src/notebook/zeo_cell_reload.rs b/crates/repl/src/notebook/zeo_cell_reload.rs
+new file mode 100644
+index 0000000..30a8aaa
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_cell_reload.rs
+@@ -0,0 +1,116 @@
++//! Zeo: a cell takes over what its file says now and stays the same cell, so its cursor, its
++//! history and the place it is shown in outlive a change somebody else made to the notebook.
++
++use gpui::{App, Context, Window};
++use language::{Buffer, LineEnding};
++use nbformat::v4::{Cell as FileCell, Output};
++
++use super::{Cell, convert_outputs};
++
++impl Cell {
++    /// Shows what `cell` says. False, and nothing is changed, when it is of another type.
++    pub(in crate::notebook) fn show(
++        &self,
++        cell: &FileCell,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> bool {
++        match (self, cell) {
++            (
++                Cell::Code(view),
++                FileCell::Code {
++                    metadata,
++                    execution_count,
++                    outputs,
++                    ..
++                },
++            ) => view.update(cx, |view, cx| {
++                view.metadata = metadata.clone();
++                view.execution_count = *execution_count;
++                if !same_outputs(&view.outputs_to_nbformat(), outputs) {
++                    view.outputs = convert_outputs(outputs, window, cx);
++                    view.execution_duration = None;
++                }
++                cx.notify();
++            }),
++            (Cell::Markdown(view), FileCell::Markdown { metadata, .. }) => {
++                view.update(cx, |view, _| view.metadata = metadata.clone())
++            }
++            (
++                Cell::Raw(view),
++                FileCell::Raw {
++                    metadata, source, ..
++                },
++            ) => view.update(cx, |view, cx| {
++                view.metadata = metadata.clone();
++                view.source = source.concat();
++                cx.notify();
++            }),
++            _ => return false,
++        }
++        self.show_source(&cell.source().concat(), cx);
++        true
++    }
++
++    fn show_source(&self, source: &str, cx: &mut App) {
++        let Some(buffer) = self
++            .editor(cx)
++            .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton())
++        else {
++            return;
++        };
++        let changed = buffer.update(cx, |buffer, cx| replace_changed_text(buffer, source, cx));
++        if changed && let Cell::Markdown(view) = self {
++            view.update(cx, |view, cx| view.reparse_markdown(cx));
++        }
++    }
++}
++
++/// The types of the notebook format cannot be compared, only what they say.
++fn same_outputs(left: &[Output], right: &[Output]) -> bool {
++    left.len() == right.len()
++        && left
++            .iter()
++            .zip(right)
++            .all(|(left, right)| match (left, right) {
++                (Output::Stream { name, text }, Output::Stream { name: n, text: t }) => {
++                    name == n && text == t
++                }
++                _ => {
++                    let left = serde_json::to_value(left).ok();
++                    left.is_some() && left == serde_json::to_value(right).ok()
++                }
++            })
++}
++
++/// Makes `buffer` say `text` with one edit of the part that differs: cursors outside it stay where
++/// they are. Whether anything differed.
++pub(in crate::notebook) fn replace_changed_text(
++    buffer: &mut Buffer,
++    text: &str,
++    cx: &mut Context<Buffer>,
++) -> bool {
++    let mut text = text.to_string();
++    LineEnding::normalize(&mut text);
++    let current = buffer.text();
++    if current == text {
++        return false;
++    }
++
++    let same = |(left, right): &(u8, u8)| left == right;
++    let mut prefix = current.bytes().zip(text.bytes()).take_while(same).count();
++    while !current.is_char_boundary(prefix) {
++        prefix -= 1;
++    }
++    let (rest, new_rest) = (&current[prefix..], &text[prefix..]);
++    let ends = rest.bytes().rev().zip(new_rest.bytes().rev());
++    let mut suffix = ends.take_while(same).count();
++    while !rest.is_char_boundary(rest.len() - suffix) {
++        suffix -= 1;
++    }
++
++    let replaced = prefix..current.len() - suffix;
++    let replacement = &new_rest[..new_rest.len() - suffix];
++    buffer.edit([(replaced, replacement)], None, cx);
++    true
++}
+diff --git a/crates/repl/src/notebook/zeo_notebook_autosave.rs b/crates/repl/src/notebook/zeo_notebook_autosave.rs
+index 1b74c13..a7c6b29 100644
+--- a/crates/repl/src/notebook/zeo_notebook_autosave.rs
++++ b/crates/repl/src/notebook/zeo_notebook_autosave.rs
+@@ -22,6 +22,10 @@ pub(super) struct RunningCells {
+ }
+ 
+ impl RunningCells {
++    pub(super) fn any(&self) -> bool {
++        !self.requests.is_empty()
++    }
++
+     pub(super) fn is_running(&self, request: &str) -> bool {
+         self.requests.contains(request)
+     }
+@@ -106,8 +110,9 @@ impl NotebookEditor {
+ 
+     /// Whether all that an autosave would write is what running cells have printed so far.
+     pub(super) fn autosave_waits(&self, cx: &App) -> bool {
+-        !self.running_cells.requests.is_empty()
++        self.running_cells.any()
+             && !self.running_cells.finished_unsaved
++            && !self.saves.last_failed()
+             && !self.has_metadata_changes
+             && !self.has_structural_changes()
+             && !self.has_content_changes(cx)
+diff --git a/crates/repl/src/notebook/zeo_notebook_sync.rs b/crates/repl/src/notebook/zeo_notebook_sync.rs
+new file mode 100644
+index 0000000..f3f540a
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_sync.rs
+@@ -0,0 +1,391 @@
++//! Zeo: a notebook and its file.
++//!
++//! The notebook keeps the project's buffer of its file for as long as it is open, as a text editor
++//! does. The project then says when somebody else writes, renames or deletes the file, an agent for
++//! one, and the notebook does what a text editor does. With nothing unsaved it shows what the file
++//! says now. Otherwise its tab shows a conflict, which no autosave writes over and a save asks
++//! about.
++
++use std::cmp::min;
++
++use anyhow::{Context as _, Result, ensure};
++use collections::HashSet;
++use editor::EditorEvent;
++use gpui::{App, AppContext, Context, Entity, Focusable as _, ListOffset, Task, Window};
++use language::{Buffer, BufferEvent, TextBufferSnapshot};
++use nbformat::v4::{CellId, Notebook};
++use project::{Project, ProjectItem as _};
++use uuid::Uuid;
++use workspace::Item as _;
++
++use super::{
++    Cell, CellEvent, MarkdownCellEvent, NotebookEditor, NotebookEditorEvent, NotebookItem,
++};
++use crate::notebook::cell::replace_changed_text;
++
++/// The file as this notebook last read it or wrote it.
++pub(super) struct SyncedFile {
++    /// Its buffer then. At another version that says something this notebook does not know.
++    text: TextBufferSnapshot,
++    /// The ids its cells go by here, in its order.
++    cell_ids: Vec<CellId>,
++}
++
++impl SyncedFile {
++    /// Reads the notebook that `text` is, away from the main thread: with images in its outputs it
++    /// can be megabytes.
++    pub(super) fn read(
++        text: TextBufferSnapshot,
++        cx: &impl AppContext,
++    ) -> Task<Result<(Notebook, Self)>> {
++        cx.background_spawn(async move {
++            let notebook = parse_notebook(&text.text())?;
++            let cell_ids = cell_ids(&notebook);
++            Ok((notebook, Self { text, cell_ids }))
++        })
++    }
++}
++
++fn cell_ids(notebook: &Notebook) -> Vec<CellId> {
++    notebook
++        .cells
++        .iter()
++        .map(|cell| cell.id().clone())
++        .collect()
++}
++
++pub(super) fn parse_notebook(text: &str) -> Result<Notebook> {
++    if text.trim().is_empty() {
++        return Ok(Notebook {
++            nbformat: 4,
++            nbformat_minor: 5,
++            cells: Vec::new(),
++            metadata: Default::default(),
++        });
++    }
++    let notebook = match nbformat::parse_notebook(text) {
++        Ok(notebook) => notebook,
++        Err(_) => {
++            // Pre-process to ensure IDs exist
++            let mut json: serde_json::Value = serde_json::from_str(text)?;
++            let cells = json.get_mut("cells").and_then(|cells| cells.as_array_mut());
++            // Zeo: an entry that is no object has no place for an id; giving it one would panic.
++            for cell in cells
++                .into_iter()
++                .flatten()
++                .filter_map(|cell| cell.as_object_mut())
++            {
++                if !cell.contains_key("id") {
++                    cell.insert("id".to_string(), Uuid::new_v4().to_string().into());
++                }
++            }
++            nbformat::parse_notebook(&serde_json::to_string(&json)?)?
++        }
++    };
++    super::upgrade_notebook(notebook)
++}
++
++/// For the log: an error about a value quotes the value, which is the user's.
++pub(super) fn why_unreadable(error: &anyhow::Error) -> String {
++    let mut causes = error.chain();
++    match causes.find_map(|cause| cause.downcast_ref::<serde_json::Error>()) {
++        Some(error) => format!("{:?} error at line {}", error.classify(), error.line()),
++        None => error.to_string(),
++    }
++}
++
++/// The writes of a notebook to the buffer of its file, which can get there in another order: each
++/// is made ready away from the main thread.
++#[derive(Default)]
++pub(super) struct Writes {
++    started: usize,
++    /// The latest that got there.
++    done: usize,
++}
++
++/// The saves of a notebook. Until one ended well what it writes is unsaved, as in a text file.
++#[derive(Default)]
++pub(super) struct Saves {
++    started: usize,
++    running: usize,
++    last_failed: bool,
++}
++
++impl Saves {
++    pub(super) fn unfinished(&self) -> bool {
++        self.running > 0 || self.last_failed
++    }
++
++    pub(super) fn last_failed(&self) -> bool {
++        self.last_failed
++    }
++}
++
++impl NotebookItem {
++    /// Puts `notebook` in the buffer of the file, which is then to be saved.
++    pub(super) fn write(
++        &mut self,
++        notebook: Notebook,
++        cx: &mut Context<Self>,
++    ) -> Task<Result<Entity<Buffer>>> {
++        // What this may write over: what the notebook knows, or what the user was asked about.
++        let agreed = self.buffer.read(cx).version();
++        self.writes.started += 1;
++        let number = self.writes.started;
++        let cell_ids = cell_ids(&notebook);
++        let text = cx.background_spawn(async move {
++            serde_json::to_string_pretty(&notebook).context("Failed to serialize notebook")
++        });
++        // Held, so that a tab closed meanwhile does not take the save with it.
++        let this = cx.entity();
++        cx.spawn(async move |_, cx| {
++            let text = text.await?;
++            this.update(cx, |this, cx| {
++                let buffer = this.buffer.clone();
++                if number < this.writes.done {
++                    // A later one has all this, and more.
++                    return Ok(buffer);
++                }
++                ensure!(
++                    !this.is_behind(cx) || buffer.read(cx).version() == agreed,
++                    "somebody else changed the file while the notebook was being saved"
++                );
++                buffer.update(cx, |buffer, cx| replace_changed_text(buffer, &text, cx));
++                this.writes.done = number;
++                this.synced = SyncedFile {
++                    text: buffer.read(cx).text_snapshot(),
++                    cell_ids,
++                };
++                Ok(buffer)
++            })
++        })
++    }
++
++    /// Whether the file says something this notebook neither read nor wrote.
++    fn is_behind(&self, cx: &App) -> bool {
++        self.buffer.read(cx).version() != *self.synced.text.version()
++    }
++
++    /// The file can say again what this notebook knows: a change that was taken back, a branch
++    /// that was left again.
++    fn recognize_text(&mut self, cx: &App) {
++        if self.is_behind(cx) {
++            let text = self.buffer.read(cx).text_snapshot();
++            if text.text() == self.synced.text.text() {
++                self.synced.text = text;
++            }
++        }
++    }
++}
++
++impl NotebookEditor {
++    /// Keeps up with the file from now on.
++    pub(super) fn follow_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let buffer = self.notebook_item.read(cx).buffer.clone();
++        cx.subscribe_in(
++            &buffer,
++            window,
++            |this, buffer, event, window, cx| match event {
++                BufferEvent::Reloaded | BufferEvent::Saved => {
++                    this.catch_up_with_file(window, cx);
++                }
++                BufferEvent::FileHandleChanged => {
++                    if let Some(path) = buffer.read(cx).project_path(cx) {
++                        this.notebook_item
++                            .update(cx, |item, _| item.project_path = path);
++                    }
++                    cx.emit(NotebookEditorEvent::TabChanged);
++                }
++                _ => {}
++            },
++        )
++        .detach();
++    }
++
++    /// Shows what the file says now, unless that would lose something.
++    fn catch_up_with_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.notebook_item
++            .update(cx, |item, cx| item.recognize_text(cx));
++        let item = self.notebook_item.read(cx);
++        if !item.is_behind(cx) || !self.may_be_replaced(cx) {
++            // The tab shows a conflict now, or none any more.
++            cx.emit(NotebookEditorEvent::TabChanged);
++            return;
++        }
++        let buffer = item.buffer.clone();
++        let text = buffer.read(cx).text_snapshot();
++        self.catching_up = cx.spawn_in(window, async move |this, cx| {
++            let read = if text.len() == 0 {
++                Err(anyhow::anyhow!("it is empty"))
++            } else {
++                SyncedFile::read(text, cx).await
++            };
++            this.update_in(cx, |this, window, cx| match read {
++                Ok((notebook, file)) => {
++                    let is_current = buffer.read(cx).version() == *file.text.version();
++                    if is_current && this.may_be_replaced(cx) {
++                        this.show_file(notebook, file, window, cx);
++                    }
++                }
++                Err(error) => {
++                    // Half of what is being written, for one. What is shown stays, in conflict
++                    // with the file, until the file changes again.
++                    let file = &this.notebook_item.read(cx).project_path.path;
++                    let reason = why_unreadable(&error);
++                    log::warn!("event=notebook_file_unreadable file={file:?} reason={reason:?}");
++                    cx.emit(NotebookEditorEvent::TabChanged);
++                }
++            })
++            .ok();
++        });
++    }
++
++    /// Whether everything shown is in the file as this notebook knows it.
++    fn may_be_replaced(&self, cx: &App) -> bool {
++        !self.is_dirty(cx) && !self.running_cells.any()
++    }
++
++    pub(super) fn conflicts_with_file(&self, cx: &App) -> bool {
++        let item = self.notebook_item.read(cx);
++        let buffer = item.buffer.read(cx);
++        // The project knows of a change before it has read it.
++        let changed_on_disk = || {
++            let on_disk = buffer.file().and_then(|file| file.disk_state().mtime());
++            on_disk
++                .zip(buffer.saved_mtime())
++                .is_some_and(|(on_disk, known)| on_disk.bad_is_greater_than(known))
++        };
++        item.is_behind(cx) || buffer.has_conflict() || (self.is_dirty(cx) && changed_on_disk())
++    }
++
++    /// Reads the file again and gives up what is unsaved.
++    pub(super) fn reload_file(
++        &mut self,
++        project: Entity<Project>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Task<Result<()>> {
++        let buffer = self.notebook_item.read(cx).buffer.clone();
++        let reloading = project.update(cx, |project, cx| {
++            project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx)
++        });
++        cx.spawn_in(window, async move |this, cx| {
++            reloading.await?;
++            let text = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
++            let (notebook, file) = SyncedFile::read(text, cx).await?;
++            this.update_in(cx, |this, window, cx| {
++                // What a running cell still prints belongs to what is given up.
++                this.execution_requests.clear();
++                this.abandon_runs(cx);
++                this.saves.last_failed = false;
++                this.show_file(notebook, file, window, cx);
++            })
++        })
++    }
++
++    /// Shows `notebook`, which is what `file` says. A cell whose id was there stays that cell.
++    fn show_file(
++        &mut self,
++        notebook: Notebook,
++        file: SyncedFile,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let selected = self.cell_order.get(self.selected_cell_index).cloned();
++        let scrolled_to = self.cell_list.logical_scroll_top();
++        let topmost = self.cell_order.get(scrolled_to.item_ix).cloned();
++
++        let mut shown = std::mem::take(&mut self.cell_map);
++        for (id, cell) in file.cell_ids.iter().zip(&notebook.cells) {
++            let view = match shown.remove(id) {
++                Some(view) if view.show(cell, window, cx) => view,
++                _ => {
++                    let language = self.notebook_language.clone();
++                    let view = Cell::load(cell, &self.languages, language, window, cx);
++                    Self::listen_to_cell(id, &view, window, cx);
++                    view
++                }
++            };
++            self.cell_map.insert(id.clone(), view);
++        }
++        self.cell_order = file.cell_ids.clone();
++
++        let index_of = |id: Option<CellId>| {
++            self.cell_order
++                .iter()
++                .position(|it| Some(it) == id.as_ref())
++        };
++        let last = self.cell_order.len().saturating_sub(1);
++        let still_selected = index_of(selected);
++        let item_ix = index_of(topmost).unwrap_or(min(scrolled_to.item_ix, last));
++        self.selected_cell_index = still_selected.unwrap_or(min(self.selected_cell_index, last));
++        super::reset_cell_list_state(&mut self.cell_list, self.cell_order.len());
++        self.cell_list.scroll_to(ListOffset {
++            item_ix,
++            offset_in_item: scrolled_to.offset_in_item,
++        });
++        if still_selected.is_none() && self.focus_handle(cx).contains_focused(window, cx) {
++            // The keyboard was in a cell that is gone.
++            self.enter_command_mode(window, cx);
++        }
++
++        self.notebook_item.update(cx, |item, cx| {
++            item.notebook.metadata = notebook.metadata;
++            item.synced = file;
++            cx.emit(());
++        });
++        self.mark_as_saved(cx);
++    }
++
++    /// What `new` does for the cells of the notebook it opens.
++    fn listen_to_cell(id: &CellId, cell: &Cell, window: &mut Window, cx: &mut Context<Self>) {
++        match cell {
++            Cell::Code(cell) => cx
++                .subscribe_in(cell, window, |this, _, event, window, cx| match event {
++                    CellEvent::Run(id) => this.execute_cell(id.clone(), window, cx),
++                    CellEvent::FocusedIn(id) => this.select_cell_by_id(id, cx),
++                })
++                .detach(),
++            Cell::Markdown(cell) => cx
++                .subscribe(cell, |_, cell, event, cx| match event {
++                    MarkdownCellEvent::FinishedEditing | MarkdownCellEvent::Run(_) => {
++                        cell.update(cx, |cell, cx| cell.reparse_markdown(cx))
++                    }
++                })
++                .detach(),
++            Cell::Raw(_) => {}
++        }
++        if let Some(editor) = cell.editor(cx).cloned() {
++            let id = id.clone();
++            cx.subscribe(&editor, move |this, _, event, cx| match event {
++                EditorEvent::Focused => this.select_cell_by_id(&id, cx),
++                EditorEvent::BufferEdited => cx.emit(NotebookEditorEvent::Edited),
++                _ => {}
++            })
++            .detach();
++        }
++    }
++
++    /// Follows a save to its end, to know whether what it writes is still unsaved.
++    pub(super) fn follow_save(
++        &mut self,
++        saving: Task<Result<()>>,
++        cx: &mut Context<Self>,
++    ) -> Task<Result<()>> {
++        self.saves.started += 1;
++        self.saves.running += 1;
++        let number = self.saves.started;
++        cx.spawn(async move |this, cx| {
++            let saved = saving.await;
++            this.update(cx, |this, cx| {
++                this.saves.running -= 1;
++                if number == this.saves.started {
++                    this.saves.last_failed = saved.is_err();
++                }
++                cx.emit(NotebookEditorEvent::TabChanged);
++            })
++            .ok();
++            saved
++        })
++    }
++}
+diff --git a/crates/repl/src/notebook/zeo_notebook_sync_tests.rs b/crates/repl/src/notebook/zeo_notebook_sync_tests.rs
+new file mode 100644
+index 0000000..4ba2038
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_sync_tests.rs
+@@ -0,0 +1,310 @@
++//! Zeo: a notebook and its file, which somebody else changes too. Filter: `zeo_notebook_sync`.
++
++use std::path::Path;
++
++use gpui::{TestAppContext, VisualTestContext};
++use jupyter_protocol::{Status, StreamContent};
++use project::Fs as _;
++use serde_json::{Value, json};
++use settings::AutosaveSetting;
++use util::path;
++use workspace::{Item as _, ItemHandle as _, SaveIntent};
++
++use super::NotebookEditor;
++use super::zeo_notebook_sync::{parse_notebook, why_unreadable};
++use super::zeo_notebook_test_support::{
++    NOTEBOOK, OpenNotebook, autosave_after_a_delay, open, set_autosave, two_cells,
++};
++use crate::notebook::{Cell, RunnableCell as _};
++
++const FROM_AGENT: &str = "print('from the agent')";
++
++/// `two_cells` after an agent wrote a new cell above the second one and changed that one.
++fn as_the_agent_left_it() -> Value {
++    let mut changed = two_cells();
++    changed["cells"][1]["source"] = json!([FROM_AGENT]);
++    let added = json!({
++        "cell_type": "code", "execution_count": null, "id": "added", "metadata": {},
++        "outputs": [], "source": ["added = 1"]
++    });
++    changed["cells"].as_array_mut().unwrap().insert(1, added);
++    changed
++}
++
++fn text(notebook: &Value) -> String {
++    serde_json::to_string_pretty(notebook).unwrap() + "\n"
++}
++
++/// What `ctrl-s` does.
++fn save_from_the_keyboard(
++    notebook: &OpenNotebook,
++    cx: &mut VisualTestContext,
++) -> gpui::Task<anyhow::Result<()>> {
++    let saving = notebook.workspace.update_in(cx, |workspace, window, cx| {
++        workspace.save_active_item(SaveIntent::Save, window, cx)
++    });
++    cx.run_until_parked();
++    saving
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_sync_shows_a_change_on_disk(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let selected = |cx: &mut VisualTestContext| {
++        notebook.view.read_with(cx, |view, cx| {
++            let id = &view.cell_order[view.selected_cell_index];
++            let editor = view.cell_map[id].editor(cx).unwrap().entity_id();
++            (id.to_string(), editor)
++        })
++    };
++    notebook
++        .view
++        .update(cx, |view, _| view.selected_cell_index = 1);
++    let before = selected(cx);
++
++    notebook
++        .write_outside(&text(&as_the_agent_left_it()), cx)
++        .await;
++    assert_eq!(
++        notebook.sources(cx),
++        ["print('one')", "added = 1", FROM_AGENT]
++    );
++    assert_eq!(selected(cx), before, "the same cell, with its history");
++    assert!(!notebook.is_dirty(cx) && !notebook.has_conflict(cx));
++
++    let writes = notebook.writes();
++    notebook.save(cx).await.unwrap();
++    assert_eq!(notebook.writes(), writes + 1);
++    assert_eq!(
++        notebook.on_disk_json()["cells"][2]["source"],
++        json!([FROM_AGENT])
++    );
++}
++
++/// The cells an agent adds are cells like the others.
++#[gpui::test]
++async fn test_zeo_notebook_sync_cells_from_disk_can_be_used(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    notebook
++        .write_outside(&text(&as_the_agent_left_it()), cx)
++        .await;
++    notebook.view.update_in(cx, |view, window, cx| {
++        let Cell::Code(added) = view.cell_map[&view.cell_order[1]].clone() else {
++            panic!("the agent added a code cell");
++        };
++        added.update(cx, |cell, cx| cell.run(window, cx));
++    });
++    let request = notebook.next_request(cx);
++    notebook.kernel_says(&request, Status::idle(), cx);
++    assert!(!notebook.is_dirty(cx), "it printed nothing");
++
++    let delay = autosave_after_a_delay(cx);
++    notebook.type_in(1, " # typed", cx);
++    assert!(notebook.is_dirty(cx));
++    cx.executor().advance_clock(delay);
++    cx.run_until_parked();
++    assert!(notebook.on_disk().contains("added = 1 # typed"));
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_sync_a_conflict_is_never_overwritten(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    set_autosave(AutosaveSetting::OnWindowChange, cx);
++    notebook.type_in(0, " # typed", cx);
++    let from_agent = text(&as_the_agent_left_it());
++    notebook.write_outside(&from_agent, cx).await;
++    assert!(notebook.has_conflict(cx), "the tab shows it");
++    cx.deactivate_window();
++    assert_eq!(notebook.on_disk(), from_agent, "an autosave overwrote it");
++    assert_eq!(notebook.sources(cx)[0], "print('one') # typed");
++
++    let saving = save_from_the_keyboard(&notebook, cx);
++    let (question, _) = cx.pending_prompt().expect("saving asks");
++    assert!(question.contains("changed on disk"), "{question}");
++    cx.simulate_prompt_answer("Overwrite");
++    saving.await.unwrap();
++    cx.run_until_parked();
++    assert!(notebook.on_disk().contains("# typed"));
++    assert!(!notebook.on_disk().contains(FROM_AGENT));
++    assert!(!notebook.is_dirty(cx) && !notebook.has_conflict(cx));
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_sync_a_conflict_can_be_given_up(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    // With nothing unsaved yet: a cell that is running is going to change the notebook.
++    let run = notebook.run_cell(1, cx);
++    assert!(!notebook.is_dirty(cx));
++    let from_agent = text(&as_the_agent_left_it());
++    notebook.write_outside(&from_agent, cx).await;
++    assert_eq!(notebook.sources(cx).len(), 2);
++    assert!(notebook.has_conflict(cx));
++
++    let saving = save_from_the_keyboard(&notebook, cx);
++    cx.simulate_prompt_answer("Discard Edits");
++    saving.await.unwrap();
++    notebook.kernel_says(&run, StreamContent::stdout("late\n"), cx);
++    assert_eq!(notebook.sources(cx)[2], FROM_AGENT);
++    assert!(!notebook.is_running(2, cx));
++    assert!(!notebook.is_dirty(cx) && !notebook.has_conflict(cx));
++    assert_eq!(notebook.on_disk(), from_agent);
++}
++
++/// A program that does not write the file in one go.
++#[gpui::test]
++async fn test_zeo_notebook_sync_half_a_file_is_not_shown(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let whole = text(&as_the_agent_left_it());
++    for part in ["", &whole[..whole.len() / 2]] {
++        notebook.write_outside(part, cx).await;
++        assert_eq!(notebook.sources(cx).len(), 2, "{} bytes", part.len());
++        assert!(notebook.has_conflict(cx), "a save has to ask");
++    }
++    notebook.write_outside(&whole, cx).await;
++    assert_eq!(notebook.sources(cx)[2], FROM_AGENT);
++    assert!(!notebook.has_conflict(cx));
++}
++
++/// A change that is taken back leaves nothing to ask about.
++#[gpui::test]
++async fn test_zeo_notebook_sync_a_change_that_is_undone_is_no_conflict(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    notebook.type_in(0, " # typed", cx);
++    let before = notebook.on_disk();
++    notebook
++        .write_outside(&text(&as_the_agent_left_it()), cx)
++        .await;
++    assert!(notebook.has_conflict(cx));
++    notebook.write_outside(&before, cx).await;
++    assert!(!notebook.has_conflict(cx));
++    assert!(notebook.is_dirty(cx));
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_sync_follows_a_rename(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let renamed = Path::new(path!("/notebooks/renamed.ipynb"));
++    notebook
++        .fs
++        .rename(NOTEBOOK.as_ref(), renamed, Default::default())
++        .await
++        .unwrap();
++    cx.run_until_parked();
++    let title = notebook
++        .view
++        .read_with(cx, |view, cx| view.tab_content_text(0, cx));
++    assert_eq!(title, "renamed.ipynb");
++
++    notebook.type_in(0, " # typed", cx);
++    notebook.save(cx).await.unwrap();
++    let saved = notebook.fs.load(renamed).await.unwrap();
++    assert!(saved.contains("# typed"));
++    assert!(!notebook.fs.is_file(NOTEBOOK.as_ref()).await);
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_sync_a_deleted_file_stays_deleted(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    set_autosave(AutosaveSetting::OnWindowChange, cx);
++    let deleting = notebook
++        .fs
++        .remove_file(NOTEBOOK.as_ref(), Default::default());
++    deleting.await.unwrap();
++    cx.run_until_parked();
++    assert!(
++        notebook
++            .view
++            .read_with(cx, |view, cx| view.has_deleted_file(cx))
++    );
++    notebook.type_in(0, " # typed", cx);
++    cx.deactivate_window();
++    assert!(!notebook.fs.is_file(NOTEBOOK.as_ref()).await, "an autosave");
++
++    save_from_the_keyboard(&notebook, cx).await.unwrap();
++    assert!(notebook.on_disk().contains("# typed"), "saved by the user");
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_sync_a_failed_save_leaves_it_unsaved(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let before = notebook.on_disk();
++    notebook.type_in(0, " # typed", cx);
++    let (fs, path) = (notebook.fs.clone(), Path::new(NOTEBOOK));
++    fs.pause_events();
++    fs.remove_file(path, Default::default()).await.unwrap();
++    fs.create_dir(path).await.unwrap();
++    notebook.save(cx).await.unwrap_err();
++    cx.run_until_parked();
++    assert!(notebook.is_dirty(cx), "it is on the screen only");
++    assert!(notebook.workspace.read_with(cx, |it, _| it.is_edited()));
++
++    fs.remove_dir(path, Default::default()).await.unwrap();
++    fs.write(path, before.as_bytes()).await.unwrap();
++    notebook.save(cx).await.unwrap();
++    assert!(notebook.on_disk().contains("# typed"));
++    assert!(!notebook.is_dirty(cx));
++}
++
++/// Both halves show the file; each keeps its own unsaved work, and none is lost.
++#[gpui::test]
++async fn test_zeo_notebook_sync_two_views_of_a_file(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    notebook.type_in(0, " # first", cx);
++    notebook.save(cx).await.unwrap();
++    let splitting = notebook
++        .view
++        .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx));
++    let other = splitting.await.expect("a notebook can be split");
++    let source = |view: &gpui::Entity<NotebookEditor>, index: usize, cx: &mut VisualTestContext| {
++        view.read_with(cx, |view, cx| {
++            view.cell_map[&view.cell_order[index]].current_source(cx)
++        })
++    };
++    assert_eq!(source(&other, 0, cx), "print('one') # first");
++
++    notebook.type_in(1, " # second", cx);
++    notebook.save(cx).await.unwrap();
++    cx.run_until_parked();
++    assert_eq!(source(&other, 1, cx), "print('two') # second");
++
++    other.update_in(cx, |other, window, cx| {
++        let editor = other.cell_map[&other.cell_order[0]].editor(cx).cloned();
++        editor
++            .unwrap()
++            .update(cx, |editor, cx| editor.set_text("other", window, cx));
++    });
++    notebook.type_in(1, " # third", cx);
++    notebook.save(cx).await.unwrap();
++    cx.run_until_parked();
++    assert_eq!(source(&other, 0, cx), "other");
++    cx.update(|_, cx| {
++        assert!(other.is_dirty(cx) && other.has_conflict(cx));
++        assert!(!other.can_autosave(cx), "it would undo the first's save");
++    });
++}
++
++/// Closing several unsaved files asks once, and names them.
++#[gpui::test]
++async fn test_zeo_notebook_sync_the_prompt_names_the_notebook(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    notebook.type_in(0, " # typed", cx);
++    notebook.focus_another_file(cx).await;
++    cx.simulate_input("typed");
++    let closing = notebook.pane.update_in(cx, |pane, window, cx| {
++        pane.close_items(window, cx, SaveIntent::Close, &|_| true)
++    });
++    cx.run_until_parked();
++    let (_, names) = cx.pending_prompt().expect("closing asks");
++    assert_eq!(names, "other.txt\ntest.ipynb");
++    cx.simulate_prompt_answer("Cancel");
++    closing.await.ok();
++}
++
++#[test]
++fn test_zeo_notebook_sync_the_log_does_not_quote_the_file() {
++    let mut broken = two_cells();
++    broken["cells"][0]["outputs"] = json!("a password");
++    let error = parse_notebook(&broken.to_string()).unwrap_err();
++    assert!(format!("{error:#}").contains("a password"), "{error:#}");
++    assert_eq!(why_unreadable(&error), "Data error at line 0");
++}
+diff --git a/crates/repl/src/notebook/zeo_notebook_test_support.rs b/crates/repl/src/notebook/zeo_notebook_test_support.rs
+index a7207e4..82db70b 100644
+--- a/crates/repl/src/notebook/zeo_notebook_test_support.rs
++++ b/crates/repl/src/notebook/zeo_notebook_test_support.rs
+@@ -14,7 +14,7 @@ use jupyter_protocol::{
+     ExecuteInput, ExecuteReply, ExecutionCount, ExecutionState, JupyterKernelspec, JupyterMessage,
+     JupyterMessageContent, KernelInfoReply, Status, StreamContent,
+ };
+-use project::{FakeFs, Project, ProjectItem as _, ProjectPath};
++use project::{FakeFs, Fs as _, Project, ProjectItem as _, ProjectPath};
+ use serde_json::json;
+ use settings::{AutosaveSetting, SettingsStore};
+ use util::path;
+@@ -208,6 +208,26 @@ impl OpenNotebook {
+         self.fs.write_count_for_path(NOTEBOOK)
+     }
+ 
++    /// Somebody else writes the file, an agent for one.
++    pub async fn write_outside(&self, text: &str, cx: &mut VisualTestContext) {
++        let path = NOTEBOOK.as_ref();
++        self.fs.write(path, text.as_bytes()).await.unwrap();
++        cx.run_until_parked();
++    }
++
++    /// The sources of the cells, as they are shown.
++    pub fn sources(&self, cx: &mut VisualTestContext) -> Vec<String> {
++        self.view.read_with(cx, |view, cx| {
++            let cells = view.cell_order.iter().map(|id| &view.cell_map[id]);
++            cells.map(|cell| cell.current_source(cx)).collect()
++        })
++    }
++
++    /// Whether the tab shows a conflict between the notebook and its file.
++    pub fn has_conflict(&self, cx: &mut VisualTestContext) -> bool {
++        self.view.read_with(cx, |view, cx| view.has_conflict(cx))
++    }
++
+     pub fn save(&self, cx: &mut VisualTestContext) -> Task<anyhow::Result<()>> {
+         self.view.update_in(cx, |view, window, cx| {
+             view.save(
+@@ -225,11 +245,16 @@ impl OpenNotebook {
+             let cell_id = view.cell_order[index].clone();
+             view.execute_cell(cell_id, window, cx);
+         });
++        self.next_request(cx)
++    }
++
++    /// What the kernel was asked.
++    pub fn next_request(&self, cx: &mut VisualTestContext) -> JupyterMessage {
+         cx.run_until_parked();
+         self.requests
+             .borrow_mut()
+             .try_recv()
+-            .expect("the kernel was asked to run the cell")
++            .expect("the kernel was asked nothing")
+     }
+ 
+     /// What the kernel says about `request`.

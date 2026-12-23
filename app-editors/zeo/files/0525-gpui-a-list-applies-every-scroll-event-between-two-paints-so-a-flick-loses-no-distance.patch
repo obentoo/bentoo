@@ -1,0 +1,180 @@
+From 1ec63f01b1e37906b734eb136d6eeb262c6872c1 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:06:28 -0300
+Subject: [PATCH] gpui: a list applies every scroll event between two paints,
+ so a flick loses no distance
+
+GPUI commit 4d6992de2 (#755, by fardad-dev), merged there on 2026-12-18, after the revision Zed uses
+(ae352876). It goes with the GPUI bump that brings it.
+
+A list, such as a thread, added up the scroll events that arrive between two paints with
+`ScrollDelta::coalesce`, which keeps only the newest one when the direction changes. For it a zero points up,
+and the event that ends a touchpad scroll is a zero (0275 sends it on Wayland). So on a flick down, when the
+coasting (0274) began before the next paint, the list went back by what the fingers had moved since the last
+one. A wheel turned back between two paints lost its distance too.
+
+Each event now moves the list from where the one before left it, held inside the list's ends, as an ordinary
+scrolling area does. Turning back at an end moves the list at once, and a thread that follows its end stops
+following. The scroll handler gets the rows visible after the event; Zeo's only handler does not read them.
+
+Left out: the commit also marks `ScrollDelta::coalesce` as deprecated. Zed's editor still adds its events up
+with it, and every build would warn. The editor therefore keeps the defect this fixes for lists.
+
+Security review: the whole diff read, tests included: one function of the list, two tests and two release
+notes. No `unsafe`, no dependency, no file, process or network access.
+
+Tests, the commit's, run by `test.sh --gpui`: test_list_applies_scroll_events_in_order_between_paints,
+test_reversing_at_bottom_before_paint_stops_following.
+---
+
+diff --git a/gpui/crates/gpui/src/elements/list.rs b/gpui/crates/gpui/src/elements/list.rs
+index ad6c4ae..ff5f1d9 100644
+--- a/gpui/crates/gpui/src/elements/list.rs
++++ b/gpui/crates/gpui/src/elements/list.rs
+@@ -10,8 +10,8 @@
+ use crate::{
+     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
+     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
+-    Window, point, px, size,
++    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
++    size,
+ };
+ use refineable::Refineable as _;
+ use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
+@@ -919,33 +919,32 @@ impl StateInner {
+ 
+     fn scroll(
+         &mut self,
+-        scroll_top: &ListOffset,
++        scroll_top: &mut ListOffset,
+         height: Pixels,
+-        delta: Point<Pixels>,
++        delta: Pixels,
+         current_view: EntityId,
+         window: &mut Window,
+         cx: &mut App,
+     ) {
+         // Drop scroll events after a reset, since we can't calculate
+         // the new logical scroll top without the item heights
+-        if self.reset || delta.y == px(0.) {
++        if self.reset || delta == px(0.) {
+             return;
+         }
+ 
+         let padding = self.last_padding.unwrap_or_default();
+         let scroll_max =
+             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
+-            .max(px(0.))
+-            .min(scroll_max);
++        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
++        *scroll_top = self.list_offset_at_y(new_scroll_top);
+ 
+         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+             self.set_scroll_anchor(None);
+         } else {
+-            self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
++            self.set_scroll_anchor(Some(*scroll_top));
+         }
+ 
+-        if delta.y > px(0.) {
++        if delta > px(0.) {
+             self.follow_state.stop_following();
+         }
+ 
+@@ -1696,17 +1695,14 @@ impl Element for List {
+         // div-based scroll containers.
+         let list_state = self.state.clone();
+         let height = bounds.size.height;
+-        let scroll_top = prepaint.layout.scroll_top;
++        let mut scroll_top = prepaint.layout.scroll_top;
+         let hitbox_id = prepaint.hitbox.id;
+-        let mut accumulated_scroll_delta = ScrollDelta::default();
+         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
+-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
+                 list_state.0.borrow_mut().scroll(
+-                    &scroll_top,
++                    &mut scroll_top,
+                     height,
+-                    pixel_delta,
++                    event.delta.pixel_delta(px(20.)).y,
+                     current_view,
+                     window,
+                     cx,
+@@ -2202,6 +2198,59 @@ mod test {
+         assert_eq!(offset.offset_in_item, px(0.));
+     }
+ 
++    #[gpui::test]
++    fn test_list_applies_scroll_events_in_order_between_paints(cx: &mut TestAppContext) {
++        let cx = cx.add_empty_window();
++        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
++        let pixels = |dy| ScrollDelta::Pixels(point(px(0.), px(dy)));
++
++        for frame in [
++            [
++                (pixels(-30.), 30.),
++                (pixels(-20.), 50.),
++                (pixels(0.), 50.),
++                (pixels(-10.), 60.),
++            ],
++            [
++                (pixels(-10.), 70.),
++                (ScrollDelta::Lines(point(0., -1.)), 90.),
++                (pixels(10.), 80.),
++                (pixels(20.), 60.),
++            ],
++        ] {
++            draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
++            for (delta, expected_top) in frame {
++                cx.simulate_event(ScrollEvent {
++                    position: point(px(1.), px(1.)),
++                    delta,
++                    ..Default::default()
++                });
++                assert_eq!(-state.scroll_px_offset_for_scrollbar().y, px(expected_top));
++            }
++        }
++    }
++
++    #[gpui::test]
++    fn test_reversing_at_bottom_before_paint_stops_following(cx: &mut TestAppContext) {
++        let cx = cx.add_empty_window();
++        let state = ListState::new(10, crate::ListAlignment::Bottom, px(200.));
++        state.set_follow_mode(FollowMode::Tail);
++        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
++        assert!(state.is_following_tail());
++
++        for dy in [-30., 10.] {
++            cx.simulate_event(ScrollEvent {
++                position: point(px(1.), px(1.)),
++                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
++                ..Default::default()
++            });
++        }
++        assert!(!state.is_following_tail());
++        let offset = state.logical_scroll_top();
++        assert_eq!(offset.item_ix, 4);
++        assert_eq!(offset.offset_in_item, px(10.));
++    }
++
+     #[gpui::test]
+     fn test_child_scroll_handler_can_stop_list_scroll(cx: &mut TestAppContext) {
+         let cx = cx.add_empty_window();
+diff --git a/gpui/release_notes/changed/list-scroll-sums-deltas.md b/gpui/release_notes/changed/list-scroll-sums-deltas.md
+new file mode 100644
+index 0000000..9e78f03
+--- /dev/null
++++ b/gpui/release_notes/changed/list-scroll-sums-deltas.md
+@@ -0,0 +1 @@
++gpui: Lists now apply each scroll event in order, even when direction or units change between paints. Reversing at an edge moves the list immediately. A line still counts as 20 px.
+diff --git a/gpui/release_notes/fixed/list-scroll-keeps-release-distance.md b/gpui/release_notes/fixed/list-scroll-keeps-release-distance.md
+new file mode 100644
+index 0000000..0e09135
+--- /dev/null
++++ b/gpui/release_notes/fixed/list-scroll-keeps-release-distance.md
+@@ -0,0 +1 @@
++gpui: Lists no longer lose part of a flick when a zero-distance touch release and the first momentum event arrive before the next paint.

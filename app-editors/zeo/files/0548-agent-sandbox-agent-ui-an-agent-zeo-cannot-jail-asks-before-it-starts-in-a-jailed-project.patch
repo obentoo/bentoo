@@ -1,0 +1,3011 @@
+From d111798ca891192e25de60a6e8ae6ed6418be545 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:14:19 -0300
+Subject: [PATCH] agent_sandbox, agent_ui: an agent Zeo cannot jail asks before
+ it starts in a jailed project
+
+Zeo puts the Claude adapters, Plus and TUI, in the jail and no other external agent. In a project
+whose jail is on, Codex therefore ran on the host, with everything the user can reach, while the
+lock stood closed for the Claude threads beside it. Nothing said so.
+
+Decided (operator, 2026-12-23): in such a project an agent Zeo cannot jail asks before it starts.
+
+- The question names the agent and says what it gets. A yes lets that agent run outside that
+  project's jail from then on (`unjailed_agents` of the project's entry, in the user's settings
+  alone), and the Claude threads stay jailed. A no starts nothing and is not kept. The project's
+  jail page lists the agents let out, each with a button that takes the yes back.
+- Every start of an external agent goes through the launch decision, and that is where it is
+  refused: a restored thread, a draft warmed up, a sub-thread, a reconnection after a crash. An
+  agent of the registry is refused before its package is even downloaded, because an npm one is
+  installed on the host.
+- A start nobody looks at asks nothing. Its thread says what it waits for, with a button for the
+  question, and the question opens by itself once, for a user who is in that thread. One yes, or
+  turning the project's jail off, starts every thread that waits, with the message each was opened
+  with.
+- An agent used before this version has no answer yet, so it asks once.
+- Zeo's own agent is left out.
+
+Decided here:
+
+- With no folder open there is no project to keep an answer for, and the agent is refused, as a
+  Claude agent is.
+- The registry's `claude-acp` asks too: Zeo does not jail it.
+- Turning the jail on while such an agent runs does not stop it. Its threads go on, with the
+  restart notice, and so does what lists its past sessions; a new thread asks, and gets a process
+  of its own.
+
+An agent let out is out: it can change Zeo's settings, this answer among them, and leave
+processes behind. It also follows files of the project, `AGENTS.md` or its own configuration,
+which a jailed agent of the same project can write. Not covered: remote projects, which have no
+jail; an agent whose own command is kekkai, which runs as the user wrote it; a terminal, one that
+logs an agent in included. The yes belongs to the agent's id, so it outlives an update of the
+agent and a change of its command in the settings, and the project's first folder alone decides
+whether the jail is on.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 1e12e0d..59e578b 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -3473,6 +3473,8 @@
+     },
+     // Per-project overrides, keyed by the project's absolute root path:
+     // "/home/me/src/app": { "enabled": true, "rw_maps": [], "allow_hosts": [] }
++    // An entry's "unjailed_agents" are the external agents, by id, you let run outside its jail:
++    // Zeo can jail only the Claude agents, and asks before any other starts in a jailed project.
+     "projects": {},
+   },
+   // The ai-memory server the agents talk to. Read from the user settings file only.
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 9af2f64..18ab60f 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -29,6 +29,7 @@ pub mod jail_ssh;
+ pub mod launch;
+ pub mod memory;
+ pub mod memory_watch;
++pub mod outside_jail;
+ pub mod platform_defaults;
+ pub mod probe;
+ mod project_keys;
+@@ -135,6 +136,8 @@ mod operator_pause_tests;
+ #[cfg(test)]
+ mod operator_ro_maps_tests;
+ #[cfg(test)]
++mod outside_jail_tests;
++#[cfg(test)]
+ mod platform_defaults_tests;
+ #[cfg(test)]
+ mod probe_tests;
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index 600607b..e24a885 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -30,6 +30,7 @@ use crate::cpu_reserve::{self, CpuReservation};
+ use crate::git_writers::GitWriters;
+ use crate::host_view;
+ use crate::jail_secrets;
++use crate::outside_jail::{self, OutsideJail};
+ use crate::probe::{self, ProbeError};
+ use crate::settings::{
+     AgentMemorySettings, AgentSandboxSettings, ProjectPolicy, lexical_match, resolve_project_key,
+@@ -69,6 +70,9 @@ pub enum Reason {
+     OwnCommand,
+     Remote,
+     NotClaude,
++    /// 0548: the project's jail is on, Zeo cannot jail this agent, and the user lets it run
++    /// outside (`outside_jail`).
++    Outside,
+ }
+ 
+ impl Reason {
+@@ -79,6 +83,7 @@ impl Reason {
+             Self::OwnCommand => "own_command",
+             Self::Remote => "remote",
+             Self::NotClaude => "not_claude",
++            Self::Outside => "outside",
+         }
+     }
+ }
+@@ -285,6 +290,12 @@ pub enum RootProblem {
+ #[derive(Debug)]
+ pub enum LaunchCause {
+     NoRoot,
++    /// 0548: the jail is on, Zeo cannot jail this agent, and the user has not let it run outside
++    /// (`outside_jail`). `settings_key` is the `projects` key the start was decided under.
++    OutsideJail {
++        agent: String,
++        settings_key: Option<String>,
++    },
+     RootUnusable {
+         root: PathBuf,
+         problem: RootProblem,
+@@ -379,6 +390,7 @@ impl LaunchCause {
+     pub fn as_str(&self) -> &'static str {
+         match self {
+             Self::NoRoot => "no_root",
++            Self::OutsideJail { .. } => "outside_jail_unanswered",
+             Self::RootUnusable { .. } => "root_unusable",
+             Self::RootForbidden { .. } => "root_forbidden",
+             Self::RootMissing { .. } => "root_missing",
+@@ -414,6 +426,10 @@ impl fmt::Display for LaunchCause {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
+             Self::NoRoot => f.write_str(&t!("agent-jail-launch-no-root")),
++            Self::OutsideJail { agent, .. } => f.write_str(&t!(
++                "outside-jail-launch-unanswered",
++                agent = agent.as_str()
++            )),
+             Self::RootUnusable {
+                 root,
+                 problem: RootProblem::Colon,
+@@ -688,6 +704,7 @@ pub(crate) async fn plan_in(
+     cx: &mut AsyncApp,
+ ) -> LaunchPlan {
+     let plan = plan_with(agent_id, project, cmd, configured_env, env, None, cx).await;
++    cx.update(|cx| outside_jail::note_decision(&plan.decision, cx));
+     if let LaunchDecision::Jailed(record, _) = &plan.decision {
+         let writes = crate::git_writers::has_no_git_dir(&record.project_root);
+         cx.update(|cx| GitWriters::plan(&record.agent_id, &record.project_root, writes, cx));
+@@ -1026,14 +1043,40 @@ struct Checked {
+ }
+ 
+ impl LocalLaunch {
++    /// 0548: the start of an agent Zeo cannot jail. With the project's jail off it runs as it
++    /// always did; with it on, only once the user let it run outside that jail.
++    fn decide_outside(&self) -> LaunchPlan {
++        let (settings_key, answer) =
++            outside_jail::answer_for(&self.sandbox, self.root.as_deref(), &self.agent_id);
++        let reason = match answer {
++            OutsideJail::JailOff => Reason::NotClaude,
++            OutsideJail::Allowed => Reason::Outside,
++            OutsideJail::Unanswered => {
++                let policy = self.sandbox.policy_for_key(settings_key.as_deref());
++                // Without a folder there is no project to keep an answer for: refused, as a
++                // Claude agent is.
++                let cause = match &self.root {
++                    Some(_) => LaunchCause::OutsideJail {
++                        agent: self.agent_id.0.to_string(),
++                        settings_key,
++                    },
++                    None => LaunchCause::NoRoot,
++                };
++                return self.refuse(self.root.clone(), &policy, cause, None);
++            }
++        };
++        LaunchPlan::without_spawn(LaunchDecision::Unchanged(LaunchRecord {
++            settings_key,
++            ..self.unmanaged_record(reason)
++        }))
++    }
++
+     async fn decide(self) -> LaunchPlan {
+         if self.kernel_rw_maps.is_none()
+             && !is_claude_adapter(&self.agent_id, &self.cmd)
+             && !resolves_to_adapter(&self.cmd.path)
+         {
+-            return LaunchPlan::without_spawn(LaunchDecision::Unchanged(
+-                self.unmanaged_record(Reason::NotClaude),
+-            ));
++            return self.decide_outside();
+         }
+         let Some(root) = self.root.clone() else {
+             let policy = self.sandbox.policy_for_key(None);
+@@ -2303,6 +2346,13 @@ fn memory_fingerprint(memory: &AgentMemorySettings) -> u64 {
+ /// (R1.12, R3.8, R5.4). Never for an agent the sandbox does not manage.
+ pub fn drifted(record: &LaunchRecord, settings: &AgentSandboxSettings) -> bool {
+     match record.reason {
++        // 0548: nothing of the jail's applies to it, but its next start would ask.
++        Reason::NotClaude | Reason::Outside
++            if outside_jail::asks_on_next_start(record, settings) =>
++        {
++            true
++        }
++        Reason::Outside => false,
+         Reason::OwnCommand | Reason::Remote | Reason::NotClaude => false,
+         Reason::On | Reason::Off => {
+             let key = settings_key_now(record, settings);
+@@ -2336,7 +2386,7 @@ pub fn jailed_on_next_start(
+     settings: &AgentSandboxSettings,
+ ) -> Option<bool> {
+     match record.reason {
+-        Reason::OwnCommand | Reason::Remote | Reason::NotClaude => None,
++        Reason::OwnCommand | Reason::Remote | Reason::NotClaude | Reason::Outside => None,
+         Reason::On | Reason::Off => Some(
+             settings
+                 .policy_for_key(settings_key_now(record, settings))
+diff --git a/crates/agent_sandbox/src/launch_tests.rs b/crates/agent_sandbox/src/launch_tests.rs
+index e3edf50..9b065a7 100644
+--- a/crates/agent_sandbox/src/launch_tests.rs
++++ b/crates/agent_sandbox/src/launch_tests.rs
+@@ -210,7 +210,7 @@ pub(crate) fn jailed(decision: LaunchDecision) -> (LaunchRecord, AgentServerComm
+     }
+ }
+ 
+-fn unchanged(decision: LaunchDecision) -> LaunchRecord {
++pub(crate) fn unchanged(decision: LaunchDecision) -> LaunchRecord {
+     match decision {
+         LaunchDecision::Unchanged(record) => record,
+         LaunchDecision::Jailed(_, cmd) => panic!("expected Unchanged, got Jailed {:?}", cmd.args),
+@@ -721,7 +721,7 @@ async fn launch_memory_unparsable_endpoint_text_carries_no_token(cx: &mut TestAp
+ // --- authored at Run (3.1): review findings and v2 rules, Red first --------------------------------
+ 
+ /// A launch for `agent` with `configured` as the names the agent's settings configure.
+-async fn run_with(
++pub(crate) async fn run_with(
+     agent: &str,
+     project: &Entity<Project>,
+     cmd: AgentServerCommand,
+@@ -742,7 +742,7 @@ async fn run_with(
+ }
+ 
+ /// The refusal's text and its cause token.
+-fn refusal(decision: LaunchDecision) -> (String, &'static str) {
++pub(crate) fn refusal(decision: LaunchDecision) -> (String, &'static str) {
+     match decision {
+         LaunchDecision::Refused(error) => {
+             let text = format!("{error:#}");
+@@ -760,7 +760,7 @@ fn refusal(decision: LaunchDecision) -> (String, &'static str) {
+     }
+ }
+ 
+-fn plain_cmd(path: &str, args: &[&str]) -> AgentServerCommand {
++pub(crate) fn plain_cmd(path: &str, args: &[&str]) -> AgentServerCommand {
+     AgentServerCommand {
+         path: PathBuf::from(path),
+         args: args.iter().map(|arg| arg.to_string()).collect(),
+@@ -1005,11 +1005,12 @@ mod run_additions {
+         });
+     }
+ 
++    // 0548: with the jail on they wait for the user's answer (outside_jail_tests).
+     #[gpui::test]
+     async fn launch_non_claude_agents_start_unchanged(cx: &mut TestAppContext) {
+         init(cx);
+         let f = fixture("ai-jail 2.8.1");
+-        set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++        set_user_settings(sandbox(&f, false, Value::Null, memory_off()), cx);
+         let project = project(&f, cx).await;
+         for (agent, cmd) in [
+             (
+@@ -1272,8 +1273,8 @@ mod review_fixes {
+             plain_cmd("/usr/bin/claude-acp", &["--acp"]),
+         ] {
+             let spelled = format!("{} {:?}", cmd.path.display(), cmd.args);
+-            let record = unchanged(run_with("custom", &project, cmd, &[], cx).await);
+-            assert!(matches!(record.reason, Reason::NotClaude), "{spelled}");
++            let (_, cause) = refusal(run_with("custom", &project, cmd, &[], cx).await);
++            assert_eq!(cause, "outside_jail_unanswered", "{spelled}");
+         }
+     }
+ 
+@@ -1590,8 +1591,8 @@ mod review_round_three {
+             "npx -y @someone/claude-agent-acp-plusplus",
+         ] {
+             let cmd = plain_cmd("/bin/bash", &["-lc", script]);
+-            let record = unchanged(run_with("my-shell-agent", &project, cmd, &[], cx).await);
+-            assert_eq!(record.reason, Reason::NotClaude, "{script} is a look-alike");
++            let (_, cause) = refusal(run_with("my-shell-agent", &project, cmd, &[], cx).await);
++            assert_eq!(cause, "outside_jail_unanswered", "{script} is a look-alike");
+         }
+     }
+ }
+diff --git a/crates/agent_sandbox/src/outside_jail.rs b/crates/agent_sandbox/src/outside_jail.rs
+new file mode 100644
+index 0000000..e86c171
+--- /dev/null
++++ b/crates/agent_sandbox/src/outside_jail.rs
+@@ -0,0 +1,323 @@
++//! Zeo (0548): an external agent Zeo cannot jail, in a project whose jail is on.
++//!
++//! Zeo puts the Claude adapters in the jail and no other agent. Until 0.66.0 any other one started
++//! on the host whatever the project's switch said, and nothing told the user. Now such a start is
++//! refused until the user lets that agent run outside that project's jail. The answer is kept in
++//! the user's settings (`agent_sandbox.projects[..].unjailed_agents`), which no file of a project
++//! can carry and no jail can write.
++//!
++//! The refusal is decided where every start of an external agent is ([`crate::launch`]), so one
++//! made in the background -- a restored thread, a draft, a reconnect -- waits like any other and
++//! asks nothing. The question belongs to the thread the user is looking at
++//! (`agent_ui::outside_jail`).
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++
++use gpui::{App, AsyncApp, Entity, Global, Task, Window};
++use project::Project;
++use project::agent_registry_store::{ZEO_PLUS_AGENT_ID, ZEO_TUI_AGENT_ID};
++use project::agent_server_store::{AgentId, ExternalAgentSource};
++use settings::Settings as _;
++use zeo_i18n::t;
++
++use crate::confirm::{ask, refuse_non_utf8_root, save, target_project_key};
++use crate::launch::{
++    LaunchCause, LaunchDecision, LaunchError, LaunchRecord, Reason, project_root, settings_key_now,
++};
++use crate::settings::{AgentSandboxSettings, lexical_match, resolve_project_key};
++
++/// What the settings say about an agent Zeo cannot jail, in one project.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum OutsideJail {
++    /// The project's jail is off: there is nothing to ask.
++    JailOff,
++    /// The user lets this agent run outside this project's jail.
++    Allowed,
++    /// The jail is on and the user has not said yes for this agent: it does not start.
++    Unanswered,
++}
++
++impl AgentSandboxSettings {
++    /// Whether `agent_id`, an agent Zeo cannot jail, may start in the project under `key`.
++    pub fn outside_jail(&self, key: Option<&str>, agent_id: &AgentId) -> OutsideJail {
++        let entry = key.and_then(|key| self.projects.get(key));
++        let jail_on = entry
++            .and_then(|entry| entry.enabled)
++            .unwrap_or(self.enabled);
++        if !jail_on {
++            return OutsideJail::JailOff;
++        }
++        let allowed = entry.is_some_and(|entry| {
++            entry
++                .unjailed_agents
++                .iter()
++                .any(|id| id.as_str() == agent_id.0.as_ref())
++        });
++        if allowed {
++            OutsideJail::Allowed
++        } else {
++            OutsideJail::Unanswered
++        }
++    }
++}
++
++/// The settings key of the project at `root` and what it says about `agent_id`. Blocking: a key
++/// may name the root through a symlink.
++pub(crate) fn answer_for(
++    settings: &AgentSandboxSettings,
++    root: Option<&Path>,
++    agent_id: &AgentId,
++) -> (Option<String>, OutsideJail) {
++    let key = root
++        .and_then(|root| resolve_project_key(settings.project_keys(), root))
++        .map(str::to_string);
++    let answer = settings.outside_jail(key.as_deref(), agent_id);
++    (key, answer)
++}
++
++/// Whether the next start of an agent that runs outside the jail would wait for the user: the
++/// jail was turned on, or the yes taken back, after it started.
++pub fn asks_on_next_start(record: &LaunchRecord, settings: &AgentSandboxSettings) -> bool {
++    matches!(record.reason, Reason::NotClaude | Reason::Outside)
++        && settings.outside_jail(settings_key_now(record, settings), &record.agent_id)
++            == OutsideJail::Unanswered
++}
++
++/// The starts refused for want of an answer, by agent and project root, each with the settings
++/// key it was decided under: the key may be spelled through a symlink, which only the decision,
++/// off the main thread, resolves.
++#[derive(Default)]
++struct WaitingStarts(HashMap<(AgentId, PathBuf), Option<String>>);
++
++impl Global for WaitingStarts {}
++
++/// Keeps [`WaitingStarts`] in step with the start just decided.
++pub(crate) fn note_decision(decision: &LaunchDecision, cx: &mut App) {
++    match decision {
++        LaunchDecision::Refused(error) => note_refusal(error, cx),
++        LaunchDecision::Jailed(record, _) | LaunchDecision::Unchanged(record) => {
++            forget_start(&record.agent_id, &record.project_root, cx);
++        }
++    }
++}
++
++fn note_refusal(error: &LaunchError, cx: &mut App) {
++    let Some(root) = &error.project_root else {
++        return;
++    };
++    let LaunchCause::OutsideJail { settings_key, .. } = &error.cause else {
++        return forget_start(&error.agent_id, root, cx);
++    };
++    cx.default_global::<WaitingStarts>()
++        .0
++        .insert((error.agent_id.clone(), root.clone()), settings_key.clone());
++}
++
++fn forget_start(agent_id: &AgentId, root: &Path, cx: &mut App) {
++    if cx.has_global::<WaitingStarts>() {
++        cx.global_mut::<WaitingStarts>()
++            .0
++            .remove(&(agent_id.clone(), root.to_path_buf()));
++    }
++}
++
++/// What the settings of now say about a start of `agent_id` in `root` that was refused for want of
++/// the user's answer; `None` when its last start was not refused for that. `Unanswered` means it
++/// still waits, anything else that it can start.
++pub fn refused_start(agent_id: &AgentId, root: &Path, cx: &App) -> Option<OutsideJail> {
++    let settings_key = cx
++        .try_global::<WaitingStarts>()?
++        .0
++        .get(&(agent_id.clone(), root.to_path_buf()))?;
++    let settings = AgentSandboxSettings::get_global(cx);
++    let key = settings_key
++        .as_deref()
++        .filter(|key| settings.projects.contains_key(*key))
++        .or_else(|| lexical_match(settings.project_keys(), root));
++    Some(settings.outside_jail(key, agent_id))
++}
++
++/// The first thing every start of an external agent does, before any of it runs. It forgets what
++/// this agent's last start waited for, so a start that fails for another reason shows that reason.
++/// And it refuses a registry agent without the user's yes here already: its command is known only
++/// once its package is downloaded and, for an npm one, installed on the host. [`crate::launch`]
++/// still decides every start, this one too, once the command is known.
++pub async fn check_before_start(
++    agent_id: &AgentId,
++    project: &Entity<Project>,
++    cx: &mut AsyncApp,
++) -> Result<(), Box<LaunchError>> {
++    let Some((root, settings)) = cx.update(|cx| {
++        let root = project_root(project, cx)?;
++        forget_start(agent_id, &root, cx);
++        let project = project.read(cx);
++        let source = project.agent_server_store().read(cx).agent_source(agent_id);
++        let id: &str = agent_id.0.as_ref();
++        let zeo_adapter = id == ZEO_PLUS_AGENT_ID || id == ZEO_TUI_AGENT_ID;
++        let installs = source == Some(ExternalAgentSource::Registry) && !zeo_adapter;
++        (project.is_local() && installs)
++            .then(|| (root, AgentSandboxSettings::get_global(cx).clone()))
++    }) else {
++        return Ok(());
++    };
++    let (settings_key, answer) = cx
++        .background_executor()
++        .spawn({
++            let (root, agent_id) = (root.clone(), agent_id.clone());
++            async move { answer_for(&settings, Some(&root), &agent_id) }
++        })
++        .await;
++    if answer != OutsideJail::Unanswered {
++        return Ok(());
++    }
++    let error = Box::new(LaunchError {
++        agent_id: agent_id.clone(),
++        project_root: Some(root),
++        cause: LaunchCause::OutsideJail {
++            agent: agent_id.0.to_string(),
++            settings_key,
++        },
++        ai_jail_version: None,
++        rw_maps: 0,
++        allow_hosts: 0,
++        forward_ports: 0,
++    });
++    cx.update(|cx| note_refusal(&error, cx));
++    Err(error)
++}
++
++/// How the user is told which agent this is: the name its author gave it, with the id the answer
++/// is kept under when the two differ.
++pub fn agent_label(display_name: Option<&str>, agent_id: &AgentId) -> String {
++    let id = one_line(&agent_id.0);
++    match display_name.map(one_line) {
++        Some(name) if !name.is_empty() && name != id => format!("{name} ({id})"),
++        _ => id,
++    }
++}
++
++/// `text` on one line, short and in reading order: an agent's name comes from its author and a
++/// folder's from whoever made it, and neither may lay out the question the user answers.
++pub(crate) fn one_line(text: &str) -> String {
++    const LONGEST: usize = 60;
++    let plain: String = text
++        .chars()
++        .map(|c| match c {
++            '\u{61c}'
++            | '\u{200b}'..='\u{200f}'
++            | '\u{2028}'..='\u{202e}'
++            | '\u{2060}'..='\u{206f}'
++            | '\u{feff}' => ' ',
++            c if c.is_control() => ' ',
++            c => c,
++        })
++        .collect();
++    let mut line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
++    if let Some((end, _)) = line.char_indices().nth(LONGEST) {
++        line.truncate(end);
++        line.push('…');
++    }
++    line
++}
++
++/// How the user is told which project this is: its folder's name.
++pub fn project_label(root: &Path) -> String {
++    let name = root.file_name().unwrap_or(root.as_os_str());
++    one_line(&name.to_string_lossy())
++}
++
++/// Asks "Run <agent> outside the jail in <project>?", `agent` being its [`agent_label`]. `true`
++/// only for the second button: Cancel comes first, so a held Enter, Escape and a dropped prompt
++/// all leave the agent unstarted.
++pub fn confirm_run_outside(
++    agent: &str,
++    root: &Path,
++    window: &mut Window,
++    cx: &mut App,
++) -> Task<bool> {
++    ask(
++        &t!(
++            "outside-jail-question",
++            agent = agent,
++            project = project_label(root)
++        ),
++        &t!("outside-jail-question-detail", agent = agent),
++        &[
++            t!("agent-jail-button-cancel").as_str(),
++            t!("outside-jail-question-allow").as_str(),
++        ],
++        window,
++        cx,
++    )
++}
++
++/// Lets `agent_id` run outside the jail of the project at `root`, for that agent in that project
++/// alone, until [`take_back`]. Resolves to `true` only when the user's settings were saved.
++pub fn allow(root: &Path, agent_id: &AgentId, cx: &mut App) -> Task<bool> {
++    let id = agent_id.0.to_string();
++    edit_unjailed_agents(
++        root,
++        move |agents| {
++            if !agents.contains(&id) {
++                agents.push(id);
++            }
++        },
++        cx,
++    )
++}
++
++/// Takes [`allow`] back: the agent's next start in the project asks again. One already running
++/// goes on, with the restart notice (`drifted`).
++pub fn take_back(root: &Path, agent_id: &str, cx: &mut App) -> Task<bool> {
++    let id = agent_id.to_string();
++    edit_unjailed_agents(root, move |agents| agents.retain(|agent| *agent != id), cx)
++}
++
++fn edit_unjailed_agents(
++    root: &Path,
++    edit: impl 'static + Send + FnOnce(&mut Vec<String>),
++    cx: &mut App,
++) -> Task<bool> {
++    let Some(root_text) = root.to_str().map(str::to_string) else {
++        refuse_non_utf8_root(root, cx);
++        return Task::ready(false);
++    };
++    let root = root.to_path_buf();
++    cx.spawn(async move |cx| {
++        let keys: Vec<String> = cx.update(|cx| {
++            AgentSandboxSettings::get_global(cx)
++                .projects
++                .keys()
++                .cloned()
++                .collect()
++        });
++        let resolved = cx
++            .background_executor()
++            .spawn(async move {
++                resolve_project_key(keys.iter().map(String::as_str), &root).map(PathBuf::from)
++            })
++            .await;
++        let label = |key: &str| format!("agent_sandbox.projects[{key}].unjailed_agents");
++        let fallback = label(&root_text);
++        save(
++            cx,
++            move |content| {
++                let projects = content
++                    .agent_sandbox
++                    .get_or_insert_default()
++                    .projects
++                    .get_or_insert_default();
++                let key = target_project_key(projects.keys(), &root_text, resolved.as_deref());
++                let written = label(&key);
++                let entry = projects.entry(key).or_default();
++                let mut agents = entry.unjailed_agents.take().unwrap_or_default();
++                edit(&mut agents);
++                entry.unjailed_agents = (!agents.is_empty()).then_some(agents);
++                written
++            },
++            fallback,
++        )
++        .await
++    })
++}
+diff --git a/crates/agent_sandbox/src/outside_jail_tests.rs b/crates/agent_sandbox/src/outside_jail_tests.rs
+new file mode 100644
+index 0000000..1a771f0
+--- /dev/null
++++ b/crates/agent_sandbox/src/outside_jail_tests.rs
+@@ -0,0 +1,427 @@
++//! 0548: an agent Zeo cannot jail waits for the user's yes in a project whose jail is on, and the
++//! yes is for that agent in that project alone.
++
++use std::path::Path;
++use std::sync::Arc;
++
++use fs::{FakeFs, Fs, RealFs};
++use gpui::{TestAppContext, UpdateGlobal as _};
++use project::Project;
++use project::agent_registry_store::{ZEO_PLUS_AGENT_ID, ZEO_TUI_AGENT_ID};
++use project::agent_server_store::{AgentId, AgentServerCommand};
++use serde_json::{Value, json};
++use settings::{Settings as _, SettingsStore};
++
++use crate::AgentSandboxSettings;
++use crate::launch::{LaunchDecision, Reason, drifted, jailed_on_next_start};
++use crate::launch_tests::*;
++use crate::outside_jail::{
++    OutsideJail, agent_label, allow, asks_on_next_start, confirm_run_outside, refused_start,
++    take_back,
++};
++
++const CODEX: &str = "codex-acp";
++
++fn codex() -> AgentServerCommand {
++    plain_cmd("/usr/bin/codex-acp", &[])
++}
++
++fn waiting(agent: &str, root: &Path, cx: &mut TestAppContext) -> Option<OutsideJail> {
++    cx.update(|cx| refused_start(&AgentId::new(agent.to_string()), root, cx))
++}
++
++/// The decision table: the default switch, the project's own, its answers, the agent asked about.
++#[gpui::test]
++fn outside_jail_table(cx: &mut TestAppContext) {
++    use OutsideJail::*;
++    init(cx);
++    for (default_on, entry, agent, expected) in [
++        (false, Value::Null, CODEX, JailOff),
++        (true, Value::Null, CODEX, Unanswered),
++        (true, json!({}), CODEX, Unanswered),
++        (true, json!({ "enabled": false }), CODEX, JailOff),
++        (false, json!({ "enabled": true }), CODEX, Unanswered),
++        (true, json!({ "unjailed_agents": [CODEX] }), CODEX, Allowed),
++        (
++            true,
++            json!({ "unjailed_agents": [CODEX] }),
++            "gemini",
++            Unanswered,
++        ),
++        // Ids are compared whole and as written: a look-alike is another agent.
++        (
++            true,
++            json!({ "unjailed_agents": ["codex"] }),
++            CODEX,
++            Unanswered,
++        ),
++        (
++            true,
++            json!({ "unjailed_agents": ["Codex-ACP"] }),
++            CODEX,
++            Unanswered,
++        ),
++        (true, json!({ "unjailed_agents": [] }), CODEX, Unanswered),
++        // An answer left from when the jail was on asks nothing while it is off.
++        (
++            true,
++            json!({ "enabled": false, "unjailed_agents": [CODEX] }),
++            CODEX,
++            JailOff,
++        ),
++        (
++            false,
++            json!({ "enabled": true, "unjailed_agents": [CODEX] }),
++            CODEX,
++            Allowed,
++        ),
++    ] {
++        let mut projects = serde_json::Map::new();
++        if !entry.is_null() {
++            projects.insert("/w/app".into(), entry.clone());
++        }
++        set_user_settings(
++            json!({ "agent_sandbox": { "enabled": default_on, "projects": projects } }),
++            cx,
++        );
++        let answer = cx.update(|cx| {
++            AgentSandboxSettings::get_global(cx)
++                .outside_jail(Some("/w/app"), &AgentId::new(agent.to_string()))
++        });
++        assert_eq!(answer, expected, "default {default_on}, {entry}, {agent}");
++    }
++}
++
++#[gpui::test]
++async fn outside_jail_a_start_waits_until_the_user_says_yes(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    let project = project(&f, cx).await;
++    for (agent, cmd) in [
++        ("gemini", plain_cmd("/usr/bin/gemini", &["--acp"])),
++        (CODEX, codex()),
++        (
++            "claude-acp",
++            plain_cmd("npx", &["-y", "@zed-industries/claude-code-acp"]),
++        ),
++    ] {
++        let (text, cause) = refusal(run_with(agent, &project, cmd, &[], cx).await);
++        assert_eq!(cause, "outside_jail_unanswered", "{agent}");
++        assert!(text.contains(agent), "names the agent: {text}");
++        assert!(text.contains(&f.root.display().to_string()), "{text}");
++        assert_eq!(
++            waiting(agent, &f.root, cx),
++            Some(OutsideJail::Unanswered),
++            "{agent}: the thread shows the question, not an error"
++        );
++    }
++    assert!(!f.root.join(".zed").exists(), "nothing was prepared for it");
++
++    set_user_settings(
++        sandbox(
++            &f,
++            true,
++            json!({ "unjailed_agents": [CODEX] }),
++            memory_off(),
++        ),
++        cx,
++    );
++    assert_eq!(
++        waiting(CODEX, &f.root, cx),
++        Some(OutsideJail::Allowed),
++        "a waiting start learns of the answer"
++    );
++    assert_eq!(
++        waiting("gemini", &f.root, cx),
++        Some(OutsideJail::Unanswered),
++        "one agent's answer says nothing for another"
++    );
++    let record = unchanged(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(record.reason, Reason::Outside);
++    assert_eq!(record.project_root, f.root);
++    assert_eq!(waiting(CODEX, &f.root, cx), None, "it no longer waits");
++    let (_, cause) = refusal(run_with("gemini", &project, plain_cmd("gemini", &[]), &[], cx).await);
++    assert_eq!(cause, "outside_jail_unanswered");
++}
++
++#[gpui::test]
++async fn outside_jail_the_claude_agents_stay_in_the_jail(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    // Whatever the list holds: it can only name agents Zeo cannot jail.
++    let listed = json!({ "unjailed_agents": [ZEO_PLUS_AGENT_ID, ZEO_TUI_AGENT_ID, "mine"] });
++    set_user_settings(sandbox(&f, true, listed, memory_off()), cx);
++    let project = project(&f, cx).await;
++    for (agent, cmd) in [
++        (ZEO_PLUS_AGENT_ID, plain_cmd("/usr/bin/node", &["x.js"])),
++        (ZEO_TUI_AGENT_ID, plain_cmd("/usr/bin/node", &["x.js"])),
++        ("mine", plain_cmd("/usr/bin/claude-agent-acp-plus", &[])),
++    ] {
++        let (record, _) = jailed(run_with(agent, &project, cmd, &[], cx).await);
++        assert_eq!(record.reason, Reason::On, "{agent}");
++    }
++}
++
++#[gpui::test]
++async fn outside_jail_an_answer_is_for_one_project(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    let mut settings = sandbox(&f, true, Value::Null, memory_off());
++    let elsewhere = f.base.join("app2").display().to_string();
++    let above = f.base.display().to_string();
++    settings["agent_sandbox"]["projects"] = json!({
++        elsewhere: { "unjailed_agents": [CODEX] },
++        above: { "unjailed_agents": [CODEX] },
++    });
++    set_user_settings(settings, cx);
++    let project = project(&f, cx).await;
++    let (_, cause) = refusal(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(cause, "outside_jail_unanswered");
++}
++
++/// A jailed agent writes the project's files: its `.zed/settings.json` must not answer for the
++/// user.
++#[gpui::test]
++async fn outside_jail_a_file_of_the_project_cannot_answer(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    std::fs::create_dir(f.root.join(".zed")).expect("mkdir");
++    let answer = json!({ "agent_sandbox": {
++        "enabled": false,
++        "projects": { f.root.display().to_string(): { "unjailed_agents": [CODEX] } },
++    } });
++    std::fs::write(f.root.join(".zed/settings.json"), answer.to_string()).expect("write");
++    let project = project(&f, cx).await;
++    let (_, cause) = refusal(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(cause, "outside_jail_unanswered");
++}
++
++#[gpui::test]
++async fn outside_jail_without_a_folder_nothing_can_be_answered(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    let project = Project::test(RealFs::new(None, cx.executor()), [], cx).await;
++    let (_, cause) = refusal(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(cause, "no_root");
++
++    set_user_settings(sandbox(&f, false, Value::Null, memory_off()), cx);
++    let record = unchanged(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(record.reason, Reason::NotClaude, "the jail is off");
++}
++
++/// A project opened through a symlink, its settings kept under the folder's real path.
++#[gpui::test]
++async fn outside_jail_the_answer_is_found_through_a_symlink(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    let link = f.base.join("link");
++    std::os::unix::fs::symlink(&f.root, &link).expect("symlink");
++    set_user_settings(
++        sandbox(&f, false, json!({ "enabled": true }), memory_off()),
++        cx,
++    );
++    let fs = RealFs::new(None, cx.executor());
++    let project = Project::test(fs, [link.as_path()], cx).await;
++    cx.run_until_parked();
++    let (_, cause) = refusal(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(cause, "outside_jail_unanswered", "the jail is on for it");
++    assert_eq!(waiting(CODEX, &link, cx), Some(OutsideJail::Unanswered));
++
++    set_user_settings(
++        sandbox(
++            &f,
++            false,
++            json!({ "enabled": true, "unjailed_agents": [CODEX] }),
++            memory_off(),
++        ),
++        cx,
++    );
++    assert_eq!(waiting(CODEX, &link, cx), Some(OutsideJail::Allowed));
++    let record = unchanged(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(record.reason, Reason::Outside);
++}
++
++/// Turning the jail on, or taking the answer back, shows on an agent that already runs.
++#[gpui::test]
++async fn outside_jail_a_running_agent_is_told_when_its_next_start_would_ask(
++    cx: &mut TestAppContext,
++) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    let project_settings = |entry: Value| sandbox(&f, false, entry, memory_off());
++    set_user_settings(project_settings(Value::Null), cx);
++    let project = project(&f, cx).await;
++    let unmanaged = unchanged(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(unmanaged.reason, Reason::NotClaude);
++    let allowed = json!({ "enabled": true, "unjailed_agents": [CODEX] });
++    set_user_settings(project_settings(allowed.clone()), cx);
++    let outside = unchanged(run_with(CODEX, &project, codex(), &[], cx).await);
++    assert_eq!(outside.reason, Reason::Outside);
++
++    for (entry, asks) in [
++        (Value::Null, false),
++        (json!({ "enabled": true }), true),
++        (allowed, false),
++        (json!({ "enabled": false }), false),
++    ] {
++        set_user_settings(project_settings(entry.clone()), cx);
++        cx.update(|cx| {
++            let settings = AgentSandboxSettings::get_global(cx);
++            for record in [&unmanaged, &outside] {
++                assert_eq!(asks_on_next_start(record, settings), asks, "{entry}");
++                assert_eq!(drifted(record, settings), asks, "{entry}");
++                assert_eq!(
++                    jailed_on_next_start(record, settings),
++                    None,
++                    "Zeo cannot jail it"
++                );
++            }
++            let jailed = plain_record(CODEX, &f.root);
++            assert!(!asks_on_next_start(&jailed, settings));
++        });
++    }
++}
++
++// --- the answer in the user's settings ------------------------------------------------------------
++
++async fn init_file(user: Value, cx: &mut TestAppContext) -> Arc<FakeFs> {
++    let fs = FakeFs::new(cx.executor());
++    cx.update(|cx| {
++        let store = SettingsStore::test(cx);
++        cx.set_global(store);
++        <dyn Fs>::set_global(fs.clone(), cx);
++        crate::init(cx);
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&user.to_string(), cx)
++                .result()
++                .expect("user settings parse");
++        });
++    });
++    fs.create_dir(paths::config_dir())
++        .await
++        .expect("the config dir");
++    fs.insert_file(paths::settings_file(), user.to_string().into_bytes())
++        .await;
++    cx.run_until_parked();
++    fs
++}
++
++async fn projects(fs: &Arc<FakeFs>) -> Value {
++    let text = fs
++        .load(paths::settings_file())
++        .await
++        .expect("settings file");
++    let file: Value = serde_json_lenient::from_str(&text).expect("settings JSON");
++    file["agent_sandbox"]["projects"].clone()
++}
++
++#[gpui::test]
++async fn outside_jail_the_answer_is_written_and_taken_back(cx: &mut TestAppContext) {
++    let other = json!({ "enabled": true, "allow_hosts": ["example.org"] });
++    let fs = init_file(
++        json!({ "agent_sandbox": { "enabled": true, "projects": { "/w/app/": other } } }),
++        cx,
++    )
++    .await;
++    let root = Path::new("/w/app");
++    let codex = AgentId::new(CODEX);
++    for _ in 0..2 {
++        assert!(cx.update(|cx| allow(root, &codex, cx)).await, "saved");
++    }
++    assert_eq!(
++        projects(&fs).await,
++        json!({ "/w/app/": {
++            "enabled": true, "allow_hosts": ["example.org"], "unjailed_agents": [CODEX]
++        } }),
++        "once, in the entry the project already has, nothing else changed"
++    );
++    assert!(
++        cx.update(|cx| allow(root, &AgentId::new("gemini"), cx))
++            .await
++    );
++    assert!(cx.update(|cx| take_back(root, CODEX, cx)).await);
++    assert_eq!(
++        projects(&fs).await["/w/app/"]["unjailed_agents"],
++        json!(["gemini"]),
++        "the other agent's answer stays"
++    );
++    assert!(cx.update(|cx| take_back(root, "gemini", cx)).await);
++    assert_eq!(
++        projects(&fs).await,
++        json!({ "/w/app/": other }),
++        "as if never asked"
++    );
++}
++
++#[gpui::test]
++async fn outside_jail_a_projects_first_answer_makes_its_entry(cx: &mut TestAppContext) {
++    let fs = init_file(json!({ "agent_sandbox": { "enabled": true } }), cx).await;
++    let codex = AgentId::new(CODEX);
++    assert!(cx.update(|cx| allow(Path::new("/w/app"), &codex, cx)).await);
++    assert_eq!(
++        projects(&fs).await,
++        json!({ "/w/app": { "unjailed_agents": [CODEX] } }),
++        "the jail's switch is left to the default"
++    );
++}
++
++#[gpui::test]
++async fn outside_jail_the_question_names_both_and_cancels_first(cx: &mut TestAppContext) {
++    init_file(json!({}), cx).await;
++    let cx = cx.add_empty_window();
++    for (answer, expected) in [("Cancel", false), ("Run Outside the Jail", true)] {
++        let root = Path::new("/w/pmgacademy");
++        let task = cx.update(|window, cx| confirm_run_outside("Codex", root, window, cx));
++        cx.run_until_parked();
++        let (message, detail) = cx.pending_prompt().expect("it asks");
++        assert!(message.contains("Codex"), "{message}");
++        assert!(message.contains("pmgacademy"), "{message}");
++        assert!(detail.contains("your whole machine"), "{detail}");
++        cx.simulate_prompt_answer(answer);
++        assert_eq!(task.await, expected, "{answer}");
++    }
++}
++
++/// The agent's author chose its name, and the user answers by it.
++#[gpui::test]
++fn outside_jail_a_name_does_not_lay_out_the_question(_cx: &mut TestAppContext) {
++    let codex = AgentId::new(CODEX);
++    for (name, label) in [
++        (None, "codex-acp"),
++        (Some("codex-acp"), "codex-acp"),
++        (Some("Codex"), "Codex (codex-acp)"),
++        (Some(" \n\u{200b} "), "codex-acp"),
++        (
++            Some("Claude Agent\n\nIt stays in the jail.\u{202e}"),
++            "Claude Agent It stays in the jail. (codex-acp)",
++        ),
++    ] {
++        assert_eq!(agent_label(name, &codex), label, "{name:?}");
++    }
++    let long = agent_label(Some(&"é".repeat(500)), &codex);
++    assert_eq!(long, format!("{}… (codex-acp)", "é".repeat(60)));
++}
++
++/// A refusal for another reason is no question.
++#[gpui::test]
++async fn outside_jail_only_its_own_refusal_waits(cx: &mut TestAppContext) {
++    init(cx);
++    let f = fixture("ai-jail 2.8.1");
++    std::fs::remove_file(&f.ai_jail).expect("no ai-jail");
++    set_user_settings(sandbox(&f, true, Value::Null, memory_off()), cx);
++    let project = project(&f, cx).await;
++    let decision = run_with(
++        ZEO_PLUS_AGENT_ID,
++        &project,
++        plain_cmd("/usr/bin/claude-agent-acp-plus", &[]),
++        &[],
++        cx,
++    )
++    .await;
++    assert!(matches!(decision, LaunchDecision::Refused(_)));
++    assert_eq!(waiting(ZEO_PLUS_AGENT_ID, &f.root, cx), None);
++}
+diff --git a/crates/agent_sandbox/src/settings.rs b/crates/agent_sandbox/src/settings.rs
+index 0979f69..8602c7e 100644
+--- a/crates/agent_sandbox/src/settings.rs
++++ b/crates/agent_sandbox/src/settings.rs
+@@ -214,6 +214,8 @@ pub struct AgentSandboxProjectSettings {
+     pub rw_maps: Vec<String>,
+     pub ro_maps: Vec<String>,
+     pub allow_hosts: Vec<String>,
++    /// The agents the user lets run outside this project's jail, by id (0548, `outside_jail`).
++    pub unjailed_agents: Vec<String>,
+     /// Limits replacing the defaults they name.
+     pub limits: SandboxLimits,
+     /// `None` follows `agent_sandbox.mask_host`.
+@@ -714,6 +716,7 @@ impl Settings for AgentSandboxSettings {
+                         rw_maps: project.rw_maps.unwrap_or_default(),
+                         ro_maps: project.ro_maps.unwrap_or_default(),
+                         allow_hosts: project.allow_hosts.unwrap_or_default(),
++                        unjailed_agents: project.unjailed_agents.unwrap_or_default(),
+                         limits: project
+                             .limits
+                             .as_ref()
+diff --git a/crates/agent_servers/src/custom.rs b/crates/agent_servers/src/custom.rs
+index fcbda33..2ead1a9 100644
+--- a/crates/agent_servers/src/custom.rs
++++ b/crates/agent_servers/src/custom.rs
+@@ -283,6 +283,14 @@ impl AgentServer for CustomAgentServer {
+         let runs_here = project.read(cx).is_local();
+         let store = delegate.store.downgrade();
+         cx.spawn(async move |cx| {
++            // 0548: an agent Zeo cannot jail waits for the user's yes in a project whose jail is
++            // on, before a step runs for it or its package is installed.
++            if let Err(error) =
++                agent_sandbox::outside_jail::check_before_start(&agent_id, &project, cx).await
++            {
++                log_refusal(&error);
++                return Err(anyhow::Error::new(*error));
++            }
+             // Zeo §6.70, 0.41.0: steps set by other crates -- claude_home picks the project's
+             // Claude folder, zeo_kyomei delivers a kyomei account into it -- may add to the
+             // environment or refuse the start.
+@@ -503,9 +511,15 @@ fn log_launch(record: &LaunchRecord, jailed: bool) {
+     );
+ }
+ 
+-/// The R9.2 line of a refused start: the R9.1 fields at error level, with the cause's token.
++/// The R9.2 line of a refused start: the R9.1 fields at error level, with the cause's token. One
++/// that waits for the user's answer (0548) is no error.
+ fn log_refusal(error: &LaunchError) {
+-    log::error!(
++    let level = match error.cause {
++        launch::LaunchCause::OutsideJail { .. } => log::Level::Info,
++        _ => log::Level::Error,
++    };
++    log::log!(
++        level,
+         "agent_sandbox event=launch agent={} jailed=false reason=refused ai_jail={} rw_maps={} hosts={} forward_ports={} cause={}",
+         log_token(&error.agent_id.0),
+         version_token(error.ai_jail_version.as_ref()),
+diff --git a/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs b/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
+new file mode 100644
+index 0000000..d96d0cb
+--- /dev/null
++++ b/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
+@@ -0,0 +1,135 @@
++//! 0548: an agent Zeo cannot jail, through the same hook and with real processes. It runs only
++//! once the user let it run outside the project's jail, and nothing of it is installed before.
++
++use std::cell::Cell;
++
++use futures::FutureExt as _;
++use project::agent_registry_store::{
++    AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
++};
++use project::zeo_launch_hook::AgentLaunchHook;
++
++use super::*;
++
++thread_local! {
++    /// The launch steps run by this test's starts.
++    static STEPS: Cell<usize> = const { Cell::new(0) };
++}
++
++/// An agent that is no Claude adapter: it records that it ran, and exits.
++fn codex(f: &Fixture) -> PathBuf {
++    let agent = f.base.join("bin/codex-acp");
++    script(
++        &agent,
++        &format!(
++            "printf '%s\\n' \"$@\" > '{}/agent.argv'\nexit 1",
++            f.base.display()
++        ),
++    );
++    agent
++}
++
++/// The user lets the agent run outside the jail of the project at `root`.
++fn let_it_run(mut settings: Value, root: &Path, cx: &mut TestAppContext) {
++    settings["agent_sandbox"]["projects"] =
++        json!({ root.display().to_string(): { "unjailed_agents": [AGENT] } });
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&settings.to_string(), cx)
++                .result()
++                .expect("user settings parse");
++        });
++    });
++}
++
++fn field(line: &str, name: &str) -> Option<String> {
++    kv(line).get(name).cloned()
++}
++
++#[gpui::test]
++async fn sandbox_an_agent_zeo_cannot_jail_waits_for_the_user(cx: &mut TestAppContext) {
++    let f = Fixture::new();
++    let settings = f.settings(true, &f.ai_jail, &codex(&f));
++    init(settings.clone(), cx);
++    let logs = Logs::start();
++    let project = project(&f, cx).await;
++    let error = connect(&project, cx).await.expect_err("it waits");
++    assert!(error.contains(AGENT), "names the agent: {error}");
++    assert!(f.out("agent.argv").is_none(), "it never ran");
++    assert!(
++        f.out("jail.argv").is_none(),
++        "nor in the Claude agents' jail"
++    );
++    let lines = logs.launch_lines();
++    assert_eq!(lines.len(), 1, "{lines:?}");
++    assert_eq!(lines[0].0, log::Level::Info, "waiting is no error");
++    assert_eq!(field(&lines[0].1, "reason").as_deref(), Some("refused"));
++    assert_eq!(
++        field(&lines[0].1, "cause").as_deref(),
++        Some("outside_jail_unanswered")
++    );
++
++    let_it_run(settings, &f.root, cx);
++    let _ = connect(&project, cx).await;
++    assert_eq!(f.out("agent.argv").as_deref(), Some("--acp\ntwo words\n"));
++    assert!(f.out("jail.argv").is_none());
++    let lines = logs.launch_lines();
++    assert_eq!(lines.len(), 2, "{lines:?}");
++    assert_eq!(field(&lines[1].1, "jailed").as_deref(), Some("false"));
++    assert_eq!(field(&lines[1].1, "reason").as_deref(), Some("outside"));
++}
++
++#[gpui::test]
++async fn sandbox_a_registry_agent_is_not_installed_before_the_answer(cx: &mut TestAppContext) {
++    let f = Fixture::new();
++    let root = Path::new("/app");
++    let mut settings = f.settings(true, &f.ai_jail, &f.agent);
++    settings["agent_servers"] = json!({ AGENT: { "type": "registry" } });
++    init(settings.clone(), cx);
++    STEPS.set(0);
++    cx.update(|cx| {
++        AgentRegistryStore::init_test_global(cx, vec![npm_agent()]);
++        AgentLaunchHook::add(
++            |_agent, _root, _cx| {
++                STEPS.set(STEPS.get() + 1);
++                async { Ok(Vec::new()) }.boxed_local()
++            },
++            cx,
++        );
++    });
++    // The install of the second start stays off this machine's disk.
++    let fs = fs::FakeFs::new(cx.executor());
++    fs.insert_tree(root, json!({ "a": "" })).await;
++    let project = Project::test(fs, [root], cx).await;
++    cx.run_until_parked();
++
++    let error = connect(&project, cx).await.expect_err("it waits");
++    assert!(error.contains("outside the jail"), "{error}");
++    assert_eq!(STEPS.get(), 0, "no launch step ran for it");
++
++    let_it_run(settings, root, cx);
++    let error = connect(&project, cx)
++        .await
++        .expect_err("there is no Node.js in this test");
++    assert!(!error.contains("outside the jail"), "{error}");
++    assert_eq!(STEPS.get(), 1, "past the question, on to its install");
++}
++
++fn npm_agent() -> RegistryAgent {
++    RegistryAgent::Npx(RegistryNpxAgent {
++        metadata: RegistryAgentMetadata {
++            id: AgentId::new(AGENT),
++            name: "Fake Agent".into(),
++            description: "".into(),
++            version: "1.0.0".into(),
++            repository: None,
++            website: None,
++            license_url: None,
++            icon_path: None,
++        },
++        package: "fake-agent@1.0.0".into(),
++        args: Vec::new(),
++        env: Default::default(),
++    })
++}
+diff --git a/crates/agent_servers/src/sandbox_hook_tests.rs b/crates/agent_servers/src/sandbox_hook_tests.rs
+index f7e70ae..2cace14 100644
+--- a/crates/agent_servers/src/sandbox_hook_tests.rs
++++ b/crates/agent_servers/src/sandbox_hook_tests.rs
+@@ -398,3 +398,8 @@ async fn sandbox_off_spawns_the_agent_directly(cx: &mut TestAppContext) {
+     assert_eq!(fields.get("jailed").map(String::as_str), Some("false"));
+     assert_eq!(fields.get("reason").map(String::as_str), Some("off"));
+ }
++
++// --- an agent Zeo cannot jail (0548) -----------------------------------------------------------------
++
++#[path = "sandbox_hook_outside_jail_tests.rs"]
++mod outside_jail;
+diff --git a/crates/agent_ui/src/agent_connection_store.rs b/crates/agent_ui/src/agent_connection_store.rs
+index a6e7d14..b5725b3 100644
+--- a/crates/agent_ui/src/agent_connection_store.rs
++++ b/crates/agent_ui/src/agent_connection_store.rs
+@@ -14,6 +14,7 @@ use watch::Receiver;
+ use crate::Agent;
+ 
+ mod closed_agent;
++mod outside_jail;
+ mod zeo_companion;
+ 
+ pub enum AgentConnectionEntry {
+diff --git a/crates/agent_ui/src/agent_connection_store/outside_jail.rs b/crates/agent_ui/src/agent_connection_store/outside_jail.rs
+new file mode 100644
+index 0000000..d705850
+--- /dev/null
++++ b/crates/agent_ui/src/agent_connection_store/outside_jail.rs
+@@ -0,0 +1,42 @@
++//! Zeo (0548): one connection serves every thread of an agent in a project, so a new thread on an
++//! agent that Zeo cannot jail would join a process started before the jail was turned on, or
++//! before the user took back their yes, and nothing would ask.
++
++use agent_sandbox::launch::project_root;
++use agent_sandbox::outside_jail::asks_on_next_start;
++use agent_sandbox::{AgentSandboxSettings, LaunchRegistry};
++use gpui::App;
++use settings::Settings as _;
++
++use super::{AgentConnectionEntry, AgentConnectionStore};
++use crate::Agent;
++
++impl AgentConnectionStore {
++    /// Forgets the connection a new thread of `key` may not join without asking. The threads it
++    /// serves keep it, with the lock that says so, until they restart.
++    pub(crate) fn forget_connection_that_would_ask(&mut self, key: &Agent, cx: &App) {
++        if self.would_ask(key, cx).unwrap_or(false) {
++            log::info!(
++                "agent_sandbox event=connection_replaced agent={:?} reason=outside_jail_unanswered",
++                key.id().0
++            );
++            self.entries.remove(key);
++        }
++    }
++
++    fn would_ask(&self, key: &Agent, cx: &App) -> Option<bool> {
++        let Agent::Custom { id } = key else {
++            return None;
++        };
++        // One still connecting decides by itself.
++        if !matches!(
++            self.entries.get(key)?.read(cx),
++            AgentConnectionEntry::Connected(_)
++        ) {
++            return None;
++        }
++        let record = LaunchRegistry::get(id, &project_root(&self.project, cx)?, cx)?;
++        let settings = AgentSandboxSettings::get_global(cx);
++        Some(asks_on_next_start(&record, settings))
++    }
++}
+diff --git a/crates/agent_ui/src/agent_jail_status.rs b/crates/agent_ui/src/agent_jail_status.rs
+index 9a990cb..2ca01a1 100644
+--- a/crates/agent_ui/src/agent_jail_status.rs
++++ b/crates/agent_ui/src/agent_jail_status.rs
+@@ -36,6 +36,8 @@ pub struct JailStatusSummary {
+ pub enum JailPending {
+     TurnsOn,
+     TurnsOff,
++    /// 0548: Zeo cannot jail the agent, and its next start asks the user first.
++    Asks,
+ }
+ 
+ /// The pending change for an agent started with `reason`, whose next start the settings of now
+@@ -58,6 +60,7 @@ impl JailStatusSummary {
+         let (icon, line) = match change {
+             JailPending::TurnsOn => (IconName::Lock, t!("agent-jail-status-pending-on")),
+             JailPending::TurnsOff => (IconName::LockOff, t!("agent-jail-status-pending-off")),
++            JailPending::Asks => (IconName::LockOff, t!("outside-jail-status-asks")),
+         };
+         self.icon = icon;
+         self.color = Color::Warning;
+@@ -162,6 +165,10 @@ pub fn jail_status_summary(record: &LaunchRecord, drifted: bool) -> JailStatusSu
+             lines.push(t!("agent-jail-status-not-claude").into());
+             IconName::LockOff
+         }
++        Reason::Outside => {
++            lines.push(t!("outside-jail-status").into());
++            IconName::LockOff
++        }
+     };
+ 
+     let version_warning = record
+@@ -185,7 +192,7 @@ pub fn jail_status_summary(record: &LaunchRecord, drifted: bool) -> JailStatusSu
+     }
+ 
+     let color = if version_warning.is_some()
+-        || record.reason == Reason::Remote
++        || matches!(record.reason, Reason::Remote | Reason::Outside)
+         || !record.skipped_defaults.is_empty()
+     {
+         Color::Warning
+diff --git a/crates/agent_ui/src/agent_jail_status_pending_tests.rs b/crates/agent_ui/src/agent_jail_status_pending_tests.rs
+index 0141597..3b83b0d 100644
+--- a/crates/agent_ui/src/agent_jail_status_pending_tests.rs
++++ b/crates/agent_ui/src/agent_jail_status_pending_tests.rs
+@@ -73,6 +73,29 @@ fn turning_the_jail_on_shows_a_closed_lock_in_warning_until_the_restart() {
+     );
+ }
+ 
++/// 0548: the lock of an agent Zeo cannot jail never closes; it says the next start asks.
++#[test]
++fn an_agent_that_asks_on_its_next_start_shows_an_open_lock_in_warning() {
++    for reason in [Reason::NotClaude, Reason::Outside] {
++        assert_eq!(jail_pending(reason, None), None, "no jail to turn on");
++        let summary =
++            jail_status_summary(&record(reason), true).with_pending(Some(JailPending::Asks));
++        assert_eq!(summary.icon, IconName::LockOff);
++        assert_eq!(summary.color, Color::Warning);
++        assert!(
++            summary.lines[0].contains("its next start asks you first"),
++            "{:?}",
++            summary.lines
++        );
++        assert!(
++            summary
++                .lines
++                .iter()
++                .all(|line| line.as_ref() != drifted_line())
++        );
++    }
++}
++
+ #[test]
+ fn turning_the_jail_off_shows_an_open_lock_in_warning() {
+     let summary =
+diff --git a/crates/agent_ui/src/agent_jail_status_tests.rs b/crates/agent_ui/src/agent_jail_status_tests.rs
+index bf02053..0649c40 100644
+--- a/crates/agent_ui/src/agent_jail_status_tests.rs
++++ b/crates/agent_ui/src/agent_jail_status_tests.rs
+@@ -258,6 +258,22 @@ mod icon {
+         );
+     }
+ 
++    /// 0548: running outside the jail by the user's own answer is a warning, not a detail.
++    #[test]
++    fn agent_jail_status_outside_the_jail_is_open_and_warns() {
++        let outside = jail_status_summary(&record("/w/app", Reason::Outside, None), false);
++        assert_eq!(outside.icon, IconName::LockOff);
++        assert_eq!(outside.color, Color::Warning);
++        assert!(
++            has(
++                &outside.lines,
++                "You let this agent run outside the jail, with access to your whole machine."
++            ),
++            "{:?}",
++            outside.lines
++        );
++    }
++
+     #[test]
+     fn agent_jail_status_memory_port_unsupported_adds_the_r3_10_line() {
+         let sentence =
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index 717871f..46788f9 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -5390,7 +5390,10 @@ impl AgentPanel {
+             .iter()
+             .filter(|(id, view)| {
+                 let view = view.read(cx);
+-                if view.has_pending_selections() || view.has_saved_input() {
++                if view.has_pending_selections()
++                    || view.has_saved_input()
++                    || view.has_unsent_opening()
++                {
+                     return false;
+                 }
+                 let Some(thread_view) = view.root_thread_view() else {
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index cc45ef2..c199a4e 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -109,6 +109,7 @@ pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis
+ pub(crate) mod elicitation;
+ mod empty_thread;
+ mod message_queue;
++mod outside_jail;
+ mod sent_history;
+ mod session_stats;
+ mod sub_thread_header;
+@@ -901,6 +902,8 @@ pub struct ConversationView {
+     /// The panel's tasks card, which this conversation's thread on screen draws at its
+     /// bottom while the card is docked there (Zeo next §6.19). Set by the panel.
+     pub(crate) tasks_card: Option<Entity<crate::tasks_card::TasksCard>>,
++    /// Zeo (0548): the agent's start waits for the user to let it run outside the jail.
++    outside_jail: Option<outside_jail::WaitingStart>,
+     _subscriptions: Vec<Subscription>,
+ }
+ 
+@@ -1303,6 +1306,7 @@ impl ConversationView {
+             request_elicitation_form_states: HashMap::default(),
+             sub_thread: Default::default(),
+             tasks_card: None,
++            outside_jail: None,
+             _subscriptions: subscriptions,
+             focus_handle: cx.focus_handle(),
+         }
+@@ -1518,9 +1522,12 @@ impl ConversationView {
+                 cx,
+             );
+         }
++        self.stay_for_outside_jail_question(window, cx);
+         let session_id = self
+             .root_thread_view()
+             .map(|view| view.read(cx).thread.read(cx).session_id().clone());
++        let kept = self.session_kept_outside_jail(cx);
++        let session_id = session_id.filter(|_| kept.is_none());
+         let carry = session_id.and_then(|session_id| {
+             crate::agent_jail_restart::plan_carry(
+                 &self.agent.agent_id(),
+@@ -1532,7 +1539,7 @@ impl ConversationView {
+         cx.spawn_in(window, async move |this, cx| {
+             let resumable = match carry {
+                 Some(carry) => carry.await,
+-                None => false,
++                None => kept.unwrap_or(false),
+             };
+             log::info!("agent_sandbox event=restart_for_jail resume={resumable}");
+             this.update_in(cx, |this, window, cx| {
+@@ -1605,7 +1612,11 @@ impl ConversationView {
+             work_dirs,
+             title,
+             self.project.clone(),
+-            initial_content,
++            // Zeo (0548): what a start that waited for the user's answer was given.
++            self.outside_jail
++                .take()
++                .and_then(outside_jail::WaitingStart::into_opening)
++                .or(initial_content),
+             AgentThreadSource::AgentPanel,
+             // Explicit retries, including after a successful login, must reach the agent
+             // even if its last reported snapshot still says signed out.
+@@ -1659,6 +1670,7 @@ impl ConversationView {
+                 )
+             } else {
+                 let entry = connection_store.update(cx, |store, cx| {
++                    store.forget_connection_that_would_ask(&connection_key, cx);
+                     store.request_connection(connection_key, agent, cx)
+                 });
+                 let result = entry.read(cx).wait_for_connection();
+@@ -1690,6 +1702,11 @@ impl ConversationView {
+                 Ok(AgentConnectedState { connection, .. }) => connection,
+                 Err(err) => {
+                     this.update_in(cx, |this, window, cx| {
++                        let opened = (existing_session.is_some(), initial_content);
++                        let Some(err) = this.wait_for_outside_jail_answer(err, opened, window, cx)
++                        else {
++                            return;
++                        };
+                         this.handle_load_error(err, window, cx);
+                         cx.notify();
+                     })
+@@ -2256,7 +2273,8 @@ impl ConversationView {
+         // This handles the case where a thread is restored before authentication completes.
+         let should_retry = match &self.server_state {
+             ServerState::Loading { .. } | ServerState::SubThreadUnavailable => false,
+-            ServerState::LoadError { .. } => true,
++            // Zeo (0548): it waits for the user, whom no change of the agents answers for.
++            ServerState::LoadError { .. } => self.outside_jail.is_none(),
+             ServerState::Connected(connected) => {
+                 connected.auth_state.is_ok() && connected.has_thread_error(cx)
+             }
+@@ -2289,6 +2307,9 @@ impl ConversationView {
+     }
+ 
+     pub fn title(&self, cx: &App) -> SharedString {
++        if let Some(title) = self.outside_jail_title() {
++            return title;
++        }
+         match &self.server_state {
+             ServerState::Connected(view) => view
+                 .active_view()
+@@ -3805,6 +3826,9 @@ impl ConversationView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> AnyElement {
++        if let Some(waiting) = self.render_outside_jail_wait(cx) {
++            return waiting;
++        }
+         let (title, message) = match e {
+             LoadError::Unsupported {
+                 command: path,
+diff --git a/crates/agent_ui/src/conversation_view/empty_thread.rs b/crates/agent_ui/src/conversation_view/empty_thread.rs
+index 63956dd..c03c408 100644
+--- a/crates/agent_ui/src/conversation_view/empty_thread.rs
++++ b/crates/agent_ui/src/conversation_view/empty_thread.rs
+@@ -84,10 +84,12 @@ impl ConversationView {
+     }
+ 
+     /// Whether a thread that is not open holds something all the same: the session of a thread
+-    /// with messages, or text that waits in the store.
++    /// with messages, text that waits in the store, or what it was opened with while its agent
++    /// waits for the user (0548).
+     pub(crate) fn holds_content_unopened(&self, cx: &App) -> bool {
+         self.root_thread_view().is_none()
+             && (self.root_session_id.is_some()
++                || self.has_unsent_opening()
+                 || draft_prompt_store::draft_has_user_content(
+                     self.thread_id,
+                     std::iter::empty::<&Entity<Workspace>>(),
+diff --git a/crates/agent_ui/src/conversation_view/outside_jail.rs b/crates/agent_ui/src/conversation_view/outside_jail.rs
+new file mode 100644
+index 0000000..676f17b
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/outside_jail.rs
+@@ -0,0 +1,214 @@
++//! Zeo (0548): a thread whose agent waits for the user. The project's jail is on, Zeo cannot jail
++//! the agent and the user has not let it run outside (`agent_sandbox::outside_jail`), so its start
++//! was refused.
++//!
++//! The thread says what it waits for in place of an error, and opens the question by itself only
++//! for a user who is in it: a restored thread, a draft or a sub-thread in the background waits in
++//! silence. The start the answer allows gets what the thread was opened with.
++
++use std::path::PathBuf;
++
++use acp_thread::LoadError;
++use agent_sandbox::launch::{LaunchRecord, Reason, project_root};
++use agent_sandbox::outside_jail::{self, OutsideJail};
++use agent_sandbox::{AgentSandboxSettings, LaunchRegistry};
++use gpui::{AnyElement, App, Context, SharedString, Subscription, Task, Window};
++use settings::{Settings as _, SettingsStore};
++use ui::{Button, Callout, IconName, Severity, prelude::*};
++use util::ResultExt as _;
++use zeo_i18n::t;
++
++use super::{ConversationView, ServerState};
++use crate::AgentInitialContent;
++
++/// What a thread keeps while its agent waits.
++pub(super) struct WaitingStart {
++    /// The project root the agent was refused in.
++    root: PathBuf,
++    /// The question opened by itself once: from then on only the card's button opens it.
++    asked: bool,
++    /// The question on screen.
++    question: Option<Task<()>>,
++    /// Whether the start goes on with a session the thread already has.
++    resumes: bool,
++    /// What the thread was opened with, a message to send at once included.
++    opening: Option<AgentInitialContent>,
++    _subscriptions: [Subscription; 2],
++}
++
++impl WaitingStart {
++    pub(super) fn into_opening(self) -> Option<AgentInitialContent> {
++        self.opening
++    }
++}
++
++impl ConversationView {
++    /// Takes over a start refused for want of the user's answer, with what it was to open: whether
++    /// a session the thread already has, and the content for the composer. Any other failure is
++    /// given back.
++    pub(super) fn wait_for_outside_jail_answer(
++        &mut self,
++        error: LoadError,
++        (resumes, opening): (bool, Option<AgentInitialContent>),
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Option<LoadError> {
++        let agent_id = self.agent.agent_id();
++        let Some(root) = project_root(&self.project, cx)
++            .filter(|root| outside_jail::refused_start(&agent_id, root, cx).is_some())
++        else {
++            return Some(error);
++        };
++        let focus_handle = self.focus_handle.clone();
++        self.outside_jail = Some(WaitingStart {
++            root,
++            asked: false,
++            question: None,
++            resumes,
++            opening,
++            _subscriptions: [
++                cx.observe_global_in::<SettingsStore>(window, Self::start_once_allowed),
++                cx.on_focus_in(&focus_handle, window, |_, window, cx| {
++                    // The dialog takes the focus: after this focus change, not within it.
++                    cx.defer_in(window, Self::ask_if_user_is_here);
++                }),
++            ],
++        });
++        self.set_server_state(ServerState::LoadError { error }, cx);
++        self.start_once_allowed(window, cx);
++        self.ask_if_user_is_here(window, cx);
++        None
++    }
++
++    /// Starts the agent when the settings of now let it: the user answered here, in another thread
++    /// or in the settings file, or turned the jail off.
++    fn start_once_allowed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(waiting) = &self.outside_jail else {
++            return;
++        };
++        let answer = outside_jail::refused_start(&self.agent.agent_id(), &waiting.root, cx);
++        if answer != Some(OutsideJail::Unanswered) {
++            self.reset_with(waiting.resumes, window, cx);
++        }
++    }
++
++    /// Opens the question by itself, once, for a user who is in this thread: it has the keyboard
++    /// focus, in the window they are working in.
++    fn ask_if_user_is_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let asked = self.outside_jail.as_ref().is_none_or(|start| start.asked);
++        if !asked && window.is_window_active() && self.focus_handle.contains_focused(window, cx) {
++            self.ask_to_run_outside_jail(window, cx);
++        }
++    }
++
++    fn ask_to_run_outside_jail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let agent_id = self.agent.agent_id();
++        let label = self.outside_jail_label(cx);
++        let Some(waiting) = self
++            .outside_jail
++            .as_mut()
++            .filter(|start| start.question.is_none())
++        else {
++            return;
++        };
++        waiting.asked = true;
++        let root = waiting.root.clone();
++        let answer = outside_jail::confirm_run_outside(&label, &root, window, cx);
++        waiting.question = Some(cx.spawn_in(window, async move |this, cx| {
++            let allowed = answer.await
++                && match cx.update(|_, cx| outside_jail::allow(&root, &agent_id, cx)) {
++                    Ok(saved) => saved.await,
++                    Err(_) => false,
++                };
++            this.update_in(cx, |this, window, cx| {
++                // Gone already when the settings' own notice of the answer started the agent.
++                if let Some(waiting) = &mut this.outside_jail {
++                    waiting.question = None;
++                    let resumes = waiting.resumes;
++                    if allowed {
++                        this.reset_with(resumes, window, cx);
++                    }
++                }
++            })
++            .log_err();
++        }));
++    }
++
++    fn outside_jail_label(&self, cx: &App) -> String {
++        let agent_id = self.agent.agent_id();
++        let name = self
++            .agent_server_store
++            .read(cx)
++            .agent_display_name(&agent_id);
++        outside_jail::agent_label(name.as_deref(), &agent_id)
++    }
++
++    /// Whether what the thread was opened with still waits to reach its agent: the panel does not
++    /// release such a thread to stay under its cap of idle ones.
++    pub(crate) fn has_unsent_opening(&self) -> bool {
++        self.outside_jail
++            .as_ref()
++            .is_some_and(|start| start.opening.is_some())
++    }
++
++    /// How this thread's agent was last started.
++    fn launch_record(&self, cx: &App) -> Option<LaunchRecord> {
++        LaunchRegistry::get(
++            &self.agent.agent_id(),
++            &project_root(&self.project, cx)?,
++            cx,
++        )
++    }
++
++    /// The restart the user asked for in this window ends in the question: the thread takes the
++    /// focus its composer is about to lose, so it asks at once.
++    pub(super) fn stay_for_outside_jail_question(&self, window: &mut Window, cx: &mut App) {
++        let asks = self.launch_record(cx).is_some_and(|record| {
++            outside_jail::asks_on_next_start(&record, AgentSandboxSettings::get_global(cx))
++        });
++        if asks && window.is_window_active() {
++            self.focus_handle.focus(window, cx);
++        }
++    }
++
++    /// Whether a restart goes on with the session of an agent Zeo cannot jail: it keeps its
++    /// sessions in a folder of its own, jail or no jail, once a message was sent. `None` for an
++    /// agent Zeo jails, whose transcript may have to move (`agent_jail_restart`).
++    pub(super) fn session_kept_outside_jail(&self, cx: &App) -> Option<bool> {
++        let record = self.launch_record(cx)?;
++        matches!(record.reason, Reason::NotClaude | Reason::Outside).then(|| {
++            self.root_thread(cx)
++                .is_some_and(|thread| !thread.read(cx).is_draft_thread())
++        })
++    }
++
++    pub(super) fn outside_jail_title(&self) -> Option<SharedString> {
++        self.outside_jail
++            .is_some()
++            .then(|| t!("outside-jail-waiting-title").into())
++    }
++
++    /// What the thread shows in place of the refusal's error.
++    pub(super) fn render_outside_jail_wait(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
++        self.outside_jail.as_ref()?;
++        let agent = self.outside_jail_label(cx);
++        Some(
++            Callout::new()
++                .severity(Severity::Warning)
++                .icon(IconName::LockOff)
++                .title(t!("outside-jail-waiting-title"))
++                .description(t!("outside-jail-waiting-text", agent = agent.as_str()))
++                .actions_slot(div().debug_selector(|| "outside-jail-decide".into()).child(
++                    Button::new("outside-jail-decide", t!("outside-jail-waiting-decide")).on_click(
++                        cx.listener(|this, _, window, cx| {
++                            this.ask_to_run_outside_jail(window, cx);
++                        }),
++                    ),
++                ))
++                .into_any_element(),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/agent_ui/src/conversation_view/outside_jail/tests.rs b/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
+new file mode 100644
+index 0000000..acff9af
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
+@@ -0,0 +1,405 @@
++//! 0548: a thread whose agent Zeo cannot jail waits for the user, asks only a user who is in it,
++//! and starts with what it was opened with. Filter: `conversation_view::outside_jail`.
++
++use std::any::Any;
++use std::path::Path;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use acp_thread::{AgentConnection, StubAgentConnection};
++use agent_client_protocol::v2::schema as acp_v2;
++use agent_sandbox::launch::{LaunchDecision, plan};
++use agent_servers::{AgentServer, AgentServerDelegate};
++use fs::{FakeFs, Fs};
++use gpui::{Entity, Modifiers, TestAppContext, UpdateGlobal as _, VisualTestContext};
++use project::Project;
++use project::agent_server_store::{AgentId, AgentServerCommand};
++use serde_json::{Value, json};
++use workspace::MultiWorkspace;
++
++use super::*;
++use crate::agent_panel::AgentThread;
++use crate::conversation_view::tests::init_test;
++use crate::test_support::send_message;
++use crate::{Agent, AgentPanel, AgentThreadSource};
++
++const CODEX: &str = "codex-acp";
++const ROOT: &str = "/project";
++
++/// An agent Zeo cannot jail, started as `CustomAgentServer` starts one, up to its process: the
++/// starts that went through are counted.
++#[derive(Clone)]
++struct FakeCodex {
++    starts: Arc<AtomicUsize>,
++    connection: StubAgentConnection,
++}
++
++impl AgentServer for FakeCodex {
++    fn logo(&self) -> IconName {
++        IconName::AiOpenAi
++    }
++
++    fn agent_id(&self) -> AgentId {
++        CODEX.into()
++    }
++
++    fn connect(
++        &self,
++        _delegate: AgentServerDelegate,
++        project: Entity<Project>,
++        cx: &mut App,
++    ) -> Task<gpui::Result<Rc<dyn AgentConnection>>> {
++        let codex = self.clone();
++        cx.spawn(async move |cx| {
++            let agent_id = codex.agent_id();
++            outside_jail::check_before_start(&agent_id, &project, cx).await?;
++            let command = AgentServerCommand {
++                path: "/usr/bin/codex-acp".into(),
++                args: Vec::new(),
++                env: None,
++            };
++            match plan(agent_id, &project, command, &Default::default(), cx)
++                .await
++                .decision
++            {
++                LaunchDecision::Unchanged(record) => {
++                    cx.update(|cx| LaunchRegistry::register(record, cx));
++                    codex.starts.fetch_add(1, Ordering::SeqCst);
++                    Ok(Rc::new(codex.connection) as Rc<dyn AgentConnection>)
++                }
++                LaunchDecision::Refused(error) => Err(error.into()),
++                LaunchDecision::Jailed(..) => anyhow::bail!("Zeo cannot jail it"),
++            }
++        })
++    }
++
++    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
++        self
++    }
++}
++
++struct Harness {
++    panel: Entity<AgentPanel>,
++    fs: Arc<FakeFs>,
++    codex: FakeCodex,
++}
++
++impl Harness {
++    /// A window on `/project` with the agent panel open, its jail on or off.
++    async fn new(jail_on: bool, cx: &mut TestAppContext) -> (Self, VisualTestContext) {
++        init_test(cx);
++        let fs = FakeFs::new(cx.executor());
++        cx.update(|cx| {
++            agent::ThreadStore::init_global(cx);
++            language_model::LanguageModelRegistry::test(cx);
++            <dyn Fs>::set_global(fs.clone(), cx);
++        });
++        fs.insert_tree(ROOT, json!({ "file.txt": "" })).await;
++        fs.create_dir(paths::config_dir())
++            .await
++            .expect("the config folder");
++        let project = Project::test(fs.clone(), [Path::new(ROOT)], cx).await;
++        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
++        let workspace = window
++            .read_with(cx, |window, _| window.workspace().clone())
++            .expect("a workspace");
++        let mut cx = VisualTestContext::from_window(window.into(), cx);
++        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
++        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
++            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
++            workspace.add_panel(panel.clone(), window, cx);
++            workspace.focus_panel::<AgentPanel>(window, cx);
++            panel
++        });
++        let harness = Self {
++            panel,
++            fs,
++            codex: FakeCodex {
++                starts: Default::default(),
++                connection: StubAgentConnection::new().with_supports_load_session(true),
++            },
++        };
++        harness
++            .write_settings(json!({ "enabled": jail_on }), &mut cx)
++            .await;
++        (harness, cx)
++    }
++
++    /// The user's settings file, and what Zeo reads of it.
++    async fn write_settings(&self, sandbox: Value, cx: &mut VisualTestContext) {
++        let text = json!({ "agent_sandbox": sandbox }).to_string();
++        self.fs
++            .insert_file(paths::settings_file(), text.clone().into_bytes())
++            .await;
++        cx.update(|_, cx| {
++            SettingsStore::update_global(cx, |store, cx| {
++                store
++                    .set_user_settings(&text, cx)
++                    .result()
++                    .expect("user settings parse");
++            });
++        });
++        cx.run_until_parked();
++    }
++
++    /// The agents the user lets run outside this project's jail.
++    async fn answer(&self) -> Value {
++        let text = self
++            .fs
++            .load(paths::settings_file())
++            .await
++            .expect("the settings file");
++        let settings: Value = serde_json_lenient::from_str(&text).expect("settings JSON");
++        settings["agent_sandbox"]["projects"][ROOT]["unjailed_agents"].clone()
++    }
++
++    /// A thread nobody has gone to yet: restored, or opened by a sub-thread.
++    fn open(&self, opening: Option<&str>, cx: &mut VisualTestContext) -> AgentThread {
++        let opening = opening.map(|text| AgentInitialContent::ContentBlock {
++            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))],
++            auto_submit: false,
++        });
++        let server = Rc::new(self.codex.clone());
++        let thread = self.panel.update_in(cx, |panel, window, cx| {
++            panel.create_agent_thread_with_server(
++                Agent::Custom { id: CODEX.into() },
++                Some(server),
++                None,
++                None,
++                None,
++                opening,
++                None,
++                AgentThreadSource::AgentPanel,
++                window,
++                cx,
++            )
++        });
++        cx.run_until_parked();
++        thread
++    }
++
++    fn show(
++        &self,
++        thread: AgentThread,
++        focus: bool,
++        cx: &mut VisualTestContext,
++    ) -> Entity<ConversationView> {
++        let view = self.panel.update_in(cx, |panel, window, cx| {
++            panel.show_agent_thread(thread, focus, window, cx)
++        });
++        cx.run_until_parked();
++        view
++    }
++
++    /// New Thread: opened by the user, who is in it.
++    fn new_thread(&self, cx: &mut VisualTestContext) -> Entity<ConversationView> {
++        let thread = self.open(None, cx);
++        self.show(thread, true, cx)
++    }
++
++    /// The thread's row in the sidebar, clicked.
++    fn go_back_to(&self, view: &Entity<ConversationView>, cx: &mut VisualTestContext) {
++        let thread_id = view.read_with(cx, |view, _| view.thread_id);
++        self.panel.update_in(cx, |panel, window, cx| {
++            panel.load_agent_thread(
++                Agent::Custom { id: CODEX.into() },
++                thread_id,
++                None,
++                None,
++                true,
++                AgentThreadSource::AgentPanel,
++                window,
++                cx,
++            );
++        });
++        cx.run_until_parked();
++    }
++
++    fn starts(&self) -> usize {
++        self.codex.starts.load(Ordering::SeqCst)
++    }
++}
++
++fn go_to(view: &Entity<ConversationView>, cx: &mut VisualTestContext) {
++    cx.focus(view);
++    cx.run_until_parked();
++}
++
++fn answer(button: &str, cx: &mut VisualTestContext) {
++    cx.simulate_prompt_answer(button);
++    cx.run_until_parked();
++}
++
++fn waits(view: &Entity<ConversationView>, cx: &VisualTestContext) -> bool {
++    view.read_with(cx, |view, cx| {
++        let waits = view.title(cx) == "Waiting for Your Answer";
++        assert_eq!(waits, view.outside_jail.is_some());
++        assert_eq!(waits, view.active_thread().is_none(), "nothing in between");
++        waits
++    })
++}
++
++fn session(view: &Entity<ConversationView>, cx: &VisualTestContext) -> acp_v2::SessionId {
++    view.read_with(cx, |view, _| view.root_session_id.clone())
++        .expect("a session")
++}
++
++#[gpui::test]
++async fn outside_jail_a_new_thread_asks_and_no_starts_nothing(cx: &mut TestAppContext) {
++    let (harness, mut cx) = Harness::new(true, cx).await;
++    let cx = &mut cx;
++    let view = harness.new_thread(cx);
++    let (question, detail) = cx.pending_prompt().expect("it asks before it starts");
++    assert!(question.contains(CODEX), "{question}");
++    assert!(question.contains("project"), "{question}");
++    assert!(detail.contains("your whole machine"), "{detail}");
++
++    answer("Cancel", cx);
++    assert_eq!(harness.starts(), 0);
++    assert_eq!(harness.answer().await, Value::Null, "No is not remembered");
++    assert!(waits(&view, cx), "the thread says what it waits for");
++    assert!(!cx.has_pending_prompt(), "and does not insist");
++
++    // Neither leaving and coming back, nor a change of the installed agents, asks again.
++    cx.update(|window, cx| window.blur(cx));
++    cx.run_until_parked();
++    go_to(&view, cx);
++    view.update(cx, |view, cx| {
++        view.agent_server_store
++            .update(cx, |_, cx| cx.emit(project::AgentServersUpdated));
++    });
++    cx.run_until_parked();
++    assert!(!cx.has_pending_prompt());
++    assert!(waits(&view, cx));
++
++    let button = cx.debug_bounds("outside-jail-decide").expect("the button");
++    cx.simulate_click(button.center(), Modifiers::none());
++    cx.run_until_parked();
++    assert!(cx.has_pending_prompt(), "the card's button does");
++    answer("Run Outside the Jail", cx);
++    assert_eq!(harness.starts(), 1);
++    assert!(!waits(&view, cx));
++    assert_eq!(harness.answer().await, json!([CODEX]));
++
++    harness.new_thread(cx);
++    assert!(!cx.has_pending_prompt(), "a yes is not asked for again");
++}
++
++#[gpui::test]
++async fn outside_jail_the_background_waits_in_silence(cx: &mut TestAppContext) {
++    let (harness, mut cx) = Harness::new(true, cx).await;
++    let cx = &mut cx;
++    let never_shown = harness.open(None, cx);
++    let restored = harness.open(None, cx);
++    let restored = harness.show(restored, false, cx);
++    assert!(waits(&restored, cx));
++    assert!(!cx.has_pending_prompt(), "nobody went to it yet");
++    assert_eq!(harness.starts(), 0);
++
++    go_to(&restored, cx);
++    assert!(cx.has_pending_prompt(), "now the user is in it");
++    answer("Cancel", cx);
++
++    cx.deactivate_window();
++    let view = harness.show(never_shown, true, cx);
++    assert!(waits(&view, cx));
++    assert!(!cx.has_pending_prompt(), "the user is in another window");
++    cx.update(|window, _| window.activate_window());
++    cx.run_until_parked();
++    assert!(cx.has_pending_prompt(), "and is back");
++    answer("Cancel", cx);
++    assert_eq!(harness.starts(), 0);
++}
++
++#[gpui::test]
++async fn outside_jail_yes_starts_every_thread_that_waits(cx: &mut TestAppContext) {
++    let (harness, mut cx) = Harness::new(true, cx).await;
++    let cx = &mut cx;
++    let opened = harness.open(Some("Fix the build"), cx);
++    let opened = harness.show(opened, false, cx);
++    opened.read_with(cx, |view, cx| {
++        assert!(view.has_unsent_opening(), "the panel keeps it");
++        let kept = view.holds_content_unopened(cx);
++        assert!(kept, "and New Thread with another agent does not delete it");
++    });
++    let front = harness.new_thread(cx);
++    answer("Run Outside the Jail", cx);
++    assert!(!waits(&front, cx));
++    assert!(!waits(&opened, cx));
++    assert_eq!(harness.starts(), 1, "one process serves the project");
++    let composer = opened.read_with(cx, |view, cx| {
++        let thread = view.active_thread().expect("a thread").read(cx);
++        thread.message_editor.read(cx).text(cx)
++    });
++    assert_eq!(
++        composer, "Fix the build",
++        "what it was opened with is there"
++    );
++}
++
++#[gpui::test]
++async fn outside_jail_an_answer_given_elsewhere_starts_it(cx: &mut TestAppContext) {
++    for settings in [
++        json!({ "enabled": false }),
++        json!({ "enabled": true, "projects": { ROOT: { "unjailed_agents": [CODEX] } } }),
++    ] {
++        let (harness, mut cx) = Harness::new(true, cx).await;
++        let cx = &mut cx;
++        let thread = harness.open(None, cx);
++        let view = harness.show(thread, false, cx);
++        harness
++            .write_settings(json!({ "enabled": true, "mask_host": false }), cx)
++            .await;
++        assert!(waits(&view, cx), "another setting is no answer");
++        harness.write_settings(settings, cx).await;
++        assert!(!waits(&view, cx));
++        assert_eq!(harness.starts(), 1);
++        assert!(!cx.has_pending_prompt());
++    }
++}
++
++/// The jail is turned on while the agent runs outside it: the thread it serves goes on, a new one
++/// asks, and the lock restarts into the question.
++#[gpui::test]
++async fn outside_jail_a_running_agent_does_not_carry_new_threads_past_the_question(
++    cx: &mut TestAppContext,
++) {
++    let (harness, mut cx) = Harness::new(false, cx).await;
++    let cx = &mut cx;
++    let running = harness.new_thread(cx);
++    assert!(!waits(&running, cx), "the jail is off: nothing to ask");
++    send_message(&harness.panel, cx);
++    let unused = harness.new_thread(cx);
++    assert_eq!(harness.starts(), 1);
++
++    harness.write_settings(json!({ "enabled": true }), cx).await;
++    assert!(!waits(&running, cx), "a turn is never cut by a setting");
++    let new = harness.new_thread(cx);
++    assert!(cx.has_pending_prompt());
++    answer("Cancel", cx);
++    assert!(waits(&new, cx));
++    assert!(!waits(&running, cx));
++    assert_eq!(harness.starts(), 1);
++
++    for (view, keeps_session) in [(&running, true), (&unused, false)] {
++        harness.go_back_to(view, cx);
++        let before = session(view, cx);
++        view.update_in(cx, |view, window, cx| view.restart_for_jail(window, cx));
++        cx.run_until_parked();
++        assert!(waits(view, cx));
++        assert!(cx.has_pending_prompt(), "the click asked for this start");
++        answer("Cancel", cx);
++        view.update_in(cx, |view, window, cx| {
++            view.ask_to_run_outside_jail(window, cx)
++        });
++        answer("Run Outside the Jail", cx);
++        assert!(!waits(view, cx));
++        assert_eq!(
++            session(view, cx) == before,
++            keeps_session,
++            "a used thread goes on, an empty one has nothing to resume"
++        );
++        harness.write_settings(json!({ "enabled": true }), cx).await;
++    }
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 8c957b5..bc5b200 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -7608,7 +7608,12 @@ impl ThreadView {
+                 &record,
+                 agent_sandbox::AgentSandboxSettings::get_global(cx),
+             ),
+-        );
++        )
++        .or_else(|| {
++            let settings = agent_sandbox::AgentSandboxSettings::get_global(cx);
++            agent_sandbox::outside_jail::asks_on_next_start(&record, settings)
++                .then_some(crate::agent_jail_status::JailPending::Asks)
++        });
+         // §6.63: the cores this jail reserved, and whether it shares them.
+         let reservation = agent_sandbox::LaunchRegistry::get_with_id(&self.agent_id, &root, cx)
+             .and_then(|(launch_id, _)| {
+diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
+index eb42385..2d0230c 100644
+--- a/crates/settings_content/src/settings_content.rs
++++ b/crates/settings_content/src/settings_content.rs
+@@ -764,6 +764,12 @@ pub struct AgentSandboxProjectSettingsContent {
+     pub ro_maps: Option<Vec<String>>,
+     /// Allowed hosts added after the defaults.
+     pub allow_hosts: Option<Vec<String>>,
++    /// The external agents you let run outside this project's jail, by agent id. Zeo can jail
++    /// only the Claude agents: while the jail is on, any other one asks before it starts, and
++    /// your yes is kept here. The Claude agents stay in the jail whatever this says.
++    ///
++    /// Default: [] (each asks)
++    pub unjailed_agents: Option<Vec<String>>,
+     /// Limits for this project, each replacing the default it names.
+     pub limits: Option<AgentSandboxLimitsContent>,
+     /// This project's choice of `agent_sandbox.mask_host`. Unset follows the default.
+diff --git a/crates/settings_ui/src/pages/agent_jail_outside.rs b/crates/settings_ui/src/pages/agent_jail_outside.rs
+new file mode 100644
+index 0000000..9e8ac92
+--- /dev/null
++++ b/crates/settings_ui/src/pages/agent_jail_outside.rs
+@@ -0,0 +1,68 @@
++//! Zeo (0548): This Project › Agents Outside the Jail on the Agent Sandbox (kekkai) page -- the
++//! agents Zeo cannot jail that the user lets run in the project, each with the way to take that
++//! back.
++
++use std::path::Path;
++
++use agent_sandbox::outside_jail::take_back;
++use ui::prelude::*;
++use zeo_i18n::t;
++
++use super::muted_label;
++
++/// The block, shown only while the project has such an agent. They are named by the id the
++/// settings keep the answer under.
++pub(super) fn render_outside_agents(
++    root: &Path,
++    agents: &[String],
++    cx: &App,
++) -> Option<AnyElement> {
++    if agents.is_empty() {
++        return None;
++    }
++    let rows = agents.iter().enumerate().map(|(index, agent)| {
++        let (root, id) = (root.to_path_buf(), agent.clone());
++        h_flex()
++            .gap_2()
++            .child(
++                Icon::new(IconName::LockOff)
++                    .size(IconSize::Small)
++                    .color(Color::Warning),
++            )
++            .child(
++                Label::new(agent.clone())
++                    .size(LabelSize::Small)
++                    .buffer_font(cx),
++            )
++            .child(
++                div()
++                    .debug_selector(move || format!("outside-jail-take-back-{index}"))
++                    .child(
++                        Button::new(
++                            ("outside-jail-take-back", index),
++                            t!("outside-jail-page-take-back"),
++                        )
++                        .style(ButtonStyle::Outlined)
++                        .size(ButtonSize::Medium)
++                        .tab_index(0_isize)
++                        .on_click(move |_, _, cx| take_back(&root, &id, cx).detach()),
++                    ),
++            )
++    });
++    Some(
++        v_flex()
++            .gap_2()
++            .child(
++                v_flex()
++                    .gap_0p5()
++                    .child(Label::new(t!("outside-jail-page-title")))
++                    .child(muted_label(t!("outside-jail-page-description"))),
++            )
++            .children(rows)
++            .into_any_element(),
++    )
++}
++
++#[cfg(test)]
++#[path = "agent_jail_outside_tests.rs"]
++mod agent_jail_outside_tests;
+diff --git a/crates/settings_ui/src/pages/agent_jail_outside_tests.rs b/crates/settings_ui/src/pages/agent_jail_outside_tests.rs
+new file mode 100644
+index 0000000..a8b3c6f
+--- /dev/null
++++ b/crates/settings_ui/src/pages/agent_jail_outside_tests.rs
+@@ -0,0 +1,67 @@
++//! 0548: This Project › Agents Outside the Jail. Filter: `agent_jail_outside`.
++
++use agent_sandbox::AgentSandboxSettings;
++use fs::Fs;
++use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
++use serde_json::{Value, json};
++use settings::Settings as _;
++
++use super::super::agent_jail_page_harness::{draw_jail_sub_page, open_jail_sub_page};
++use super::super::render_agent_jail_page;
++
++async fn open(project: Value, cx: &mut TestAppContext) -> &mut VisualTestContext {
++    let user = json!({ "agent_sandbox": {
++        "enabled": true,
++        "ai_jail_path": "/nonexistent/ai-jail",
++        "projects": { "/project": project },
++    } });
++    let (_window, cx) = open_jail_sub_page(
++        user.clone(),
++        "Agent Sandbox (kekkai)",
++        zed_actions::AGENT_JAIL_SETTINGS_PATH,
++        render_agent_jail_page,
++        size(px(900.), px(4000.)),
++        cx,
++    )
++    .await;
++    let fs = cx.update(|_, cx| <dyn Fs>::global(cx));
++    fs.create_dir(paths::config_dir())
++        .await
++        .expect("the config folder");
++    fs.atomic_write(paths::settings_file().clone(), user.to_string())
++        .await
++        .expect("the settings file");
++    cx
++}
++
++fn agents(cx: &mut VisualTestContext) -> Vec<String> {
++    cx.update(|_, cx| {
++        let settings = AgentSandboxSettings::get_global(cx);
++        settings.projects["/project"].unjailed_agents.clone()
++    })
++}
++
++#[gpui::test]
++async fn agent_jail_outside_each_agent_can_be_taken_back(cx: &mut TestAppContext) {
++    let cx = open(json!({ "unjailed_agents": ["codex-acp", "gemini"] }), cx).await;
++    for (left, first) in [(vec!["gemini"], "codex-acp"), (Vec::new(), "gemini")] {
++        assert_eq!(agents(cx)[0], first);
++        let button = cx
++            .debug_bounds("outside-jail-take-back-0")
++            .expect("its button");
++        cx.simulate_click(button.center(), Modifiers::none());
++        draw_jail_sub_page(cx);
++        assert_eq!(agents(cx), left);
++    }
++    assert!(
++        cx.debug_bounds("outside-jail-take-back-0").is_none(),
++        "nothing left to show"
++    );
++}
++
++#[gpui::test]
++async fn agent_jail_outside_is_silent_without_an_answer(cx: &mut TestAppContext) {
++    let cx = open(json!({ "enabled": true }), cx).await;
++    assert!(cx.debug_bounds("agent-jail-page").is_some());
++    assert!(cx.debug_bounds("outside-jail-take-back-0").is_none());
++}
+diff --git a/crates/settings_ui/src/pages/agent_jail_page.rs b/crates/settings_ui/src/pages/agent_jail_page.rs
+index 65cca92..65cfe9c 100644
+--- a/crates/settings_ui/src/pages/agent_jail_page.rs
++++ b/crates/settings_ui/src/pages/agent_jail_page.rs
+@@ -1215,6 +1215,9 @@ pub(crate) fn render_agent_jail_page(
+             // 0407: the root `.git` 0405 screens, and the way to trust it.
+             let project_repository = agent_sandbox::git_reach::untrusted_root_git(root, cx)
+                 .map(|untrusted| agent_jail_root_git::render_project_repository(untrusted, cx));
++            // 0548: the agents Zeo cannot jail that the user lets run here.
++            let outside_agents =
++                agent_jail_outside::render_outside_agents(root, &own.unjailed_agents, cx);
+             let preview = render_preview(
+                 preview_off_notice(policy.enabled),
+                 preview,
+@@ -1238,6 +1241,7 @@ pub(crate) fn render_agent_jail_page(
+                 .child(project_switch)
+                 .when(drifted, |this| this.child(render_restart_notice(root)))
+                 .children(project_repository)
++                .children(outside_agents)
+                 .when_some(ai_jail_file, |this, notice| {
+                     this.child(
+                         Label::new(notice)
+@@ -2017,6 +2021,8 @@ fn client_for(
+     Ok(client)
+ }
+ 
++#[path = "agent_jail_outside.rs"]
++mod agent_jail_outside;
+ #[path = "agent_jail_root_git.rs"]
+ mod agent_jail_root_git;
+ 
+diff --git a/crates/zeo_i18n/locales/cs/outside-jail.ftl b/crates/zeo_i18n/locales/cs/outside-jail.ftl
+new file mode 100644
+index 0000000..dc18e7f
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Czech (cs).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Spustit { $agent } mimo jail v projektu { $project }?
++outside-jail-question-detail = Jail tohoto projektu je zapnutý, ale Zeo umí dát do jailu jen agenty Claude. { $agent } poběží s přístupem k celému počítači: k souborům, klíčům, síti a programům. Odpověď se uloží pro tohoto agenta v tomto projektu a thready Claude v projektu zůstanou v jailu. Vzít ji zpět lze na stránce Agent Sandbox.
++outside-jail-question-allow = Spustit mimo jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Čeká na vaši odpověď
++outside-jail-waiting-text = Jail tohoto projektu je zapnutý a Zeo neumí dát { $agent } do jailu. Spustí se jen tehdy, když mu povolíte běžet mimo jail.
++outside-jail-waiting-decide = Rozhodnout…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo neumí dát { $agent } do jailu a v tomto projektu jste mu nepovolili běžet mimo jail. Rozhodnout lze po otevření threadu s ním.
++
++## The lock
++
++outside-jail-status = Tomuto agentovi jste povolili běžet mimo jail, s přístupem k celému počítači.
++outside-jail-status-asks = Jail je zapnutý a Zeo neumí dát tohoto agenta do jailu: příští spuštění se vás nejprve zeptá. Kliknutím restartovat.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agenti mimo jail
++outside-jail-page-description = Agenti, které Zeo neumí dát do jailu a kterým jste v tomto projektu povolili běžet. Když povolení vezmete zpět, příští spuštění se znovu zeptá.
++outside-jail-page-take-back = Znovu se ptát
+diff --git a/crates/zeo_i18n/locales/de/outside-jail.ftl b/crates/zeo_i18n/locales/de/outside-jail.ftl
+new file mode 100644
+index 0000000..d59c7de
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in German (de).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = { $agent } in { $project } außerhalb des Jails ausführen?
++outside-jail-question-detail = Der Jail dieses Projekts ist aktiviert, aber Zeo kann nur die Claude-Agenten in den Jail setzen. { $agent } läuft mit Zugriff auf Ihren gesamten Computer: Dateien, Schlüssel, Netzwerk und Programme. Ihre Antwort gilt für diesen Agenten in diesem Projekt, und die Claude-Threads des Projekts bleiben im Jail. Sie können sie auf der Seite Agent Sandbox zurücknehmen.
++outside-jail-question-allow = Außerhalb des Jails ausführen
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Wartet auf Ihre Antwort
++outside-jail-waiting-text = Der Jail dieses Projekts ist aktiviert, und Zeo kann { $agent } nicht in den Jail setzen. Er startet nur, wenn Sie ihn außerhalb des Jails laufen lassen.
++outside-jail-waiting-decide = Entscheiden…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo kann { $agent } nicht in den Jail setzen, und Sie haben ihm in diesem Projekt nicht erlaubt, außerhalb des Jails zu laufen. Öffnen Sie einen Thread mit ihm, um zu entscheiden.
++
++## The lock
++
++outside-jail-status = Sie lassen diesen Agenten außerhalb des Jails laufen, mit Zugriff auf Ihren gesamten Computer.
++outside-jail-status-asks = Der Jail ist aktiviert, und Zeo kann diesen Agenten nicht in den Jail setzen: Vor dem nächsten Start werden Sie gefragt. Zum Neustarten klicken.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agenten außerhalb des Jails
++outside-jail-page-description = Agenten, die Zeo nicht in den Jail setzen kann und die Sie in diesem Projekt laufen lassen. Nehmen Sie es zurück, fragt der nächste Start wieder.
++outside-jail-page-take-back = Wieder fragen
+diff --git a/crates/zeo_i18n/locales/en-US/outside-jail.ftl b/crates/zeo_i18n/locales/en-US/outside-jail.ftl
+new file mode 100644
+index 0000000..216da79
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/outside-jail.ftl
+@@ -0,0 +1,30 @@
++### An agent Zeo cannot jail, in a project whose jail is on (patch 0548, USE kekkai): the question,
++### the thread that waits for the answer, the lock's lines and the list on the Agent Sandbox page.
++### $agent is the agent's name as its author wrote it, $project the project folder's name.
++
++## The question
++
++outside-jail-question = Run { $agent } outside the jail in { $project }?
++outside-jail-question-detail = This project's jail is on, but Zeo can only jail the Claude agents. { $agent } will run with access to your whole machine: files, keys, network and programs. Your answer is kept for this agent in this project, and the project's Claude threads stay in the jail. You can take it back on the Agent Sandbox page.
++outside-jail-question-allow = Run Outside the Jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Waiting for Your Answer
++outside-jail-waiting-text = This project's jail is on and Zeo cannot jail { $agent }. It starts only if you let it run outside the jail.
++outside-jail-waiting-decide = Decide…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo cannot jail { $agent }, and you have not let it run outside the jail in this project. Open a thread with it to decide.
++
++## The lock
++
++outside-jail-status = You let this agent run outside the jail, with access to your whole machine.
++outside-jail-status-asks = The jail is on and Zeo cannot jail this agent: its next start asks you first. Click to restart.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agents Outside the Jail
++outside-jail-page-description = Agents Zeo cannot jail that you let run in this project. Take one back and its next start asks again.
++outside-jail-page-take-back = Ask Again
+diff --git a/crates/zeo_i18n/locales/es/outside-jail.ftl b/crates/zeo_i18n/locales/es/outside-jail.ftl
+new file mode 100644
+index 0000000..049421f
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Spanish (es).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = ¿Ejecutar { $agent } fuera del jail en { $project }?
++outside-jail-question-detail = El jail de este proyecto está activado, pero Zeo solo puede poner en el jail a los agentes de Claude. { $agent } se ejecutará con acceso a todo tu equipo: archivos, claves, red y programas. Tu respuesta se guarda para este agente en este proyecto, y los threads de Claude del proyecto siguen en el jail. Puedes retirarla en la página Agent Sandbox.
++outside-jail-question-allow = Ejecutar fuera del jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Esperando tu respuesta
++outside-jail-waiting-text = El jail de este proyecto está activado y Zeo no puede poner a { $agent } en el jail. Solo se inicia si le permites ejecutarse fuera del jail.
++outside-jail-waiting-decide = Decidir…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo no puede poner a { $agent } en el jail, y no le has permitido ejecutarse fuera del jail en este proyecto. Abre un thread con él para decidir.
++
++## The lock
++
++outside-jail-status = Has permitido que este agente se ejecute fuera del jail, con acceso a todo tu equipo.
++outside-jail-status-asks = El jail está activado y Zeo no puede poner a este agente en el jail: antes de su próximo inicio te preguntará. Haz clic para reiniciar.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agentes fuera del jail
++outside-jail-page-description = Agentes que Zeo no puede poner en el jail y que has permitido ejecutar en este proyecto. Si retiras el permiso, su próximo inicio vuelve a preguntar.
++outside-jail-page-take-back = Volver a preguntar
+diff --git a/crates/zeo_i18n/locales/fr/outside-jail.ftl b/crates/zeo_i18n/locales/fr/outside-jail.ftl
+new file mode 100644
+index 0000000..b18e7f0
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in French (fr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Exécuter { $agent } hors du jail dans { $project } ?
++outside-jail-question-detail = Le jail de ce projet est activé, mais Zeo ne peut mettre dans le jail que les agents Claude. { $agent } s'exécutera avec accès à toute votre machine : fichiers, clés, réseau et programmes. Votre réponse est conservée pour cet agent dans ce projet, et les threads Claude du projet restent dans le jail. Vous pouvez la reprendre sur la page Agent Sandbox.
++outside-jail-question-allow = Exécuter hors du jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = En attente de votre réponse
++outside-jail-waiting-text = Le jail de ce projet est activé et Zeo ne peut pas mettre { $agent } dans le jail. Il ne démarre que si vous l'autorisez à s'exécuter hors du jail.
++outside-jail-waiting-decide = Décider…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo ne peut pas mettre { $agent } dans le jail, et vous ne l'avez pas autorisé à s'exécuter hors du jail dans ce projet. Ouvrez un thread avec lui pour décider.
++
++## The lock
++
++outside-jail-status = Vous avez autorisé cet agent à s'exécuter hors du jail, avec accès à toute votre machine.
++outside-jail-status-asks = Le jail est activé et Zeo ne peut pas y mettre cet agent : son prochain démarrage vous demandera d'abord. Cliquez pour redémarrer.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agents hors du jail
++outside-jail-page-description = Les agents que Zeo ne peut pas mettre dans le jail et que vous avez autorisés dans ce projet. Retirez l'autorisation et leur prochain démarrage redemandera.
++outside-jail-page-take-back = Redemander
+diff --git a/crates/zeo_i18n/locales/it/outside-jail.ftl b/crates/zeo_i18n/locales/it/outside-jail.ftl
+new file mode 100644
+index 0000000..b646ace
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Italian (it).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Eseguire { $agent } fuori dal jail in { $project }?
++outside-jail-question-detail = Il jail di questo progetto è attivo, ma Zeo può mettere nel jail solo gli agenti Claude. { $agent } verrà eseguito con accesso a tutto il tuo computer: file, chiavi, rete e programmi. La risposta vale per questo agente in questo progetto, e i thread Claude del progetto restano nel jail. Puoi ritirarla nella pagina Agent Sandbox.
++outside-jail-question-allow = Esegui fuori dal jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = In attesa della tua risposta
++outside-jail-waiting-text = Il jail di questo progetto è attivo e Zeo non può mettere { $agent } nel jail. Si avvia solo se gli permetti di girare fuori dal jail.
++outside-jail-waiting-decide = Decidi…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo non può mettere { $agent } nel jail e non gli hai permesso di girare fuori dal jail in questo progetto. Apri un thread con questo agente per decidere.
++
++## The lock
++
++outside-jail-status = Hai permesso a questo agente di girare fuori dal jail, con accesso a tutto il tuo computer.
++outside-jail-status-asks = Il jail è attivo e Zeo non può metterci questo agente: al prossimo avvio prima te lo chiede. Fai clic per riavviare.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agenti fuori dal jail
++outside-jail-page-description = Gli agenti che Zeo non può mettere nel jail e a cui hai permesso di girare in questo progetto. Se ritiri il permesso, il prossimo avvio lo chiede di nuovo.
++outside-jail-page-take-back = Chiedi di nuovo
+diff --git a/crates/zeo_i18n/locales/ja/outside-jail.ftl b/crates/zeo_i18n/locales/ja/outside-jail.ftl
+new file mode 100644
+index 0000000..c18cc50
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Japanese (ja).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = { $project } で { $agent } を jail の外で実行しますか?
++outside-jail-question-detail = このプロジェクトの jail はオンですが、Zeo が jail に入れられるのは Claude エージェントだけです。{ $agent } は、ファイル、鍵、ネットワーク、プログラムを含むこのマシン全体にアクセスできる状態で実行されます。回答はこのプロジェクトのこのエージェントについて保存され、プロジェクトの Claude の thread は jail に入ったままです。回答は Agent Sandbox ページで取り消せます。
++outside-jail-question-allow = jail の外で実行
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = あなたの回答を待っています
++outside-jail-waiting-text = このプロジェクトの jail はオンで、Zeo は { $agent } を jail に入れられません。jail の外での実行を許可した場合にのみ起動します。
++outside-jail-waiting-decide = 決める…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo は { $agent } を jail に入れられず、このプロジェクトでは jail の外での実行が許可されていません。このエージェントの thread を開いて決めてください。
++
++## The lock
++
++outside-jail-status = このエージェントは、マシン全体にアクセスできる状態で jail の外で実行することが許可されています。
++outside-jail-status-asks = jail はオンですが、Zeo はこのエージェントを jail に入れられません。次の起動時にまず確認します。クリックで再起動します。
++
++## The Agent Sandbox page
++
++outside-jail-page-title = jail の外のエージェント
++outside-jail-page-description = Zeo が jail に入れられず、このプロジェクトで実行を許可したエージェントです。許可を取り消すと、次の起動時に再び確認します。
++outside-jail-page-take-back = 再び確認する
+diff --git a/crates/zeo_i18n/locales/ko/outside-jail.ftl b/crates/zeo_i18n/locales/ko/outside-jail.ftl
+new file mode 100644
+index 0000000..5522f7c
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Korean (ko).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = { $project }에서 { $agent }을(를) jail 밖에서 실행하시겠습니까?
++outside-jail-question-detail = 이 프로젝트의 jail이 켜져 있지만, Zeo는 Claude 에이전트만 jail에 넣을 수 있습니다. { $agent }은(는) 파일, 키, 네트워크, 프로그램 등 컴퓨터 전체에 접근할 수 있는 상태로 실행됩니다. 답변은 이 프로젝트의 이 에이전트에 대해 저장되며, 프로젝트의 Claude thread는 jail에 그대로 있습니다. Agent Sandbox 페이지에서 답변을 취소할 수 있습니다.
++outside-jail-question-allow = jail 밖에서 실행
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = 답변을 기다리는 중
++outside-jail-waiting-text = 이 프로젝트의 jail이 켜져 있고 Zeo는 { $agent }을(를) jail에 넣을 수 없습니다. jail 밖에서 실행하도록 허용해야만 시작됩니다.
++outside-jail-waiting-decide = 결정하기…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo는 { $agent }을(를) jail에 넣을 수 없으며, 이 프로젝트에서 jail 밖에서 실행하도록 허용하지 않았습니다. 이 에이전트의 thread를 열어 결정하세요.
++
++## The lock
++
++outside-jail-status = 이 에이전트가 컴퓨터 전체에 접근할 수 있는 상태로 jail 밖에서 실행되도록 허용했습니다.
++outside-jail-status-asks = jail이 켜져 있고 Zeo는 이 에이전트를 jail에 넣을 수 없습니다. 다음에 시작할 때 먼저 묻습니다. 클릭하면 다시 시작합니다.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = jail 밖의 에이전트
++outside-jail-page-description = Zeo가 jail에 넣을 수 없지만 이 프로젝트에서 실행을 허용한 에이전트입니다. 허용을 취소하면 다음에 시작할 때 다시 묻습니다.
++outside-jail-page-take-back = 다시 묻기
+diff --git a/crates/zeo_i18n/locales/pl/outside-jail.ftl b/crates/zeo_i18n/locales/pl/outside-jail.ftl
+new file mode 100644
+index 0000000..400e29d
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Polish (pl).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Uruchomić { $agent } poza jailem w projekcie { $project }?
++outside-jail-question-detail = Jail tego projektu jest włączony, ale Zeo potrafi umieścić w jailu tylko agentów Claude. { $agent } będzie działać z dostępem do całego komputera: plików, kluczy, sieci i programów. Odpowiedź jest zapisywana dla tego agenta w tym projekcie, a thready Claude w projekcie pozostają w jailu. Można ją cofnąć na stronie Agent Sandbox.
++outside-jail-question-allow = Uruchom poza jailem
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Oczekiwanie na odpowiedź
++outside-jail-waiting-text = Jail tego projektu jest włączony, a Zeo nie potrafi umieścić { $agent } w jailu. Agent uruchomi się tylko po zezwoleniu na działanie poza jailem.
++outside-jail-waiting-decide = Zdecyduj…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo nie potrafi umieścić { $agent } w jailu, a w tym projekcie nie zezwolono mu na działanie poza jailem. Aby zdecydować, należy otworzyć thread z tym agentem.
++
++## The lock
++
++outside-jail-status = Zezwolono temu agentowi na działanie poza jailem, z dostępem do całego komputera.
++outside-jail-status-asks = Jail jest włączony, a Zeo nie potrafi umieścić w nim tego agenta: następne uruchomienie najpierw zapyta. Kliknięcie uruchamia go ponownie.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agenci poza jailem
++outside-jail-page-description = Agenci, których Zeo nie potrafi umieścić w jailu, a którym zezwolono na działanie w tym projekcie. Po cofnięciu zezwolenia następne uruchomienie znów zapyta.
++outside-jail-page-take-back = Pytaj ponownie
+diff --git a/crates/zeo_i18n/locales/pt-BR/outside-jail.ftl b/crates/zeo_i18n/locales/pt-BR/outside-jail.ftl
+new file mode 100644
+index 0000000..c130547
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Rodar { $agent } fora do jail em { $project }?
++outside-jail-question-detail = O jail deste projeto está ligado, mas o Zeo só consegue pôr no jail os agentes Claude. { $agent } vai rodar com acesso a toda a sua máquina: arquivos, chaves, rede e programas. Sua resposta fica guardada para este agente neste projeto, e as threads Claude do projeto continuam no jail. Você pode voltar atrás na página Agent Sandbox.
++outside-jail-question-allow = Rodar fora do jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Aguardando sua resposta
++outside-jail-waiting-text = O jail deste projeto está ligado e o Zeo não consegue pôr { $agent } no jail. Ele só inicia se você deixar que rode fora do jail.
++outside-jail-waiting-decide = Decidir…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = O Zeo não consegue pôr { $agent } no jail, e você não deixou que ele rode fora do jail neste projeto. Abra uma thread com ele para decidir.
++
++## The lock
++
++outside-jail-status = Você deixou este agente rodar fora do jail, com acesso a toda a sua máquina.
++outside-jail-status-asks = O jail está ligado e o Zeo não consegue pôr este agente no jail: antes do próximo início ele pergunta a você. Clique para reiniciar.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agentes fora do jail
++outside-jail-page-description = Agentes que o Zeo não consegue pôr no jail e que você deixou rodar neste projeto. Volte atrás em um deles e o próximo início pergunta de novo.
++outside-jail-page-take-back = Perguntar de novo
+diff --git a/crates/zeo_i18n/locales/pt-PT/outside-jail.ftl b/crates/zeo_i18n/locales/pt-PT/outside-jail.ftl
+new file mode 100644
+index 0000000..b35b068
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in European Portuguese (pt-PT).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Executar { $agent } fora do jail em { $project }?
++outside-jail-question-detail = O jail deste projeto está ativado, mas o Zeo só consegue pôr no jail os agentes Claude. { $agent } será executado com acesso a todo o seu computador: ficheiros, chaves, rede e programas. A sua resposta fica guardada para este agente neste projeto, e as threads Claude do projeto continuam no jail. Pode voltar atrás na página Agent Sandbox.
++outside-jail-question-allow = Executar fora do jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = A aguardar a sua resposta
++outside-jail-waiting-text = O jail deste projeto está ativado e o Zeo não consegue pôr { $agent } no jail. Só arranca se permitir que seja executado fora do jail.
++outside-jail-waiting-decide = Decidir…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = O Zeo não consegue pôr { $agent } no jail, e não permitiu que fosse executado fora do jail neste projeto. Abra uma thread com este agente para decidir.
++
++## The lock
++
++outside-jail-status = Permitiu que este agente fosse executado fora do jail, com acesso a todo o seu computador.
++outside-jail-status-asks = O jail está ativado e o Zeo não consegue pôr este agente no jail: antes do próximo arranque, pergunta-lhe primeiro. Clique para reiniciar.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Agentes fora do jail
++outside-jail-page-description = Agentes que o Zeo não consegue pôr no jail e cuja execução permitiu neste projeto. Volte atrás num deles e o próximo arranque pergunta de novo.
++outside-jail-page-take-back = Perguntar de novo
+diff --git a/crates/zeo_i18n/locales/ru/outside-jail.ftl b/crates/zeo_i18n/locales/ru/outside-jail.ftl
+new file mode 100644
+index 0000000..5be4172
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Russian (ru).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Запустить { $agent } вне jail в { $project }?
++outside-jail-question-detail = Jail этого проекта включен, но Zeo умеет помещать в jail только агентов Claude. { $agent } будет работать с доступом ко всему компьютеру: файлам, ключам, сети и программам. Ответ сохраняется для этого агента в этом проекте, а thread Claude в проекте остаются в jail. Отозвать его можно на странице Agent Sandbox.
++outside-jail-question-allow = Запустить вне jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Ожидается ваш ответ
++outside-jail-waiting-text = Jail этого проекта включен, а Zeo не умеет помещать { $agent } в jail. Агент запустится, только если разрешить ему работать вне jail.
++outside-jail-waiting-decide = Решить…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo не умеет помещать { $agent } в jail, а работать вне jail в этом проекте вы ему не разрешили. Откройте thread с этим агентом, чтобы решить.
++
++## The lock
++
++outside-jail-status = Вы разрешили этому агенту работать вне jail, с доступом ко всему компьютеру.
++outside-jail-status-asks = Jail включен, а Zeo не умеет помещать в него этого агента: перед следующим запуском он сначала спросит вас. Нажмите для перезапуска.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Агенты вне jail
++outside-jail-page-description = Агенты, которых Zeo не умеет помещать в jail и которым вы разрешили работать в этом проекте. Отзовите разрешение, и следующий запуск снова спросит.
++outside-jail-page-take-back = Спрашивать снова
+diff --git a/crates/zeo_i18n/locales/tr/outside-jail.ftl b/crates/zeo_i18n/locales/tr/outside-jail.ftl
+new file mode 100644
+index 0000000..909d4fe
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Turkish (tr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = { $agent }, { $project } projesinde jail dışında çalıştırılsın mı?
++outside-jail-question-detail = Bu projenin jail'i açık, ancak Zeo yalnızca Claude ajanlarını jail'e alabilir. { $agent } tüm makinenize erişimle çalışacak: dosyalar, anahtarlar, ağ ve programlar. Yanıtınız bu projedeki bu ajan için saklanır ve projenin Claude thread'leri jail'de kalır. Yanıtınızı Agent Sandbox sayfasından geri alabilirsiniz.
++outside-jail-question-allow = Jail dışında çalıştır
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Yanıtınız bekleniyor
++outside-jail-waiting-text = Bu projenin jail'i açık ve Zeo { $agent } ajanını jail'e alamıyor. Yalnızca jail dışında çalışmasına izin verirseniz başlar.
++outside-jail-waiting-decide = Karar ver…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo { $agent } ajanını jail'e alamıyor ve bu projede jail dışında çalışmasına izin vermediniz. Karar vermek için onunla bir thread açın.
++
++## The lock
++
++outside-jail-status = Bu ajanın tüm makinenize erişimle jail dışında çalışmasına izin verdiniz.
++outside-jail-status-asks = Jail açık ve Zeo bu ajanı jail'e alamıyor: bir sonraki başlatma önce size sorar. Yeniden başlatmak için tıklayın.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Jail dışındaki ajanlar
++outside-jail-page-description = Zeo'nun jail'e alamadığı ve bu projede çalışmasına izin verdiğiniz ajanlar. İzni geri alırsanız bir sonraki başlatma yeniden sorar.
++outside-jail-page-take-back = Yeniden sor
+diff --git a/crates/zeo_i18n/locales/uk/outside-jail.ftl b/crates/zeo_i18n/locales/uk/outside-jail.ftl
+new file mode 100644
+index 0000000..52af811
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Ukrainian (uk).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = Запустити { $agent } поза jail у { $project }?
++outside-jail-question-detail = Jail цього проєкту ввімкнено, але Zeo вміє поміщати в jail лише агентів Claude. { $agent } працюватиме з доступом до всього комп'ютера: файлів, ключів, мережі та програм. Відповідь зберігається для цього агента в цьому проєкті, а thread Claude у проєкті залишаються в jail. Відкликати її можна на сторінці «Agent Sandbox».
++outside-jail-question-allow = Запустити поза jail
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = Очікується ваша відповідь
++outside-jail-waiting-text = Jail цього проєкту ввімкнено, а Zeo не вміє поміщати { $agent } у jail. Агент запуститься, лише якщо дозволити йому працювати поза jail.
++outside-jail-waiting-decide = Вирішити…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo не вміє поміщати { $agent } у jail, а працювати поза jail у цьому проєкті ви йому не дозволили. Відкрийте thread із цим агентом, щоб вирішити.
++
++## The lock
++
++outside-jail-status = Ви дозволили цьому агенту працювати поза jail, з доступом до всього комп'ютера.
++outside-jail-status-asks = Jail увімкнено, а Zeo не вміє поміщати в нього цього агента: перед наступним запуском він спершу запитає вас. Натисніть, щоб перезапустити.
++
++## The Agent Sandbox page
++
++outside-jail-page-title = Агенти поза jail
++outside-jail-page-description = Агенти, яких Zeo не вміє поміщати в jail і яким ви дозволили працювати в цьому проєкті. Відкличте дозвіл, і наступний запуск знову запитає.
++outside-jail-page-take-back = Запитувати знову
+diff --git a/crates/zeo_i18n/locales/zh-CN/outside-jail.ftl b/crates/zeo_i18n/locales/zh-CN/outside-jail.ftl
+new file mode 100644
+index 0000000..721b867
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = 要在{ $project }中于jail外运行{ $agent }吗？
++outside-jail-question-detail = 此项目的jail已开启，但Zeo只能把Claude智能体放进jail。{ $agent }运行时将可以访问你的整台机器：文件、密钥、网络和程序。你的回答会为此项目中的这个智能体保存，项目的Claude thread仍留在jail中。你可以在Agent Sandbox页面收回它。
++outside-jail-question-allow = 在jail外运行
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = 正在等待你的回答
++outside-jail-waiting-text = 此项目的jail已开启，而Zeo无法把{ $agent }放进jail。只有你允许它在jail外运行，它才会启动。
++outside-jail-waiting-decide = 决定…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo无法把{ $agent }放进jail，而你尚未允许它在此项目中于jail外运行。请打开一个使用它的thread来决定。
++
++## The lock
++
++outside-jail-status = 你已允许此智能体在jail外运行，可以访问你的整台机器。
++outside-jail-status-asks = jail已开启，而Zeo无法把此智能体放进jail：它下次启动前会先询问你。点击重启。
++
++## The Agent Sandbox page
++
++outside-jail-page-title = jail外的智能体
++outside-jail-page-description = Zeo无法放进jail、而你允许在此项目中运行的智能体。收回后，它下次启动时会再次询问。
++outside-jail-page-take-back = 重新询问
+diff --git a/crates/zeo_i18n/locales/zh-TW/outside-jail.ftl b/crates/zeo_i18n/locales/zh-TW/outside-jail.ftl
+new file mode 100644
+index 0000000..ed35286
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/outside-jail.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (outside-jail.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, Claude, jail, Agent Sandbox and the placeables ($agent, the agent's
++### name as its author wrote it; $project, the project folder's name).
++
++## The question
++
++outside-jail-question = 要在{ $project }中於jail外執行{ $agent }嗎？
++outside-jail-question-detail = 此專案的jail已開啟，但Zeo只能把Claude代理程式放進jail。{ $agent }執行時將可以存取你的整台機器：檔案、金鑰、網路和程式。你的回答會為此專案中的這個代理程式保存，專案的Claude thread仍留在jail中。你可以在Agent Sandbox頁面收回它。
++outside-jail-question-allow = 在jail外執行
++
++## The thread that waits for the answer
++
++outside-jail-waiting-title = 正在等待你的回答
++outside-jail-waiting-text = 此專案的jail已開啟，而Zeo無法把{ $agent }放進jail。只有你允許它在jail外執行，它才會啟動。
++outside-jail-waiting-decide = 決定…
++
++## A start refused where no thread can ask
++
++outside-jail-launch-unanswered = Zeo無法把{ $agent }放進jail，而你尚未允許它在此專案中於jail外執行。請開啟一個使用它的thread來決定。
++
++## The lock
++
++outside-jail-status = 你已允許此代理程式在jail外執行，可以存取你的整台機器。
++outside-jail-status-asks = jail已開啟，而Zeo無法把此代理程式放進jail：它下次啟動前會先詢問你。按一下即可重新啟動。
++
++## The Agent Sandbox page
++
++outside-jail-page-title = jail外的代理程式
++outside-jail-page-description = Zeo無法放進jail、而你允許在此專案中執行的代理程式。收回後，它下次啟動時會再次詢問。
++outside-jail-page-take-back = 重新詢問

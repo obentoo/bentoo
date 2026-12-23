@@ -1,0 +1,892 @@
+From 9ccfc68a567adb24cedfaefdf3c27d2b3d8c00e9 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 22 Dec 2026 17:19:55 -0300
+Subject: [PATCH] workspace, settings: tabs left unused close by themselves
+
+Zed discussion #68126 asks for tabs that close after a timeout, as tab hygiene for whoever
+opens twenty files to read one. `tabs.auto_close`, off by default: `enabled`,
+`timeout_minutes` (5), `min_tabs` (5) and `pinned` (false), the names and values proposed
+there.
+
+Decided here:
+
+- The discussion's `dirty` option is left out (operator, 2026-12-13). Closing a tab with
+  unsaved changes would have to ask out of nowhere or lose them. Such a tab stays.
+- The time runs from when a tab was LEFT. `activation_history` stamps arrivals, so by it a tab
+  worked in for an hour is an hour old the moment another is shown.
+- Closing must cost nothing, and `is_dirty` does not know all that a tab holds. The new
+  `Item::idle_close` says it: a terminal is in use (whatever runs in it dies with the tab, and
+  a hand-typed `npm run dev` is not "dirty"), and so is a notebook whose kernel runs (0459
+  ends it with the tab). A tab whose file was deleted holds the only copy, and stays.
+- `zeo --wait` returns when its tabs close, and git commits then, with whatever message was
+  saved. `zeo_tab_marks::hold_tab` keeps those open. The mark is the tab's, not the pane's,
+  because a tab changes pane by several paths.
+- When a protection ends, the tab gets a whole new timeout, and so does every tab when the
+  settings change: neither saving a file nor turning this on makes tabs vanish.
+- One timer per pane, for the first tab due. No polling.
+- Center panes only (`use_max_tabs`), as `max_tabs`.
+
+A closed tab comes back with `pane: reopen closed item`. The time follows `Instant`, which does
+not count suspension on Linux.
+
+Not covered: `zeo --wait` with a tab closed by `max_tabs`, which is upstream's behaviour.
+
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index dcb4d5e..9efaf59 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1726,6 +1726,18 @@
+     // 3. Mark files with errors and warnings:
+     //    "all"
+     "show_diagnostics": "off",
++    // Close tabs left unused for a while. The tab a pane shows, tabs with unsaved
++    // changes and tabs with something running in them are never closed.
++    "auto_close": {
++      // Whether to close unused tabs.
++      "enabled": false,
++      // Minutes since a tab was left. At least 1.
++      "timeout_minutes": 5,
++      // How many tabs a pane keeps, however long they go unused.
++      "min_tabs": 5,
++      // Whether to close pinned tabs too.
++      "pinned": false,
++    },
+   },
+   // Settings related to preview tabs.
+   "preview_tabs": {
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index ea363cc..ef77e9f 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -2097,6 +2097,18 @@ impl Item for NotebookEditor {
+     fn is_dirty(&self, cx: &App) -> bool {
+         self.has_structural_changes() || self.has_content_changes(cx)
+     }
++
++    /// Zeo: a notebook's kernel ends with its tab, and every variable in it.
++    fn idle_close(&self, _cx: &App) -> workspace::item::IdleClose {
++        match self.kernel {
++            Kernel::RunningKernel(_) | Kernel::StartingKernel(_) | Kernel::Restarting => {
++                workspace::item::IdleClose::InUse
++            }
++            Kernel::ErroredLaunch(_) | Kernel::ShuttingDown | Kernel::Shutdown => {
++                workspace::item::IdleClose::Allowed
++            }
++        }
++    }
+ }
+ 
+ impl ProjectItem for NotebookEditor {
+diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
+index a020161..ba0670a 100644
+--- a/crates/settings/src/vscode_import.rs
++++ b/crates/settings/src/vscode_import.rs
+@@ -806,6 +806,7 @@ impl VsCodeSettings {
+                     }
+                 }),
+             show_diagnostics: None,
++            auto_close: None,
+             show_close_button: self
+                 .read_bool("workbench.editor.tabActionCloseVisibility")
+                 .map(|b| {
+diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
+index c7c9beb..6af4dcc 100644
+--- a/crates/settings_content/src/workspace.rs
++++ b/crates/settings_content/src/workspace.rs
+@@ -246,6 +246,31 @@ pub struct ItemSettingsContent {
+     ///
+     /// Default: hover
+     pub show_close_button: Option<ShowCloseButton>,
++    /// Closes tabs left unused for a while, for Zeo (0.66.0).
++    pub auto_close: Option<TabAutoCloseSettingsContent>,
++}
++
++#[with_fallible_options]
++#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
++pub struct TabAutoCloseSettingsContent {
++    /// Whether a tab nobody has shown for `timeout_minutes` closes by itself. The tab a pane
++    /// shows, one with unsaved changes and one with something running in it never do.
++    ///
++    /// Default: false
++    pub enabled: Option<bool>,
++    /// Minutes since a tab was left. Below 1 counts as 1. Time the machine is suspended does
++    /// not count on Linux.
++    ///
++    /// Default: 5
++    pub timeout_minutes: Option<u64>,
++    /// How many tabs a pane keeps, however long they go unused.
++    ///
++    /// Default: 5
++    pub min_tabs: Option<usize>,
++    /// Whether pinned tabs close too.
++    ///
++    /// Default: false
++    pub pinned: Option<bool>,
+ }
+ 
+ #[with_fallible_options]
+diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
+index 0a0091b..3f850dd 100644
+--- a/crates/terminal_view/src/terminal_view.rs
++++ b/crates/terminal_view/src/terminal_view.rs
+@@ -52,7 +52,8 @@ use workspace::{
+     CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
+     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
+     item::{
+-        HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
++        HighlightedText, IdleClose, Item, ItemEvent, SerializableItem, TabContentParams,
++        TabTooltipContent,
+     },
+     register_serializable_item,
+     searchable::{
+@@ -1892,6 +1893,11 @@ impl Item for TerminalView {
+         }
+     }
+ 
++    /// Zeo: closing a terminal ends what runs in it.
++    fn idle_close(&self, _cx: &App) -> IdleClose {
++        IdleClose::InUse
++    }
++
+     fn has_conflict(&self, _cx: &App) -> bool {
+         false
+     }
+diff --git a/crates/workspace/src/item.rs b/crates/workspace/src/item.rs
+index 62c6d2c..0b1de6a 100644
+--- a/crates/workspace/src/item.rs
++++ b/crates/workspace/src/item.rs
+@@ -63,6 +63,15 @@ pub struct ItemSettings {
+     pub show_close_button: ShowCloseButton,
+ }
+ 
++/// Zeo: what `tabs.auto_close` may do with a tab nobody has used for a while.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum IdleClose {
++    Allowed,
++    /// Closing it would end something that `is_dirty` does not speak of, such as a running
++    /// program.
++    InUse,
++}
++
+ #[derive(RegisterSetting)]
+ pub struct PreviewTabsSettings {
+     pub enabled: bool,
+@@ -279,6 +288,9 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
+     fn is_dirty(&self, _: &App) -> bool {
+         false
+     }
++    fn idle_close(&self, _: &App) -> IdleClose {
++        IdleClose::Allowed
++    }
+     fn capability(&self, _: &App) -> Capability {
+         Capability::ReadWrite
+     }
+@@ -528,6 +540,7 @@ pub trait ItemHandle: 'static + Send {
+     fn item_id(&self) -> EntityId;
+     fn to_any_view(&self) -> AnyView;
+     fn is_dirty(&self, cx: &App) -> bool;
++    fn idle_close(&self, cx: &App) -> IdleClose;
+     fn capability(&self, cx: &App) -> Capability;
+     fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
+     fn toggle_read_only(&self, window: &mut Window, cx: &mut App);
+@@ -1053,6 +1066,10 @@ impl<T: Item> ItemHandle for Entity<T> {
+         self.read(cx).is_dirty(cx)
+     }
+ 
++    fn idle_close(&self, cx: &App) -> IdleClose {
++        self.read(cx).idle_close(cx)
++    }
++
+     fn capability(&self, cx: &App) -> Capability {
+         self.read(cx).capability(cx)
+     }
+@@ -1454,7 +1471,7 @@ impl<T: FollowableItem> WeakFollowableItemHandle for WeakEntity<T> {
+ 
+ #[cfg(any(test, feature = "test-support"))]
+ pub mod test {
+-    use super::{Item, ItemEvent, SerializableItem, TabContentParams};
++    use super::{IdleClose, Item, ItemEvent, SerializableItem, TabContentParams};
+     use crate::{
+         ItemId, ItemNavHistory, Workspace, WorkspaceId,
+         item::{ItemBufferKind, SaveOptions},
+@@ -1483,6 +1500,7 @@ pub mod test {
+         pub save_as_count: usize,
+         pub reload_count: usize,
+         pub is_dirty: bool,
++        pub idle_close: IdleClose,
+         pub save_error: Option<String>,
+         pub buffer_kind: ItemBufferKind,
+         pub has_conflict: bool,
+@@ -1572,6 +1590,7 @@ pub mod test {
+                 save_as_count: 0,
+                 reload_count: 0,
+                 is_dirty: false,
++                idle_close: IdleClose::Allowed,
+                 save_error: None,
+                 has_conflict: false,
+                 has_deleted_file: false,
+@@ -1608,6 +1627,11 @@ pub mod test {
+             self.has_deleted_file = deleted;
+         }
+ 
++        pub fn with_idle_close(mut self, idle_close: IdleClose) -> Self {
++            self.idle_close = idle_close;
++            self
++        }
++
+         pub fn with_dirty(mut self, dirty: bool) -> Self {
+             self.is_dirty = dirty;
+             self
+@@ -1772,6 +1796,7 @@ pub mod test {
+                     save_as_count: self.save_as_count,
+                     reload_count: self.reload_count,
+                     is_dirty: self.is_dirty,
++                    idle_close: self.idle_close,
+                     save_error: self.save_error.clone(),
+                     buffer_kind: self.buffer_kind,
+                     has_conflict: self.has_conflict,
+@@ -1797,6 +1822,10 @@ pub mod test {
+             self.is_dirty
+         }
+ 
++        fn idle_close(&self, _: &App) -> IdleClose {
++            self.idle_close
++        }
++
+         fn has_conflict(&self, _: &App) -> bool {
+             self.has_conflict
+         }
+diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
+index e442964..8667102 100644
+--- a/crates/workspace/src/pane.rs
++++ b/crates/workspace/src/pane.rs
+@@ -55,6 +55,12 @@ use util::{
+     serde::default_true, truncate_and_remove_front,
+ };
+ 
++#[path = "zeo_tab_auto_close.rs"]
++mod zeo_tab_auto_close;
++// Declared here rather than in workspace.rs, whose module list later patches edit.
++#[path = "zeo_tab_marks.rs"]
++pub mod zeo_tab_marks;
++
+ /// A selected entry in e.g. project panel.
+ #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct SelectedEntry {
+@@ -432,6 +438,8 @@ pub struct Pane {
+     show_tab_bar_buttons: bool,
+     max_tabs: Option<NonZeroUsize>,
+     use_max_tabs: bool,
++    /// Zeo: `tabs.auto_close`.
++    idle_tabs: zeo_tab_auto_close::IdleTabs,
+     _subscriptions: Vec<Subscription>,
+     tab_bar_scroll_handle: ScrollHandle,
+     /// This is set to true if a user scroll has occurred more recently than a system scroll
+@@ -579,6 +587,10 @@ impl Pane {
+             preview_item_id: None,
+             max_tabs,
+             use_max_tabs,
++            idle_tabs: zeo_tab_auto_close::IdleTabs::new(
++                use_max_tabs,
++                *zeo_tab_auto_close::TabAutoCloseSettings::get_global(cx),
++            ),
+             last_focus_handle_by_item: Default::default(),
+             nav_history: NavHistory(Arc::new(Mutex::new(NavHistoryState {
+                 mode: NavigationMode::Normal,
+@@ -806,6 +818,7 @@ impl Pane {
+             self.max_tabs = new_max_tabs;
+             self.close_items_on_settings_change(window, cx);
+         }
++        self.watch_idle_tabs(window, cx);
+ 
+         self.update_diagnostics(cx);
+         cx.notify();
+@@ -1337,6 +1350,7 @@ impl Pane {
+         if existing_item_index.is_none() || replaces_existing_item_in_pane {
+             cx.emit(Event::AddItem { item: item.clone() });
+         }
++        self.watch_idle_tabs(window, cx);
+     }
+ 
+     pub fn add_item(
+@@ -1498,6 +1512,7 @@ impl Pane {
+             });
+ 
+             self.update_active_tab(index);
++            self.watch_idle_tabs(window, cx);
+             cx.notify();
+         }
+     }
+@@ -2773,6 +2788,7 @@ impl Pane {
+             };
+ 
+             cx.emit(event);
++            self.restart_idle_time(id, window, cx);
+ 
+             Some(())
+         });
+@@ -3249,7 +3265,10 @@ impl Pane {
+                                         "Unpin Tab",
+                                         Some(TogglePinTab.boxed_clone()),
+                                         window.handler_for(&pane, move |pane, window, cx| {
+-                                            pane.unpin_tab_at(ix, window, cx);
++                                            // Zeo: an idle tab may have closed under the menu.
++                                            if let Some(ix) = pane.index_for_item_id(item_id) {
++                                                pane.unpin_tab_at(ix, window, cx);
++                                            }
+                                         }),
+                                     )
+                                 } else {
+@@ -3257,7 +3276,9 @@ impl Pane {
+                                         "Pin Tab",
+                                         Some(TogglePinTab.boxed_clone()),
+                                         window.handler_for(&pane, move |pane, window, cx| {
+-                                            pane.pin_tab_at(ix, window, cx);
++                                            if let Some(ix) = pane.index_for_item_id(item_id) {
++                                                pane.pin_tab_at(ix, window, cx);
++                                            }
+                                         }),
+                                     )
+                                 }
+@@ -3274,7 +3295,9 @@ impl Pane {
+                                 read_only_label,
+                                 None,
+                                 window.handler_for(&pane, move |pane, window, cx| {
+-                                    if let Some(item) = pane.item_for_index(ix) {
++                                    if let Some(ix) = pane.index_for_item_id(item_id)
++                                        && let Some(item) = pane.item_for_index(ix)
++                                    {
+                                         item.toggle_read_only(window, cx);
+                                     }
+                                 }),
+diff --git a/crates/workspace/src/zeo_tab_auto_close.rs b/crates/workspace/src/zeo_tab_auto_close.rs
+new file mode 100644
+index 0000000..8a8a0e4
+--- /dev/null
++++ b/crates/workspace/src/zeo_tab_auto_close.rs
+@@ -0,0 +1,208 @@
++//! Zeo: tabs left unused close by themselves (Zed discussion #68126). `tabs.auto_close`, off by
++//! default.
++//!
++//! - **A tab's time runs from the moment it was left**, not from when it was opened: Zed's
++//!   activation history records arrivals, so a tab worked in for an hour would be an hour old the
++//!   instant it is left.
++//! - **The tab a pane shows never closes**, however long it has been there: it is on screen.
++//! - **Closing must cost nothing.** A tab with unsaved changes, one whose file was deleted (the
++//!   tab holds the only copy), one that says it is in use (`IdleClose::InUse`) and one something
++//!   waits on (`zeo_tab_marks::hold_tab`) stay open. There is no setting to close a tab with
++//!   unsaved changes (operator, 2026-12-13): it would have to ask out of nowhere, or lose them.
++//!   What closed comes back with `pane: reopen closed item`.
++//! - **When a protection ends, the tab gets a whole new timeout**: a file saved after an hour in
++//!   the background does not vanish on being saved.
++//! - **One timer per pane**, set for the first tab whose time runs out; nothing polls. It counts
++//!   the clock of `Instant`, which on Linux stops while the machine is suspended.
++//! - **Center panes only**, as `max_tabs`: other panes (the debugger's) opt in.
++
++use std::time::{Duration, Instant};
++
++use collections::HashMap;
++use gpui::{Context, EntityId, Task, Window};
++use settings::{RegisterSetting, Settings};
++
++use super::{Pane, zeo_tab_marks};
++use crate::item::IdleClose;
++
++/// Far past any use, and small enough to add to an `Instant`.
++const LONGEST_TIMEOUT_MINUTES: u64 = 365 * 24 * 60;
++
++#[derive(Clone, Copy, Debug, PartialEq, RegisterSetting)]
++pub struct TabAutoCloseSettings {
++    pub enabled: bool,
++    pub timeout: Duration,
++    pub min_tabs: usize,
++    pub pinned: bool,
++}
++
++impl Settings for TabAutoCloseSettings {
++    fn from_settings(content: &settings::SettingsContent) -> Self {
++        let auto_close = content.tabs.as_ref().unwrap().auto_close.as_ref().unwrap();
++        let minutes = auto_close
++            .timeout_minutes
++            .unwrap()
++            .clamp(1, LONGEST_TIMEOUT_MINUTES);
++        Self {
++            enabled: auto_close.enabled.unwrap(),
++            timeout: Duration::from_secs(minutes * 60),
++            min_tabs: auto_close.min_tabs.unwrap(),
++            pinned: auto_close.pinned.unwrap(),
++        }
++    }
++}
++
++/// How long to wait for a tab drag to end.
++const AFTER_A_DRAG: Duration = Duration::from_secs(5);
++
++/// What a pane knows about how long its tabs have gone unused.
++pub(super) struct IdleTabs {
++    /// Whether this pane closes its idle tabs at all.
++    closes: bool,
++    settings: TabAutoCloseSettings,
++    /// The tab on screen when the pane last looked, to tell when it was left.
++    shown: Option<EntityId>,
++    left_at: HashMap<EntityId, Instant>,
++    next_sweep: Option<Task<()>>,
++}
++
++impl IdleTabs {
++    pub(super) fn new(closes: bool, settings: TabAutoCloseSettings) -> Self {
++        Self {
++            closes,
++            settings,
++            shown: None,
++            left_at: HashMap::default(),
++            next_sweep: None,
++        }
++    }
++}
++
++impl Pane {
++    /// Notes which tab is on screen, and sets the timer for the next tab whose time runs out.
++    /// Called whenever a tab is shown, added, pinned or unpinned, and when the settings change.
++    pub(super) fn watch_idle_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let settings = *TabAutoCloseSettings::get_global(cx);
++        // A change of settings starts every tab's time again: turning this on, or typing a
++        // shorter timeout, must not close at once the tabs that were already open.
++        if settings != self.idle_tabs.settings {
++            self.idle_tabs.settings = settings;
++            self.idle_tabs.left_at.clear();
++        }
++        self.idle_tabs.next_sweep = None;
++        if !settings.enabled || !self.idle_tabs.closes {
++            self.idle_tabs.left_at.clear();
++            self.idle_tabs.shown = None;
++            return;
++        }
++
++        let now = cx.background_executor().now();
++        let shown = self.active_item().map(|item| item.item_id());
++        if self.idle_tabs.shown != shown
++            && let Some(left) = std::mem::replace(&mut self.idle_tabs.shown, shown)
++        {
++            self.idle_tabs.left_at.insert(left, now);
++        }
++        let open: Vec<EntityId> = self.items.iter().map(|item| item.item_id()).collect();
++        self.idle_tabs.left_at.retain(|id, _| open.contains(id));
++        for id in open {
++            self.idle_tabs.left_at.entry(id).or_insert(now);
++        }
++
++        if self.items.len() <= settings.min_tabs {
++            return;
++        }
++        let Some(first) = self
++            .tabs_that_can_go_idle()
++            .map(|(_, left_at)| left_at)
++            .min()
++        else {
++            return;
++        };
++        let wait = (first + settings.timeout).saturating_duration_since(now);
++        self.sweep_idle_tabs_in(wait, window, cx);
++    }
++
++    /// Gives one tab a whole timeout from now: a protection of its own has just ended.
++    pub(super) fn restart_idle_time(
++        &mut self,
++        id: EntityId,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.idle_tabs.left_at.remove(&id);
++        self.watch_idle_tabs(window, cx);
++    }
++
++    fn sweep_idle_tabs_in(&mut self, wait: Duration, window: &mut Window, cx: &mut Context<Self>) {
++        self.idle_tabs.next_sweep = Some(cx.spawn_in(window, async move |pane, cx| {
++            cx.background_executor().timer(wait).await;
++            // An error means the pane or its window is gone, and its tabs with it.
++            pane.update_in(cx, |pane, window, cx| pane.close_idle_tabs(window, cx))
++                .ok();
++        }));
++    }
++
++    /// The tabs whose time counts, with when each was left. What keeps a tab out of this list
++    /// ends with an event that calls `watch_idle_tabs`; what ends without one (a save, a program
++    /// that finishes) is looked at when the time runs out.
++    fn tabs_that_can_go_idle(&self) -> impl Iterator<Item = (EntityId, Instant)> + '_ {
++        self.items.iter().enumerate().filter_map(|(ix, item)| {
++            let id = item.item_id();
++            if ix == self.active_item_index
++                || (self.is_tab_pinned(ix) && !self.idle_tabs.settings.pinned)
++            {
++                return None;
++            }
++            Some((id, *self.idle_tabs.left_at.get(&id)?))
++        })
++    }
++
++    fn close_idle_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        // A dragged tab is known by its position, which a tab closing before it would move.
++        if cx.has_active_drag() {
++            self.sweep_idle_tabs_in(AFTER_A_DRAG, window, cx);
++            return;
++        }
++        let now = cx.background_executor().now();
++        let settings = self.idle_tabs.settings;
++        let mut idle: Vec<(EntityId, Instant)> = self
++            .tabs_that_can_go_idle()
++            .filter(|(_, left_at)| *left_at + settings.timeout <= now)
++            .collect();
++        idle.sort_by_key(|(_, left_at)| *left_at);
++
++        let mut closed = 0;
++        for (id, _) in idle {
++            if self.items.len() <= settings.min_tabs {
++                break;
++            }
++            let Some(ix) = self.index_for_item_id(id) else {
++                continue;
++            };
++            let item = &self.items[ix];
++            if item.is_dirty(cx)
++                || item.has_deleted_file(cx)
++                || item.idle_close(cx) == IdleClose::InUse
++                || zeo_tab_marks::is_held(id, cx)
++            {
++                self.idle_tabs.left_at.insert(id, now);
++                continue;
++            }
++            self._remove_item(ix, false, false, None, window, cx);
++            closed += 1;
++        }
++        if closed > 0 {
++            log::info!(
++                "tab_auto_close event=closed tabs={closed} open={} timeout_minutes={}",
++                self.items.len(),
++                settings.timeout.as_secs() / 60,
++            );
++        }
++        self.watch_idle_tabs(window, cx);
++    }
++}
++
++#[cfg(test)]
++#[path = "zeo_tab_auto_close_tests.rs"]
++mod zeo_tab_auto_close_tests;
+diff --git a/crates/workspace/src/zeo_tab_auto_close_tests.rs b/crates/workspace/src/zeo_tab_auto_close_tests.rs
+new file mode 100644
+index 0000000..0cae2cf
+--- /dev/null
++++ b/crates/workspace/src/zeo_tab_auto_close_tests.rs
+@@ -0,0 +1,254 @@
++use super::*;
++use crate::{Workspace, item::test::TestItem};
++use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
++use project::{FakeFs, Project};
++use settings::SettingsStore;
++use theme::LoadThemes;
++
++const MINUTE: Duration = Duration::from_secs(60);
++
++fn set_auto_close(
++    cx: &mut TestAppContext,
++    change: impl FnOnce(&mut settings::TabAutoCloseSettingsContent),
++) {
++    cx.update_global(|store: &mut SettingsStore, cx| {
++        store.update_user_settings(cx, |settings| {
++            change(
++                settings
++                    .tabs
++                    .get_or_insert_default()
++                    .auto_close
++                    .get_or_insert_default(),
++            )
++        });
++    });
++}
++
++/// A center pane, with tabs that close after five minutes and none that has to stay.
++async fn idle_pane(cx: &mut TestAppContext) -> (Entity<Pane>, &mut VisualTestContext) {
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        theme_settings::init(LoadThemes::JustBase, cx);
++    });
++    set_auto_close(cx, |auto_close| {
++        auto_close.enabled = Some(true);
++        auto_close.min_tabs = Some(0);
++    });
++    let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
++    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
++    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
++    (pane, cx)
++}
++
++fn open(
++    pane: &Entity<Pane>,
++    label: &str,
++    change: impl FnOnce(TestItem) -> TestItem,
++    cx: &mut VisualTestContext,
++) -> Entity<TestItem> {
++    pane.update_in(cx, |pane, window, cx| {
++        let item = cx.new(|cx| change(TestItem::new(cx).with_label(label)));
++        pane.add_item(Box::new(item.clone()), false, false, None, window, cx);
++        item
++    })
++}
++
++fn show(pane: &Entity<Pane>, item: &Entity<TestItem>, cx: &mut VisualTestContext) {
++    pane.update_in(cx, |pane, window, cx| {
++        let ix = pane.index_for_item(item).unwrap();
++        pane.activate_item(ix, true, true, window, cx);
++    });
++}
++
++fn wait(duration: Duration, cx: &mut VisualTestContext) {
++    cx.executor().advance_clock(duration);
++    cx.run_until_parked();
++}
++
++#[track_caller]
++fn assert_open(pane: &Entity<Pane>, expected: &[&str], cx: &mut VisualTestContext) {
++    let open = pane.read_with(cx, |pane, cx| {
++        pane.items()
++            .map(|item| item.downcast::<TestItem>().unwrap().read(cx).label.clone())
++            .collect::<Vec<_>>()
++    });
++    assert_eq!(open, expected);
++}
++
++#[gpui::test]
++async fn test_idle_tabs_close_and_the_shown_one_stays(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    open(&pane, "A", |item| item, cx);
++    open(&pane, "B", |item| item, cx);
++    wait(3 * MINUTE, cx);
++    open(&pane, "C", |item| item, cx);
++
++    // A was left at 0, B at 3 minutes.
++    wait(MINUTE, cx);
++    assert_open(&pane, &["A", "B", "C"], cx);
++    wait(MINUTE, cx);
++    assert_open(&pane, &["B", "C"], cx);
++    wait(3 * MINUTE, cx);
++    assert_open(&pane, &["C"], cx);
++    wait(600 * MINUTE, cx);
++    assert_open(&pane, &["C"], cx);
++}
++
++#[gpui::test]
++async fn test_time_runs_from_leaving_the_tab(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    let a = open(&pane, "A", |item| item, cx);
++    wait(60 * MINUTE, cx);
++    let b = open(&pane, "B", |item| item, cx);
++    wait(4 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++
++    // Coming back starts it again.
++    show(&pane, &a, cx);
++    wait(4 * MINUTE, cx);
++    show(&pane, &b, cx);
++    wait(4 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++    wait(MINUTE, cx);
++    assert_open(&pane, &["B"], cx);
++}
++
++#[gpui::test]
++async fn test_off_by_default_and_turning_on_starts_the_time(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    set_auto_close(cx, |auto_close| auto_close.enabled = None);
++    open(&pane, "A", |item| item, cx);
++    open(&pane, "B", |item| item, cx);
++    wait(600 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++
++    set_auto_close(cx, |auto_close| auto_close.enabled = Some(true));
++    wait(4 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++    wait(MINUTE, cx);
++    assert_open(&pane, &["B"], cx);
++}
++
++#[gpui::test]
++async fn test_shorter_timeout_starts_the_time_again(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    open(&pane, "A", |item| item, cx);
++    open(&pane, "B", |item| item, cx);
++    wait(4 * MINUTE, cx);
++    // Below a minute counts as a minute.
++    set_auto_close(cx, |auto_close| auto_close.timeout_minutes = Some(0));
++    cx.run_until_parked();
++    assert_open(&pane, &["A", "B"], cx);
++    wait(MINUTE, cx);
++    assert_open(&pane, &["B"], cx);
++
++    set_auto_close(cx, |auto_close| auto_close.timeout_minutes = Some(u64::MAX));
++    open(&pane, "C", |item| item, cx);
++    wait(600 * MINUTE, cx);
++    assert_open(&pane, &["B", "C"], cx);
++}
++
++#[gpui::test]
++async fn test_min_tabs_keeps_the_most_recent(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    set_auto_close(cx, |auto_close| auto_close.min_tabs = Some(3));
++    let a = open(&pane, "A", |item| item, cx);
++    for label in ["B", "C", "D", "E"] {
++        wait(MINUTE, cx);
++        open(&pane, label, |item| item, cx);
++    }
++    show(&pane, &a, cx);
++    wait(60 * MINUTE, cx);
++    // B and C were left first.
++    assert_open(&pane, &["A", "D", "E"], cx);
++
++    // Tabs whose time runs out together do not take the pane below it either.
++    set_auto_close(cx, |auto_close| auto_close.min_tabs = Some(2));
++    wait(5 * MINUTE, cx);
++    let open = pane.read_with(cx, |pane, _| pane.items.len());
++    assert_eq!(open, 2);
++}
++
++#[gpui::test]
++async fn test_pinned_tabs(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    open(&pane, "A", |item| item, cx);
++    open(&pane, "B", |item| item, cx);
++    pane.update_in(cx, |pane, window, cx| pane.pin_tab_at(0, window, cx));
++    wait(60 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++
++    // Unpinned, it has a whole timeout from now.
++    pane.update_in(cx, |pane, window, cx| pane.unpin_tab_at(0, window, cx));
++    wait(4 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++    wait(MINUTE, cx);
++    assert_open(&pane, &["B"], cx);
++
++    open(&pane, "C", |item| item, cx);
++    pane.update_in(cx, |pane, window, cx| pane.pin_tab_at(0, window, cx));
++    set_auto_close(cx, |auto_close| auto_close.pinned = Some(true));
++    wait(5 * MINUTE, cx);
++    assert_open(&pane, &["C"], cx);
++    pane.read_with(cx, |pane, _| assert_eq!(pane.pinned_tab_count, 0));
++}
++
++#[gpui::test]
++async fn test_what_closing_would_lose_stays(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    let dirty = open(&pane, "dirty", |item| item.with_dirty(true), cx);
++    let deleted = open(&pane, "deleted", |item| item, cx);
++    deleted.update(cx, |item, _| item.set_has_deleted_file(true));
++    let busy = open(
++        &pane,
++        "busy",
++        |item| item.with_idle_close(IdleClose::InUse),
++        cx,
++    );
++    let held = open(&pane, "held", |item| item, cx);
++    cx.update(|_, cx| zeo_tab_marks::hold_tab(&held, cx));
++    open(&pane, "shown", |item| item, cx);
++    wait(62 * MINUTE, cx);
++    assert_open(&pane, &["dirty", "deleted", "busy", "held", "shown"], cx);
++
++    // Saved, or done: a whole timeout from the last look, not at once.
++    dirty.update(cx, |item, _| item.is_dirty = false);
++    busy.update(cx, |item, _| item.idle_close = IdleClose::Allowed);
++    cx.run_until_parked();
++    assert_open(&pane, &["dirty", "deleted", "busy", "held", "shown"], cx);
++    wait(10 * MINUTE, cx);
++    assert_open(&pane, &["deleted", "held", "shown"], cx);
++}
++
++#[gpui::test]
++async fn test_hold_ends_with_the_tab(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    let held = open(&pane, "held", |item| item, cx);
++    let id = held.entity_id();
++    // The toolbar holds on to the last tab shown, so another one is.
++    open(&pane, "shown", |item| item, cx);
++    cx.update(|_, cx| {
++        zeo_tab_marks::hold_tab(&held, cx);
++        zeo_tab_marks::hold_tab(&held, cx);
++        assert!(zeo_tab_marks::is_held(id, cx));
++    });
++    pane.update_in(cx, |pane, window, cx| {
++        pane.remove_item(id, false, false, window, cx)
++    });
++    drop(held);
++    // Entities are released at the end of the next update.
++    cx.update(|window, _| window.refresh());
++    cx.run_until_parked();
++    cx.update(|_, cx| assert!(!zeo_tab_marks::is_held(id, cx)));
++}
++
++#[gpui::test]
++async fn test_a_pane_without_max_tabs_keeps_its_tabs(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    pane.update(cx, |pane, _| pane.idle_tabs.closes = false);
++    open(&pane, "A", |item| item, cx);
++    open(&pane, "B", |item| item, cx);
++    wait(600 * MINUTE, cx);
++    assert_open(&pane, &["A", "B"], cx);
++}
+diff --git a/crates/workspace/src/zeo_tab_marks.rs b/crates/workspace/src/zeo_tab_marks.rs
+new file mode 100644
+index 0000000..17f8082
+--- /dev/null
++++ b/crates/workspace/src/zeo_tab_marks.rs
+@@ -0,0 +1,37 @@
++//! Zeo: what is known about a tab beyond the pane it is in.
++//!
++//! Kept by item, not by pane: a tab changes pane in many ways (dragged, split, joined, put back
++//! after a restore), and what is said about it has to go along through all of them.
++
++use collections::HashSet;
++use gpui::{App, EntityId, Global};
++
++use crate::ItemHandle;
++
++#[derive(Default)]
++struct TabMarks {
++    /// Tabs something waits on, which reads their closing as an answer.
++    held: HashSet<EntityId>,
++}
++
++impl Global for TabMarks {}
++
++/// Keeps `tabs.auto_close` away from this tab for as long as it is open: closing it tells
++/// somebody something. `zeo --wait` returns when its files close, and git commits then.
++pub fn hold_tab(item: &dyn ItemHandle, cx: &mut App) {
++    let id = item.item_id();
++    if cx.default_global::<TabMarks>().held.insert(id) {
++        item.on_release(
++            cx,
++            Box::new(move |cx| {
++                cx.default_global::<TabMarks>().held.remove(&id);
++            }),
++        )
++        .detach();
++    }
++}
++
++pub(crate) fn is_held(id: EntityId, cx: &App) -> bool {
++    cx.try_global::<TabMarks>()
++        .is_some_and(|marks| marks.held.contains(&id))
++}
+diff --git a/crates/zed/src/zed/open_listener.rs b/crates/zed/src/zed/open_listener.rs
+index 38b28e8..0d1361f 100644
+--- a/crates/zed/src/zed/open_listener.rs
++++ b/crates/zed/src/zed/open_listener.rs
+@@ -1140,6 +1140,7 @@ async fn open_local_workspace(
+                     let (release_tx, release_rx) = oneshot::channel();
+                     item_release_futures.push(release_rx);
+                     subscriptions.push(Ok(cx.update(|cx| {
++                        workspace::pane::zeo_tab_marks::hold_tab(item.as_ref(), cx);
+                         item.on_release(
+                             cx,
+                             Box::new(move |_| {

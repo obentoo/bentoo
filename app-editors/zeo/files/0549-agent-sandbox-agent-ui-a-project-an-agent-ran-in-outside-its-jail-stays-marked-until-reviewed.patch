@@ -1,0 +1,2469 @@
+From ca9f2c2e1cb02aa94034aa96e95b339cb1cbcc2c Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:14:19 -0300
+Subject: [PATCH] agent_sandbox, agent_ui: a project an agent ran in outside
+ its jail stays marked until reviewed
+
+A yes to 0548's question gives an agent the whole machine, and a day later nothing recalls it.
+
+Decided (operator, 2026-12-23): from then on the project carries an alert, EXPOSED PROJECT, which
+names each agent and when it ran, until the user presses Mark as Reviewed. It outlives Zeo's
+restarts, and a later run raises it again. "Exposed" and not "compromised": Zeo knows what the
+agent could reach, not what it did.
+
+- It is on the project's jail page, in the menu of the panel's lock, and in the panel's toolbar
+  beside the lock, on every thread of the project, where a click opens the rest.
+- `jail-exposure.json`, in the project's folder under Zeo's data dir, keeps for each run the
+  agent, the project's folders, the start, the end and when it was reviewed: what the review of the
+  changes, in the next version, starts from.
+- It counts agents Zeo cannot jail, while the project's jail is on. When the jail is turned on
+  with one already running, that run is recorded from its real start.
+
+Decided here:
+
+- Marked as reviewed while the agent runs, the alert goes until that run ends, and then stands for
+  the time since.
+- When Zeo goes away before the agent, nobody sees the end, and the alert says so.
+- A run is the life of the agent's process, a draft warmed up included. One that dies ends its run
+  there, although its thread keeps the connection to show the error and to try again.
+- 200 runs are kept for a project. One nobody reviewed is never dropped: the two oldest of an
+  agent become one that covers both.
+
+It is the record of an accident, not a proof against a hostile agent: outside the jail an agent
+runs as the user, and can edit or erase this record as it can everything else. Nor does it cover
+what an agent leaves running once its own process ends, what its package did while it was
+installed, remote projects, or an agent whose own command is kekkai. A folder opened by another
+path, through a link, is another project to it.
+---
+
+diff --git a/crates/agent_sandbox/src/agent_sandbox.rs b/crates/agent_sandbox/src/agent_sandbox.rs
+index 18ab60f..4ec8b35 100644
+--- a/crates/agent_sandbox/src/agent_sandbox.rs
++++ b/crates/agent_sandbox/src/agent_sandbox.rs
+@@ -16,6 +16,7 @@ pub mod cpu_reserve;
+ pub mod disk_watch;
+ pub mod egress_watch;
+ pub mod env_masks;
++pub mod exposure;
+ mod git_config_file;
+ pub mod git_reach;
+ pub mod git_writers;
+@@ -63,6 +64,8 @@ pub fn init(cx: &mut App) {
+     .detach();
+     // Batch 3: every write to the user file's agent_sandbox section, in the jail log.
+     jail_log_settings::init(cx);
++    // 0549: the projects where an agent ran outside the jail and nobody reviewed it yet.
++    exposure::init(cx);
+     project_keys::init(cx);
+     git_reach::init(cx);
+     claude_folder::init(cx);
+diff --git a/crates/agent_sandbox/src/exposure.rs b/crates/agent_sandbox/src/exposure.rs
+new file mode 100644
+index 0000000..efac1cc
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure.rs
+@@ -0,0 +1,299 @@
++//! Zeo (0549): what stays after an agent ran outside the jail of a project whose jail is on.
++//!
++//! An agent Zeo cannot jail runs with access to the whole machine once the user lets it
++//! ([`crate::outside_jail`]). From then on the project is *exposed*: the panel and the project's
++//! jail page name the agent and when it ran, across restarts of Zeo, until the user marks the
++//! project reviewed. Running again raises the alert again. "Exposed" and not "compromised": Zeo
++//! knows what the agent could reach, not what it did.
++//!
++//! The record keeps what a review of the changes needs: the agent, the project's folders, when it
++//! started and when it ended ([`record`]).
++//!
++//! It is a record of an accident, not a proof against a hostile agent. An agent outside the jail
++//! runs as the user: it can edit or erase this record as it can everything else, and an agent of
++//! one project can do so to another's. No alert means Zeo has none to show, not that nothing ran.
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use gpui::{App, AppContext as _, AsyncApp, Entity, Global, Task, WeakEntity};
++use project::Project;
++use settings::{Settings as _, SettingsStore};
++
++use crate::AgentSandboxSettings;
++use crate::launch::{LaunchId, LaunchRecord, LaunchRegistry, Reason, settings_key_now};
++use crate::outside_jail::OutsideJail;
++
++mod alert;
++mod record;
++mod text;
++
++pub use alert::render_exposure;
++use record::{Disk, Run};
++
++/// An agent running outside any jail now.
++struct OutsideLaunch {
++    record: LaunchRecord,
++    project: WeakEntity<Project>,
++    /// Its run, while the project's jail has been off since it started: the project's own list
++    /// takes it once the jail is on.
++    unrecorded: Option<Run>,
++}
++
++#[derive(Default)]
++struct Exposures {
++    /// By the project's root, as it was opened.
++    projects: HashMap<PathBuf, Vec<Run>>,
++    launches: HashMap<LaunchId, OutsideLaunch>,
++    disk: Arc<Disk>,
++    /// Counts the states handed to [`Disk`].
++    states: u64,
++}
++
++impl Global for Exposures {}
++
++pub(crate) fn init(cx: &mut App) {
++    load(cx);
++    // The jail may be turned on while such an agent runs.
++    cx.observe_global::<SettingsStore>(record_runs).detach();
++    cx.on_app_quit(|cx| {
++        end_all(cx);
++        async {}
++    })
++    .detach();
++    // §6.82: the record moves with the project's folder; what is in memory follows.
++    claude_home::ClaudeHome::add_relink(
++        |old, new, cx| Task::ready(Ok(follow_project(&old, &new, cx))),
++        cx,
++    );
++}
++
++/// Reads what the last Zeo left. On the main thread, once, as Zeo starts: a few small files, and
++/// no agent may start before the runs it adds to are known.
++pub(crate) fn load(cx: &mut App) {
++    let (projects, closed) = record::read_all(&claude_home::home_dirs(cx).data_dir, now_secs());
++    cx.set_global(Exposures {
++        projects,
++        ..Exposures::default()
++    });
++    for root in closed {
++        save(&root, cx);
++    }
++}
++
++/// The alert of the project at `root`: one sentence per agent whose run nobody reviewed.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Exposure {
++    pub lines: Vec<String>,
++}
++
++/// The alert of the project at `root`, `None` when there is nothing to review.
++pub fn exposure(root: &Path, cx: &App) -> Option<Exposure> {
++    let runs = cx.try_global::<Exposures>()?.projects.get(root)?;
++    let unreviewed: Vec<&Run> = runs.iter().filter(|run| run.unreviewed()).collect();
++    (!unreviewed.is_empty()).then(|| Exposure {
++        lines: text::lines(&unreviewed, now_secs()),
++    })
++}
++
++/// The user reviewed the project at `root`: its alert goes, until an agent runs outside again. One
++/// still running raises it when it ends, for the time since.
++pub fn mark_reviewed(root: &Path, cx: &mut App) {
++    if exposure(root, cx).is_none() {
++        return;
++    }
++    let now = now_secs();
++    let Some(runs) = cx.global_mut::<Exposures>().projects.get_mut(root) else {
++        return;
++    };
++    for run in runs.iter_mut().filter(|run| run.unreviewed()) {
++        run.mark_reviewed(now);
++    }
++    log::info!("agent_sandbox event=exposure_reviewed");
++    save(root, cx);
++}
++
++/// Every external agent's start tells this module, after the launch is registered: one that runs
++/// outside any jail is recorded while its project's jail is on.
++pub fn launch_started(id: LaunchId, project: &Entity<Project>, cx: &mut App) {
++    let Some(record) = LaunchRegistry::launch(id, cx)
++        .filter(|record| matches!(record.reason, Reason::NotClaude | Reason::Outside))
++    else {
++        return;
++    };
++    let agent_id = record.agent_id.0.to_string();
++    let store = project.read(cx).agent_server_store().read(cx);
++    let agent = store
++        .agent_display_name(&record.agent_id)
++        .map_or_else(|| agent_id.clone(), |name| name.to_string());
++    let run = Run::started(id, (agent_id, agent), folders(project, cx), now_secs());
++    let launch = OutsideLaunch {
++        record,
++        project: project.downgrade(),
++        unrecorded: Some(run),
++    };
++    cx.default_global::<Exposures>().launches.insert(id, launch);
++    record_runs(cx);
++}
++
++/// Records the runs of the agents whose project has its jail on.
++fn record_runs(cx: &mut App) {
++    let Some(exposures) = cx.try_global::<Exposures>() else {
++        return;
++    };
++    if exposures
++        .launches
++        .values()
++        .all(|run| run.unrecorded.is_none())
++    {
++        return;
++    }
++    let settings = AgentSandboxSettings::get_global(cx);
++    let jail_is_on = |record: &LaunchRecord| {
++        record.reason == Reason::Outside
++            || settings.outside_jail(settings_key_now(record, settings), &record.agent_id)
++                != OutsideJail::JailOff
++    };
++    let due: Vec<LaunchId> = exposures
++        .launches
++        .iter()
++        .filter(|(_, launch)| launch.unrecorded.is_some() && jail_is_on(&launch.record))
++        .map(|(id, _)| *id)
++        .collect();
++    for id in due {
++        let exposures = cx.global_mut::<Exposures>();
++        let Some(launch) = exposures.launches.get_mut(&id) else {
++            continue;
++        };
++        let Some(run) = launch.unrecorded.take() else {
++            continue;
++        };
++        let root = launch.record.project_root.clone();
++        log::info!(
++            "agent_sandbox event=project_exposed agent={:?} reason={}",
++            run.agent_id,
++            launch.record.reason.as_str()
++        );
++        record::push(exposures.projects.entry(root.clone()).or_default(), run);
++        save(&root, cx);
++    }
++}
++
++/// The agent's process exited, and its run with it. The launch may stand long after: a thread
++/// keeps the connection, for the error it shows and for Try Again.
++pub fn process_exited(launch: Option<LaunchId>, cx: &mut AsyncApp) {
++    if let Some(id) = launch {
++        cx.update(|cx| launch_ended(id, cx));
++    }
++}
++
++/// The launch ended: so did its run, unless its process was seen to exit before.
++pub(crate) fn launch_ended(id: LaunchId, cx: &mut App) {
++    if let Some(root) = end_run(id, cx) {
++        save(&root, cx);
++    }
++}
++
++/// Zeo quits, and every agent with it. Written before this returns.
++fn end_all(cx: &mut App) {
++    let Some(exposures) = cx.try_global::<Exposures>() else {
++        return;
++    };
++    let running: Vec<LaunchId> = exposures.launches.keys().copied().collect();
++    for id in running {
++        if let Some(root) = end_run(id, cx) {
++            next_write(&root, cx)();
++        }
++    }
++}
++
++/// Ends the run of launch `id` and answers whose it was.
++fn end_run(id: LaunchId, cx: &mut App) -> Option<PathBuf> {
++    cx.try_global::<Exposures>()?.launches.get(&id)?;
++    let launch = cx.global_mut::<Exposures>().launches.remove(&id)?;
++    // A folder added to the project while the agent ran.
++    let folders = launch
++        .project
++        .upgrade()
++        .map(|project| folders(&project, cx))
++        .unwrap_or_default();
++    let (root, run) =
++        cx.global_mut::<Exposures>()
++            .projects
++            .iter_mut()
++            .find_map(|(root, runs)| {
++                let run = runs.iter_mut().find(|run| run.is_launch(id))?;
++                Some((root.clone(), run))
++            })?;
++    run.end(now_secs());
++    run.add_folders(folders);
++    Some(root)
++}
++
++/// The project at `old` is at `new` now, and its folder under Zeo's data dir with it. Answers a
++/// line for the move's report.
++fn follow_project(old: &Path, new: &Path, cx: &mut App) -> Vec<String> {
++    let exposures = cx.default_global::<Exposures>();
++    let Some(mut runs) = exposures.projects.remove(old) else {
++        return Vec::new();
++    };
++    for run in &mut runs {
++        run.rebase(old, new);
++    }
++    let count = runs.len();
++    let there = exposures.projects.entry(new.to_path_buf()).or_default();
++    for run in runs {
++        record::push(there, run);
++    }
++    save(new, cx);
++    vec![format!("runs outside the jail: {count}")]
++}
++
++fn save(root: &Path, cx: &mut App) {
++    let write = next_write(root, cx);
++    cx.background_spawn(async move { write() }).detach();
++    // The panel's toolbars and the settings page show the alert.
++    cx.refresh_windows();
++}
++
++/// The write of the project's record as it is now. A failed one is logged; the alert is still
++/// shown until Zeo quits.
++fn next_write(root: &Path, cx: &mut App) -> impl FnOnce() + Send + use<> {
++    let data_dir = claude_home::home_dirs(cx).data_dir;
++    let exposures = cx.default_global::<Exposures>();
++    exposures.states += 1;
++    let (disk, state) = (exposures.disk.clone(), exposures.states);
++    let runs = exposures.projects.get(root).cloned().unwrap_or_default();
++    let root = root.to_path_buf();
++    move || {
++        if let Err(error) = disk.write(&data_dir, &root, &runs, state) {
++            log::error!(
++                "agent_sandbox event=exposure_not_saved path={:?} error={:?}",
++                record::path(&data_dir, &root).display().to_string(),
++                error.to_string()
++            );
++        }
++    }
++}
++
++/// The project's folders, its root first.
++fn folders(project: &Entity<Project>, cx: &App) -> Vec<String> {
++    project
++        .read(cx)
++        .default_path_list(cx)
++        .ordered_paths()
++        .map(|path| path.to_string_lossy().into_owned())
++        .collect()
++}
++
++fn now_secs() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|elapsed| elapsed.as_secs())
++        .unwrap_or_default()
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/alert.rs b/crates/agent_sandbox/src/exposure/alert.rs
+new file mode 100644
+index 0000000..db26a24
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/alert.rs
+@@ -0,0 +1,54 @@
++//! The alert's box, the same in the agent panel and on the project's jail page.
++
++use std::path::Path;
++
++use workspace::ui::prelude::*;
++use zeo_i18n::t;
++
++use super::{exposure, mark_reviewed};
++
++/// The alert of the project at `root`: the words, one sentence per agent, and Mark as Reviewed.
++/// `on_review` runs before the project is marked, for what has to close first.
++pub fn render_exposure(
++    root: &Path,
++    on_review: impl Fn(&mut App) + 'static,
++    cx: &App,
++) -> Option<AnyElement> {
++    let lines = exposure(root, cx)?.lines;
++    let root = root.to_path_buf();
++    let title = h_flex()
++        .gap_1p5()
++        .child(
++            Icon::new(IconName::Warning)
++                .size(IconSize::Small)
++                .color(Color::Warning),
++        )
++        .child(Label::new(t!("exposed-project-title")).color(Color::Warning));
++    let review = Button::new("exposed-project-review", t!("exposed-project-review"))
++        .style(ButtonStyle::Outlined)
++        .size(ButtonSize::Medium)
++        .tab_index(0_isize)
++        .on_click(move |_, _, cx| {
++            on_review(cx);
++            mark_reviewed(&root, cx);
++        });
++    Some(
++        v_flex()
++            .debug_selector(|| "exposed-project-alert".into())
++            .gap_2()
++            .child(title)
++            .children(
++                lines
++                    .into_iter()
++                    .map(|line| Label::new(line).size(LabelSize::Small)),
++            )
++            .child(
++                h_flex().child(
++                    div()
++                        .debug_selector(|| "exposed-project-review".into())
++                        .child(review),
++                ),
++            )
++            .into_any_element(),
++    )
++}
+diff --git a/crates/agent_sandbox/src/exposure/record.rs b/crates/agent_sandbox/src/exposure/record.rs
+new file mode 100644
+index 0000000..b9eee45
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/record.rs
+@@ -0,0 +1,286 @@
++//! A project's runs outside its jail, and the file they are kept in: beside the project's Claude
++//! folder under Zeo's data dir, as the record of its `.git` is ([`crate::root_git`]) -- outside
++//! the project, and outside every jail map, which takes only the `claude/` folder there.
++//!
++//! That keeps it from the project's files and from its jailed agents. It does not keep it from
++//! the agent it is about, which runs as the user and can write whatever the user can.
++
++use std::collections::{HashMap, HashSet};
++use std::io;
++use std::path::{Path, PathBuf};
++use std::sync::{Mutex, PoisonError};
++
++use serde::{Deserialize, Serialize};
++
++use crate::launch::LaunchId;
++
++/// The record's file name, in the project's folder under Zeo's data dir.
++pub(super) const FILE: &str = "jail-exposure.json";
++/// The version of the record's fields. One of a higher version is set aside, never overwritten.
++const VERSION: u32 = 1;
++/// The most runs a project keeps: months of an agent started every day.
++const MAX_RUNS: usize = 200;
++const MAX_FILE: u64 = 4 << 20;
++
++/// One stretch of time an agent ran outside the jail of a project whose jail was on. Times are
++/// Unix seconds.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub(super) struct Run {
++    pub agent_id: String,
++    /// The agent's name when it started.
++    pub agent: String,
++    /// The project's folders, the one whose jail it is first.
++    pub folders: Vec<String>,
++    pub started_at: u64,
++    /// `None` while it runs.
++    pub ended_at: Option<u64>,
++    /// Zeo was gone before the agent was: `ended_at` is when Zeo next started.
++    #[serde(default)]
++    pub end_unseen: bool,
++    /// When the user last marked it reviewed.
++    pub reviewed_at: Option<u64>,
++    /// How many starts it stands for: more than one once older runs were folded into it.
++    #[serde(default = "one_start")]
++    pub starts: u32,
++    #[serde(skip)]
++    live: Option<LaunchId>,
++}
++
++fn one_start() -> u32 {
++    1
++}
++
++impl Run {
++    pub fn started(
++        launch: LaunchId,
++        (agent_id, agent): (String, String),
++        folders: Vec<String>,
++        now: u64,
++    ) -> Self {
++        Self {
++            agent_id,
++            agent,
++            folders,
++            started_at: now,
++            ended_at: None,
++            end_unseen: false,
++            reviewed_at: None,
++            starts: 1,
++            live: Some(launch),
++        }
++    }
++
++    pub fn is_live(&self) -> bool {
++        self.live.is_some()
++    }
++
++    pub fn is_launch(&self, launch: LaunchId) -> bool {
++        self.live == Some(launch)
++    }
++
++    /// The agent ended. Never before what is already known of it, however the clock was moved: a
++    /// run that went on after a review has a part nobody reviewed.
++    pub fn end(&mut self, now: u64) {
++        let reviewed = self.reviewed_at.map_or(0, |at| at.saturating_add(1));
++        self.ended_at = Some(now.max(self.started_at).max(reviewed));
++        self.live = None;
++    }
++
++    /// Whether the user has yet to review it. One marked reviewed while it runs is left alone
++    /// until it ends, and then stands for the time since.
++    pub fn unreviewed(&self) -> bool {
++        match (self.reviewed_at, self.ended_at) {
++            (None, _) => true,
++            (Some(reviewed), Some(ended)) => ended > reviewed,
++            (Some(_), None) => false,
++        }
++    }
++
++    pub fn mark_reviewed(&mut self, now: u64) {
++        self.reviewed_at = Some(now.max(self.started_at).max(self.ended_at.unwrap_or(0)));
++    }
++
++    /// The start of what is unreviewed of it.
++    pub fn from(&self) -> u64 {
++        self.reviewed_at.unwrap_or(0).max(self.started_at)
++    }
++
++    /// Adds the folders the project has now.
++    pub fn add_folders(&mut self, folders: Vec<String>) {
++        for folder in folders {
++            if !self.folders.contains(&folder) {
++                self.folders.push(folder);
++            }
++        }
++    }
++
++    /// The project's folder moved from `old` to `new`.
++    pub fn rebase(&mut self, old: &Path, new: &Path) {
++        for folder in &mut self.folders {
++            if let Some(moved) = claude_home::rebase_path(Path::new(folder.as_str()), old, new) {
++                *folder = moved.to_string_lossy().into_owned();
++            }
++        }
++    }
++}
++
++/// Adds `run` and keeps the list at [`MAX_RUNS`]: the oldest reviewed one goes first. An
++/// unreviewed one is never dropped -- the two oldest of an agent become one that covers both.
++pub(super) fn push(runs: &mut Vec<Run>, run: Run) {
++    runs.push(run);
++    while runs.len() > MAX_RUNS {
++        if let Some(oldest) = runs
++            .iter()
++            .position(|run| !run.is_live() && !run.unreviewed())
++        {
++            runs.remove(oldest);
++        } else if !fold_oldest(runs) {
++            return;
++        }
++    }
++}
++
++fn fold_oldest(runs: &mut Vec<Run>) -> bool {
++    let pair = runs.iter().enumerate().find_map(|(older, run)| {
++        let next = runs[older + 1..]
++            .iter()
++            .position(|next| next.agent_id == run.agent_id && !next.is_live())?;
++        (!run.is_live()).then_some((older, older + 1 + next))
++    });
++    let Some((older, next)) = pair else {
++        return false;
++    };
++    let older = runs.remove(older);
++    // One place to the left: the older of the pair stood before it.
++    let next = &mut runs[next - 1];
++    next.started_at = next.from().min(older.from());
++    next.reviewed_at = None;
++    next.end_unseen |= older.end_unseen;
++    next.starts = next.starts.saturating_add(older.starts);
++    next.add_folders(older.folders);
++    true
++}
++
++#[derive(Serialize, Deserialize)]
++struct Record {
++    version: u32,
++    root: String,
++    runs: Vec<Run>,
++}
++
++/// Where the record of the project opened at `root` lives.
++pub(super) fn path(data_dir: &Path, root: &Path) -> PathBuf {
++    claude_home::project_claude_dir_in(data_dir, root).with_file_name(FILE)
++}
++
++/// Every project's runs, as the last Zeo left them, and the projects where one had no end: Zeo
++/// went away while the agent ran. It gets `now`, the latest it can have ended without Zeo
++/// knowing. Blocking.
++pub(super) fn read_all(
++    data_dir: &Path,
++    now: u64,
++) -> (HashMap<PathBuf, Vec<Run>>, HashSet<PathBuf>) {
++    let (mut projects, mut closed) = (HashMap::new(), HashSet::new());
++    let folders = match std::fs::read_dir(data_dir.join(claude_home::PROJECTS_DIR)) {
++        Ok(folders) => folders,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return (projects, closed),
++        Err(error) => {
++            log::error!("agent_sandbox event=exposure_records_unreadable error={error:?}");
++            return (projects, closed);
++        }
++    };
++    for folder in folders.flatten() {
++        let path = folder.path().join(FILE);
++        let mut record = match read(&path) {
++            Ok(Some(record)) => record,
++            Ok(None) => continue,
++            Err(error) => {
++                set_aside(&path, &error);
++                continue;
++            }
++        };
++        let root = PathBuf::from(record.root);
++        for run in record.runs.iter_mut().filter(|run| run.ended_at.is_none()) {
++            run.end(now);
++            run.end_unseen = true;
++            closed.insert(root.clone());
++        }
++        projects.insert(root, record.runs);
++    }
++    (projects, closed)
++}
++
++fn read(path: &Path) -> io::Result<Option<Record>> {
++    let bytes = match claude_home::read_regular(path, MAX_FILE) {
++        Ok(bytes) => bytes,
++        // No record, or a file beside the projects' folders: macOS leaves its own there.
++        Err(error)
++            if matches!(
++                error.kind(),
++                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
++            ) =>
++        {
++            return Ok(None);
++        }
++        Err(error) => return Err(error),
++    };
++    let record: Record = serde_json::from_slice(&bytes)?;
++    if record.version > VERSION {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!("version {} is newer than this Zeo", record.version),
++        ));
++    }
++    Ok(Some(record))
++}
++
++/// A record Zeo cannot read is kept beside its name, for a person to look at: the next run of the
++/// project writes a new one.
++fn set_aside(path: &Path, error: &io::Error) {
++    let kept = claude_home::move_aside(path);
++    log::error!(
++        "agent_sandbox event=exposure_record_unreadable path={:?} error={:?} kept={:?}",
++        path.display().to_string(),
++        error.to_string(),
++        kept.map(|path| path.display().to_string())
++    );
++}
++
++/// Writes the records. Saves run in the background, in no order, and the one made as Zeo quits
++/// runs on the main thread: a file is only ever replaced by a later state of it.
++#[derive(Default)]
++pub(super) struct Disk(Mutex<HashMap<PathBuf, u64>>);
++
++impl Disk {
++    /// Writes `runs`, state number `state` of the record, unless a later one is there already.
++    /// Blocking.
++    pub fn write(&self, data_dir: &Path, root: &Path, runs: &[Run], state: u64) -> io::Result<()> {
++        let path = path(data_dir, root);
++        let mut written = self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        if written.get(&path).is_some_and(|last| *last > state) {
++            return Ok(());
++        }
++        if let Some(folder) = path.parent() {
++            create_folder(folder)?;
++        }
++        let record = Record {
++            version: VERSION,
++            root: root.to_string_lossy().into_owned(),
++            runs: runs.to_vec(),
++        };
++        claude_home::write_private_atomic(&path, &serde_json::to_vec_pretty(&record)?)?;
++        written.insert(path, state);
++        Ok(())
++    }
++}
++
++/// Creates the project's folder under Zeo's data dir, for the user only. One that is there is taken
++/// as it is, unlike a folder a jail maps (`launch::create_private_dir`): refusing one found open to
++/// others would lose the alert, and the record itself is private.
++fn create_folder(folder: &Path) -> io::Result<()> {
++    use std::os::unix::fs::DirBuilderExt as _;
++    std::fs::DirBuilder::new()
++        .recursive(true)
++        .mode(0o700)
++        .create(folder)
++}
+diff --git a/crates/agent_sandbox/src/exposure/tests.rs b/crates/agent_sandbox/src/exposure/tests.rs
+new file mode 100644
+index 0000000..37d47ee
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/tests.rs
+@@ -0,0 +1,436 @@
++//! 0549: a project where an agent ran outside the jail says so, across restarts of Zeo, until the
++//! user marks it reviewed.
++
++use std::path::{Path, PathBuf};
++
++use claude_home::{ClaudeHome, HomeDirs};
++use gpui::{Entity, TestAppContext};
++use project::Project;
++use serde_json::{Value, json};
++
++use super::record::{self, Disk, FILE, Run};
++use super::text::{End, LocalTime, ran};
++use super::*;
++use crate::launch_tests::{plain_record, set_user_settings};
++use crate::outside_jail_tests::init_file;
++
++const ROOT: &str = "/w/app";
++const CODEX: &str = "codex-acp";
++
++/// A machine with its own data dir, a project open at [`ROOT`] and `entry` as its settings.
++struct Machine {
++    temp: tempfile::TempDir,
++    project: Entity<Project>,
++}
++
++impl Machine {
++    async fn new(entry: Value, cx: &mut TestAppContext) -> Self {
++        // A moved project is carried over on a thread of its own.
++        cx.executor().allow_parking();
++        let fs = init_file(sandbox(entry), cx).await;
++        let temp = tempfile::tempdir().expect("tempdir");
++        let home = temp.path().join("home");
++        cx.update(|cx| {
++            release_channel::init(semver::Version::new(0, 0, 0), cx);
++            let dirs = HomeDirs {
++                data_dir: temp.path().join("data"),
++                host_dir: home.join(".claude"),
++                home,
++            };
++            ClaudeHome::set_dirs(dirs, cx);
++            load(cx);
++        });
++        fs.insert_tree(ROOT, json!({ "a": "" })).await;
++        fs.insert_tree("/w/lib", json!({ "b": "" })).await;
++        let project = Project::test(fs, [Path::new(ROOT)], cx).await;
++        Self { temp, project }
++    }
++
++    /// An agent starts in the project, decided with `reason`.
++    fn start(&self, reason: Reason, cx: &mut TestAppContext) -> LaunchId {
++        let record = LaunchRecord {
++            reason,
++            ..plain_record(CODEX, Path::new(ROOT))
++        };
++        let id = cx.update(|cx| {
++            let id = LaunchRegistry::register(record, cx);
++            launch_started(id, &self.project, cx);
++            id
++        });
++        cx.run_until_parked();
++        id
++    }
++
++    fn file(&self) -> PathBuf {
++        record::path(&self.temp.path().join("data"), Path::new(ROOT))
++    }
++
++    fn saved(&self) -> Vec<Run> {
++        let (mut projects, _) = record::read_all(&self.temp.path().join("data"), 0);
++        projects.remove(Path::new(ROOT)).unwrap_or_default()
++    }
++}
++
++/// The user's settings: the jail off by default, and `entry` for the project.
++fn sandbox(entry: Value) -> Value {
++    json!({ "agent_sandbox": {
++        "enabled": false,
++        "state_root": "/nowhere/zeo-exposure-test",
++        "projects": { ROOT: entry },
++    } })
++}
++
++fn end(id: LaunchId, cx: &mut TestAppContext) {
++    cx.update(|cx| LaunchRegistry::remove_launch(id, cx));
++    cx.run_until_parked();
++}
++
++/// Zeo starts again: what it knows is what it wrote.
++fn restart(cx: &mut TestAppContext) {
++    cx.update(load);
++    cx.run_until_parked();
++}
++
++fn alert(cx: &mut TestAppContext) -> Option<String> {
++    cx.update(|cx| exposure(Path::new(ROOT), cx))
++        .map(|exposure| exposure.lines.join("\n"))
++}
++
++fn review(cx: &mut TestAppContext) {
++    cx.update(|cx| mark_reviewed(Path::new(ROOT), cx));
++    cx.run_until_parked();
++}
++
++const RUNNING: &str = "codex-acp has been running without the jail since";
++const RAN: &str = "codex-acp ran without the jail";
++
++#[gpui::test]
++async fn exposure_lasts_until_the_user_marks_it_reviewed(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    assert_eq!(alert(cx), None);
++
++    let codex = machine.start(Reason::Outside, cx);
++    let running = alert(cx).expect("raised as it starts");
++    assert!(running.starts_with(RUNNING), "{running}");
++    assert!(
++        running.contains("access to your whole machine"),
++        "{running}"
++    );
++
++    end(codex, cx);
++    let ended = alert(cx).expect("stays when the agent ends");
++    assert!(ended.starts_with(RAN), "{ended}");
++    restart(cx);
++    assert_eq!(alert(cx), Some(ended), "and when Zeo does");
++
++    review(cx);
++    assert_eq!(alert(cx), None);
++    restart(cx);
++    assert_eq!(alert(cx), None, "reviewed for good");
++
++    let codex = machine.start(Reason::Outside, cx);
++    assert!(alert(cx).is_some(), "running again raises it again");
++    end(codex, cx);
++}
++
++#[gpui::test]
++async fn exposure_reviewed_while_the_agent_runs_comes_back_when_it_ends(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    let codex = machine.start(Reason::Outside, cx);
++    review(cx);
++    assert_eq!(alert(cx), None);
++    end(codex, cx);
++    assert!(
++        alert(cx).is_some(),
++        "what it did since was reviewed by nobody"
++    );
++    let run = machine.saved().remove(0);
++    assert_eq!(
++        Some(run.from()),
++        run.reviewed_at,
++        "the time since the review"
++    );
++    review(cx);
++    assert_eq!(alert(cx), None);
++}
++
++#[gpui::test]
++async fn exposure_is_only_of_an_agent_outside_a_jail_that_is_on(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    for reason in [Reason::On, Reason::Off, Reason::OwnCommand, Reason::Remote] {
++        let id = machine.start(reason, cx);
++        assert_eq!(alert(cx), None, "{reason:?}");
++        end(id, cx);
++        assert_eq!(alert(cx), None, "{reason:?}");
++    }
++
++    set_user_settings(sandbox(json!({ "enabled": false })), cx);
++    let codex = machine.start(Reason::NotClaude, cx);
++    end(codex, cx);
++    assert_eq!(alert(cx), None, "the project has no jail to be outside of");
++    assert!(!machine.file().exists());
++}
++
++#[gpui::test]
++async fn exposure_starts_with_the_agent_when_the_jail_is_turned_on_later(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": false }), cx).await;
++    let codex = machine.start(Reason::NotClaude, cx);
++    assert_eq!(alert(cx), None);
++    // It has been running for an hour.
++    let started = cx.update(|cx| {
++        let exposures = cx.global_mut::<Exposures>();
++        let launch = exposures.launches.get_mut(&codex).expect("live");
++        let run = launch.unrecorded.as_mut().expect("not recorded yet");
++        run.started_at -= 3600;
++        run.started_at
++    });
++
++    set_user_settings(sandbox(json!({ "enabled": true })), cx);
++    assert!(alert(cx).is_some_and(|text| text.starts_with(RUNNING)));
++    assert_eq!(machine.saved()[0].started_at, started);
++    end(codex, cx);
++    assert!(alert(cx).is_some_and(|text| text.starts_with(RAN)));
++}
++
++#[gpui::test]
++async fn exposure_keeps_what_a_review_needs(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    let codex = machine.start(Reason::Outside, cx);
++    machine
++        .project
++        .update(cx, |project, cx| {
++            project.find_or_create_worktree(Path::new("/w/lib"), true, cx)
++        })
++        .await
++        .expect("a second folder");
++    end(codex, cx);
++
++    let run = machine.saved().remove(0);
++    assert_eq!(run.agent_id, CODEX);
++    assert_eq!(run.folders, [ROOT, "/w/lib"], "one added meanwhile too");
++    assert!(run.started_at > 0 && run.ended_at.is_some_and(|ended| ended >= run.started_at));
++
++    let project_folder = machine.file().parent().map(Path::to_path_buf);
++    let claude =
++        claude_home::project_claude_dir_in(&machine.temp.path().join("data"), Path::new(ROOT));
++    assert_eq!(project_folder.as_deref(), claude.parent());
++    assert!(
++        !machine.file().starts_with(&claude),
++        "the jail maps that folder writable"
++    );
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt as _;
++        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode(&machine.file()), 0o600);
++        assert_eq!(mode(&project_folder.unwrap()), 0o700);
++    }
++}
++
++#[gpui::test]
++async fn exposure_is_written_before_zeo_quits(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    machine.start(Reason::Outside, cx);
++    // Nothing runs in the background after this.
++    cx.update(end_all);
++    let run = machine.saved().remove(0);
++    assert!(run.ended_at.is_some_and(|ended| ended >= run.started_at));
++    assert!(!run.end_unseen);
++}
++
++#[gpui::test]
++async fn exposure_of_an_agent_zeo_did_not_see_end(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    machine.start(Reason::Outside, cx);
++    // Zeo crashes.
++    restart(cx);
++    let text = alert(cx).expect("still raised");
++    assert!(text.contains("Zeo closed before it ended"), "{text}");
++    review(cx);
++    assert_eq!(alert(cx), None);
++    restart(cx);
++    assert_eq!(alert(cx), None, "reviewed once, whatever its end was");
++}
++
++#[gpui::test]
++async fn exposure_of_a_record_nobody_can_read_is_set_aside(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    for broken in [
++        "{ not json",
++        r#"{ "version": 99, "root": "/w/app", "runs": [] }"#,
++    ] {
++        std::fs::create_dir_all(machine.file().parent().unwrap()).unwrap();
++        std::fs::write(machine.file(), broken).unwrap();
++        restart(cx);
++        assert_eq!(alert(cx), None);
++        let kept = std::fs::read_dir(machine.file().parent().unwrap())
++            .unwrap()
++            .flatten()
++            .filter(|entry| {
++                let name = entry.file_name().to_string_lossy().into_owned();
++                name.starts_with(FILE)
++                    && name != FILE
++                    && std::fs::read_to_string(entry.path()).is_ok_and(|text| text == broken)
++            })
++            .count();
++        assert_eq!(kept, 1, "kept as it was: {broken}");
++    }
++    let codex = machine.start(Reason::Outside, cx);
++    end(codex, cx);
++    assert_eq!(machine.saved().len(), 1, "a new one is written");
++}
++
++#[gpui::test]
++async fn exposure_follows_a_project_that_moved(cx: &mut TestAppContext) {
++    let machine = Machine::new(json!({ "enabled": true }), cx).await;
++    let codex = machine.start(Reason::Outside, cx);
++    end(codex, cx);
++    let (old, new) = (PathBuf::from(ROOT), PathBuf::from("/x/app2"));
++    let summary = cx
++        .update(|cx| claude_home::relink_project(old, new.clone(), cx))
++        .await
++        .expect("moved");
++    assert!(
++        summary
++            .moved
++            .iter()
++            .any(|line| line.contains("outside the jail")),
++        "{summary:?}"
++    );
++    cx.run_until_parked();
++    assert_eq!(alert(cx), None);
++    restart(cx);
++    assert!(cx.update(|cx| exposure(&new, cx)).is_some());
++    let (projects, _) = record::read_all(&machine.temp.path().join("data"), 0);
++    assert_eq!(projects.len(), 1, "moved, not copied");
++    assert_eq!(projects[&new][0].folders, ["/x/app2"]);
++}
++
++fn run_of(agent: &str, started_at: u64, ended_at: u64) -> Run {
++    serde_json::from_value(json!({
++        "agent_id": agent,
++        "agent": agent,
++        "folders": [ROOT],
++        "started_at": started_at,
++        "ended_at": ended_at,
++    }))
++    .expect("a run")
++}
++
++#[test]
++fn exposure_never_forgets_a_run_nobody_reviewed() {
++    let mut runs = Vec::new();
++    for day in 0..150 {
++        let mut run = run_of(CODEX, day * 100, day * 100 + 10);
++        run.mark_reviewed(day * 100 + 20);
++        record::push(&mut runs, run);
++    }
++    for day in 150..500 {
++        record::push(&mut runs, run_of(CODEX, day * 100, day * 100 + 10));
++    }
++    record::push(&mut runs, run_of("goose", 60_000, 60_010));
++
++    assert!(runs.len() <= 200, "{}", runs.len());
++    assert!(runs.iter().all(Run::unreviewed), "the reviewed go first");
++    let codex: Vec<&Run> = runs.iter().filter(|run| run.agent_id == CODEX).collect();
++    assert_eq!(codex.iter().map(|run| run.starts).sum::<u32>(), 350);
++    assert_eq!(codex.iter().map(|run| run.from()).min(), Some(15_000));
++    assert_eq!(
++        codex.iter().filter_map(|run| run.ended_at).max(),
++        Some(49_910)
++    );
++}
++
++#[test]
++fn exposure_a_clock_set_back_does_not_bring_a_review_back() {
++    let mut run = run_of(CODEX, 1_000, 2_000);
++    run.mark_reviewed(500);
++    assert!(!run.unreviewed());
++    let mut live = run_of(CODEX, 1_000, 1_000);
++    live.ended_at = None;
++    live.end(10);
++    assert_eq!(live.ended_at, Some(1_000));
++}
++
++#[test]
++fn exposure_a_late_save_does_not_undo_a_newer_one() {
++    let temp = tempfile::tempdir().unwrap();
++    let (disk, root) = (Disk::default(), Path::new(ROOT));
++    let (first, second) = (run_of(CODEX, 1, 2), run_of("goose", 3, 4));
++    disk.write(temp.path(), root, &[first.clone(), second.clone()], 2)
++        .unwrap();
++    disk.write(temp.path(), root, std::slice::from_ref(&first), 1)
++        .unwrap();
++    let (projects, _) = record::read_all(temp.path(), 0);
++    assert_eq!(projects[root], [first, second]);
++}
++
++fn at(day: i32, hour: i32, minute: i32) -> LocalTime {
++    LocalTime {
++        year: 2026,
++        month: 12,
++        day,
++        hour,
++        minute,
++    }
++}
++
++/// The sentence of the drawing the operator approved, and its variants.
++#[test]
++fn exposure_text() {
++    let now = at(24, 9, 0);
++    let ended = ran("Codex", at(23, 14, 2), End::At(at(23, 14, 31)), now);
++    assert_eq!(
++        ended,
++        "Codex ran without the jail on 12/23, from 14:02 to 14:31, with access to your whole \
++         machine."
++    );
++    zeo_i18n::set_language(Some("pt-BR"));
++    let texts = [
++        ran("Codex", at(23, 14, 2), End::At(at(23, 14, 31)), now),
++        ran("Codex", at(23, 14, 2), End::Running, at(23, 14, 5)),
++        ran("Codex", at(23, 23, 50), End::At(at(24, 0, 10)), now),
++    ];
++    let last_year = ran(
++        "Codex",
++        at(23, 14, 2),
++        End::Unseen,
++        LocalTime { year: 2027, ..now },
++    );
++    zeo_i18n::set_language(Some("en-US"));
++    assert_eq!(
++        texts,
++        [
++            "O Codex rodou sem jail em 23/12, das 14:02 às 14:31, com acesso a toda a sua \
++             máquina.",
++            "O Codex está rodando sem jail desde as 14:02, com acesso a toda a sua máquina.",
++            "O Codex rodou sem jail de 23/12, 23:50, a 24/12, 00:10, com acesso a toda a sua \
++             máquina.",
++        ]
++    );
++    assert!(last_year.contains("2026-12-23"), "{last_year}");
++}
++
++#[test]
++fn exposure_text_counts_the_runs_before_the_latest() {
++    let day = 24 * 60 * 60;
++    let mut runs = [
++        run_of(CODEX, day, day + 60),
++        run_of(CODEX, 3 * day, 3 * day + 60),
++        run_of(CODEX, 5 * day, 5 * day + 60),
++        run_of("goose", 4 * day, 4 * day + 60),
++    ];
++    let lines = text::lines(&runs.iter().collect::<Vec<_>>(), 6 * day);
++    assert_eq!(lines.len(), 3, "{lines:?}");
++    assert!(lines[0].starts_with("codex-acp ran"), "{lines:?}");
++    assert!(
++        lines[1].starts_with("It also ran 2 times before"),
++        "{lines:?}"
++    );
++    assert!(lines[2].starts_with("goose ran"), "{lines:?}");
++
++    // A record someone wrote by hand: more starts than a number holds.
++    runs[0].starts = u32::MAX;
++    let lines = text::lines(&runs.iter().collect::<Vec<_>>(), 6 * day);
++    assert!(lines[1].contains("4294967294"), "{lines:?}");
++}
+diff --git a/crates/agent_sandbox/src/exposure/text.rs b/crates/agent_sandbox/src/exposure/text.rs
+new file mode 100644
+index 0000000..4d1f039
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/text.rs
+@@ -0,0 +1,136 @@
++//! What the alert says, in the user's language: the agent, when it ran, and what it could reach.
++
++use zeo_i18n::t;
++
++use super::record::Run;
++use crate::outside_jail::one_line;
++use crate::root_git::local_time;
++
++/// A moment on the user's clock.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(super) struct LocalTime {
++    pub year: i32,
++    pub month: i32,
++    pub day: i32,
++    pub hour: i32,
++    pub minute: i32,
++}
++
++impl LocalTime {
++    pub fn of(seconds: u64) -> Self {
++        local_time(seconds)
++            .map(|tm| Self {
++                year: tm.tm_year + 1900,
++                month: tm.tm_mon + 1,
++                day: tm.tm_mday,
++                hour: tm.tm_hour,
++                minute: tm.tm_min,
++            })
++            .unwrap_or_default()
++    }
++
++    fn same_day(self, other: Self) -> bool {
++        (self.year, self.month, self.day) == (other.year, other.month, other.day)
++    }
++
++    fn time(self) -> String {
++        format!("{:02}:{:02}", self.hour, self.minute)
++    }
++
++    /// Day and month as the language writes them; in another year, a date every language reads.
++    fn date(self, now: Self) -> String {
++        if self.year == now.year {
++            t!("exposed-project-date", day = self.day, month = self.month)
++        } else {
++            format!("{}-{:02}-{:02}", self.year, self.month, self.day)
++        }
++    }
++}
++
++/// How a run ended, as far as Zeo knows.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum End {
++    Running,
++    At(LocalTime),
++    Unseen,
++}
++
++/// The alert's lines for the unreviewed `runs`: for each agent its latest run, and how many came
++/// before it.
++pub(super) fn lines(runs: &[&Run], now: u64) -> Vec<String> {
++    let now = LocalTime::of(now);
++    let mut runs = runs.to_vec();
++    runs.sort_by_key(|run| std::cmp::Reverse((run.is_live(), run.from())));
++    let mut agents: Vec<Vec<&Run>> = Vec::new();
++    for run in runs {
++        match agents
++            .iter_mut()
++            .find(|runs| runs[0].agent_id == run.agent_id)
++        {
++            Some(runs) => runs.push(run),
++            None => agents.push(vec![run]),
++        }
++    }
++    let mut lines = Vec::new();
++    for runs in agents {
++        let end = match runs[0].ended_at {
++            None => End::Running,
++            Some(_) if runs[0].end_unseen => End::Unseen,
++            Some(ended) => End::At(LocalTime::of(ended)),
++        };
++        lines.push(ran(&runs[0].agent, LocalTime::of(runs[0].from()), end, now));
++        // The file can hold any number.
++        let starts = runs
++            .iter()
++            .map(|run| run.starts)
++            .fold(0, u32::saturating_add);
++        if let Some(first) = runs.iter().map(|run| run.from()).min()
++            && starts > 1
++        {
++            lines.push(t!(
++                "exposed-project-earlier",
++                count = starts - 1,
++                date = LocalTime::of(first).date(now)
++            ));
++        }
++    }
++    lines
++}
++
++/// The sentence for one run, from `from` on.
++pub(super) fn ran(agent: &str, from: LocalTime, end: End, now: LocalTime) -> String {
++    let agent = one_line(agent);
++    let (date, start) = (from.date(now), from.time());
++    match end {
++        End::Running if from.same_day(now) => {
++            t!("exposed-project-running", agent = agent, start = start)
++        }
++        End::Running => t!(
++            "exposed-project-running-since",
++            agent = agent,
++            date = date,
++            start = start
++        ),
++        End::At(end) if end.same_day(from) => t!(
++            "exposed-project-ran",
++            agent = agent,
++            date = date,
++            start = start,
++            end = end.time()
++        ),
++        End::At(end) => t!(
++            "exposed-project-ran-days",
++            agent = agent,
++            date = date,
++            start = start,
++            end_date = end.date(now),
++            end = end.time()
++        ),
++        End::Unseen => t!(
++            "exposed-project-ran-unseen",
++            agent = agent,
++            date = date,
++            start = start
++        ),
++    }
++}
+diff --git a/crates/agent_sandbox/src/launch.rs b/crates/agent_sandbox/src/launch.rs
+index e24a885..514996c 100644
+--- a/crates/agent_sandbox/src/launch.rs
++++ b/crates/agent_sandbox/src/launch.rs
+@@ -2815,6 +2815,7 @@ impl LaunchRegistry {
+             }
+             GitWriters::ended(id, jail_pid, cx);
+             crate::git_reach::refresh_reach(cx);
++            crate::exposure::launch_ended(id, cx);
+         }
+     }
+ 
+diff --git a/crates/agent_sandbox/src/outside_jail_tests.rs b/crates/agent_sandbox/src/outside_jail_tests.rs
+index 1a771f0..9c2b105 100644
+--- a/crates/agent_sandbox/src/outside_jail_tests.rs
++++ b/crates/agent_sandbox/src/outside_jail_tests.rs
+@@ -287,7 +287,7 @@ async fn outside_jail_a_running_agent_is_told_when_its_next_start_would_ask(
+ 
+ // --- the answer in the user's settings ------------------------------------------------------------
+ 
+-async fn init_file(user: Value, cx: &mut TestAppContext) -> Arc<FakeFs> {
++pub(crate) async fn init_file(user: Value, cx: &mut TestAppContext) -> Arc<FakeFs> {
+     let fs = FakeFs::new(cx.executor());
+     cx.update(|cx| {
+         let store = SettingsStore::test(cx);
+diff --git a/crates/agent_sandbox/src/root_git.rs b/crates/agent_sandbox/src/root_git.rs
+index 70ed2f1..1fb3748 100644
+--- a/crates/agent_sandbox/src/root_git.rs
++++ b/crates/agent_sandbox/src/root_git.rs
+@@ -444,14 +444,9 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
+ /// formats no dates itself, so a year-month-day every one of them reads is what it is handed, as
+ /// kyomei's setup-token expiry does.
+ pub fn local_time_label(seconds: u64) -> String {
+-    let time = libc::time_t::try_from(seconds).unwrap_or_default();
+-    // SAFETY: localtime_r only writes the `tm` it is handed and reads `time`; both live on this
+-    // stack frame for the whole call. The re-entrant variant, not localtime, so no static is shared.
+-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+-    let converted = unsafe { libc::localtime_r(&time, &mut tm) };
+-    if converted.is_null() {
++    let Some(tm) = local_time(seconds) else {
+         return seconds.to_string();
+-    }
++    };
+     format!(
+         "{}-{:02}-{:02} {:02}:{:02}",
+         tm.tm_year + 1900,
+@@ -461,3 +456,13 @@ pub fn local_time_label(seconds: u64) -> String {
+         tm.tm_min
+     )
+ }
++
++/// `seconds` on the clock of the local time zone; `None` past what a calendar holds.
++pub(crate) fn local_time(seconds: u64) -> Option<libc::tm> {
++    let time = libc::time_t::try_from(seconds).unwrap_or_default();
++    // SAFETY: localtime_r only writes the `tm` it is handed and reads `time`; both live on this
++    // stack frame for the whole call. The re-entrant variant, not localtime, so no static is shared.
++    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
++    let converted = unsafe { libc::localtime_r(&time, &mut tm) };
++    (!converted.is_null()).then_some(tm)
++}
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 8763b8d..5a6170a 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -1413,6 +1413,7 @@ impl AcpConnection {
+             {
+                 let sessions = sessions.clone();
+                 move |load_error, cx| {
++                    agent_sandbox::exposure::process_exited(launch_id, cx);
+                     emit_load_error_to_all_sessions(&sessions, load_error, cx);
+                 }
+             },
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index adc8147..a2803d2 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -345,8 +345,9 @@ impl AcpV2Connection {
+             status,
+             drained,
+             debug_log,
+-            |error, _cx| {
++            move |error, cx| {
+                 log::warn!("ACP v2 agent exited: {error}");
++                agent_sandbox::exposure::process_exited(launch_id, cx);
+             },
+             cx,
+         ));
+diff --git a/crates/agent_servers/src/custom.rs b/crates/agent_servers/src/custom.rs
+index 2ead1a9..8cbc199 100644
+--- a/crates/agent_servers/src/custom.rs
++++ b/crates/agent_servers/src/custom.rs
+@@ -387,6 +387,9 @@ impl AgentServer for CustomAgentServer {
+             }
+             let launch_id = cx.update(|cx| {
+                 let launch_id = LaunchRegistry::register(record, cx);
++                // 0549: a run outside the jail of a project whose jail is on is kept for the
++                // user to review.
++                agent_sandbox::exposure::launch_started(launch_id, &project, cx);
+                 // Zeo §6.63: held until the launch ends, so the next jail reserves around it.
+                 if let Some(reservation) = cpu_reservation {
+                     LaunchRegistry::set_cpu_reservation(launch_id, reservation, cx);
+diff --git a/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs b/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
+index d96d0cb..42ad92b 100644
+--- a/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
++++ b/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
+@@ -2,12 +2,17 @@
+ //! once the user let it run outside the project's jail, and nothing of it is installed before.
+ 
+ use std::cell::Cell;
++use std::rc::Rc;
++use std::time::Duration;
+ 
++use acp_thread::AgentConnection;
++use agent_sandbox::launch::LaunchRegistry;
+ use futures::FutureExt as _;
+ use project::agent_registry_store::{
+     AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
+ };
+ use project::zeo_launch_hook::AgentLaunchHook;
++use util::path_list::PathList;
+ 
+ use super::*;
+ 
+@@ -16,6 +21,10 @@ thread_local! {
+     static STEPS: Cell<usize> = const { Cell::new(0) };
+ }
+ 
++/// The alert's words for an agent that ended, and for one that did not.
++const RAN: &str = "ran without the jail";
++const RUNS: &str = "has been running without the jail since";
++
+ /// An agent that is no Claude adapter: it records that it ran, and exits.
+ fn codex(f: &Fixture) -> PathBuf {
+     let agent = f.base.join("bin/codex-acp");
+@@ -43,6 +52,12 @@ fn let_it_run(mut settings: Value, root: &Path, cx: &mut TestAppContext) {
+     });
+ }
+ 
++/// What the project's alert says (0549).
++fn alert(root: &Path, cx: &mut TestAppContext) -> Option<String> {
++    cx.update(|cx| agent_sandbox::exposure::exposure(root, cx))
++        .map(|exposure| exposure.lines.join("\n"))
++}
++
+ fn field(line: &str, name: &str) -> Option<String> {
+     kv(line).get(name).cloned()
+ }
+@@ -69,11 +84,14 @@ async fn sandbox_an_agent_zeo_cannot_jail_waits_for_the_user(cx: &mut TestAppCon
+         field(&lines[0].1, "cause").as_deref(),
+         Some("outside_jail_unanswered")
+     );
++    assert_eq!(alert(&f.root, cx), None, "nothing ran, nothing to review");
+ 
+     let_it_run(settings, &f.root, cx);
+     let _ = connect(&project, cx).await;
+     assert_eq!(f.out("agent.argv").as_deref(), Some("--acp\ntwo words\n"));
+     assert!(f.out("jail.argv").is_none());
++    let ran = alert(&f.root, cx).expect("0549: it ran, and is gone already");
++    assert!(ran.contains(RAN), "{ran}");
+     let lines = logs.launch_lines();
+     assert_eq!(lines.len(), 2, "{lines:?}");
+     assert_eq!(field(&lines[1].1, "jailed").as_deref(), Some("false"));
+@@ -116,6 +134,87 @@ async fn sandbox_a_registry_agent_is_not_installed_before_the_answer(cx: &mut Te
+     assert_eq!(STEPS.get(), 1, "past the question, on to its install");
+ }
+ 
++/// An agent that is no Claude adapter: it answers `initialize` with `answer`, and dies of its
++/// first session.
++fn dying_codex(f: &Fixture, answer: &str) -> PathBuf {
++    let agent = f.base.join("bin/codex-acp");
++    let answer = format!(r#"{{"jsonrpc":"2.0","id":%s,"result":{answer}}}\n"#);
++    script(
++        &agent,
++        &format!(
++            r#"while IFS= read -r request; do
++    id=${{request#*\"id\":}}; id=${{id%%,*}}
++    case "$request" in
++        *'"method":"initialize"'*) printf '{answer}' "$id" ;;
++        *'"method":"session/new"'*) exit 7 ;;
++    esac
++done"#
++        ),
++    );
++    agent
++}
++
++/// Waits for what a real process brings about.
++async fn until(what: &str, cx: &mut TestAppContext, is: impl Fn(&mut TestAppContext) -> bool) {
++    for _ in 0..200 {
++        cx.run_until_parked();
++        if is(cx) {
++            return;
++        }
++        let timer = cx.background_executor.timer(Duration::from_millis(50));
++        timer.await;
++    }
++    panic!("not within ten seconds: {what}");
++}
++
++/// 0549: a thread keeps the connection of an agent that died, for the error it shows and for Try
++/// Again, and the launch stands with it. The alert must not say meanwhile that the agent runs.
++async fn dies_with_its_connection_held(answer: &str, cx: &mut TestAppContext) {
++    let f = Fixture::new();
++    let settings = f.settings(true, &f.ai_jail, &dying_codex(&f, answer));
++    init(settings.clone(), cx);
++    let_it_run(settings, &f.root, cx);
++    let project = project(&f, cx).await;
++    let connect = cx.update(|cx| {
++        let store = project.read(cx).agent_server_store().clone();
++        let delegate = AgentServerDelegate::new(store, None, None);
++        CustomAgentServer::new(AgentId::new(AGENT)).connect(delegate, project.clone(), cx)
++    });
++    let connection: Rc<dyn AgentConnection> = connect.await.expect("it answers");
++    let launched = |cx: &mut TestAppContext| {
++        cx.update(|cx| LaunchRegistry::get(&AgentId::new(AGENT), &f.root, cx))
++            .is_some()
++    };
++    let says = |words: &str, cx: &mut TestAppContext| {
++        alert(&f.root, cx).is_some_and(|text| text.contains(words))
++    };
++    assert!(says(RUNS, cx) && launched(cx));
++
++    let opening = cx.update(|cx| {
++        let folders = PathList::new(&[f.root.as_path()]);
++        connection.clone().new_session(project.clone(), folders, cx)
++    });
++    until("the alert says it ended", cx, |cx| says(RAN, cx)).await;
++    assert!(launched(cx), "the rest is as long as the connection");
++    let ended = alert(&f.root, cx);
++
++    drop((opening, connection));
++    until("the launch ends", cx, |cx| !launched(cx)).await;
++    assert_eq!(alert(&f.root, cx), ended, "it ended once");
++}
++
++#[gpui::test]
++async fn sandbox_an_agent_that_died_is_not_said_to_run(cx: &mut TestAppContext) {
++    let answer = r#"{"protocolVersion":1,"agentCapabilities":{}}"#;
++    dies_with_its_connection_held(answer, cx).await;
++}
++
++#[gpui::test]
++async fn sandbox_an_agent_that_died_is_not_said_to_run_over_acp_v2(cx: &mut TestAppContext) {
++    let answer = r#"{"protocolVersion":2,"info":{"name":"codex","version":"1"},"capabilities":{"session":{}}}"#;
++    dies_with_its_connection_held(answer, cx).await;
++}
++
+ fn npm_agent() -> RegistryAgent {
+     RegistryAgent::Npx(RegistryNpxAgent {
+         metadata: RegistryAgentMetadata {
+diff --git a/crates/agent_ui/src/agent_jail_quick_modal.rs b/crates/agent_ui/src/agent_jail_quick_modal.rs
+index 7cf17dd..0ecc9a9 100644
+--- a/crates/agent_ui/src/agent_jail_quick_modal.rs
++++ b/crates/agent_ui/src/agent_jail_quick_modal.rs
+@@ -219,6 +219,12 @@ impl Render for AgentJailQuickModal {
+                     .color(Color::Muted)
+                     .buffer_font(cx),
+             )
++            // 0549: an agent ran outside this project's jail, and nobody reviewed it yet.
++            .children(agent_sandbox::exposure::render_exposure(
++                &self.root,
++                |_| {},
++                cx,
++            ))
+             .child(
+                 div()
+                     .debug_selector(|| "agent-jail-quick-switch".into())
+diff --git a/crates/agent_ui/src/agent_jail_quick_modal_tests.rs b/crates/agent_ui/src/agent_jail_quick_modal_tests.rs
+index 05bcd01..1295da0 100644
+--- a/crates/agent_ui/src/agent_jail_quick_modal_tests.rs
++++ b/crates/agent_ui/src/agent_jail_quick_modal_tests.rs
+@@ -127,6 +127,34 @@ async fn quick_modal_switch_follows_the_setting(cx: &mut TestAppContext) {
+     );
+ }
+ 
++/// 0549: an agent ran outside the jail while it was on. It is off now, and nobody reviewed that.
++#[gpui::test]
++async fn quick_modal_says_the_project_is_exposed(cx: &mut TestAppContext) {
++    let fs = init(cx);
++    cx.update(|cx| LaunchRegistry::register(record("/w/app", Reason::Off, None), cx));
++    let mut win = window_with_stub_thread(&fs, &["/w/app"], cx).await;
++    let project = win
++        .workspace
++        .read_with(&win.cx, |workspace, _| workspace.project().clone());
++    win.cx.update(|_, cx| {
++        let codex = LaunchRecord {
++            agent_id: AgentId::new("codex-acp"),
++            ..record("/w/app", Reason::Outside, None)
++        };
++        let codex = LaunchRegistry::register(codex, cx);
++        agent_sandbox::exposure::launch_started(codex, &project, cx);
++    });
++    win.cx.run_until_parked();
++    click(&mut win, "ICON-LockOff");
++    assert!(quick_modal(&mut win).is_some(), "the popover is open");
++    click(&mut win, "exposed-project-review");
++    assert!(win.cx.debug_bounds("exposed-project-alert").is_none());
++    assert!(
++        win.cx.debug_bounds("agent-jail-quick-switch").is_some(),
++        "the popover stays, for the switch"
++    );
++}
++
+ // Operator, 2026-11-25: the small modal opens right under the lock, and turning the jail on asks
+ // once, then restarts the agent inside the jail. Hostile halves first: a centred modal fails the
+ // position check; Cancel must neither save nor restart; a restart before the saved setting lands
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index 46788f9..10a8e72 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -7705,6 +7705,11 @@ impl AgentPanel {
+                         .min_w_0()
+                         .gap_1()
+                         .children(self.render_sub_threads_header_button(cx))
++                        // 0549: an agent ran outside this project's jail; on every thread of it.
++                        .children(crate::exposed_project::render_exposed_project(
++                            &self.project,
++                            cx,
++                        ))
+                         .children(sandbox_status)
+                         .when(can_create_entries, |this| this.child(new_thread_menu))
+                         .child(full_screen_button)
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 6471d5e..4fd2d87 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -40,6 +40,7 @@ pub mod devtools_threads;
+ mod diagnostics;
+ pub mod draft_prompt_store;
+ mod entry_view_state;
++mod exposed_project;
+ // Zeo, Zed #68087: the agent the panel starts on, set with Shift in the + menu.
+ mod default_agent;
+ mod external_source_prompt;
+diff --git a/crates/agent_ui/src/conversation_view/outside_jail/tests.rs b/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
+index acff9af..bd810c3 100644
+--- a/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
++++ b/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
+@@ -24,6 +24,8 @@ use crate::conversation_view::tests::init_test;
+ use crate::test_support::send_message;
+ use crate::{Agent, AgentPanel, AgentThreadSource};
+ 
++mod exposed;
++
+ const CODEX: &str = "codex-acp";
+ const ROOT: &str = "/project";
+ 
+@@ -64,7 +66,10 @@ impl AgentServer for FakeCodex {
+                 .decision
+             {
+                 LaunchDecision::Unchanged(record) => {
+-                    cx.update(|cx| LaunchRegistry::register(record, cx));
++                    cx.update(|cx| {
++                        let launch_id = LaunchRegistry::register(record, cx);
++                        agent_sandbox::exposure::launch_started(launch_id, &project, cx);
++                    });
+                     codex.starts.fetch_add(1, Ordering::SeqCst);
+                     Ok(Rc::new(codex.connection) as Rc<dyn AgentConnection>)
+                 }
+@@ -83,6 +88,8 @@ struct Harness {
+     panel: Entity<AgentPanel>,
+     fs: Arc<FakeFs>,
+     codex: FakeCodex,
++    /// Zeo's data dir, where the runs outside the jail are kept.
++    _data: tempfile::TempDir,
+ }
+ 
+ impl Harness {
+@@ -90,10 +97,18 @@ impl Harness {
+     async fn new(jail_on: bool, cx: &mut TestAppContext) -> (Self, VisualTestContext) {
+         init_test(cx);
+         let fs = FakeFs::new(cx.executor());
++        let data = tempfile::tempdir().expect("tempdir");
+         cx.update(|cx| {
+             agent::ThreadStore::init_global(cx);
+             language_model::LanguageModelRegistry::test(cx);
+             <dyn Fs>::set_global(fs.clone(), cx);
++            let dirs = claude_home::HomeDirs {
++                data_dir: data.path().join("data"),
++                home: data.path().join("home"),
++                host_dir: data.path().join("home/.claude"),
++            };
++            claude_home::ClaudeHome::set_dirs(dirs, cx);
++            agent_sandbox::init(cx);
+         });
+         fs.insert_tree(ROOT, json!({ "file.txt": "" })).await;
+         fs.create_dir(paths::config_dir())
+@@ -119,6 +134,7 @@ impl Harness {
+                 starts: Default::default(),
+                 connection: StubAgentConnection::new().with_supports_load_session(true),
+             },
++            _data: data,
+         };
+         harness
+             .write_settings(json!({ "enabled": jail_on }), &mut cx)
+diff --git a/crates/agent_ui/src/conversation_view/outside_jail/tests/exposed.rs b/crates/agent_ui/src/conversation_view/outside_jail/tests/exposed.rs
+new file mode 100644
+index 0000000..8aa2888
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/outside_jail/tests/exposed.rs
+@@ -0,0 +1,67 @@
++//! 0549: the project of an agent that ran outside the jail says so beside the lock, in every
++//! thread of the project, until the user marks it reviewed.
++
++use gpui::Focusable as _;
++
++use super::*;
++use crate::test_support::open_thread_with_connection;
++
++fn click(selector: &'static str, cx: &mut VisualTestContext) {
++    let bounds = cx
++        .debug_bounds(selector)
++        .unwrap_or_else(|| panic!("{selector} is drawn"));
++    cx.simulate_click(bounds.center(), Modifiers::none());
++    cx.run_until_parked();
++}
++
++fn drawn(selector: &'static str, cx: &mut VisualTestContext) -> bool {
++    cx.debug_bounds(selector).is_some()
++}
++
++#[gpui::test]
++async fn outside_jail_the_project_is_exposed_until_it_is_reviewed(cx: &mut TestAppContext) {
++    let (harness, mut cx) = Harness::new(true, cx).await;
++    let cx = &mut cx;
++    let codex = harness.new_thread(cx);
++    assert!(!drawn("exposed-project", cx), "nothing ran yet");
++    answer("Run Outside the Jail", cx);
++    assert!(!waits(&codex, cx));
++    assert!(drawn("exposed-project", cx));
++
++    // The project is exposed, not the thread.
++    open_thread_with_connection(&harness.panel, StubAgentConnection::new(), cx);
++    let other = harness.panel.read_with(cx, |panel, _| {
++        panel.active_conversation_view().cloned().expect("a thread")
++    });
++    assert_ne!(other.entity_id(), codex.entity_id());
++    go_to(&other, cx);
++    assert!(
++        drawn("exposed-project", cx),
++        "in another agent's thread too"
++    );
++    assert!(!drawn("exposed-project-alert", cx), "in no one's way");
++
++    click("exposed-project", cx);
++    assert!(drawn("exposed-project-alert", cx));
++    click("exposed-project-review", cx);
++    assert!(!drawn("exposed-project-alert", cx));
++    assert!(!drawn("exposed-project", cx));
++    let focused = other.update_in(cx, |view, window, cx| {
++        view.focus_handle(cx).contains_focused(window, cx)
++    });
++    assert!(focused, "the keyboard is back in the thread");
++}
++
++#[gpui::test]
++async fn outside_jail_a_project_without_a_jail_is_not_exposed(cx: &mut TestAppContext) {
++    let (harness, mut cx) = Harness::new(false, cx).await;
++    let cx = &mut cx;
++    let codex = harness.new_thread(cx);
++    assert!(!waits(&codex, cx));
++    assert_eq!(harness.starts(), 1);
++    assert!(!drawn("exposed-project", cx));
++
++    // The jail is turned on while it runs.
++    harness.write_settings(json!({ "enabled": true }), cx).await;
++    assert!(drawn("exposed-project", cx));
++}
+diff --git a/crates/agent_ui/src/exposed_project.rs b/crates/agent_ui/src/exposed_project.rs
+new file mode 100644
+index 0000000..d50c4c7
+--- /dev/null
++++ b/crates/agent_ui/src/exposed_project.rs
+@@ -0,0 +1,98 @@
++//! Zeo (0549): "EXPOSED PROJECT" in the panel's toolbar, beside the lock. An agent ran outside the
++//! jail of a project whose jail is on (`agent_sandbox::exposure`), and the words stay on every
++//! thread of the project, Zeo's own agent's too, until the user marks it reviewed. A click opens
++//! what they stand for: the agent and when it ran.
++
++use std::path::PathBuf;
++
++use agent_sandbox::exposure::{exposure, render_exposure};
++use agent_sandbox::launch::project_root;
++use agent_sandbox::outside_jail::project_label;
++use gpui::{
++    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render,
++    Window,
++};
++use project::Project;
++use ui::{ButtonLike, PopoverMenu, Tooltip, prelude::*};
++use zeo_i18n::t;
++
++/// The words in the toolbar of `project`; `None` while there is nothing to review.
++pub(crate) fn render_exposed_project(project: &Entity<Project>, cx: &App) -> Option<AnyElement> {
++    // Another machine's folder may have the same path as one here.
++    if !project.read(cx).is_local() {
++        return None;
++    }
++    let root = project_root(project, cx)?;
++    exposure(&root, cx)?;
++    let words = h_flex()
++        .min_w_0()
++        .gap_1()
++        .child(
++            Icon::new(IconName::Warning)
++                .size(IconSize::Small)
++                .color(Color::Warning),
++        )
++        .child(
++            Label::new(t!("exposed-project-title"))
++                .size(LabelSize::Small)
++                .color(Color::Warning)
++                .truncate(),
++        );
++    Some(
++        // It gives way in a narrow panel, down to its icon.
++        h_flex()
++            .min_w_0()
++            .overflow_hidden()
++            .debug_selector(|| "exposed-project".into())
++            .child(
++                PopoverMenu::new("exposed-project-menu")
++                    .trigger_with_tooltip(
++                        ButtonLike::new("exposed-project").child(words),
++                        Tooltip::text(t!("exposed-project-tooltip")),
++                    )
++                    .attach(gpui::Anchor::BottomRight)
++                    .anchor(gpui::Anchor::TopRight)
++                    .menu(move |_window, cx| {
++                        let root = root.clone();
++                        Some(cx.new(|cx| ExposedProjectPopover {
++                            root,
++                            focus_handle: cx.focus_handle(),
++                        }))
++                    }),
++            )
++            .into_any_element(),
++    )
++}
++
++pub(crate) struct ExposedProjectPopover {
++    root: PathBuf,
++    focus_handle: FocusHandle,
++}
++
++impl EventEmitter<DismissEvent> for ExposedProjectPopover {}
++
++impl Focusable for ExposedProjectPopover {
++    fn focus_handle(&self, _cx: &App) -> FocusHandle {
++        self.focus_handle.clone()
++    }
++}
++
++impl Render for ExposedProjectPopover {
++    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let this = cx.weak_entity();
++        // Closed as the words go, so the focus is back where it was.
++        let close = move |cx: &mut App| {
++            this.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
++        };
++        v_flex()
++            .key_context("ExposedProject")
++            .track_focus(&self.focus_handle)
++            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
++            .elevation_3(cx)
++            .w(rems(24.))
++            .p_3()
++            .gap_2()
++            .child(Label::new(project_label(&self.root)))
++            .children(render_exposure(&self.root, close, cx))
++    }
++}
+diff --git a/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs b/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs
+new file mode 100644
+index 0000000..bcd4b66
+--- /dev/null
++++ b/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs
+@@ -0,0 +1,67 @@
++//! 0549: This Project says an agent ran outside its jail, across restarts of Zeo, until the user
++//! marks it reviewed. Filter: `agent_jail_exposure`.
++
++use std::path::{Path, PathBuf};
++
++use claude_home::{ClaudeHome, HomeDirs};
++use gpui::{Modifiers, TestAppContext, px, size};
++use serde_json::{Value, json};
++
++use super::agent_jail_page_harness::{draw_jail_sub_page, open_jail_sub_page};
++use super::render_agent_jail_page;
++
++/// What the last Zeo left of the project's runs outside the jail.
++fn leave_record(data_dir: &Path) -> PathBuf {
++    let path = claude_home::project_claude_dir_in(data_dir, Path::new("/project"))
++        .with_file_name("jail-exposure.json");
++    std::fs::create_dir_all(path.parent().expect("a folder")).expect("the project's folder");
++    let record = json!({
++        "version": 1,
++        "root": "/project",
++        "runs": [{
++            "agent_id": "codex-acp",
++            "agent": "Codex",
++            "folders": ["/project"],
++            "started_at": 1_789_000_000_u64,
++            "ended_at": 1_789_000_060_u64,
++        }],
++    });
++    std::fs::write(&path, record.to_string()).expect("the record");
++    path
++}
++
++#[gpui::test]
++async fn agent_jail_exposure_stays_until_reviewed(cx: &mut TestAppContext) {
++    let temp = tempfile::tempdir().expect("tempdir");
++    let dirs = HomeDirs {
++        data_dir: temp.path().join("data"),
++        home: temp.path().join("home"),
++        host_dir: temp.path().join("home/.claude"),
++    };
++    let record = leave_record(&dirs.data_dir);
++    cx.update(|cx| ClaudeHome::set_dirs(dirs, cx));
++    let user = json!({ "agent_sandbox": {
++        "enabled": true,
++        "ai_jail_path": "/nonexistent/ai-jail",
++    } });
++    let (_window, cx) = open_jail_sub_page(
++        user,
++        "Agent Sandbox (kekkai)",
++        zed_actions::AGENT_JAIL_SETTINGS_PATH,
++        render_agent_jail_page,
++        size(px(900.), px(4000.)),
++        cx,
++    )
++    .await;
++    assert!(cx.debug_bounds("exposed-project-alert").is_some());
++
++    let button = cx
++        .debug_bounds("exposed-project-review")
++        .expect("its button");
++    cx.simulate_click(button.center(), Modifiers::none());
++    draw_jail_sub_page(cx);
++    assert!(cx.debug_bounds("exposed-project-alert").is_none());
++    let saved = std::fs::read(&record).expect("the record");
++    let saved: Value = serde_json::from_slice(&saved).expect("JSON");
++    assert!(saved["runs"][0]["reviewed_at"].is_u64(), "{saved}");
++}
+diff --git a/crates/settings_ui/src/pages/agent_jail_page.rs b/crates/settings_ui/src/pages/agent_jail_page.rs
+index 65cfe9c..af7f647 100644
+--- a/crates/settings_ui/src/pages/agent_jail_page.rs
++++ b/crates/settings_ui/src/pages/agent_jail_page.rs
+@@ -1238,6 +1238,8 @@ pub(crate) fn render_agent_jail_page(
+                         .color(Color::Muted)
+                         .buffer_font(cx),
+                 )
++                // 0549: an agent ran outside this project's jail, and nobody reviewed it yet.
++                .children(agent_sandbox::exposure::render_exposure(root, |_| {}, cx))
+                 .child(project_switch)
+                 .when(drifted, |this| this.child(render_restart_notice(root)))
+                 .children(project_repository)
+@@ -2164,6 +2166,9 @@ mod agent_jail_paths;
+ #[path = "agent_memory_endpoint.rs"]
+ mod agent_memory_endpoint;
+ 
++#[cfg(test)]
++#[path = "agent_jail_exposure_tests.rs"]
++mod agent_jail_exposure_tests;
+ #[cfg(test)]
+ #[path = "agent_jail_page_click_tests.rs"]
+ mod agent_jail_page_click_tests;
+diff --git a/crates/zeo_i18n/locales/cs/exposed-project.ftl b/crates/zeo_i18n/locales/cs/exposed-project.ftl
+new file mode 100644
+index 0000000..2d3005d
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/exposed-project.ftl
+@@ -0,0 +1,27 @@
++### Zeo UI strings (exposed-project.ftl) in Czech (cs).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROJEKT VYSTAVEN RIZIKU
++exposed-project-tooltip = V tomto projektu běžel agent bez jailu. Kliknutím zobrazíte, který a kdy.
++exposed-project-review = Označit jako zkontrolované
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } běžel { $date } od { $start } do { $end } bez jailu, s přístupem k celému počítači.
++exposed-project-ran-days = { $agent } běžel od { $date }, { $start }, do { $end_date }, { $end }, bez jailu, s přístupem k celému počítači.
++exposed-project-running = { $agent } běží od { $start } bez jailu, s přístupem k celému počítači.
++exposed-project-running-since = { $agent } běží od { $date }, { $start }, bez jailu, s přístupem k celému počítači.
++exposed-project-ran-unseen = { $agent } běžel od { $date }, { $start }, bez jailu, s přístupem k celému počítači. Zeo skončil dříve než on a neví, kdy to bylo.
++exposed-project-earlier = { $count ->
++    [one] Předtím běžel ještě jednou, { $date }.
++    [few] Předtím běžel ještě { $count }krát, od { $date }.
++    [many] Předtím běžel ještě { $count }krát, od { $date }.
++   *[other] Předtím běžel ještě { $count }krát, od { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }. { $month }.
+diff --git a/crates/zeo_i18n/locales/de/exposed-project.ftl b/crates/zeo_i18n/locales/de/exposed-project.ftl
+new file mode 100644
+index 0000000..f6f9d70
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in German (de).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = EXPONIERTES PROJEKT
++exposed-project-tooltip = In diesem Projekt lief ein Agent ohne Jail. Klicken, um zu sehen, welcher und wann.
++exposed-project-review = Als geprüft markieren
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } lief am { $date } von { $start } bis { $end } ohne Jail, mit Zugriff auf Ihren gesamten Computer.
++exposed-project-ran-days = { $agent } lief vom { $date }, { $start }, bis zum { $end_date }, { $end }, ohne Jail, mit Zugriff auf Ihren gesamten Computer.
++exposed-project-running = { $agent } läuft seit { $start } ohne Jail, mit Zugriff auf Ihren gesamten Computer.
++exposed-project-running-since = { $agent } läuft seit dem { $date }, { $start }, ohne Jail, mit Zugriff auf Ihren gesamten Computer.
++exposed-project-ran-unseen = { $agent } lief ab dem { $date }, { $start }, ohne Jail, mit Zugriff auf Ihren gesamten Computer. Zeo wurde vorher geschlossen und weiß nicht, wann der Agent endete.
++exposed-project-earlier = { $count ->
++    [one] Davor lief er noch einmal, am { $date }.
++   *[other] Davor lief er noch { $count } Mal, seit dem { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }.{ $month }.
+diff --git a/crates/zeo_i18n/locales/en-US/exposed-project.ftl b/crates/zeo_i18n/locales/en-US/exposed-project.ftl
+new file mode 100644
+index 0000000..c40778b
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/exposed-project.ftl
+@@ -0,0 +1,26 @@
++### A project where an agent ran outside the jail while the project's jail is on (patch 0549, USE
++### kekkai): the alert beside the thread's lock and on the Agent Sandbox page. "Exposed" and not
++### "compromised": the agent could reach the whole machine; Zeo does not know that it did anything.
++### $agent is the agent's name; $start and $end are times (14:02); $date and $end_date come from
++### exposed-project-date.
++
++exposed-project-title = EXPOSED PROJECT
++exposed-project-tooltip = An agent ran without the jail in this project. Click to see which one and when.
++exposed-project-review = Mark as Reviewed
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } ran without the jail on { $date }, from { $start } to { $end }, with access to your whole machine.
++exposed-project-ran-days = { $agent } ran without the jail from { $date }, { $start }, to { $end_date }, { $end }, with access to your whole machine.
++exposed-project-running = { $agent } has been running without the jail since { $start }, with access to your whole machine.
++exposed-project-running-since = { $agent } has been running without the jail since { $date }, { $start }, with access to your whole machine.
++exposed-project-ran-unseen = { $agent } ran without the jail from { $date }, { $start }, with access to your whole machine. Zeo closed before it ended and does not know when it did.
++exposed-project-earlier = { $count ->
++    [one] It also ran once before that, on { $date }.
++   *[other] It also ran { $count } times before that, since { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $month }/{ $day }
+diff --git a/crates/zeo_i18n/locales/es/exposed-project.ftl b/crates/zeo_i18n/locales/es/exposed-project.ftl
+new file mode 100644
+index 0000000..fa1d8d4
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in Spanish (es).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROYECTO EXPUESTO
++exposed-project-tooltip = Un agente se ejecutó sin jail en este proyecto. Haz clic para ver cuál y cuándo.
++exposed-project-review = Marcar como revisado
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } se ejecutó sin jail el { $date }, de { $start } a { $end }, con acceso a todo tu equipo.
++exposed-project-ran-days = { $agent } se ejecutó sin jail del { $date }, { $start }, al { $end_date }, { $end }, con acceso a todo tu equipo.
++exposed-project-running = { $agent } se está ejecutando sin jail desde las { $start }, con acceso a todo tu equipo.
++exposed-project-running-since = { $agent } se está ejecutando sin jail desde el { $date }, { $start }, con acceso a todo tu equipo.
++exposed-project-ran-unseen = { $agent } se ejecutó sin jail desde el { $date }, { $start }, con acceso a todo tu equipo. Zeo se cerró antes que él y no sabe cuándo terminó.
++exposed-project-earlier = { $count ->
++    [one] Antes ya se había ejecutado una vez, el { $date }.
++   *[other] Antes ya se había ejecutado { $count } veces, desde el { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }/{ $month }
+diff --git a/crates/zeo_i18n/locales/fr/exposed-project.ftl b/crates/zeo_i18n/locales/fr/exposed-project.ftl
+new file mode 100644
+index 0000000..39a2ae4
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in French (fr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROJET EXPOSÉ
++exposed-project-tooltip = Un agent s'est exécuté sans jail dans ce projet. Cliquez pour voir lequel et quand.
++exposed-project-review = Marquer comme vérifié
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } s'est exécuté sans jail le { $date }, de { $start } à { $end }, avec accès à toute votre machine.
++exposed-project-ran-days = { $agent } s'est exécuté sans jail du { $date }, { $start }, au { $end_date }, { $end }, avec accès à toute votre machine.
++exposed-project-running = { $agent } s'exécute sans jail depuis { $start }, avec accès à toute votre machine.
++exposed-project-running-since = { $agent } s'exécute sans jail depuis le { $date }, { $start }, avec accès à toute votre machine.
++exposed-project-ran-unseen = { $agent } s'est exécuté sans jail à partir du { $date }, { $start }, avec accès à toute votre machine. Zeo s'est fermé avant lui et ne sait pas quand il s'est arrêté.
++exposed-project-earlier = { $count ->
++    [one] Il s'était déjà exécuté une fois avant, le { $date }.
++   *[other] Il s'était déjà exécuté { $count } fois avant, depuis le { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }/{ $month }
+diff --git a/crates/zeo_i18n/locales/it/exposed-project.ftl b/crates/zeo_i18n/locales/it/exposed-project.ftl
+new file mode 100644
+index 0000000..d608efa
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in Italian (it).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROGETTO ESPOSTO
++exposed-project-tooltip = Un agente è stato eseguito senza jail in questo progetto. Fai clic per vedere quale e quando.
++exposed-project-review = Segna come verificato
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } è stato eseguito senza jail il { $date }, dalle { $start } alle { $end }, con accesso a tutto il tuo computer.
++exposed-project-ran-days = { $agent } è stato eseguito senza jail dal { $date }, { $start }, al { $end_date }, { $end }, con accesso a tutto il tuo computer.
++exposed-project-running = { $agent } è in esecuzione senza jail dalle { $start }, con accesso a tutto il tuo computer.
++exposed-project-running-since = { $agent } è in esecuzione senza jail dal { $date }, { $start }, con accesso a tutto il tuo computer.
++exposed-project-ran-unseen = { $agent } è stato eseguito senza jail dal { $date }, { $start }, con accesso a tutto il tuo computer. Zeo si è chiuso prima e non sa quando è terminato.
++exposed-project-earlier = { $count ->
++    [one] Prima era già stato eseguito una volta, il { $date }.
++   *[other] Prima era già stato eseguito { $count } volte, dal { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }/{ $month }
+diff --git a/crates/zeo_i18n/locales/ja/exposed-project.ftl b/crates/zeo_i18n/locales/ja/exposed-project.ftl
+new file mode 100644
+index 0000000..6257f7a
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/exposed-project.ftl
+@@ -0,0 +1,24 @@
++### Zeo UI strings (exposed-project.ftl) in Japanese (ja).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = リスクにさらされたプロジェクト
++exposed-project-tooltip = このプロジェクトでエージェントが jail なしで実行されました。クリックすると、どのエージェントがいつ実行されたかを表示します。
++exposed-project-review = 確認済みにする
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } は { $date } { $start } から { $end } まで jail なしで実行され、マシン全体にアクセスできました。
++exposed-project-ran-days = { $agent } は { $date } { $start } から { $end_date } { $end } まで jail なしで実行され、マシン全体にアクセスできました。
++exposed-project-running = { $agent } は { $start } から jail なしで実行中で、マシン全体にアクセスできます。
++exposed-project-running-since = { $agent } は { $date } { $start } から jail なしで実行中で、マシン全体にアクセスできます。
++exposed-project-ran-unseen = { $agent } は { $date } { $start } から jail なしで実行され、マシン全体にアクセスできました。終了する前に Zeo が閉じたため、いつ終了したかはわかりません。
++exposed-project-earlier = { $count ->
++   *[other] それ以前にも、{ $date } 以降に { $count } 回実行されています。
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $month }月{ $day }日
+diff --git a/crates/zeo_i18n/locales/ko/exposed-project.ftl b/crates/zeo_i18n/locales/ko/exposed-project.ftl
+new file mode 100644
+index 0000000..00ce5b9
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/exposed-project.ftl
+@@ -0,0 +1,24 @@
++### Zeo UI strings (exposed-project.ftl) in Korean (ko).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = 위험에 노출된 프로젝트
++exposed-project-tooltip = 이 프로젝트에서 에이전트가 jail 없이 실행되었습니다. 클릭하면 어떤 에이전트가 언제 실행되었는지 볼 수 있습니다.
++exposed-project-review = 검토 완료로 표시
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent }이(가) { $date } { $start }부터 { $end }까지 jail 없이 실행되었으며, 컴퓨터 전체에 접근할 수 있었습니다.
++exposed-project-ran-days = { $agent }이(가) { $date } { $start }부터 { $end_date } { $end }까지 jail 없이 실행되었으며, 컴퓨터 전체에 접근할 수 있었습니다.
++exposed-project-running = { $agent }이(가) { $start }부터 jail 없이 실행 중이며, 컴퓨터 전체에 접근할 수 있습니다.
++exposed-project-running-since = { $agent }이(가) { $date } { $start }부터 jail 없이 실행 중이며, 컴퓨터 전체에 접근할 수 있습니다.
++exposed-project-ran-unseen = { $agent }이(가) { $date } { $start }부터 jail 없이 실행되었으며, 컴퓨터 전체에 접근할 수 있었습니다. 실행이 끝나기 전에 Zeo가 닫혀서 언제 끝났는지 알 수 없습니다.
++exposed-project-earlier = { $count ->
++   *[other] 그 전에도 { $date }부터 { $count }번 실행되었습니다.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $month }월 { $day }일
+diff --git a/crates/zeo_i18n/locales/pl/exposed-project.ftl b/crates/zeo_i18n/locales/pl/exposed-project.ftl
+new file mode 100644
+index 0000000..4bfa47b
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/exposed-project.ftl
+@@ -0,0 +1,27 @@
++### Zeo UI strings (exposed-project.ftl) in Polish (pl).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROJEKT NARAŻONY
++exposed-project-tooltip = W tym projekcie agent działał bez jaila. Kliknięcie pokazuje, który i kiedy.
++exposed-project-review = Oznacz jako sprawdzone
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } działał { $date } od { $start } do { $end } bez jaila, z dostępem do całego komputera.
++exposed-project-ran-days = { $agent } działał od { $date }, { $start }, do { $end_date }, { $end }, bez jaila, z dostępem do całego komputera.
++exposed-project-running = { $agent } działa od { $start } bez jaila, z dostępem do całego komputera.
++exposed-project-running-since = { $agent } działa od { $date }, { $start }, bez jaila, z dostępem do całego komputera.
++exposed-project-ran-unseen = { $agent } działał od { $date }, { $start }, bez jaila, z dostępem do całego komputera. Zeo zamknięto, zanim agent skończył, więc nie wiadomo, kiedy to nastąpiło.
++exposed-project-earlier = { $count ->
++    [one] Wcześniej działał jeszcze raz, { $date }.
++    [few] Wcześniej działał jeszcze { $count } razy, od { $date }.
++    [many] Wcześniej działał jeszcze { $count } razy, od { $date }.
++   *[other] Wcześniej działał jeszcze { $count } razy, od { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }.{ $month }
+diff --git a/crates/zeo_i18n/locales/pt-BR/exposed-project.ftl b/crates/zeo_i18n/locales/pt-BR/exposed-project.ftl
+new file mode 100644
+index 0000000..bccd159
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROJETO EXPOSTO
++exposed-project-tooltip = Um agente rodou sem jail neste projeto. Clique para ver qual e quando.
++exposed-project-review = Marcar revisado
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = O { $agent } rodou sem jail em { $date }, das { $start } às { $end }, com acesso a toda a sua máquina.
++exposed-project-ran-days = O { $agent } rodou sem jail de { $date }, { $start }, a { $end_date }, { $end }, com acesso a toda a sua máquina.
++exposed-project-running = O { $agent } está rodando sem jail desde as { $start }, com acesso a toda a sua máquina.
++exposed-project-running-since = O { $agent } está rodando sem jail desde { $date }, { $start }, com acesso a toda a sua máquina.
++exposed-project-ran-unseen = O { $agent } rodou sem jail a partir de { $date }, { $start }, com acesso a toda a sua máquina. O Zeo fechou antes dele e não sabe quando ele terminou.
++exposed-project-earlier = { $count ->
++    [one] Antes disso ele já tinha rodado uma vez, em { $date }.
++   *[other] Antes disso ele já tinha rodado { $count } vezes, desde { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }/{ $month }
+diff --git a/crates/zeo_i18n/locales/pt-PT/exposed-project.ftl b/crates/zeo_i18n/locales/pt-PT/exposed-project.ftl
+new file mode 100644
+index 0000000..a7a6bee
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in European Portuguese (pt-PT).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = PROJETO EXPOSTO
++exposed-project-tooltip = Um agente foi executado sem jail neste projeto. Clique para ver qual e quando.
++exposed-project-review = Marcar como revisto
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = O { $agent } foi executado sem jail em { $date }, das { $start } às { $end }, com acesso a todo o seu computador.
++exposed-project-ran-days = O { $agent } foi executado sem jail de { $date }, { $start }, a { $end_date }, { $end }, com acesso a todo o seu computador.
++exposed-project-running = O { $agent } está a ser executado sem jail desde as { $start }, com acesso a todo o seu computador.
++exposed-project-running-since = O { $agent } está a ser executado sem jail desde { $date }, { $start }, com acesso a todo o seu computador.
++exposed-project-ran-unseen = O { $agent } foi executado sem jail a partir de { $date }, { $start }, com acesso a todo o seu computador. O Zeo fechou antes dele e não sabe quando terminou.
++exposed-project-earlier = { $count ->
++    [one] Antes disso já tinha sido executado uma vez, em { $date }.
++   *[other] Antes disso já tinha sido executado { $count } vezes, desde { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }/{ $month }
+diff --git a/crates/zeo_i18n/locales/ru/exposed-project.ftl b/crates/zeo_i18n/locales/ru/exposed-project.ftl
+new file mode 100644
+index 0000000..b7d3a29
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/exposed-project.ftl
+@@ -0,0 +1,27 @@
++### Zeo UI strings (exposed-project.ftl) in Russian (ru).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = ПРОЕКТ В ЗОНЕ РИСКА
++exposed-project-tooltip = В этом проекте агент работал без jail. Нажмите, чтобы узнать, какой и когда.
++exposed-project-review = Отметить как проверенный
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } работал { $date } с { $start } до { $end } без jail, с доступом ко всему компьютеру.
++exposed-project-ran-days = { $agent } работал с { $date }, { $start }, до { $end_date }, { $end }, без jail, с доступом ко всему компьютеру.
++exposed-project-running = { $agent } работает с { $start } без jail, с доступом ко всему компьютеру.
++exposed-project-running-since = { $agent } работает с { $date }, { $start }, без jail, с доступом ко всему компьютеру.
++exposed-project-ran-unseen = { $agent } работал с { $date }, { $start }, без jail, с доступом ко всему компьютеру. Zeo закрылся раньше и не знает, когда агент завершился.
++exposed-project-earlier = { $count ->
++    [one] До этого он работал ещё { $count } раз, с { $date }.
++    [few] До этого он работал ещё { $count } раза, с { $date }.
++    [many] До этого он работал ещё { $count } раз, с { $date }.
++   *[other] До этого он работал ещё { $count } раза, с { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }.{ $month }
+diff --git a/crates/zeo_i18n/locales/tr/exposed-project.ftl b/crates/zeo_i18n/locales/tr/exposed-project.ftl
+new file mode 100644
+index 0000000..0ba653f
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/exposed-project.ftl
+@@ -0,0 +1,25 @@
++### Zeo UI strings (exposed-project.ftl) in Turkish (tr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = RİSKE MARUZ PROJE
++exposed-project-tooltip = Bu projede bir ajan jail olmadan çalıştı. Hangisi ve ne zaman olduğunu görmek için tıklayın.
++exposed-project-review = İncelendi olarak işaretle
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent }, { $date } tarihinde { $start } ile { $end } arasında jail olmadan, tüm makinenize erişimle çalıştı.
++exposed-project-ran-days = { $agent }, { $date } { $start } ile { $end_date } { $end } arasında jail olmadan, tüm makinenize erişimle çalıştı.
++exposed-project-running = { $agent }, saat { $start } değerinden beri jail olmadan, tüm makinenize erişimle çalışıyor.
++exposed-project-running-since = { $agent }, { $date } tarihinden beri (saat { $start }) jail olmadan, tüm makinenize erişimle çalışıyor.
++exposed-project-ran-unseen = { $agent }, { $date } tarihinde saat { $start } itibarıyla jail olmadan, tüm makinenize erişimle çalıştı. Zeo ondan önce kapandığı için ne zaman bittiğini bilmiyor.
++exposed-project-earlier = { $count ->
++    [one] Ondan önce { $date } tarihinde bir kez daha çalıştı.
++   *[other] Ondan önce { $date } tarihinden beri { $count } kez daha çalıştı.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }.{ $month }
+diff --git a/crates/zeo_i18n/locales/uk/exposed-project.ftl b/crates/zeo_i18n/locales/uk/exposed-project.ftl
+new file mode 100644
+index 0000000..08f5a6f
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/exposed-project.ftl
+@@ -0,0 +1,27 @@
++### Zeo UI strings (exposed-project.ftl) in Ukrainian (uk).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = ПРОЄКТ У ЗОНІ РИЗИКУ
++exposed-project-tooltip = У цьому проєкті агент працював без jail. Натисніть, щоб побачити, який і коли.
++exposed-project-review = Позначити як перевірений
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent } працював { $date } з { $start } до { $end } без jail, з доступом до всього комп'ютера.
++exposed-project-ran-days = { $agent } працював з { $date }, { $start }, до { $end_date }, { $end }, без jail, з доступом до всього комп'ютера.
++exposed-project-running = { $agent } працює з { $start } без jail, з доступом до всього комп'ютера.
++exposed-project-running-since = { $agent } працює з { $date }, { $start }, без jail, з доступом до всього комп'ютера.
++exposed-project-ran-unseen = { $agent } працював з { $date }, { $start }, без jail, з доступом до всього комп'ютера. Zeo закрився раніше й не знає, коли агент завершився.
++exposed-project-earlier = { $count ->
++    [one] До того він працював ще { $count } раз, з { $date }.
++    [few] До того він працював ще { $count } рази, з { $date }.
++    [many] До того він працював ще { $count } разів, з { $date }.
++   *[other] До того він працював ще { $count } разу, з { $date }.
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $day }.{ $month }
+diff --git a/crates/zeo_i18n/locales/zh-CN/exposed-project.ftl b/crates/zeo_i18n/locales/zh-CN/exposed-project.ftl
+new file mode 100644
+index 0000000..5afb531
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/exposed-project.ftl
+@@ -0,0 +1,24 @@
++### Zeo UI strings (exposed-project.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = 项目已暴露
++exposed-project-tooltip = 有智能体在此项目中不经jail运行过。点击查看是哪个以及何时。
++exposed-project-review = 标记为已检查
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent }于{ $date } { $start }至{ $end }不经jail运行，可以访问你的整台机器。
++exposed-project-ran-days = { $agent }从{ $date } { $start }到{ $end_date } { $end }不经jail运行，可以访问你的整台机器。
++exposed-project-running = { $agent }从{ $start }起一直不经jail运行，可以访问你的整台机器。
++exposed-project-running-since = { $agent }从{ $date } { $start }起一直不经jail运行，可以访问你的整台机器。
++exposed-project-ran-unseen = { $agent }从{ $date } { $start }起不经jail运行，可以访问你的整台机器。Zeo在它结束之前就关闭了，不知道它何时结束。
++exposed-project-earlier = { $count ->
++   *[other] 在此之前，自{ $date }起它还运行过{ $count }次。
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $month }月{ $day }日
+diff --git a/crates/zeo_i18n/locales/zh-TW/exposed-project.ftl b/crates/zeo_i18n/locales/zh-TW/exposed-project.ftl
+new file mode 100644
+index 0000000..7c475c2
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/exposed-project.ftl
+@@ -0,0 +1,24 @@
++### Zeo UI strings (exposed-project.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo, jail and the placeables ($agent, the agent's name as its author wrote
++### it; times as 14:02; a date of another year as 2026-12-23).
++
++exposed-project-title = 專案已暴露
++exposed-project-tooltip = 有代理程式在此專案中不經jail執行過。按一下即可查看是哪個以及何時。
++exposed-project-review = 標記為已檢查
++
++## The sentence: a run that ended the same day, on another day, one still running that began
++## today or before, and one whose end Zeo did not see
++
++exposed-project-ran = { $agent }於{ $date } { $start }至{ $end }不經jail執行，可以存取你的整台機器。
++exposed-project-ran-days = { $agent }從{ $date } { $start }到{ $end_date } { $end }不經jail執行，可以存取你的整台機器。
++exposed-project-running = { $agent }從{ $start }起一直不經jail執行，可以存取你的整台機器。
++exposed-project-running-since = { $agent }從{ $date } { $start }起一直不經jail執行，可以存取你的整台機器。
++exposed-project-ran-unseen = { $agent }從{ $date } { $start }起不經jail執行，可以存取你的整台機器。Zeo在它結束之前就關閉了，不知道它何時結束。
++exposed-project-earlier = { $count ->
++   *[other] 在此之前，自{ $date }起它還執行過{ $count }次。
++}
++
++## Day and month, as the language writes them
++
++exposed-project-date = { $month }月{ $day }日

@@ -1,0 +1,1261 @@
+From 32c15d8be82ff11b3f60cec98a7e623714e1259e Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 01:35:51 -0300
+Subject: [PATCH] worktree: the git panel sees the changes of a repository
+ inside a folder the outer one ignores
+
+A repository in a folder that the repository around it ignores (a workspace with a clone in each
+folder) was missing from the git panel until somebody opened its folder in the project panel, and
+what a terminal or an agent then changed in folders not opened did not show either.
+
+Port of Zed PR #68468, for #68134. The scanner enters an ignored folder when it holds a `.git`
+directory, and follows the ignore rules of that repository from there on. What it finds stays
+ignored for everything else: it is grey in the project panel, and searches leave it out. A submodule
+or a linked worktree (its `.git` is a file) and a symbolic link are not entered.
+
+Changed here:
+
+- There is a limit of 4,096 such folders for each folder opened in Zeo. The PR had none, and the
+  repository can be a clone of any size: every folder is read at once, kept in memory and, on Linux,
+  watched with one of the watches that all programs of a user share. A folder beyond it stays as it
+  was before this patch. A folder that is removed makes room for another.
+- One line in the log says how long the first scan of an opened folder took, how many folders it
+  read, and how many of them were in such repositories. It names the folder without its path.
+
+What it costs in a workspace of sixteen repositories, fifteen of them found by this patch, counted
+from outside: 19,852 more files and folders in the project, and about 1,860 more watches, one for
+each of the 1,689 folders and the rest inside the `.git` folders. A made-up folder of that shape
+took 440 ms to scan instead of 115 ms, in the background, in a build without optimization. The git
+commands of all sixteen, at most four repositories at a time, took 72 ms instead of 17 ms for the
+one. What those repositories ignore themselves (`node_modules`, `target`) is not entered. The log
+line, and `cat /proc/<pid>/fdinfo/* | grep -c '^inotify wd:'`, measure it in a real one.
+
+What comes with it, as for any repository in a project: git runs in it, its settings and tasks files
+are read, and the git panel offers a choice of repository. The outer one stays the active one. In a
+project that is not trusted, and in one a jailed agent can write, git's helper programs stay off
+there too.
+
+Not covered:
+
+- The private excludes of such a repository (`.git/info/exclude`) are not read, as in every
+  repository inside another. A folder named only there is entered and counts.
+- On Linux, a `git init` in an ignored folder that was already there shows when the project is
+  opened again: nothing watches that folder. A new clone shows at once.
+
+Security review: the whole diff was read, four files: which folders the scanner enters, and four
+tests, three with the fake file system and one with git in a temporary directory. It starts no
+program, opens no connection, touches no setting or credential, adds no dependency and has no byte
+outside ASCII. What it widens is said above: folders of the opened one that were left alone before
+are read now. A folder that is a symbolic link is not entered. The missing limit was the one thing
+found.
+
+Tests: test_nested_repo_ignored_by_outer_repo, the same with _respects_exclusions and _changes, and
+test_status_updates_in_nested_repo_ignored_by_outer_repo (the PR's);
+test_repositories_inside_ignored_folders_are_scanned_up_to_a_limit, test_a_folder_is_counted_once
+and test_a_removed_folder_whose_inode_is_used_again_is_forgotten. Each fails without the change.
+---
+
+diff --git a/crates/project/tests/integration/project_tests.rs b/crates/project/tests/integration/project_tests.rs
+index 4041400..ee8a87e 100644
+--- a/crates/project/tests/integration/project_tests.rs
++++ b/crates/project/tests/integration/project_tests.rs
+@@ -22262,6 +22262,111 @@ async fn test_rename_work_directory(cx: &mut gpui::TestAppContext) {
+     });
+ }
+ 
++#[gpui::test]
++async fn test_status_updates_in_nested_repo_ignored_by_outer_repo(cx: &mut gpui::TestAppContext) {
++    init_test(cx);
++    cx.executor().allow_parking();
++
++    let root = TempTree::new(json!({
++        "project": {
++            ".gitignore": "nested/\n",
++            "nested": {
++                ".gitignore": "node_modules/\n",
++                "node_modules": {
++                    "x.js": "x"
++                },
++                "src": {
++                    "a": {
++                        "b.txt": "b"
++                    }
++                }
++            }
++        }
++    }));
++    let project_path = root.path().join("project");
++    let nested_path = project_path.join("nested");
++    let outer_repo = git_init(&project_path);
++    git_add(".gitignore", &outer_repo);
++    git_commit("Initial commit", &outer_repo);
++    let nested_repo = git_init(&nested_path);
++    git_add(".gitignore", &nested_repo);
++    git_add("src/a/b.txt", &nested_repo);
++    git_commit("Initial commit", &nested_repo);
++
++    let project = Project::test(
++        RealFs::new(None, cx.executor()),
++        [project_path.as_path()],
++        cx,
++    )
++    .await;
++    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
++    tree.flush_fs_events(cx).await;
++    project
++        .update(cx, |project, cx| project.git_scans_complete(cx))
++        .await;
++    cx.executor().run_until_parked();
++
++    let repository = project.read_with(cx, |project, cx| {
++        project
++            .repositories(cx)
++            .values()
++            .find(|repository| {
++                repository.read(cx).work_directory_abs_path.as_ref() == nested_path.as_path()
++            })
++            .cloned()
++            .expect("nested repository should be detected")
++    });
++    repository.read_with(cx, |repository, _| {
++        assert_eq!(repository.cached_status().count(), 0);
++    });
++
++    std::fs::write(nested_path.join("src/a/b.txt"), "changed").unwrap();
++    std::fs::write(nested_path.join("src/a/c.txt"), "new").unwrap();
++    std::fs::write(nested_path.join("node_modules/x.js"), "changed").unwrap();
++    tree.flush_fs_events(cx).await;
++    project
++        .update(cx, |project, cx| project.git_scans_complete(cx))
++        .await;
++    cx.executor().run_until_parked();
++
++    repository.read_with(cx, |repository, _| {
++        assert_eq!(
++            repository
++                .cached_status()
++                .map(|entry| (entry.repo_path, entry.status))
++                .collect::<Vec<_>>(),
++            [
++                (repo_path("src/a/b.txt"), StatusCode::Modified.worktree()),
++                (repo_path("src/a/c.txt"), FileStatus::Untracked),
++            ]
++        );
++    });
++    tree.read_with(cx, |tree, _| {
++        assert!(
++            tree.entry_for_path(rel_path("nested/node_modules"))
++                .is_some_and(|entry| entry.kind.is_unloaded())
++        );
++    });
++
++    std::fs::remove_dir_all(nested_path.join(".git")).unwrap();
++    tree.flush_fs_events(cx).await;
++    project
++        .update(cx, |project, cx| project.git_scans_complete(cx))
++        .await;
++    cx.executor().run_until_parked();
++
++    project.read_with(cx, |project, cx| {
++        assert_eq!(
++            project
++                .repositories(cx)
++                .values()
++                .map(|repository| repository.read(cx).work_directory_abs_path.to_path_buf())
++                .collect::<Vec<_>>(),
++            [project_path]
++        );
++    });
++}
++
+ // NOTE: This test always fails on Windows, because on Windows, unlike on Unix,
+ // you can't rename a directory which some program has already open. This is a
+ // limitation of the Windows. See:
+diff --git a/crates/worktree/src/ignore.rs b/crates/worktree/src/ignore.rs
+index e8b92c2..feac11a 100644
+--- a/crates/worktree/src/ignore.rs
++++ b/crates/worktree/src/ignore.rs
+@@ -9,6 +9,11 @@ pub struct IgnoreStack {
+     /// Global ignore patterns are matched relative to this path.
+     pub global_ignore_root: Option<Arc<Path>>,
+     pub top: Arc<IgnoreStackEntry>,
++    /// The rules of a repository whose work directory is ignored by an outer
++    /// repository. Every path in it is ignored as far as the worktree is
++    /// concerned, so `top` is `All`, but the repository still tracks the paths
++    /// that these rules don't ignore.
++    nested_repo_top: Option<Arc<IgnoreStackEntry>>,
+ }
+ 
+ #[derive(Debug)]
+@@ -29,7 +34,7 @@ pub enum IgnoreStackEntry {
+     All,
+ }
+ 
+-#[derive(Debug)]
++#[derive(Clone, Debug)]
+ pub enum IgnoreKind {
+     Gitignore(Arc<Path>),
+     RepoExclude,
+@@ -41,6 +46,7 @@ impl IgnoreStack {
+             repo_root: None,
+             global_ignore_root: None,
+             top: Arc::new(IgnoreStackEntry::None),
++            nested_repo_top: None,
+         }
+     }
+ 
+@@ -49,6 +55,7 @@ impl IgnoreStack {
+             repo_root: None,
+             global_ignore_root: None,
+             top: Arc::new(IgnoreStackEntry::All),
++            nested_repo_top: None,
+         }
+     }
+ 
+@@ -57,28 +64,65 @@ impl IgnoreStack {
+             repo_root: None,
+             global_ignore_root: None,
+             top: Arc::new(IgnoreStackEntry::Global { ignore }),
++            nested_repo_top: None,
+         }
+     }
+ 
+-    pub fn append(self, kind: IgnoreKind, ignore: Arc<Gitignore>) -> Self {
+-        let top = match self.top.as_ref() {
+-            IgnoreStackEntry::All => self.top.clone(),
+-            _ => Arc::new(match kind {
+-                IgnoreKind::Gitignore(abs_base_path) => IgnoreStackEntry::Some {
+-                    abs_base_path,
+-                    ignore,
+-                    parent: self.top.clone(),
+-                },
+-                IgnoreKind::RepoExclude => IgnoreStackEntry::RepoExclude {
+-                    ignore,
+-                    parent: self.top.clone(),
+-                },
+-            }),
++    pub fn nested_repo(repo_root: Arc<Path>, global_ignore: Option<Arc<Gitignore>>) -> Self {
++        let nested_repo_top = match global_ignore {
++            Some(ignore) => IgnoreStackEntry::Global { ignore },
++            None => IgnoreStackEntry::None,
+         };
++        Self {
++            repo_root: Some(repo_root.clone()),
++            global_ignore_root: Some(repo_root),
++            top: Arc::new(IgnoreStackEntry::All),
++            nested_repo_top: Some(Arc::new(nested_repo_top)),
++        }
++    }
++
++    pub fn append(self, kind: IgnoreKind, ignore: Arc<Gitignore>) -> Self {
+         Self {
+             repo_root: self.repo_root,
+             global_ignore_root: self.global_ignore_root,
+-            top,
++            nested_repo_top: self
++                .nested_repo_top
++                .map(|top| top.append(kind.clone(), ignore.clone())),
++            top: self.top.append(kind, ignore),
++        }
++    }
++
++    /// Whether this stack applies to paths that are ignored by an outer
++    /// repository, but tracked by the repository that contains them.
++    pub fn is_tracked_by_nested_repo(&self) -> bool {
++        self.nested_repo_top.is_some()
++    }
++
++    pub fn is_all(&self) -> bool {
++        matches!(self.top.as_ref(), IgnoreStackEntry::All) && self.nested_repo_top.is_none()
++    }
++
++    /// The stack to use for the contents of the given directory, before taking
++    /// into account any ignore files or repository inside of it.
++    pub fn for_dir(&self, abs_path: &Path) -> Self {
++        let is_tracked = !self.is_abs_path_ignored(abs_path, true)
++            || self
++                .nested_repo_top
++                .as_ref()
++                .is_some_and(|top| !self.with_top(top).is_abs_path_ignored(abs_path, true));
++        if is_tracked {
++            self.clone()
++        } else {
++            Self::all()
++        }
++    }
++
++    fn with_top(&self, top: &Arc<IgnoreStackEntry>) -> Self {
++        Self {
++            repo_root: self.repo_root.clone(),
++            global_ignore_root: self.global_ignore_root.clone(),
++            top: top.clone(),
++            nested_repo_top: None,
+         }
+     }
+ 
+@@ -113,21 +157,13 @@ impl IgnoreStack {
+             IgnoreStackEntry::RepoExclude { ignore, parent } => {
+                 // Ignore rules from a repository that does not contain this path.
+                 if !abs_path.starts_with(ignore.path()) {
+-                    return IgnoreStack {
+-                        repo_root: self.repo_root.clone(),
+-                        global_ignore_root: self.global_ignore_root.clone(),
+-                        top: parent.clone(),
+-                    }
+-                    .is_abs_path_ignored(abs_path, is_dir);
++                    return self.with_top(parent).is_abs_path_ignored(abs_path, is_dir);
+                 }
+ 
+                 match ignore.matched(abs_path, is_dir) {
+-                    ignore::Match::None => IgnoreStack {
+-                        repo_root: self.repo_root.clone(),
+-                        global_ignore_root: self.global_ignore_root.clone(),
+-                        top: parent.clone(),
++                    ignore::Match::None => {
++                        self.with_top(parent).is_abs_path_ignored(abs_path, is_dir)
+                     }
+-                    .is_abs_path_ignored(abs_path, is_dir),
+                     ignore::Match::Ignore(_) => true,
+                     ignore::Match::Whitelist(_) => false,
+                 }
+@@ -137,15 +173,27 @@ impl IgnoreStack {
+                 ignore,
+                 parent: prev,
+             } => match ignore.matched(abs_path.strip_prefix(abs_base_path).unwrap(), is_dir) {
+-                ignore::Match::None => IgnoreStack {
+-                    repo_root: self.repo_root.clone(),
+-                    global_ignore_root: self.global_ignore_root.clone(),
+-                    top: prev.clone(),
+-                }
+-                .is_abs_path_ignored(abs_path, is_dir),
++                ignore::Match::None => self.with_top(prev).is_abs_path_ignored(abs_path, is_dir),
+                 ignore::Match::Ignore(_) => true,
+                 ignore::Match::Whitelist(_) => false,
+             },
+         }
+     }
+ }
++
++impl IgnoreStackEntry {
++    fn append(self: Arc<Self>, kind: IgnoreKind, ignore: Arc<Gitignore>) -> Arc<Self> {
++        match (self.as_ref(), kind) {
++            (Self::All, _) => self,
++            (_, IgnoreKind::Gitignore(abs_base_path)) => Arc::new(Self::Some {
++                abs_base_path,
++                ignore,
++                parent: self,
++            }),
++            (_, IgnoreKind::RepoExclude) => Arc::new(Self::RepoExclude {
++                ignore,
++                parent: self,
++            }),
++        }
++    }
++}
+diff --git a/crates/worktree/src/scanned_dirs.rs b/crates/worktree/src/scanned_dirs.rs
+new file mode 100644
+index 0000000..1b2e47f
+--- /dev/null
++++ b/crates/worktree/src/scanned_dirs.rs
+@@ -0,0 +1,234 @@
++//! Zeo: the folders the scanner went into, and how many of them only for a repository inside an
++//! ignored folder.
++//!
++//! A folder the repository around it ignores is not scanned, because it can hold anything: a build,
++//! the packages of a project. A repository in such a folder is the exception (Zed #68134), and it can
++//! be a clone of any size. Every folder scanned is read right away, kept in memory and watched, and
++//! on Linux the watches come out of a number that all programs of a user share. So these have a
++//! limit. A folder beyond it stays like any other ignored one: it is scanned when somebody opens it.
++
++use crate::ProjectEntryId;
++use collections::HashSet;
++use parking_lot::Mutex;
++use std::{path::Path, time::Duration};
++use util::rel_path::RelPath;
++
++/// In one folder opened in Zeo. The sources of Zed have about 1,000 folders. Few in the tests here,
++/// so that they reach it.
++const MAX_IN_IGNORED_REPOS: usize = if cfg!(test) { 8 } else { 4096 };
++
++#[derive(Default)]
++pub(crate) struct ScannedDirs {
++    all: HashSet<ProjectEntryId>,
++    in_ignored_repos: Mutex<InIgnoredRepos>,
++}
++
++#[derive(Default)]
++struct InIgnoredRepos {
++    dirs: HashSet<ProjectEntryId>,
++    limit_was_logged: bool,
++}
++
++impl ScannedDirs {
++    pub fn insert(&mut self, id: ProjectEntryId) {
++        self.all.insert(id);
++    }
++
++    pub fn contains(&self, id: &ProjectEntryId) -> bool {
++        self.all.contains(id)
++    }
++
++    pub fn remove(&mut self, id: &ProjectEntryId) {
++        self.all.remove(id);
++        self.in_ignored_repos.get_mut().dirs.remove(id);
++    }
++
++    /// Whether a folder may be scanned that is only tracked by a repository inside an ignored
++    /// folder. From then on it counts.
++    pub fn admit_in_ignored_repo(&self, id: ProjectEntryId, path: &RelPath) -> bool {
++        let mut in_ignored_repos = self.in_ignored_repos.lock();
++        if in_ignored_repos.dirs.contains(&id) {
++            return true;
++        }
++        if in_ignored_repos.dirs.len() < MAX_IN_IGNORED_REPOS {
++            in_ignored_repos.dirs.insert(id);
++            return true;
++        }
++        if !in_ignored_repos.limit_was_logged {
++            in_ignored_repos.limit_was_logged = true;
++            log::warn!(
++                "not scanning {path:?}: the repositories inside ignored folders have more than \
++                 {MAX_IN_IGNORED_REPOS} folders, and the rest is scanned when it is opened"
++            );
++        }
++        false
++    }
++
++    pub fn log_first_scan(&self, root: &Path, elapsed: Duration) {
++        if self.all.is_empty() {
++            return; // Only a file was opened.
++        }
++        // Its name alone: where a project is on the disk stays out of the log at this level.
++        let name = root.file_name().unwrap_or_default();
++        log::info!(
++            "first scan of {name:?} took {} ms: {} folders, {} of them in repositories inside \
++             ignored folders",
++            elapsed.as_millis(),
++            self.all.len(),
++            self.in_ignored_repos.lock().dirs.len(),
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        EntryKind, Worktree, WorktreeId, WorktreeModelHandle as _, tests::scanner_for_ignore_update,
++    };
++    use fs::{FakeFs, Fs as _, MTime, RemoveOptions};
++    use gpui::{Entity, TestAppContext};
++    use serde_json::json;
++    use settings::SettingsStore;
++    use util::{path, rel_path::rel_path};
++
++    fn unloaded_dirs(tree: &Entity<Worktree>, cx: &TestAppContext) -> Vec<String> {
++        tree.read_with(cx, |tree, _| {
++            tree.entries(true, 0)
++                .filter(|entry| entry.kind == EntryKind::UnloadedDir)
++                .map(|entry| entry.path.as_unix_str().to_string())
++                .collect()
++        })
++    }
++
++    #[gpui::test]
++    async fn test_repositories_inside_ignored_folders_are_scanned_up_to_a_limit(
++        cx: &mut TestAppContext,
++    ) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        // With `nested` itself, one folder more than the limit.
++        let nested = (0..MAX_IN_IGNORED_REPOS)
++            .map(|index| (format!("dir_{index}"), json!({ "file.txt": "" })))
++            .chain([(".git".to_string(), json!({}))])
++            .collect::<serde_json::Map<_, _>>();
++        let ours = (0..2 * MAX_IN_IGNORED_REPOS)
++            .map(|index| (format!("dir_{index}"), json!({ "file.txt": "" })))
++            .collect::<serde_json::Map<_, _>>();
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            path!("/root"),
++            json!({ ".git": {}, ".gitignore": "/nested/\n", "nested": nested, "ours": ours }),
++        )
++        .await;
++
++        let tree = Worktree::local(
++            Path::new(path!("/root")),
++            true,
++            fs.clone(),
++            Default::default(),
++            true,
++            WorktreeId::from_proto(0),
++            &mut cx.to_async(),
++        )
++        .await
++        .unwrap();
++        cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
++            .await;
++        let last = format!("nested/dir_{}", MAX_IN_IGNORED_REPOS - 1);
++        assert_eq!(unloaded_dirs(&tree, cx), [last.as_str()]);
++
++        // What changes there is not seen, and does not make room for itself.
++        fs.insert_file(
++            Path::new(path!("/root")).join(&last).join("new.txt"),
++            Vec::new(),
++        )
++        .await;
++        tree.flush_fs_events(cx).await;
++        assert_eq!(unloaded_dirs(&tree, cx), [last.as_str()]);
++
++        // Opening it in the project panel scans it all the same.
++        let opened = tree.update(cx, |tree, cx| {
++            let entry_id = tree.entry_for_path(rel_path(&last)).unwrap().id;
++            tree.expand_entry(entry_id, cx).unwrap()
++        });
++        opened.await.unwrap();
++        assert!(unloaded_dirs(&tree, cx).is_empty());
++        tree.read_with(cx, |tree, _| {
++            assert!(
++                tree.entry_for_path(rel_path(&format!("{last}/new.txt")))
++                    .is_some()
++            );
++        });
++
++        // A folder that goes makes room for another one.
++        fs.create_dir(Path::new(path!("/root/nested/late_1")))
++            .await
++            .unwrap();
++        tree.flush_fs_events(cx).await;
++        assert_eq!(unloaded_dirs(&tree, cx), ["nested/late_1"]);
++        fs.remove_dir(
++            Path::new(path!("/root/nested/dir_0")),
++            RemoveOptions {
++                recursive: true,
++                ..RemoveOptions::default()
++            },
++        )
++        .await
++        .unwrap();
++        // The scanner keeps what was removed for two updates, in case it was only moved.
++        tree.flush_fs_events(cx).await;
++        tree.flush_fs_events(cx).await;
++        fs.create_dir(Path::new(path!("/root/nested/late_2")))
++            .await
++            .unwrap();
++        tree.flush_fs_events(cx).await;
++        assert_eq!(unloaded_dirs(&tree, cx), ["nested/late_1"]);
++    }
++
++    /// Some file systems give the inode of a removed folder to the next one that is made.
++    #[gpui::test]
++    async fn test_a_removed_folder_whose_inode_is_used_again_is_forgotten(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(path!("/root"), json!({ "gone": {} })).await;
++        let (scanner, _updates) = scanner_for_ignore_update(fs, cx).await;
++        let mut state = scanner.state.lock().await;
++        let gone = state
++            .snapshot
++            .entry_for_path(rel_path("gone"))
++            .unwrap()
++            .clone();
++        state.scanned_dirs.insert(gone.id);
++        state.removed_entries.insert(&gone);
++
++        let later = MTime::from_seconds_and_nanos(u32::MAX.into(), 0);
++        let reused = state.reused_entry_id(rel_path("new"), gone.inode, later);
++        assert_eq!(reused, None);
++        assert!(!state.scanned_dirs.contains(&gone.id));
++    }
++
++    #[test]
++    fn test_a_folder_is_counted_once() {
++        let mut dirs = ScannedDirs::default();
++        let id = ProjectEntryId::from_usize;
++        for index in 0..MAX_IN_IGNORED_REPOS {
++            assert!(dirs.admit_in_ignored_repo(id(index), rel_path("dir")));
++            assert!(dirs.admit_in_ignored_repo(id(index), rel_path("dir")));
++        }
++        assert!(!dirs.admit_in_ignored_repo(id(MAX_IN_IGNORED_REPOS), rel_path("dir")));
++        assert!(dirs.admit_in_ignored_repo(id(0), rel_path("dir")));
++
++        // Folders that are scanned anyway take no place.
++        dirs.insert(id(100));
++        dirs.remove(&id(100));
++        assert!(!dirs.admit_in_ignored_repo(id(MAX_IN_IGNORED_REPOS), rel_path("dir")));
++        dirs.remove(&id(0));
++        assert!(dirs.admit_in_ignored_repo(id(MAX_IN_IGNORED_REPOS), rel_path("dir")));
++    }
++}
+diff --git a/crates/worktree/src/worktree.rs b/crates/worktree/src/worktree.rs
+index 3e8dbf5..a5e351d 100644
+--- a/crates/worktree/src/worktree.rs
++++ b/crates/worktree/src/worktree.rs
+@@ -1,8 +1,9 @@
+ // Zeo, Zed #56393: gzip/zstd/bzip2 files open read-only, decompressed.
+ mod compressed_file;
++mod ignore;
+ #[cfg(test)]
+ mod plain_load_bench;
+-mod ignore;
++mod scanned_dirs;
+ mod worktree_settings;
+ 
+ use ::ignore::gitignore::{Gitignore, GitignoreBuilder};
+@@ -285,7 +286,7 @@ pub struct LocalSnapshot {
+ struct BackgroundScannerState {
+     snapshot: LocalSnapshot,
+     symlink_paths_by_target: HashMap<Arc<Path>, SmallVec<[Arc<RelPath>; 1]>>,
+-    scanned_dirs: HashSet<ProjectEntryId>,
++    scanned_dirs: scanned_dirs::ScannedDirs,
+     watched_dir_abs_paths_by_entry_id: HashMap<ProjectEntryId, Arc<Path>>,
+     path_prefixes_to_scan: HashSet<Arc<RelPath>>,
+     paths_to_scan: HashSet<Arc<RelPath>>,
+@@ -3185,6 +3186,7 @@ impl LocalSnapshot {
+         let mut new_ignores = Vec::new();
+         let mut repo_excludes = Vec::new();
+         let mut repo_root = None;
++        let mut standalone_repo_roots = HashSet::default();
+         for (index, ancestor) in abs_path.ancestors().enumerate() {
+             if index > 0 {
+                 if let Some((ignore, _)) = self.ignores_by_parent_abs_path.get(ancestor) {
+@@ -3201,11 +3203,8 @@ impl LocalSnapshot {
+                 repo_excludes.push(repo_exclude.clone());
+             }
+ 
+-            let is_repo_root = fs
+-                .metadata(&ancestor.join(DOT_GIT))
+-                .await
+-                .is_ok_and(|metadata| metadata.is_some());
+-            if is_repo_root {
++            let dot_git_metadata = fs.metadata(&ancestor.join(DOT_GIT)).await.ok().flatten();
++            if let Some(dot_git_metadata) = dot_git_metadata {
+                 if repo_root.is_none() {
+                     repo_root = Some(Arc::from(ancestor));
+                 }
+@@ -3215,6 +3214,16 @@ impl LocalSnapshot {
+                 if self.abs_path.as_path().starts_with(ancestor) {
+                     break;
+                 }
++
++                if dot_git_metadata.is_dir
++                    && !is_in_dot_git(ancestor)
++                    && fs
++                        .metadata(ancestor)
++                        .await
++                        .is_ok_and(|metadata| metadata.is_some_and(|metadata| !metadata.is_symlink))
++                {
++                    standalone_repo_roots.insert(ancestor);
++                }
+             }
+         }
+ 
+@@ -3229,21 +3238,30 @@ impl LocalSnapshot {
+         }
+         ignore_stack.global_ignore_root =
+             Some(repo_root.clone().unwrap_or_else(|| self.abs_path().clone()));
+-        ignore_stack.repo_root = repo_root;
+-        let mut ancestor_ignore_stack = ignore_stack.clone();
++        ignore_stack.repo_root = repo_root.clone();
++
++        let ignore_stack_for_dir = |ignore_stack: IgnoreStack, dir_abs_path: &Path| {
++            let ignore_stack = ignore_stack.for_dir(dir_abs_path);
++            match &repo_root {
++                Some(repo_root)
++                    if ignore_stack.is_all() && standalone_repo_roots.contains(dir_abs_path) =>
++                {
++                    IgnoreStack::nested_repo(repo_root.clone(), self.global_gitignore.clone())
++                }
++                _ => ignore_stack,
++            }
++        };
+         for (parent_abs_path, ignore) in new_ignores.into_iter().rev() {
+-            if ancestor_ignore_stack.is_abs_path_ignored(parent_abs_path, true) {
+-                ignore_stack = IgnoreStack::all();
+-                break;
+-            } else if let Some(ignore) = ignore {
+-                let kind = IgnoreKind::Gitignore(parent_abs_path.into());
+-                ancestor_ignore_stack = ancestor_ignore_stack.append(kind, ignore.clone());
++            ignore_stack = ignore_stack_for_dir(ignore_stack, parent_abs_path);
++            if let Some(ignore) = ignore {
+                 ignore_stack =
+                     ignore_stack.append(IgnoreKind::Gitignore(parent_abs_path.into()), ignore);
+             }
+         }
+ 
+-        if ignore_stack.is_abs_path_ignored(abs_path, is_dir) {
++        if is_dir {
++            ignore_stack = ignore_stack_for_dir(ignore_stack, abs_path);
++        } else if ignore_stack.is_abs_path_ignored(abs_path, false) {
+             ignore_stack = IgnoreStack::all();
+         }
+ 
+@@ -3442,8 +3460,12 @@ impl BackgroundScannerState {
+         // * if the mtime is the same, the file was probably been renamed.
+         // * if the path is the same, the file may just have been updated
+         if let Some(removed_entry) = self.removed_entries.take_by_inode(inode) {
+-            (removed_entry.mtime == Some(mtime) || *removed_entry.path == *path)
+-                .then_some(removed_entry.id)
++            if removed_entry.mtime != Some(mtime) && *removed_entry.path != *path {
++                // Zeo: nothing else would forget it, and it would count against the limit for good.
++                self.scanned_dirs.remove(&removed_entry.id);
++                return None;
++            }
++            Some(removed_entry.id)
+         } else {
+             Some(existing_entry?.id)
+         }
+@@ -3891,6 +3913,11 @@ async fn watch_dir_tree(root_abs_path: PathBuf, fs: &dyn Fs, watcher: &dyn Watch
+     }
+ }
+ 
++fn is_in_dot_git(path: &Path) -> bool {
++    path.components()
++        .any(|component| component.as_os_str() == DOT_GIT)
++}
++
+ async fn is_dot_git(path: &Path, fs: &dyn Fs) -> bool {
+     if let Some(file_name) = path.file_name()
+         && file_name == DOT_GIT
+@@ -4693,11 +4720,16 @@ impl BackgroundScanner {
+ 
+         // Perform an initial scan of the directory.
+         drop(scan_job_tx);
++        let scan_started_at = self.executor.now();
+         self.scan_dirs(true, scan_job_rx).await;
+         {
+             let mut state = self.state.lock().await;
+             state.snapshot.completed_scan_id = state.snapshot.scan_id;
+             if state.scanning_enabled {
++                state.scanned_dirs.log_first_scan(
++                    root_abs_path.as_path(),
++                    self.executor.now() - scan_started_at,
++                );
+                 let deferred_scan_dir_count = state.snapshot.deferred_scan_dir_count();
+                 if deferred_scan_dir_count > 0
+                     && let Some(file_scan_depth) = self.settings.file_scan_depth
+@@ -5387,6 +5419,8 @@ impl BackgroundScanner {
+         } else {
+             Vec::new()
+         };
++        self.enqueue_unloaded_nested_repos(&affected_repo_roots, &scan_job_tx)
++            .await;
+ 
+         {
+             let mut ignores_to_update = self.ignores_needing_update().await;
+@@ -5589,10 +5623,12 @@ impl BackgroundScanner {
+         log::trace!("scanning directory {:?}", job.path);
+         let root_abs_path;
+         let root_char_bag;
++        let global_gitignore;
+         {
+             let snapshot = &self.state.lock().await.snapshot;
+             root_abs_path = snapshot.abs_path().clone();
+             root_char_bag = snapshot.root_char_bag;
++            global_gitignore = snapshot.global_gitignore.clone();
+         }
+ 
+         let parent_is_private = self.is_path_private(&job.path);
+@@ -5815,11 +5851,14 @@ impl BackgroundScanner {
+                         abs_path: child_abs_path.clone(),
+                         path: child_path,
+                         is_external: child_entry.is_external,
+-                        ignore_stack: if child_entry.is_ignored {
+-                            IgnoreStack::all()
+-                        } else {
+-                            ignore_stack.clone()
+-                        },
++                        ignore_stack: self
++                            .ignore_stack_for_child_dir(
++                                &ignore_stack,
++                                &child_abs_path,
++                                &child_entry,
++                                global_gitignore.as_ref(),
++                            )
++                            .await,
+                         ancestor_inodes,
+                         scan_queue: job.scan_queue.clone(),
+                     }));
+@@ -5857,7 +5896,16 @@ impl BackgroundScanner {
+                 state.reuse_entry_id(entry);
+             }
+             if entry.is_dir() {
+-                if !self.should_scan_directory(&state, entry, ignore_stack.repo_root.is_some()) {
++                let is_tracked_by_nested_repo = new_jobs
++                    .get(job_ix)
++                    .and_then(|job| job.as_ref())
++                    .is_some_and(|job| job.ignore_stack.is_tracked_by_nested_repo());
++                if !self.should_scan_directory(
++                    &state,
++                    entry,
++                    ignore_stack.repo_root.is_some(),
++                    is_tracked_by_nested_repo,
++                ) {
+                     log::debug!("defer scanning directory {:?}", entry.path);
+                     entry.kind = EntryKind::UnloadedDir;
+                     new_jobs[job_ix] = None;
+@@ -5987,6 +6035,7 @@ impl BackgroundScanner {
+                             &state,
+                             &fs_entry,
+                             ignore_stack.repo_root.is_some(),
++                            ignore_stack.is_tracked_by_nested_repo(),
+                         ) || (self.track_git_repositories
+                             && fs_entry.path.is_empty()
+                             && abs_path.file_name() == Some(OsStr::new(DOT_GIT)))
+@@ -6283,6 +6332,14 @@ impl BackgroundScanner {
+             entry.is_ignored = ignore_stack.is_abs_path_ignored(&abs_path, entry.is_dir());
+ 
+             if entry.is_dir() {
++                let child_ignore_stack = self
++                    .ignore_stack_for_child_dir(
++                        &ignore_stack,
++                        &abs_path,
++                        &entry,
++                        snapshot.global_gitignore.as_ref(),
++                    )
++                    .await;
+                 let state = self.state.lock().await;
+                 let Some(current_entry) = state
+                     .snapshot
+@@ -6301,21 +6358,28 @@ impl BackgroundScanner {
+                 {
+                     entry.is_ignored = is_ignored;
+                 }
+-                let child_ignore_stack = if entry.is_ignored {
++                let child_ignore_stack = if entry.is_ignored == is_ignored {
++                    child_ignore_stack
++                } else if entry.is_ignored {
+                     IgnoreStack::all()
+                 } else {
+                     ignore_stack.clone()
+                 };
++                let is_tracked_by_nested_repo = child_ignore_stack.is_tracked_by_nested_repo();
+ 
+                 // Scan any unloaded directories that became scannable: no longer
+-                // ignored, or newly inside a repository that exempts them from
+-                // the scan depth limit.
+-                if !entry.is_ignored
+-                    && entry.kind.is_unloaded()
+-                    && (was_ignored || ignore_stack.repo_root.is_some())
++                // ignored, or newly inside a repository that tracks them or
++                // exempts them from the scan depth limit.
++                if entry.kind.is_unloaded()
++                    && (is_tracked_by_nested_repo
++                        || !entry.is_ignored && (was_ignored || ignore_stack.repo_root.is_some()))
+                 {
+-                    if self.should_scan_directory(&state, &entry, ignore_stack.repo_root.is_some())
+-                    {
++                    if self.should_scan_directory(
++                        &state,
++                        &entry,
++                        ignore_stack.repo_root.is_some(),
++                        is_tracked_by_nested_repo,
++                    ) {
+                         state
+                             .enqueue_scan_dir(
+                                 abs_path.clone(),
+@@ -6565,18 +6629,79 @@ impl BackgroundScanner {
+         !self.share_private_files && self.settings.is_path_private(path)
+     }
+ 
++    /// Scans the ignored directories that just became the root of a repository.
++    async fn enqueue_unloaded_nested_repos(
++        &self,
++        repo_root_abs_paths: &[Arc<Path>],
++        scan_job_tx: &Sender<ScanJob>,
++    ) {
++        let state = self.state.lock().await;
++        for repo_root_abs_path in repo_root_abs_paths {
++            let Some(entry) = repo_root_abs_path
++                .strip_prefix(state.snapshot.abs_path.as_path())
++                .ok()
++                .and_then(|path| RelPath::new(path, PathStyle::local()).log_err())
++                .and_then(|path| state.snapshot.entry_for_path(&path))
++                .filter(|entry| entry.is_ignored && entry.kind.is_unloaded())
++            else {
++                continue;
++            };
++            let ignore_stack = state
++                .snapshot
++                .ignore_stack_for_abs_path(repo_root_abs_path, true, self.fs.as_ref())
++                .await;
++            if self.should_scan_directory(
++                &state,
++                entry,
++                ignore_stack.repo_root.is_some(),
++                ignore_stack.is_tracked_by_nested_repo(),
++            ) {
++                state
++                    .enqueue_scan_dir(
++                        repo_root_abs_path.clone(),
++                        entry,
++                        scan_job_tx,
++                        self.fs.as_ref(),
++                    )
++                    .await;
++            }
++        }
++    }
++
++    async fn ignore_stack_for_child_dir(
++        &self,
++        ignore_stack: &IgnoreStack,
++        child_abs_path: &Arc<Path>,
++        child_entry: &Entry,
++        global_gitignore: Option<&Arc<Gitignore>>,
++    ) -> IgnoreStack {
++        let ignore_stack = ignore_stack.for_dir(child_abs_path);
++        if self.track_git_repositories
++            && ignore_stack.is_all()
++            && child_entry.canonical_path.is_none()
++            && !is_in_dot_git(child_abs_path)
++            && self.fs.is_dir(&child_abs_path.join(DOT_GIT)).await
++        {
++            IgnoreStack::nested_repo(child_abs_path.clone(), global_gitignore.cloned())
++        } else {
++            ignore_stack
++        }
++    }
++
+     fn should_scan_directory(
+         &self,
+         state: &BackgroundScannerState,
+         entry: &Entry,
+         in_repo: bool,
++        is_tracked_by_nested_repo: bool,
+     ) -> bool {
+         let beyond_scan_depth =
+             !in_repo && is_beyond_scan_depth(self.settings.file_scan_depth, &entry.path);
+-        let scannable = state.scanning_enabled
++        let allowed = state.scanning_enabled
+             && (!entry.is_external
+-                || self.settings.scan_symlinks == settings::ScanSymlinksSetting::Always)
+-            && (!(entry.is_ignored || beyond_scan_depth) || entry.is_always_included);
++                || self.settings.scan_symlinks == settings::ScanSymlinksSetting::Always);
++        let scannable =
++            allowed && (!(entry.is_ignored || beyond_scan_depth) || entry.is_always_included);
+ 
+         scannable
+             || entry.path.file_name() == Some(DOT_GIT)
+@@ -6591,6 +6716,14 @@ impl BackgroundScanner {
+                 .path_prefixes_to_scan
+                 .iter()
+                 .any(|p| entry.path.starts_with(p))
++            // Zeo: asked last, because the folders that get in by this alone have a limit.
++            || (allowed
++                && !beyond_scan_depth
++                && self.track_git_repositories
++                && is_tracked_by_nested_repo
++                && state
++                    .scanned_dirs
++                    .admit_in_ignored_repo(entry.id, &entry.path))
+     }
+ 
+     async fn next_scan_request(&self) -> Result<ScanRequest> {
+@@ -8128,7 +8261,7 @@ mod tests {
+         }
+     }
+ 
+-    async fn scanner_for_ignore_update(
++    pub(crate) async fn scanner_for_ignore_update(
+         fs: Arc<FakeFs>,
+         cx: &mut TestAppContext,
+     ) -> (BackgroundScanner, mpsc::UnboundedReceiver<ScanState>) {
+@@ -8154,7 +8287,7 @@ mod tests {
+                     snapshot: tree.snapshot.clone(),
+                     prev_snapshot: tree.snapshot.snapshot.clone(),
+                     symlink_paths_by_target: HashMap::default(),
+-                    scanned_dirs: HashSet::default(),
++                    scanned_dirs: Default::default(),
+                     watched_dir_abs_paths_by_entry_id: HashMap::default(),
+                     path_prefixes_to_scan: HashSet::default(),
+                     paths_to_scan: HashSet::default(),
+diff --git a/crates/worktree/tests/integration/worktree_tests.rs b/crates/worktree/tests/integration/worktree_tests.rs
+index b32a11a..5686c44 100644
+--- a/crates/worktree/tests/integration/worktree_tests.rs
++++ b/crates/worktree/tests/integration/worktree_tests.rs
+@@ -8216,6 +8216,279 @@ async fn test_file_scan_depth_git_init_above_deferred_dirs(cx: &mut TestAppConte
+     });
+ }
+ 
++#[gpui::test]
++async fn test_nested_repo_ignored_by_outer_repo(cx: &mut TestAppContext) {
++    init_test(cx);
++
++    let fs = FakeFs::new(cx.background_executor.clone());
++    fs.insert_tree(
++        path!("/root"),
++        json!({
++            ".git": {},
++            ".gitignore": "/nested/\n/nested-link\n/dependencies/\n/submodule/\n",
++            "dependencies": {
++                "library": {
++                    "file.txt": ""
++                }
++            },
++            "nested": {
++                ".git": {},
++                ".gitignore": "node_modules/\n/inner/\n",
++                "inner": {
++                    ".git": {},
++                    ".gitignore": "/build/\n",
++                    "build": {
++                        "output.txt": ""
++                    },
++                    "src": {
++                        "c.txt": ""
++                    }
++                },
++                "node_modules": {
++                    "x.js": ""
++                },
++                "src": {
++                    "a": {
++                        "b.txt": ""
++                    },
++                    "node_modules": {
++                        "y.js": ""
++                    }
++                }
++            },
++            "submodule": {
++                ".git": "gitdir: ../.git/modules/submodule",
++                "src": {
++                    "file.txt": ""
++                }
++            }
++        }),
++    )
++    .await;
++    fs.insert_symlink(path!("/root/nested-link"), "nested".into())
++        .await;
++
++    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
++
++    let expected_unloaded_dirs = [
++        "dependencies",
++        "nested/inner/build",
++        "nested/node_modules",
++        "nested/src/node_modules",
++        "nested-link",
++        "submodule",
++    ];
++    assert_eq!(unloaded_dirs(&tree, cx), expected_unloaded_dirs);
++    tree.read_with(cx, |tree, _| {
++        check_worktree_entries(
++            tree,
++            WorktreeExpectations {
++                ignored_paths: &[
++                    "nested",
++                    "nested/src/a/b.txt",
++                    "nested/inner",
++                    "nested/inner/src/c.txt",
++                ],
++                ..Default::default()
++            },
++        );
++    });
++
++    for path in [
++        path!("/root/dependencies/library/new.txt"),
++        path!("/root/nested/inner/build/new.txt"),
++        path!("/root/nested/inner/src/new.txt"),
++        path!("/root/nested/node_modules/new.js"),
++        path!("/root/nested/src/a/new.txt"),
++        path!("/root/nested/src/new_dir/new.txt"),
++        path!("/root/submodule/src/new.txt"),
++    ] {
++        fs.create_dir(Path::new(path).parent().unwrap())
++            .await
++            .unwrap();
++        fs.insert_file(path, Vec::new()).await;
++    }
++    tree.flush_fs_events(cx).await;
++    cx.run_until_parked();
++
++    assert_eq!(unloaded_dirs(&tree, cx), expected_unloaded_dirs);
++    tree.read_with(cx, |tree, _| {
++        check_worktree_entries(
++            tree,
++            WorktreeExpectations {
++                excluded_paths: &[
++                    "dependencies/library/new.txt",
++                    "nested/inner/build/new.txt",
++                    "nested/node_modules/new.js",
++                    "submodule/src/new.txt",
++                ],
++                ignored_paths: &[
++                    "nested/inner/src/new.txt",
++                    "nested/src/a/new.txt",
++                    "nested/src/new_dir/new.txt",
++                ],
++                ..Default::default()
++            },
++        );
++    });
++}
++
++#[gpui::test]
++async fn test_nested_repo_ignored_by_outer_repo_respects_exclusions(cx: &mut TestAppContext) {
++    init_test(cx);
++    cx.update(|cx| {
++        cx.update_global::<SettingsStore, _>(|store, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.project.worktree.file_scan_exclusions =
++                    Some(vec!["**/.git".to_string(), "**/excluded".to_string()].into());
++            });
++        });
++    });
++
++    let fs = FakeFs::new(cx.background_executor.clone());
++    fs.insert_tree(
++        path!("/root"),
++        json!({
++            ".git": {},
++            ".gitignore": "/nested/\n/excluded/\n",
++            "excluded": {
++                ".git": {},
++                "file.txt": ""
++            },
++            "nested": {
++                ".git": {},
++                "excluded": {
++                    "file.txt": ""
++                },
++                "src": {
++                    "file.txt": ""
++                }
++            }
++        }),
++    )
++    .await;
++
++    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
++    fs.insert_file(path!("/root/nested/excluded/new.txt"), Vec::new())
++        .await;
++    fs.insert_file(path!("/root/nested/src/new.txt"), Vec::new())
++        .await;
++    tree.flush_fs_events(cx).await;
++    cx.run_until_parked();
++
++    tree.read_with(cx, |tree, _| {
++        assert_eq!(
++            tree.entries(true, 0)
++                .map(|entry| entry.path.as_ref())
++                .collect::<Vec<_>>(),
++            [
++                "",
++                ".gitignore",
++                "nested",
++                "nested/src",
++                "nested/src/file.txt",
++                "nested/src/new.txt",
++            ]
++            .map(rel_path)
++        );
++    });
++}
++
++#[gpui::test]
++async fn test_nested_repo_ignored_by_outer_repo_changes(cx: &mut TestAppContext) {
++    init_test(cx);
++
++    let fs = FakeFs::new(cx.background_executor.clone());
++    fs.insert_tree(
++        path!("/root"),
++        json!({
++            ".git": {},
++            ".gitignore": "/nested/\n",
++            "nested": {
++                ".gitignore": "/build/\n",
++                "build": {
++                    "output.txt": ""
++                },
++                "src": {
++                    "file.txt": ""
++                }
++            }
++        }),
++    )
++    .await;
++
++    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
++    assert_eq!(unloaded_dirs(&tree, cx), ["nested"]);
++
++    // The ignored directory becomes a repository.
++    fs.create_dir(Path::new(path!("/root/nested/.git")))
++        .await
++        .unwrap();
++    tree.flush_fs_events(cx).await;
++    cx.run_until_parked();
++    assert_eq!(unloaded_dirs(&tree, cx), ["nested/build"]);
++
++    // The nested repository stops ignoring one of its directories.
++    fs.insert_file(path!("/root/nested/.gitignore"), Vec::new())
++        .await;
++    tree.flush_fs_events(cx).await;
++    cx.run_until_parked();
++    assert_eq!(unloaded_dirs(&tree, cx), Vec::<String>::new());
++    tree.read_with(cx, |tree, _| {
++        check_worktree_entries(
++            tree,
++            WorktreeExpectations {
++                ignored_paths: &["nested/build/output.txt", "nested/src/file.txt"],
++                ..Default::default()
++            },
++        );
++    });
++
++    // The outer repository stops ignoring the nested one.
++    fs.insert_file(path!("/root/.gitignore"), Vec::new()).await;
++    tree.flush_fs_events(cx).await;
++    cx.run_until_parked();
++    tree.read_with(cx, |tree, _| {
++        check_worktree_entries(
++            tree,
++            WorktreeExpectations {
++                tracked_paths: &["nested/build/output.txt", "nested/src/file.txt"],
++                ..Default::default()
++            },
++        );
++    });
++
++    fs.remove_dir(
++        Path::new(path!("/root/nested")),
++        RemoveOptions {
++            recursive: true,
++            ..Default::default()
++        },
++    )
++    .await
++    .unwrap();
++    tree.flush_fs_events(cx).await;
++    cx.run_until_parked();
++    tree.read_with(cx, |tree, _| {
++        assert!(tree.entry_for_path(rel_path("nested")).is_none());
++    });
++}
++
++fn unloaded_dirs(tree: &Entity<Worktree>, cx: &TestAppContext) -> Vec<String> {
++    tree.read_with(cx, |tree, _| {
++        tree.entries(true, 0)
++            .filter(|entry| {
++                entry.kind == EntryKind::UnloadedDir
++                    && !entry
++                        .path
++                        .components()
++                        .any(|component| component == DOT_GIT)
++            })
++            .map(|entry| entry.path.as_unix_str().to_string())
++            .collect()
++    })
++}
++
+ async fn build_worktree(fs: Arc<FakeFs>, root: &str, cx: &mut TestAppContext) -> Entity<Worktree> {
+     let tree = Worktree::local(
+         Path::new(root),

@@ -1,0 +1,593 @@
+From be88ac1412184afd1f4a6df9bde75f04c52eeefb Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Tue, 22 Dec 2026 17:27:28 -0300
+Subject: [PATCH] terminal, terminal_view, workspace: idle terminals close too,
+ when asked
+
+`tabs.auto_close.terminal_tabs`, off by default, closes unused terminals like other tabs, in the
+center and in the terminal panel (operator, 2026-12-13), whose panes opt in; the debugger's do
+not. In the panel the entry "Never Close Automatically" (0491) is saved with the pane.
+
+Only a terminal with nothing running closes (operator, 2026-12-22). `is_dirty` cannot say it: it
+knows tasks, not a command typed at the prompt. `Terminal::has_nothing_running` asks the system:
+the group the terminal shows is the shell's own, the process is still a known shell (`ssh` or
+`htop` in the shell's place, or by `exec`, look the same otherwise), and it has no children, which
+is how a job sent to the background shows. A task that ended has nothing running. Whatever cannot
+be told counts as in use: a remote shell, one inside a jail or container, and any shell outside
+Linux, where background jobs cannot be seen from here.
+
+Not seen: text typed at the prompt and not yet run. A closed terminal's output does not come
+back, which is why this is a switch of its own.
+
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 9efaf59..ad5c183 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1737,6 +1737,9 @@
+       "min_tabs": 5,
+       // Whether to close pinned tabs too.
+       "pinned": false,
++      // Whether to close terminals too, in the center and in the terminal panel, once
++      // nothing runs in them. A shell is only ever closed on Linux.
++      "terminal_tabs": false,
+     },
+   },
+   // Settings related to preview tabs.
+diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
+index 6af4dcc..7e94a1c 100644
+--- a/crates/settings_content/src/workspace.rs
++++ b/crates/settings_content/src/workspace.rs
+@@ -271,6 +271,13 @@ pub struct TabAutoCloseSettingsContent {
+     ///
+     /// Default: false
+     pub pinned: Option<bool>,
++    /// Whether terminals close too, in the center and in the terminal panel, once nothing runs in
++    /// them: a shell at its prompt with no job in the background, or a task that ended. Their
++    /// output is gone with them. A shell is only ever closed on Linux, and never on a remote
++    /// host.
++    ///
++    /// Default: false
++    pub terminal_tabs: Option<bool>,
+ }
+ 
+ #[with_fallible_options]
+diff --git a/crates/terminal/src/pty_info.rs b/crates/terminal/src/pty_info.rs
+index 2370bf8..61aa29b 100644
+--- a/crates/terminal/src/pty_info.rs
++++ b/crates/terminal/src/pty_info.rs
+@@ -30,6 +30,13 @@ impl ProcessIdGetter {
+ 
+ #[cfg(unix)]
+ impl ProcessIdGetter {
++    /// Zeo: the group the terminal shows, and nothing in its place when it cannot be told.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn foreground_group(&self) -> Option<Pid> {
++        let group = unsafe { libc::tcgetpgrp(self.handle) };
++        (group > 0).then(|| Pid::from_u32(group as u32))
++    }
++
+     fn pid(&self) -> Option<Pid> {
+         // Negative pid means error.
+         // Zero pid means no foreground process group is set on the PTY yet.
+diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
+index 60c48e3..7a33235 100644
+--- a/crates/terminal/src/terminal.rs
++++ b/crates/terminal/src/terminal.rs
+@@ -3,6 +3,7 @@ mod mappings;
+ mod alacritty;
+ mod pty_info;
+ pub mod terminal_settings;
++mod zeo_idle;
+ 
+ #[cfg(not(windows))]
+ use anyhow::Context as _;
+diff --git a/crates/terminal/src/zeo_idle.rs b/crates/terminal/src/zeo_idle.rs
+new file mode 100644
+index 0000000..8462f8d
+--- /dev/null
++++ b/crates/terminal/src/zeo_idle.rs
+@@ -0,0 +1,64 @@
++//! Zeo: whether closing a terminal would end anything (`tabs.auto_close.terminal_tabs`).
++//!
++//! Only a "yes, nothing" counts; whatever cannot be told is a terminal in use. The terminal's
++//! own `task` does not know of a command typed at the prompt, so for a shell the question goes
++//! to the system: the group the terminal is showing must be the shell's own, and the shell must
++//! have no process under it, which is how a job sent to the background shows.
++//!
++//! Linux only for shells: elsewhere a background job cannot be seen from here (and on macOS the
++//! shell is itself a child of `login`), so a shell there is always in use.
++
++use super::*;
++
++/// What can sit at a prompt. A terminal can run any program in the shell's place, and `ssh` or
++/// `htop` run as the only process look like a shell that waits.
++#[cfg(target_os = "linux")]
++const SHELLS: &[&str] = &[
++    "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "mksh", "nu", "pwsh", "sh", "tcsh",
++    "xonsh", "yash", "zsh",
++];
++
++impl Terminal {
++    /// Whether nothing runs in this terminal but a shell waiting at its prompt, or what ran in it
++    /// is over.
++    pub fn has_nothing_running(&self) -> bool {
++        if self.child_exited.is_some() {
++            return true;
++        }
++        if let Some(task) = self.task() {
++            return matches!(task.status, TaskStatus::Completed { .. });
++        }
++        // What runs on the other side is not known here.
++        if self.is_remote_terminal {
++            return false;
++        }
++        match &self.terminal_type {
++            TerminalType::Pty { info, .. } => shell_waits(info),
++            TerminalType::DisplayOnly => false,
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn shell_waits(info: &PtyProcessInfo) -> bool {
++    let shell = info.pid_getter().fallback_pid();
++    // The list of children below says it too, but proc(5) warns that it may miss one while
++    // others exit.
++    if info.pid_getter().foreground_group() != Some(shell) {
++        return false;
++    }
++    let read = |file: &str| std::fs::read_to_string(format!("/proc/{shell}/{file}"));
++    let is_shell = read("comm").is_ok_and(|name| SHELLS.contains(&name.trim_end()));
++    let has_no_children =
++        read(&format!("task/{shell}/children")).is_ok_and(|children| children.trim().is_empty());
++    is_shell && has_no_children
++}
++
++#[cfg(not(target_os = "linux"))]
++fn shell_waits(_: &PtyProcessInfo) -> bool {
++    false
++}
++
++#[cfg(all(test, target_os = "linux"))]
++#[path = "zeo_idle_tests.rs"]
++mod zeo_idle_tests;
+diff --git a/crates/terminal/src/zeo_idle_tests.rs b/crates/terminal/src/zeo_idle_tests.rs
+new file mode 100644
+index 0000000..811d277
+--- /dev/null
++++ b/crates/terminal/src/zeo_idle_tests.rs
+@@ -0,0 +1,109 @@
++use super::*;
++use gpui::{AppContext as _, Entity, TestAppContext};
++use settings::SettingsStore;
++
++/// A terminal as the user opens one: a program in the shell's place, and no task.
++async fn open(
++    cx: &mut TestAppContext,
++    program: &str,
++    args: &[&str],
++    remote: bool,
++) -> Entity<Terminal> {
++    cx.executor().allow_parking();
++    let builder = cx
++        .update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++            TerminalBuilder::new(
++                None,
++                TerminalMode::interactive(),
++                task::Shell::WithArguments {
++                    program: program.to_owned(),
++                    args: args.iter().map(|arg| arg.to_string()).collect(),
++                    title_override: None,
++                },
++                HashMap::default(),
++                SettingsCursorShape::default(),
++                AlternateScroll::On,
++                None,
++                vec![],
++                Duration::ZERO,
++                remote,
++                0,
++                cx,
++                vec![],
++                PathStyle::local(),
++            )
++        })
++        .await
++        .unwrap();
++    cx.new(|cx| builder.subscribe(cx))
++}
++
++/// The shell runs on its own time, so this polls the real clock, for up to five seconds.
++#[track_caller]
++fn assert_becomes(
++    terminal: &Entity<Terminal>,
++    nothing_running: bool,
++    cx: &mut TestAppContext,
++) -> impl Future<Output = ()> {
++    let caller = std::panic::Location::caller();
++    let terminal = terminal.clone();
++    let cx = cx.clone();
++    async move {
++        for _ in 0..500 {
++            if terminal.read_with(&cx, |terminal, _| terminal.has_nothing_running())
++                == nothing_running
++            {
++                return;
++            }
++            cx.background_executor
++                .timer(Duration::from_millis(10))
++                .await;
++            cx.run_until_parked();
++        }
++        panic!("has_nothing_running() did not become {nothing_running} for {caller}");
++    }
++}
++
++fn type_in(terminal: &Entity<Terminal>, text: &'static str, cx: &mut TestAppContext) {
++    terminal.update(cx, |terminal, _| terminal.input(text.as_bytes()));
++}
++
++#[gpui::test]
++async fn test_a_command_typed_at_the_prompt_is_in_use(cx: &mut TestAppContext) {
++    let terminal = open(cx, "bash", &["--norc", "--noprofile", "-i"], false).await;
++    assert_becomes(&terminal, true, cx).await;
++    type_in(&terminal, "sleep 100\r", cx);
++    assert_becomes(&terminal, false, cx).await;
++    type_in(&terminal, "\x03", cx);
++    assert_becomes(&terminal, true, cx).await;
++}
++
++#[gpui::test]
++async fn test_a_job_in_the_background_is_in_use(cx: &mut TestAppContext) {
++    let terminal = open(cx, "bash", &["--norc", "--noprofile", "-i"], false).await;
++    assert_becomes(&terminal, true, cx).await;
++    type_in(&terminal, "sleep 100 &\r", cx);
++    assert_becomes(&terminal, false, cx).await;
++    type_in(&terminal, "kill %1; wait\r", cx);
++    assert_becomes(&terminal, true, cx).await;
++}
++
++#[gpui::test]
++async fn test_a_program_in_the_shell_s_place_is_in_use(cx: &mut TestAppContext) {
++    let terminal = open(cx, "sleep", &["100"], false).await;
++    cx.background_executor
++        .timer(Duration::from_millis(300))
++        .await;
++    assert!(!terminal.read_with(cx, |terminal, _| terminal.has_nothing_running()));
++}
++
++#[gpui::test]
++async fn test_a_remote_shell_is_in_use(cx: &mut TestAppContext) {
++    let terminal = open(cx, "bash", &["--norc", "--noprofile", "-i"], true).await;
++    cx.background_executor
++        .timer(Duration::from_millis(300))
++        .await;
++    assert!(!terminal.read_with(cx, |terminal, _| terminal.has_nothing_running()));
++}
+diff --git a/crates/terminal_view/src/persistence.rs b/crates/terminal_view/src/persistence.rs
+index 63cf29d..d954188 100644
+--- a/crates/terminal_view/src/persistence.rs
++++ b/crates/terminal_view/src/persistence.rs
+@@ -17,6 +17,7 @@ use db::{
+ use workspace::{
+     ItemHandle, ItemId, Member, Pane, PaneAxis, PaneGroup, SerializableItem as _, SplitDirection,
+     Workspace, WorkspaceDb, WorkspaceId,
++    pane::zeo_tab_marks::{is_kept, set_kept},
+ };
+ 
+ use crate::{
+@@ -79,11 +80,18 @@ fn serialize_pane(pane: &Entity<Pane>, active: bool, cx: &mut App) -> Serialized
+         .filter(|active_id| items_to_serialize.contains(active_id));
+ 
+     let pinned_count = pane.pinned_count();
++    let kept = pane
++        .items()
++        .map(|item| item.item_id())
++        .filter(|id| items_to_serialize.contains(&id.as_u64()) && is_kept(*id, cx))
++        .map(|id| id.as_u64())
++        .collect();
+     SerializedPane {
+         active,
+         children,
+         active_item,
+         pinned_count,
++        kept,
+     }
+ }
+ 
+@@ -104,6 +112,7 @@ pub(crate) fn deserialize_terminal_panel(
+                     project,
+                     workspace,
+                     item_ids.as_slice(),
++                    &[],
+                     cx,
+                 )
+                 .await;
+@@ -262,6 +271,7 @@ async fn deserialize_pane_group(
+                 project.clone(),
+                 workspace.clone(),
+                 serialized_pane.children.as_slice(),
++                &serialized_pane.kept,
+                 cx,
+             );
+             cx.spawn({
+@@ -317,18 +327,27 @@ fn deserialize_terminal_views(
+     project: Entity<Project>,
+     workspace: WeakEntity<Workspace>,
+     item_ids: &[u64],
++    kept: &[u64],
+     cx: &mut AsyncWindowContext,
+ ) -> impl Future<Output = Vec<Entity<TerminalView>>> + use<> {
+     let deserialized_items = join_all(item_ids.iter().filter_map(|item_id| {
+         cx.update(|window, cx| {
+-            TerminalView::deserialize(
++            let view = TerminalView::deserialize(
+                 project.clone(),
+                 workspace.clone(),
+                 workspace_id,
+                 *item_id,
+                 window,
+                 cx,
+-            )
++            );
++            if !kept.contains(item_id) {
++                return view;
++            }
++            cx.spawn(async move |cx| {
++                let view = view.await?;
++                cx.update(|cx| set_kept(&view, true, cx));
++                Ok(view)
++            })
+         })
+         .ok()
+     }));
+@@ -373,6 +392,9 @@ pub(crate) struct SerializedPane {
+     pub active_item: Option<u64>,
+     #[serde(default)]
+     pub pinned_count: usize,
++    /// Zeo: the children marked "Never Close Automatically".
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub kept: Vec<u64>,
+ }
+ 
+ #[derive(Debug)]
+diff --git a/crates/terminal_view/src/terminal_panel.rs b/crates/terminal_view/src/terminal_panel.rs
+index 8de329e..c8bc58b 100644
+--- a/crates/terminal_view/src/terminal_panel.rs
++++ b/crates/terminal_view/src/terminal_panel.rs
+@@ -518,7 +518,7 @@ impl TerminalPanel {
+             pane::Event::Focus => {
+                 self.active_pane = pane.clone();
+             }
+-            pane::Event::ItemPinned | pane::Event::ItemUnpinned => {
++            pane::Event::ItemPinned | pane::Event::ItemUnpinned | pane::Event::ItemKeptChanged => {
+                 self.serialize(cx);
+             }
+ 
+@@ -1321,6 +1321,7 @@ pub fn new_terminal_pane(
+         pane.display_nav_history_buttons(None);
+         pane.set_should_display_tab_bar(|_, _| true);
+         pane.set_zoom_out_on_close(false);
++        pane.close_idle_terminals();
+ 
+         let split_closure_terminal_panel = terminal_panel.downgrade();
+         pane.set_can_split(Some(Arc::new(move |pane, dragged_item, _window, cx| {
+@@ -2383,6 +2384,7 @@ mod tests {
+                                 children: vec![12345],
+                                 active_item: Some(12345),
+                                 pinned_count: 0,
++                                kept: vec![12345],
+                             },
+                         )),
+                         active_item_id: None,
+@@ -2405,6 +2407,11 @@ mod tests {
+                 2,
+                 "both the restored pane and the interim pane must survive"
+             );
++            let kept = panes.iter().flat_map(|pane| {
++                let ids = pane.read(cx).items().map(|item| item.item_id());
++                ids.filter(|id| workspace::pane::zeo_tab_marks::is_kept(*id, cx))
++            });
++            assert_eq!(kept.count(), 1, "the restored terminal keeps its mark");
+             let interim_panes_kept = panes.iter().filter(|pane| **pane == &interim_pane).count();
+             assert_eq!(
+                 interim_panes_kept, 1,
+diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
+index 3f850dd..39da989 100644
+--- a/crates/terminal_view/src/terminal_view.rs
++++ b/crates/terminal_view/src/terminal_view.rs
+@@ -1894,8 +1894,12 @@ impl Item for TerminalView {
+     }
+ 
+     /// Zeo: closing a terminal ends what runs in it.
+-    fn idle_close(&self, _cx: &App) -> IdleClose {
+-        IdleClose::InUse
++    fn idle_close(&self, cx: &App) -> IdleClose {
++        if self.terminal.read(cx).has_nothing_running() {
++            IdleClose::IdleTerminal
++        } else {
++            IdleClose::InUse
++        }
+     }
+ 
+     fn has_conflict(&self, _cx: &App) -> bool {
+diff --git a/crates/workspace/src/item.rs b/crates/workspace/src/item.rs
+index 0b1de6a..85ea47d 100644
+--- a/crates/workspace/src/item.rs
++++ b/crates/workspace/src/item.rs
+@@ -70,6 +70,9 @@ pub enum IdleClose {
+     /// Closing it would end something that `is_dirty` does not speak of, such as a running
+     /// program.
+     InUse,
++    /// A terminal with nothing running, which closes only with `terminal_tabs`: its output is
++    /// gone with it.
++    IdleTerminal,
+ }
+ 
+ #[derive(RegisterSetting)]
+diff --git a/crates/workspace/src/zeo_tab_auto_close.rs b/crates/workspace/src/zeo_tab_auto_close.rs
+index 4801842..81e9b5b 100644
+--- a/crates/workspace/src/zeo_tab_auto_close.rs
++++ b/crates/workspace/src/zeo_tab_auto_close.rs
+@@ -14,7 +14,8 @@
+ //!   the background does not vanish on being saved.
+ //! - **One timer per pane**, set for the first tab whose time runs out; nothing polls. It counts
+ //!   the clock of `Instant`, which on Linux stops while the machine is suspended.
+-//! - **Center panes only**, as `max_tabs`: other panes (the debugger's) opt in.
++//! - **Center panes only**, as `max_tabs`. The terminal panel's opt in, for `terminal_tabs`; the
++//!   debugger's do not.
+ 
+ use std::time::{Duration, Instant};
+ 
+@@ -35,6 +36,7 @@ pub struct TabAutoCloseSettings {
+     pub timeout: Duration,
+     pub min_tabs: usize,
+     pub pinned: bool,
++    pub terminal_tabs: bool,
+ }
+ 
+ impl Settings for TabAutoCloseSettings {
+@@ -49,6 +51,7 @@ impl Settings for TabAutoCloseSettings {
+             timeout: Duration::from_secs(minutes * 60),
+             min_tabs: auto_close.min_tabs.unwrap(),
+             pinned: auto_close.pinned.unwrap(),
++            terminal_tabs: auto_close.terminal_tabs.unwrap(),
+         }
+     }
+ }
+@@ -60,6 +63,8 @@ const AFTER_A_DRAG: Duration = Duration::from_secs(5);
+ pub(super) struct IdleTabs {
+     /// Whether this pane closes its idle tabs at all.
+     closes: bool,
++    /// The terminal panel's panes hold nothing but terminals.
++    only_terminals: bool,
+     settings: TabAutoCloseSettings,
+     /// The tab on screen when the pane last looked, to tell when it was left.
+     shown: Option<EntityId>,
+@@ -71,15 +76,28 @@ impl IdleTabs {
+     pub(super) fn new(closes: bool, settings: TabAutoCloseSettings) -> Self {
+         Self {
+             closes,
++            only_terminals: false,
+             settings,
+             shown: None,
+             left_at: HashMap::default(),
+             next_sweep: None,
+         }
+     }
++
++    fn closes_any(&self) -> bool {
++        self.closes
++            && self.settings.enabled
++            && (self.settings.terminal_tabs || !self.only_terminals)
++    }
+ }
+ 
+ impl Pane {
++    /// Has this pane, of the terminal panel, close its idle terminals.
++    pub fn close_idle_terminals(&mut self) {
++        self.idle_tabs.closes = true;
++        self.idle_tabs.only_terminals = true;
++    }
++
+     /// Notes which tab is on screen, and sets the timer for the next tab whose time runs out.
+     /// Called whenever a tab is shown, added, pinned or unpinned, and when the settings change.
+     pub(super) fn watch_idle_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -91,7 +109,7 @@ impl Pane {
+             self.idle_tabs.left_at.clear();
+         }
+         self.idle_tabs.next_sweep = None;
+-        if !settings.enabled || !self.idle_tabs.closes {
++        if !self.idle_tabs.closes_any() {
+             self.idle_tabs.left_at.clear();
+             self.idle_tabs.shown = None;
+             return;
+@@ -196,8 +214,7 @@ impl Pane {
+         cx: &App,
+     ) -> ContextMenu {
+         let this = pane.read(cx);
+-        let closes_idle = this.idle_tabs.closes && this.idle_tabs.settings.enabled;
+-        if !closes_idle && this.max_tabs.is_none() {
++        if !this.idle_tabs.closes_any() && this.max_tabs.is_none() {
+             return menu;
+         }
+         let kept = zeo_tab_marks::is_kept(id, cx);
+@@ -236,9 +253,14 @@ impl Pane {
+                 continue;
+             };
+             let item = &self.items[ix];
+-            if item.is_dirty(cx)
++            let in_use = match item.idle_close(cx) {
++                IdleClose::Allowed => false,
++                IdleClose::InUse => true,
++                IdleClose::IdleTerminal => !settings.terminal_tabs,
++            };
++            if in_use
++                || item.is_dirty(cx)
+                 || item.has_deleted_file(cx)
+-                || item.idle_close(cx) == IdleClose::InUse
+                 || zeo_tab_marks::is_held(id, cx)
+             {
+                 self.idle_tabs.left_at.insert(id, now);
+diff --git a/crates/workspace/src/zeo_tab_auto_close_tests.rs b/crates/workspace/src/zeo_tab_auto_close_tests.rs
+index 1d69122..46868be 100644
+--- a/crates/workspace/src/zeo_tab_auto_close_tests.rs
++++ b/crates/workspace/src/zeo_tab_auto_close_tests.rs
+@@ -296,3 +296,53 @@ async fn test_a_kept_tab_is_no_preview_and_outlives_max_tabs(cx: &mut TestAppCon
+     cx.run_until_parked();
+     assert_open(&pane, &["A", "C"], cx);
+ }
++
++#[gpui::test]
++async fn test_idle_terminals_close_only_when_asked(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    open(
++        &pane,
++        "shell",
++        |item| item.with_idle_close(IdleClose::IdleTerminal),
++        cx,
++    );
++    open(
++        &pane,
++        "server",
++        |item| item.with_idle_close(IdleClose::InUse),
++        cx,
++    );
++    open(&pane, "shown", |item| item, cx);
++    wait(600 * MINUTE, cx);
++    assert_open(&pane, &["shell", "server", "shown"], cx);
++
++    set_auto_close(cx, |auto_close| auto_close.terminal_tabs = Some(true));
++    wait(5 * MINUTE, cx);
++    assert_open(&pane, &["server", "shown"], cx);
++}
++
++#[gpui::test]
++async fn test_the_terminal_panel_follows_terminal_tabs(cx: &mut TestAppContext) {
++    let (pane, cx) = idle_pane(cx).await;
++    pane.update(cx, |pane, _| {
++        pane.idle_tabs.closes = false;
++        pane.close_idle_terminals();
++    });
++    open(
++        &pane,
++        "A",
++        |item| item.with_idle_close(IdleClose::IdleTerminal),
++        cx,
++    );
++    open(
++        &pane,
++        "B",
++        |item| item.with_idle_close(IdleClose::IdleTerminal),
++        cx,
++    );
++    pane.read_with(cx, |pane, _| assert!(pane.idle_tabs.next_sweep.is_none()));
++
++    set_auto_close(cx, |auto_close| auto_close.terminal_tabs = Some(true));
++    wait(5 * MINUTE, cx);
++    assert_open(&pane, &["B"], cx);
++}

@@ -1,0 +1,1147 @@
+From 70ff353451613248e2d2dd4fab77b95f1ff1d02c Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:03:48 -0300
+Subject: [PATCH] fs, settings: settings and open files keep reloading after a
+ program replaces the file by a rename
+
+On Linux a watch belongs to the file that was there, not to its name. A program that saves by
+writing a new file and renaming it over the old one (`sed -i`, `git checkout`, most editors, an
+agent, Zeo itself) ended the watch, and every later change went unseen until a restart: in
+settings.json, the keymap and the tasks, and in files open from outside the project's folders. On
+2026-12-22 the running Zeo here had no watch left on its own settings.json.
+
+Zed PR #65827, by akalongman. The folder that holds the file is watched in the file's place, and
+only the file's own events are passed on. A file reached through a symbolic link keeps the plain
+watch it had, and so does a file in a folder that may not be read, which is logged. The settings
+also resolve the folder of a file that does not exist yet, so one created later in a linked folder
+is seen.
+
+What differs from before: a write through another hard link of the file is no longer seen, and the
+watch on a file in a busy folder (`~/.gitconfig`, something opened from `/tmp`) hears of every
+change there and drops the ones of other files. Not covered, as before: a configuration folder that
+is itself replaced or renamed. Other systems keep the watch they had, which follows the name.
+
+Changed here: the PR's tests in `settings` brought `tempfile`, a new dependency of that crate; they
+use the `TempTree` it already has, so Cargo.lock stays as it was. `test_extension_store` counts the
+metadata calls of a start and now expects one more on Linux, which the PR had not adjusted: a watch
+asks whether its path is a file. `test_tool_authorization` took for granted the order in which three
+tool calls ask for permission and end, which only the order of FakeFs calls before it decided:
+without this patch it fails too, with the scheduler's seed 14. It now answers each call by its id,
+one at a time.
+
+Security review: the whole diff was read, tests included. The code that ships reads metadata,
+resolves paths and registers folders with inotify, not their subfolders; it runs nothing, opens no
+connection and touches no setting, credential or permission. The changes in fs.rs are in FakeFs,
+which only tests have. No `unsafe`, no generated or encoded text, no character outside ASCII; the
+tests write to temporary folders.
+---
+
+diff --git a/crates/agent/src/tests/mod.rs b/crates/agent/src/tests/mod.rs
+index 3b59694..dc2c3d6 100644
+--- a/crates/agent/src/tests/mod.rs
++++ b/crates/agent/src/tests/mod.rs
+@@ -998,9 +998,21 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
+         }),
+     );
+     fake.end_last(&model);
+-    let tool_call_auth_1 = next_tool_call_authorization(&mut events).await;
+-    let tool_call_auth_2 = next_tool_call_authorization(&mut events).await;
+-    let interrupted_tool_call_auth = next_tool_call_authorization(&mut events).await;
++    // The calls run side by side: the scheduler decides which of them asks first.
++    let mut asked = Vec::new();
++    for _ in 0..3 {
++        asked.push(next_tool_call_authorization(&mut events).await);
++    }
++    let mut asked_by = |tool_use_id: &str| {
++        let id = scoped_tool_call_id(1, &tool_use_id.into());
++        let position = asked
++            .iter()
++            .position(|auth| auth.tool_call.tool_call_id == id);
++        asked.swap_remove(position.expect("each call asks once"))
++    };
++    let tool_call_auth_1 = asked_by("tool_id_1");
++    let tool_call_auth_2 = asked_by("tool_id_2");
++    let interrupted_tool_call_auth = asked_by("tool_id_interrupted");
+ 
+     // Approve the first - send "allow" option_id (UI transforms "once" to "allow")
+     tool_call_auth_1
+@@ -1020,6 +1032,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
+             acp_v2::PermissionOptionKind::RejectOnce,
+         ))
+         .unwrap();
++    // One answer at a time: the order the calls end in is asserted below.
++    cx.run_until_parked();
+     interrupted_tool_call_auth
+         .response
+         .send(acp_thread::SelectedPermissionOutcome::new(
+diff --git a/crates/extension_host/src/extension_store_test.rs b/crates/extension_host/src/extension_store_test.rs
+index 1be62f3..a6170c4 100644
+--- a/crates/extension_host/src/extension_store_test.rs
++++ b/crates/extension_host/src/extension_store_test.rs
+@@ -734,9 +734,14 @@ async fn test_extension_store(cx: &mut TestAppContext) {
+         );
+ 
+         // The on-disk manifest limits the number of FS calls that need to be made
+-        // on startup.
++        // on startup. On Linux the watch on the folder of the extensions takes one
++        // more: it asks whether what it watches is a file.
++        let asked_by_the_watch = usize::from(fs::fs_watcher::native_file_watch_is_inode_bound());
+         assert_eq!(fs.read_dir_call_count(), prev_fs_read_dir_call_count);
+-        assert_eq!(fs.metadata_call_count(), prev_fs_metadata_call_count + 2);
++        assert_eq!(
++            fs.metadata_call_count(),
++            prev_fs_metadata_call_count + 2 + asked_by_the_watch
++        );
+     });
+ 
+     store.update(cx, |store, cx| {
+diff --git a/crates/fs/src/fs.rs b/crates/fs/src/fs.rs
+index d86cd09..3d56862 100644
+--- a/crates/fs/src/fs.rs
++++ b/crates/fs/src/fs.rs
+@@ -1683,6 +1683,13 @@ struct FakeWatches {
+     event_sink: Option<Box<dyn Fn(notify::Result<notify::Event>) + Send + Sync>>,
+     /// A file to create, without an event, when the given path is next watched.
+     file_to_create_on_watch: Option<(PathBuf, PathBuf)>,
++    /// A path whose next watch fails with a permission error, as inotify does
++    /// for a directory the process may not read.
++    path_to_refuse_on_watch: Option<PathBuf>,
++    /// Whether a watch on a file is bound to its inode, as with inotify: the
++    /// watch dies with the inode when the file is replaced by rename or
++    /// removed. Recursive native watches (FSEvents, Windows) follow the path.
++    inode_bound: bool,
+ }
+ 
+ #[cfg(feature = "test-support")]
+@@ -1920,6 +1927,64 @@ impl FakeFsState {
+         callback(new_entry)
+     }
+ 
++    /// The kernel side of replacing or removing a watched file: an inode-bound
++    /// watch registered on exactly this path is gone afterwards, so later
++    /// events for the path no longer reach the watcher. Only the loss is
++    /// modelled, not inotify's `IN_DELETE_SELF` on the old inode.
++    fn drop_inode_bound_watch(&mut self, path: &Path) {
++        if !self.watches.inode_bound {
++            return;
++        }
++        let path = normalize_path(path);
++        self.watches
++            .registered_paths
++            .retain(|registered_path| *registered_path != path);
++    }
++
++    /// What the kernel reports when a watched directory tree is removed:
++    /// every inode-bound watch registered on the directory or below it sees
++    /// the deletion of its direct children and then of itself, as inotify
++    /// does (`IN_DELETE` on the watch, then `IN_DELETE_SELF`). The events
++    /// must be emitted before `drop_inode_bound_watches_under`, because the
++    /// fake delivers only under a registered path. Watches are matched by
++    /// path, so one registered through a symlink alias of the removed tree
++    /// is neither reported nor dropped.
++    fn inode_bound_watch_removal_events(
++        &self,
++        path: &Path,
++        removed: &FakeFsEntry,
++    ) -> Vec<(PathBuf, Option<PathEventKind>)> {
++        let mut events = Vec::new();
++        if !self.watches.inode_bound {
++            return events;
++        }
++        for watched_path in &self.watches.registered_paths {
++            let Ok(relative_path) = watched_path.strip_prefix(path) else {
++                continue;
++            };
++            if let Some(FakeFsEntry::Dir { entries, .. }) = removed.descendant(relative_path) {
++                events.extend(
++                    entries
++                        .keys()
++                        .map(|name| (watched_path.join(name), Some(PathEventKind::Removed))),
++                );
++            }
++            events.push((watched_path.clone(), Some(PathEventKind::Removed)));
++        }
++        events
++    }
++
++    /// The kernel side of removing a watched directory tree: every
++    /// inode-bound watch registered on the directory or below it is gone.
++    fn drop_inode_bound_watches_under(&mut self, path: &Path) {
++        if !self.watches.inode_bound {
++            return;
++        }
++        self.watches
++            .registered_paths
++            .retain(|registered_path| !registered_path.starts_with(path));
++    }
++
+     /// Returns the inode of the file that locking `path` locks, creating it if needed.
+     fn lock_file_inode(&mut self, path: &Path) -> Result<u64> {
+         if let Some((entry, _)) = self.try_entry(path, true) {
+@@ -2078,6 +2143,16 @@ impl fs_watcher::WatchBackend for FakeWatchBackend {
+             "fake filesystem state is locked; this execution would have caused a test hang",
+         );
+         state.watches.watch_calls.push(path.clone());
++        if state
++            .watches
++            .path_to_refuse_on_watch
++            .take_if(|refused| *refused == path)
++            .is_some()
++        {
++            return Err(notify::Error::io(io::Error::from(
++                io::ErrorKind::PermissionDenied,
++            )));
++        }
+         if let Some((_, file_path)) = state
+             .watches
+             .file_to_create_on_watch
+@@ -2159,7 +2234,11 @@ impl FakeFs {
+                 state: state.clone(),
+             })),
+         );
+-        state.lock().watches.event_sink = Some(Box::new(native_watcher.event_sink()));
++        {
++            let mut state = state.lock();
++            state.watches.event_sink = Some(Box::new(native_watcher.event_sink()));
++            state.watches.inode_bound = fs_watcher::native_file_watch_is_inode_bound();
++        }
+         let poll_watcher =
+             fs_watcher::OsWatcher::new(fs_watcher::OsWatcherKind::Poll, executor.clone());
+ 
+@@ -2294,6 +2373,9 @@ impl FakeFs {
+                 Ok(())
+             })?;
+             state.emit_event([(path, kind)]);
++            if recreate_inode && kind == Some(PathEventKind::Changed) {
++                state.drop_inode_bound_watch(path);
++            }
+             Ok(())
+         }
+         inner(self, path.as_ref(), new_content, recreate_inode)
+@@ -2353,6 +2435,11 @@ impl FakeFs {
+         self.state.lock().watches.watch_calls.clone()
+     }
+ 
++    /// Makes the next backend watch of `path` fail with a permission error.
++    pub fn refuse_next_watch_of(&self, path: impl AsRef<Path>) {
++        self.state.lock().watches.path_to_refuse_on_watch = Some(normalize_path(path.as_ref()));
++    }
++
+     /// The paths currently registered with the watcher backend.
+     pub fn registered_watch_paths(&self) -> Vec<PathBuf> {
+         self.state.lock().watches.registered_paths.clone()
+@@ -3144,7 +3231,15 @@ impl FakeFs {
+             }
+         };
+ 
+-        state.emit_event([(path, Some(PathEventKind::Removed))]);
++        let mut events = match &removed {
++            Some(removed) => state.inode_bound_watch_removal_events(&path, removed),
++            None => Vec::new(),
++        };
++        events.push((path.clone(), Some(PathEventKind::Removed)));
++        state.emit_event(events);
++        if removed.is_some() {
++            state.drop_inode_bound_watches_under(&path);
++        }
+         Ok(removed)
+     }
+ 
+@@ -3182,7 +3277,10 @@ impl FakeFs {
+             }
+         };
+ 
+-        state.emit_event([(path, Some(PathEventKind::Removed))]);
++        state.emit_event([(path.clone(), Some(PathEventKind::Removed))]);
++        if removed.as_ref().is_some_and(|entry| entry.is_file()) {
++            state.drop_inode_bound_watch(&path);
++        }
+         Ok(removed)
+     }
+ 
+@@ -3226,6 +3324,17 @@ impl FakeFsEntry {
+             anyhow::bail!("not a directory: {path:?}");
+         }
+     }
++
++    /// The entry at `relative_path` below this one, without following
++    /// symlinks; the entry itself for an empty path.
++    fn descendant(&self, relative_path: &Path) -> Option<&FakeFsEntry> {
++        relative_path
++            .components()
++            .try_fold(self, |entry, component| match entry {
++                Self::Dir { entries, .. } => entries.get(component.as_os_str().to_str()?),
++                Self::File { .. } | Self::Symlink { .. } => None,
++            })
++    }
+ }
+ 
+ #[cfg(feature = "test-support")]
+@@ -3420,11 +3529,14 @@ impl Fs for FakeFs {
+             return Ok(());
+         }
+ 
++        let moved_entry_is_file = moved_entry.is_file();
++        let mut replaced_file = false;
+         let mut moved = true;
+         state.write_path(&new_path, |e| {
+             match e {
+                 btree_map::Entry::Occupied(mut e) => {
+                     if options.overwrite {
++                        replaced_file = e.get().is_file();
+                         *e.get_mut() = moved_entry;
+                     } else if options.ignore_if_exists {
+                         // `RealFs` reports success without moving anything here,
+@@ -3461,9 +3573,15 @@ impl Fs for FakeFs {
+             .unwrap();
+ 
+         state.emit_event([
+-            (old_path, Some(PathEventKind::Removed)),
+-            (new_path, Some(PathEventKind::Created)),
++            (old_path.clone(), Some(PathEventKind::Removed)),
++            (new_path.clone(), Some(PathEventKind::Created)),
+         ]);
++        if moved_entry_is_file {
++            state.drop_inode_bound_watch(&old_path);
++        }
++        if replaced_file {
++            state.drop_inode_bound_watch(&new_path);
++        }
+         Ok(())
+     }
+ 
+diff --git a/crates/fs/src/fs_watcher.rs b/crates/fs/src/fs_watcher.rs
+index 7ea4f50..eb12f63 100644
+--- a/crates/fs/src/fs_watcher.rs
++++ b/crates/fs/src/fs_watcher.rs
+@@ -36,6 +36,45 @@ impl OsWatcherKind {
+     }
+ }
+ 
++/// Whether the native backend binds a watch on a file to the file's inode.
++/// inotify does, so the watch dies when the file is replaced by rename.
++/// FSEvents and Windows watches follow the path, and a kqueue directory
++/// watch does not report writes to the files inside it, so only inotify gets
++/// the parent-directory registration for a file.
++pub fn native_file_watch_is_inode_bound() -> bool {
++    cfg!(target_os = "linux")
++}
++
++/// The directory to register at the OS level in place of `path`, when a
++/// native watch on the file itself would be lost at the first replacement by
++/// rename (atomic saves, `sed -i`, `git checkout`). The directory watch
++/// reports the file's events by name and survives; the registration keeps
++/// `path` as its root so only the file's events reach the subscriber.
++///
++/// `None` keeps the plain watch: for a directory, a poll watch, a backend
++/// whose file watches follow the path, a path whose metadata cannot be read
++/// (registering it fails or succeeds as before), a symlink, and a parent
++/// reached through a symlink. inotify follows a symlink to its target, and
++/// `watch` registers the target and its directory alongside the link, so a
++/// symlink keeps the registrations it had; notify labels the descriptor the
++/// link and its target share with the path registered last, the target, and
++/// the subscriber holds both. inotify also hands out one descriptor per
++/// inode and notify keeps one path per descriptor, so registering an
++/// aliased parent would relabel the events of whoever watches the real
++/// directory.
++async fn parent_for_file_watch(fs: &dyn Fs, path: &Path) -> Option<Arc<Path>> {
++    if !native_file_watch_is_inode_bound() || fs.requires_poll_watcher(path) {
++        return None;
++    }
++    let metadata = fs.metadata(path).await.ok().flatten()?;
++    if metadata.is_dir || metadata.is_symlink {
++        return None;
++    }
++    let parent = path.parent()?;
++    let canonical_parent = fs.canonicalize(parent).await.ok()?;
++    (canonical_parent == parent).then(|| Arc::from(parent))
++}
++
+ pub(crate) async fn watch(
+     fs: Arc<dyn Fs>,
+     native_watcher: Arc<OsWatcher>,
+@@ -50,7 +89,7 @@ pub(crate) async fn watch(
+     let (tx, rx) = async_channel::unbounded();
+     let pending_paths: Arc<Mutex<Vec<PathEvent>>> = Default::default();
+ 
+-    let watcher: Arc<dyn Watcher> = Arc::new(FsWatcher::new(
++    let watcher = Arc::new(FsWatcher::new(
+         native_watcher,
+         poll_watcher,
+         fs.clone(),
+@@ -59,9 +98,11 @@ pub(crate) async fn watch(
+         pending_paths.clone(),
+     ));
+ 
+-    if let Err(e) = watcher.add(path) {
++    let os_path = parent_for_file_watch(fs.as_ref(), path).await;
++    if let Err(e) = watcher.add_path(path.into(), os_path) {
+         log::warn!("Failed to watch {}:\n{e}", path.display());
+     }
++    let watcher: Arc<dyn Watcher> = watcher;
+ 
+     // Check if path is a symlink and follow the target parent
+     if let Some(mut target) = fs.read_link(path).await.ok() {
+@@ -121,6 +162,9 @@ pub struct FsWatcher {
+ struct FsWatcherRegistration {
+     id: WatcherRegistrationId,
+     os_watcher: Arc<OsWatcher>,
++    /// The path registered with the backend: the path itself, or its parent
++    /// directory for a file on inotify (see `parent_for_file_watch`).
++    os_path: Arc<Path>,
+ }
+ 
+ impl FsWatcher {
+@@ -144,16 +188,47 @@ impl FsWatcher {
+         }
+     }
+ 
+-    fn add_existing_path(&self, path: Arc<Path>) -> anyhow::Result<()> {
++    /// `Watcher::add` with the path to register at the OS level when it
++    /// differs from `path` (see `parent_for_file_watch`).
++    fn add_path(&self, path: Arc<Path>, os_path: Option<Arc<Path>>) -> anyhow::Result<()> {
++        log::trace!("watcher add: {path:?}");
++
++        if path_covered_by_recursive_registration(
++            &self.registrations.lock(),
++            SanitizedPath::new(&path),
++        ) {
++            log::trace!("path to watch is covered by an existing registration: {path:?}");
++            return Ok(());
++        }
++
++        if self
++            .pending_registrations
++            .lock()
++            .contains_key(path.as_ref())
++        {
++            log::trace!("path to watch is already pending: {path:?}");
++            return Ok(());
++        }
++
++        if !self.fs.path_exists(&path) {
++            self.add_pending_path(path);
++            return Ok(());
++        }
++
++        self.add_existing_path(path, os_path)
++    }
++
++    fn add_existing_path(&self, path: Arc<Path>, os_path: Option<Arc<Path>>) -> anyhow::Result<()> {
+         let case_insensitive = !self.fs.is_path_case_sensitive(&path);
+         let key = WatchKey::for_registration(SanitizedPath::new(&path), case_insensitive);
+         let existing = self.registrations.lock().get(&key).cloned();
+         if let Some(existing) = existing {
+             log::trace!("path to watch is already registered: {path:?}");
++            let os_path = SanitizedPath::new(&existing.os_path);
+             return existing.os_watcher.rewatch_if_stale(
+                 &mut existing.os_watcher.state.lock(),
+-                SanitizedPath::new(&path),
+-                &key,
++                os_path,
++                &WatchKey::for_registration(os_path, case_insensitive),
+             );
+         }
+         match register_existing_path(
+@@ -161,6 +236,7 @@ impl FsWatcher {
+             &self.poll_watcher,
+             self.fs.as_ref(),
+             path.clone(),
++            os_path,
+             case_insensitive,
+             self.tx.clone(),
+             self.pending_path_events.clone(),
+@@ -218,32 +294,7 @@ impl Drop for FsWatcher {
+ 
+ impl Watcher for FsWatcher {
+     fn add(&self, path: &std::path::Path) -> anyhow::Result<()> {
+-        log::trace!("watcher add: {path:?}");
+-
+-        let path: Arc<Path> = path.into();
+-        if path_covered_by_recursive_registration(
+-            &self.registrations.lock(),
+-            SanitizedPath::new(&path),
+-        ) {
+-            log::trace!("path to watch is covered by an existing registration: {path:?}");
+-            return Ok(());
+-        }
+-
+-        if self
+-            .pending_registrations
+-            .lock()
+-            .contains_key(path.as_ref())
+-        {
+-            log::trace!("path to watch is already pending: {path:?}");
+-            return Ok(());
+-        }
+-
+-        if !self.fs.path_exists(&path) {
+-            self.add_pending_path(path);
+-            return Ok(());
+-        }
+-
+-        self.add_existing_path(path)
++        self.add_path(path.into(), None)
+     }
+ 
+     fn remove(&self, path: &std::path::Path) -> anyhow::Result<()> {
+@@ -319,6 +370,7 @@ fn register_existing_path(
+     poll_watcher: &Arc<OsWatcher>,
+     fs: &dyn Fs,
+     path: Arc<Path>,
++    os_path: Option<Arc<Path>>,
+     case_insensitive: bool,
+     tx: async_channel::Sender<()>,
+     pending_path_events: Arc<Mutex<Vec<PathEvent>>>,
+@@ -335,25 +387,51 @@ fn register_existing_path(
+         native_watcher
+     };
+     let root_path = SanitizedPath::new_arc(path.as_ref());
+-    let path_for_callback = path.clone();
+-    let Some(registration_id) =
+-        os_watcher.add(path, case_insensitive, move |event: &notify::Event| {
++    let callback = || {
++        let tx = tx.clone();
++        let pending_path_events = pending_path_events.clone();
++        let root_path = root_path.clone();
++        let path = path.clone();
++        move |event: &notify::Event| {
+             log::trace!("watcher received event: {event:?}");
+             push_notify_event(
+                 &tx,
+                 &pending_path_events,
+                 &root_path,
+                 case_insensitive,
+-                path_for_callback.as_ref(),
++                path.as_ref(),
+                 event,
+             );
+-        })?
+-    else {
++        }
++    };
++    let (registration_id, os_path) = match os_path {
++        Some(os_path) => match os_watcher.add(os_path.clone(), case_insensitive, callback()) {
++            Ok(registration_id) => (registration_id, os_path),
++            // Watching a directory needs read permission on it, which a
++            // readable file inside does not imply; the plain watch still works
++            // there, short of surviving a replacement.
++            Err(error) => {
++                log::warn!(
++                    "failed to watch {os_path:?} for {path:?}: {error}; watching the path itself"
++                );
++                (
++                    os_watcher.add(path.clone(), case_insensitive, callback())?,
++                    path.clone(),
++                )
++            }
++        },
++        None => (
++            os_watcher.add(path.clone(), case_insensitive, callback())?,
++            path.clone(),
++        ),
++    };
++    let Some(registration_id) = registration_id else {
+         return Ok(None);
+     };
+     Ok(Some(FsWatcherRegistration {
+         id: registration_id,
+         os_watcher: os_watcher.clone(),
++        os_path,
+     }))
+ }
+ 
+@@ -632,6 +710,7 @@ async fn poll_path_until_created(
+             return;
+         }
+ 
++        let os_path = parent_for_file_watch(fs.as_ref(), &path).await;
+         let register = {
+             let path = path.clone();
+             let tx = tx.clone();
+@@ -645,6 +724,7 @@ async fn poll_path_until_created(
+                     &poll_watcher,
+                     fs.as_ref(),
+                     path,
++                    os_path,
+                     case_insensitive,
+                     tx,
+                     pending_path_events,
+@@ -1615,6 +1695,7 @@ pub fn poll_interval() -> Duration {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use futures::FutureExt as _;
+     use std::{collections::HashSet, path::PathBuf};
+ 
+     fn rescan(path: &str) -> PathEvent {
+@@ -1964,6 +2045,338 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn file_watch_registers_parent_and_survives_replacement(cx: &mut gpui::TestAppContext) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({
++                "dir": {
++                    "config.json": "A",
++                    "sibling.txt": "",
++                }
++            }),
++        )
++        .await;
++        let config_path = PathBuf::from("/root/dir/config.json");
++
++        let (mut events, _watcher) = fs.watch(&config_path, Duration::ZERO).await;
++        cx.run_until_parked();
++
++        // inotify binds a file watch to its inode, so the OS-level watch goes
++        // on the directory and the file's events are picked out by name.
++        assert_eq!(fs.watch_calls(), [PathBuf::from("/root/dir")]);
++
++        fs.insert_file("/root/dir/sibling.txt", b"changed".to_vec())
++            .await;
++        cx.run_until_parked();
++        assert_eq!(events.next().now_or_never(), None);
++
++        // Two atomic writes: each replaces the inode, which is what Zed's own
++        // `update_settings_file`, `sed -i` and editors with atomic save do.
++        fs.atomic_write(config_path.clone(), "B".to_owned())
++            .await
++            .expect("first atomic write");
++        cx.run_until_parked();
++        let first = events.next().now_or_never().flatten().expect("first batch");
++        fs.atomic_write(config_path.clone(), "C".to_owned())
++            .await
++            .expect("second atomic write");
++        cx.run_until_parked();
++        let second = events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("second batch");
++
++        for batch in [first, second] {
++            assert!(
++                batch.iter().all(|event| event.path == config_path),
++                "only the watched file's events reach the stream: {batch:?}"
++            );
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn file_under_symlinked_parent_keeps_the_plain_watch(cx: &mut gpui::TestAppContext) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree("/real", serde_json::json!({ "config.json": "A" }))
++            .await;
++        fs.create_symlink(Path::new("/alias"), PathBuf::from("/real"))
++            .await
++            .expect("create symlink");
++
++        // `/alias` and `/real` are one inode to inotify, and notify keeps one
++        // path per descriptor, so registering `/alias` would relabel the
++        // events of a subscriber watching `/real`.
++        let (_events, _watcher) = fs
++            .watch(Path::new("/alias/config.json"), Duration::ZERO)
++            .await;
++        cx.run_until_parked();
++        assert_eq!(fs.watch_calls(), [PathBuf::from("/alias/config.json")]);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn symlinked_file_keeps_the_plain_watch(cx: &mut gpui::TestAppContext) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree("/real", serde_json::json!({ "config.json": "A" }))
++            .await;
++        fs.insert_tree("/links", serde_json::json!({})).await;
++        fs.create_symlink(
++            Path::new("/links/config.json"),
++            PathBuf::from("/real/config.json"),
++        )
++        .await
++        .expect("create symlink");
++
++        // inotify follows the link, so the plain watch lands on the target's
++        // inode and reports under the link's path; `watch` then also covers
++        // the target and its directory, which sees a replacement there.
++        let (_events, _watcher) = fs
++            .watch(Path::new("/links/config.json"), Duration::ZERO)
++            .await;
++        cx.run_until_parked();
++        assert_eq!(
++            fs.watch_calls(),
++            [
++                PathBuf::from("/links/config.json"),
++                PathBuf::from("/real/config.json"),
++                PathBuf::from("/real"),
++            ]
++        );
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn re_adding_a_file_repairs_its_stale_parent_watch(cx: &mut gpui::TestAppContext) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({ "dir": { "config.json": "A" } }),
++        )
++        .await;
++        let config_path = PathBuf::from("/root/dir/config.json");
++
++        let (mut events, watcher) = fs.watch(&config_path, Duration::ZERO).await;
++        cx.run_until_parked();
++        assert_eq!(fs.watch_calls(), [PathBuf::from("/root/dir")]);
++
++        // Deleting the directory marks its registration stale; recreating it
++        // and re-adding the file must reinstall the directory watch.
++        fs.remove_dir(
++            Path::new("/root/dir"),
++            crate::RemoveOptions {
++                recursive: true,
++                ignore_if_not_exists: false,
++            },
++        )
++        .await
++        .expect("remove dir");
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({ "dir": { "config.json": "B" } }),
++        )
++        .await;
++        cx.run_until_parked();
++
++        watcher.add(&config_path).expect("re-add file");
++        assert_eq!(
++            fs.watch_calls(),
++            [PathBuf::from("/root/dir"), PathBuf::from("/root/dir")]
++        );
++
++        while events.next().now_or_never().flatten().is_some() {}
++        fs.atomic_write(config_path.clone(), "C".to_owned())
++            .await
++            .expect("atomic write");
++        cx.run_until_parked();
++        let batch = events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("replacement batch after the repair");
++        assert!(batch.iter().all(|event| event.path == config_path));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn removing_an_ancestor_of_the_watched_directory_marks_it_stale(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({ "dir": { "sub": { "config.json": "A" } } }),
++        )
++        .await;
++        let config_path = PathBuf::from("/root/dir/sub/config.json");
++
++        let (mut events, watcher) = fs.watch(&config_path, Duration::ZERO).await;
++        cx.run_until_parked();
++        assert_eq!(fs.watch_calls(), [PathBuf::from("/root/dir/sub")]);
++
++        // The kernel reports the deletion to the watch on `sub` (its child,
++        // then itself) before dropping it, so the registration goes stale even
++        // though the removed path is an ancestor of the watched directory.
++        fs.remove_dir(
++            Path::new("/root/dir"),
++            crate::RemoveOptions {
++                recursive: true,
++                ignore_if_not_exists: false,
++            },
++        )
++        .await
++        .expect("remove dir");
++        cx.run_until_parked();
++        let removed = events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("removal batch");
++        assert!(removed.iter().any(|event| event.path == config_path));
++
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({ "dir": { "sub": { "config.json": "B" } } }),
++        )
++        .await;
++        cx.run_until_parked();
++        watcher.add(&config_path).expect("re-add file");
++        assert_eq!(
++            fs.watch_calls(),
++            [
++                PathBuf::from("/root/dir/sub"),
++                PathBuf::from("/root/dir/sub")
++            ]
++        );
++
++        while events.next().now_or_never().flatten().is_some() {}
++        fs.atomic_write(config_path.clone(), "C".to_owned())
++            .await
++            .expect("atomic write");
++        cx.run_until_parked();
++        let batch = events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("replacement batch after the repair");
++        assert!(batch.iter().all(|event| event.path == config_path));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn file_created_after_the_watch_starts_gets_the_directory_watch(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree("/root", serde_json::json!({ "dir": {} }))
++            .await;
++        let config_path = PathBuf::from("/root/dir/config.json");
++
++        let (mut events, _watcher) = fs.watch(&config_path, Duration::ZERO).await;
++        cx.run_until_parked();
++        assert_eq!(fs.watch_calls(), Vec::<PathBuf>::new());
++
++        fs.insert_file(&config_path, b"A".to_vec()).await;
++        cx.executor().advance_clock(poll_interval());
++        cx.run_until_parked();
++        assert_eq!(fs.watch_calls(), [PathBuf::from("/root/dir")]);
++        let created = events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("creation batch");
++        assert!(created.iter().all(|event| event.path == config_path));
++
++        for content in ["B", "C"] {
++            fs.atomic_write(config_path.clone(), content.to_owned())
++                .await
++                .expect("atomic write");
++            cx.run_until_parked();
++            let batch = events
++                .next()
++                .now_or_never()
++                .flatten()
++                .expect("replacement batch");
++            assert!(batch.iter().all(|event| event.path == config_path));
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn file_watch_falls_back_to_the_file_when_its_directory_is_refused(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({ "dir": { "config.json": "A" } }),
++        )
++        .await;
++        let config_path = PathBuf::from("/root/dir/config.json");
++
++        // A readable file inside a directory the process may not read: inotify
++        // refuses the directory, and the plain file watch must still be set up.
++        fs.refuse_next_watch_of("/root/dir");
++        let (mut events, _watcher) = fs.watch(&config_path, Duration::ZERO).await;
++        cx.run_until_parked();
++        assert_eq!(
++            fs.watch_calls(),
++            [PathBuf::from("/root/dir"), config_path.clone()]
++        );
++
++        fs.insert_file(&config_path, b"B".to_vec()).await;
++        cx.run_until_parked();
++        let batch = events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("change batch");
++        assert!(batch.iter().all(|event| event.path == config_path));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn files_in_one_directory_share_its_watch(cx: &mut gpui::TestAppContext) {
++        let fs = crate::FakeFs::new(cx.executor());
++        fs.insert_tree(
++            "/root",
++            serde_json::json!({ "dir": { "settings.json": "A", "keymap.json": "A" } }),
++        )
++        .await;
++        let settings_path = PathBuf::from("/root/dir/settings.json");
++        let keymap_path = PathBuf::from("/root/dir/keymap.json");
++
++        let (settings_events, settings_watcher) = fs.watch(&settings_path, Duration::ZERO).await;
++        let (mut keymap_events, keymap_watcher) = fs.watch(&keymap_path, Duration::ZERO).await;
++        cx.run_until_parked();
++        assert_eq!(fs.watch_calls(), [PathBuf::from("/root/dir")]);
++
++        // Dropping one subscriber must leave the shared directory watch for the other.
++        drop(settings_events);
++        drop(settings_watcher);
++        cx.run_until_parked();
++
++        fs.atomic_write(keymap_path.clone(), "B".to_owned())
++            .await
++            .expect("atomic write");
++        cx.run_until_parked();
++        let batch = keymap_events
++            .next()
++            .now_or_never()
++            .flatten()
++            .expect("keymap batch after the settings watcher was dropped");
++        assert!(batch.iter().all(|event| event.path == keymap_path));
++
++        drop(keymap_events);
++        drop(keymap_watcher);
++        cx.run_until_parked();
++        assert_eq!(fs.registered_watch_paths(), Vec::<PathBuf>::new());
++    }
++
+     #[gpui::test]
+     async fn pending_path_is_registered_once_created(cx: &mut gpui::TestAppContext) {
+         let temp_dir = tempfile::tempdir().expect("create temp dir");
+diff --git a/crates/settings/src/settings_file.rs b/crates/settings/src/settings_file.rs
+index f1c190c..ae76664 100644
+--- a/crates/settings/src/settings_file.rs
++++ b/crates/settings/src/settings_file.rs
+@@ -8,11 +8,13 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use fs::FakeFs;
++    use fs::{FakeFs, RealFs};
++    use futures::FutureExt as _;
+ 
+     use gpui::TestAppContext;
+     use serde_json::json;
+     use std::path::Path;
++    use util::test::TempTree;
+ 
+     #[gpui::test]
+     async fn test_watch_config_dir_reloads_tracked_file_on_rescan(cx: &mut TestAppContext) {
+@@ -59,6 +61,119 @@ mod tests {
+         assert_eq!(rx.next().await.as_deref(), Some("A"));
+     }
+ 
++    #[gpui::test]
++    async fn test_watch_config_file_survives_replacement_by_rename(cx: &mut TestAppContext) {
++        cx.executor().allow_parking();
++        let fs = FakeFs::new(cx.background_executor.clone());
++        let settings_path = PathBuf::from("/root/config/settings.json");
++
++        fs.insert_tree(
++            Path::new("/root"),
++            json!({
++                "config": {
++                    "settings.json": "A"
++                }
++            }),
++        )
++        .await;
++
++        let (mut rx, _task) =
++            watch_config_file(&cx.background_executor, fs.clone(), settings_path.clone());
++        assert_eq!(rx.next().await.as_deref(), Some("A"));
++
++        // `atomic_write` replaces the file by rename, which gives it a new
++        // inode. On Linux an inotify watch on the file dies with the old one.
++        for content in ["B", "C"] {
++            fs.atomic_write(settings_path.clone(), content.to_owned())
++                .await
++                .unwrap();
++            cx.run_until_parked();
++            assert_eq!(
++                rx.try_recv().ok().as_deref(),
++                Some(content),
++                "every replacement must be delivered"
++            );
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    async fn test_watch_config_file_created_later_under_symlinked_dir(cx: &mut TestAppContext) {
++        cx.executor().allow_parking();
++        let fs = FakeFs::new(cx.background_executor.clone());
++        let settings_path = PathBuf::from("/root/.config/zed/settings.json");
++        let target_path = PathBuf::from("/root/dotfiles/zed/settings.json");
++
++        fs.insert_tree(
++            Path::new("/root"),
++            json!({
++                ".config": {},
++                "dotfiles": {
++                    "zed": {}
++                }
++            }),
++        )
++        .await;
++        fs.create_symlink(
++            Path::new("/root/.config/zed"),
++            PathBuf::from("/root/dotfiles/zed"),
++        )
++        .await
++        .unwrap();
++
++        // The file does not exist yet, so only its directory can be resolved.
++        // The watch must still land on the real directory: a watch registered
++        // through the symlink falls back to the file's inode and dies with it.
++        let (mut rx, _task) = watch_config_file(&cx.background_executor, fs.clone(), settings_path);
++        assert_eq!(rx.next().await.as_deref(), Some(""));
++
++        for content in ["A", "B", "C"] {
++            fs.atomic_write(target_path.clone(), content.to_owned())
++                .await
++                .unwrap();
++            cx.executor().advance_clock(fs::fs_watcher::poll_interval());
++            cx.run_until_parked();
++            assert_eq!(
++                rx.try_recv().ok().as_deref(),
++                Some(content),
++                "the created file and every replacement must be delivered"
++            );
++        }
++    }
++
++    #[gpui::test]
++    async fn test_canonical_config_path_for_a_missing_file(cx: &mut TestAppContext) {
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            Path::new("/root"),
++            json!({
++                ".config": {},
++                "dotfiles": {
++                    "zed": {}
++                }
++            }),
++        )
++        .await;
++        fs.create_symlink(
++            Path::new("/root/.config/zed"),
++            PathBuf::from("/root/dotfiles/zed"),
++        )
++        .await
++        .unwrap();
++        let path = PathBuf::from("/root/.config/zed/settings.json");
++
++        let resolved = canonical_config_path(fs.as_ref(), path.clone()).await;
++
++        if fs::fs_watcher::native_file_watch_is_inode_bound() {
++            assert_eq!(resolved, PathBuf::from("/root/dotfiles/zed/settings.json"));
++        } else {
++            assert_eq!(
++                resolved, path,
++                "a backend whose watches follow the path keeps the raw path, as before"
++            );
++        }
++    }
++
+     #[gpui::test]
+     async fn test_watch_config_file_reloads_when_parent_dir_is_symlink(cx: &mut TestAppContext) {
+         cx.executor().allow_parking();
+@@ -93,6 +208,57 @@ mod tests {
+         fs.insert_file(&target_settings_path, b"B".to_vec()).await;
+         assert_eq!(rx.next().await.as_deref(), Some("B"));
+     }
++
++    #[gpui::test]
++    async fn test_watch_config_file_reloads_after_file_is_replaced(cx: &mut TestAppContext) {
++        cx.executor().allow_parking();
++        let executor = cx.background_executor.clone();
++        let fs = RealFs::new(None, executor.clone());
++        let temp_dir = TempTree::new(json!({ "settings.json": "A" }));
++        let settings_path = temp_dir.path().join("settings.json");
++
++        let (mut rx, _task) = watch_config_file(&executor, fs, settings_path.clone());
++        assert_eq!(rx.next().await.as_deref(), Some("A"));
++
++        // Replace the file by rename, like `sed -i` and atomic saves do. The second
++        // replacement was missed before, because the first one dropped the watch.
++        for contents in ["B", "C"] {
++            let temp_path = temp_dir.path().join("settings.json.tmp");
++            std::fs::write(&temp_path, contents).unwrap();
++            std::fs::rename(&temp_path, &settings_path).unwrap();
++            assert!(
++                received_contents(&mut rx, contents, &executor).await,
++                "settings file was not reloaded after being replaced with {contents:?}"
++            );
++        }
++
++        std::fs::write(&settings_path, "D").unwrap();
++        assert!(
++            received_contents(&mut rx, "D", &executor).await,
++            "settings file was not reloaded after being edited in place"
++        );
++    }
++
++    /// Waits until `rx` delivers `expected`, ignoring repeated earlier contents, or
++    /// returns `false` after a timeout.
++    async fn received_contents(
++        rx: &mut mpsc::UnboundedReceiver<String>,
++        expected: &str,
++        executor: &BackgroundExecutor,
++    ) -> bool {
++        let timeout = executor.timer(Duration::from_secs(5)).fuse();
++        futures::pin_mut!(timeout);
++        loop {
++            futures::select_biased! {
++                contents = rx.next().fuse() => match contents {
++                    Some(contents) if contents == expected => return true,
++                    Some(_) => {}
++                    None => return false,
++                },
++                _ = timeout => return false,
++            }
++        }
++    }
+ }
+ 
+ pub const EMPTY_THEME_NAME: &str = "empty-theme";
+@@ -175,7 +341,7 @@ pub fn watch_config_file(
+ ) -> (mpsc::UnboundedReceiver<String>, gpui::Task<()>) {
+     let (tx, rx) = mpsc::unbounded();
+     let task = executor.spawn(async move {
+-        let path = fs.canonicalize(&path).await.unwrap_or_else(|_| path);
++        let path = canonical_config_path(fs.as_ref(), path).await;
+         let (events, _) = fs.watch(&path, Duration::from_millis(100)).await;
+         futures::pin_mut!(events);
+ 
+@@ -199,6 +365,24 @@ pub fn watch_config_file(
+     (rx, task)
+ }
+ 
++/// A missing file cannot be canonicalized, but its directory can. On inotify
++/// the watch is registered on the real directory so that it survives the
++/// file's creation and later replacements, which a watch registered through
++/// a symlinked directory does not. Backends whose watches follow the path
++/// keep the raw path, as before.
++async fn canonical_config_path(fs: &dyn Fs, path: PathBuf) -> PathBuf {
++    if let Ok(canonical_path) = fs.canonicalize(&path).await {
++        return canonical_path;
++    }
++    if fs::fs_watcher::native_file_watch_is_inode_bound()
++        && let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
++        && let Ok(canonical_parent) = fs.canonicalize(parent).await
++    {
++        return canonical_parent.join(file_name);
++    }
++    path
++}
++
+ pub fn watch_config_dir(
+     executor: &BackgroundExecutor,
+     fs: Arc<dyn Fs>,

@@ -1,0 +1,927 @@
+From ddb5b7d8643094e2ea9c3705201171f8f7bab9c8 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:03:48 -0300
+Subject: [PATCH] project, util: a login shell or direnv that never ends is
+ given up after 30 seconds
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zed #66805, #65630, #50355, #51212. A project's environment comes from the user's login shell, with
+whatever its start-up files do, and from `direnv`. Terminals ("Restoring terminals…"), agents, MCP
+servers, language servers and git all wait for it. When one of the two waited for an answer nobody
+could give, or never ended, so did they, for good.
+
+Each of the two steps has 30 seconds now (`environment_limit::STEP_LIMIT`), and so has the login
+shell Zeo asks once at start-up, which Node waits for, and every agent with it. After that the step
+is stopped with the processes it started, and work goes on: without the shell's variables with Zeo's
+own, without direnv's with the shell's. The status bar shows the notice it already had for an
+environment that failed. It says which step was stopped and after how long, because a slow `direnv`
+is not always a broken one: one that builds with nix is cut short too, and must not be without a
+trace.
+
+For a limit to work both had to be run in another way (`util::run_to_end`). The shell's answer was
+read by blocking the thread, so no timer could have gone off there, and every shell that hung kept
+one of the background threads. Everything else it prints was read only after that, and a shell that
+prints more than a pipe holds (64 KiB) waits for its reader: neither side went on. All of it is read
+together now, and only until the program ends, so a program that a start-up file leaves in the
+background is not waited for, nor stopped. `direnv` starts in a session of its own, as the shell
+did: it cannot ask on the terminal Zeo was started from.
+
+Not covered. A process that left the group of the stopped one goes on; on Windows only the shell
+itself is stopped. A project folder that does not answer, on a network drive that is gone, keeps its
+project waiting. As before, an environment that failed is not asked for again until the project is
+opened again, and the notice about a remote project stays in the log on that machine.
+
+The two texts are in sixteen languages (environment.ftl), drafted by hand.
+---
+
+diff --git a/crates/project/src/environment.rs b/crates/project/src/environment.rs
+index 1880faa..e1c7c8d 100644
+--- a/crates/project/src/environment.rs
++++ b/crates/project/src/environment.rs
+@@ -5,14 +5,17 @@ use remote::RemoteClient;
+ use rpc::proto::{self, REMOTE_SERVER_PROJECT_ID};
+ use std::{collections::VecDeque, path::Path, sync::Arc};
+ use task::{Shell, shell_to_proto};
+-use util::{ResultExt, command::new_command};
++use util::{ResultExt, command::new_std_command, run_to_end};
+ use worktree::Worktree;
+ 
+ use collections::HashMap;
+-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity};
++use gpui::{
++    App, AppContext as _, BackgroundExecutor, Context, Entity, EventEmitter, Task, WeakEntity,
++};
+ use settings::Settings as _;
+ 
+ use crate::{
++    environment_limit::{self, Step},
+     project_settings::{DirenvSettings, ProjectSettings},
+     worktree_store::WorktreeStore,
+ };
+@@ -214,6 +217,7 @@ impl ProjectEnvironment {
+                 let load_direnv = ProjectSettings::get_global(cx).load_direnv.clone();
+                 let shell = shell.clone();
+                 let tx = self.environment_error_messages_tx.clone();
++                let executor = cx.background_executor().clone();
+                 cx.spawn(async move |cx| {
+                     let mut shell_env = match cx
+                         .background_spawn(load_directory_shell_environment(
+@@ -221,6 +225,7 @@ impl ProjectEnvironment {
+                             abs_path.clone(),
+                             load_direnv,
+                             tx,
++                            executor,
+                         ))
+                         .await
+                     {
+@@ -320,6 +325,7 @@ async fn load_directory_shell_environment(
+     abs_path: Arc<Path>,
+     load_direnv: DirenvSettings,
+     tx: mpsc::UnboundedSender<String>,
++    executor: BackgroundExecutor,
+ ) -> anyhow::Result<HashMap<String, String>> {
+     if let DirenvSettings::Disabled = load_direnv {
+         return Ok(HashMap::default());
+@@ -345,13 +351,15 @@ async fn load_directory_shell_environment(
+     };
+ 
+     let (shell, args) = shell.program_and_args();
+-    let mut envs = util::shell_env::capture(shell.clone(), args, abs_path)
+-        .await
+-        .with_context(|| {
+-            tx.unbounded_send("Failed to load environment variables".into())
+-                .ok();
+-            format!("capturing shell environment with {shell:?}")
+-        })?;
++    let mut envs = environment_limit::run(
++        Step::LoginShell,
++        util::shell_env::capture(shell.clone(), args, abs_path),
++        "Failed to load environment variables",
++        &tx,
++        &executor,
++    )
++    .await
++    .with_context(|| format!("capturing shell environment with {shell:?}"))?;
+ 
+     if cfg!(target_os = "windows")
+         && let Some(path) = envs.remove("Path")
+@@ -370,14 +378,16 @@ async fn load_directory_shell_environment(
+         // Note: direnv is not available on Windows, so we skip direnv processing
+         // and just return the shell environment
+         DirenvSettings::Direct if cfg!(target_os = "windows") => None,
+-        DirenvSettings::Direct => load_direnv_environment(&envs, &dir)
+-            .await
+-            .with_context(|| {
+-                tx.unbounded_send("Failed to load direnv environment".into())
+-                    .ok();
+-                "load direnv environment"
+-            })
+-            .log_err(),
++        DirenvSettings::Direct => environment_limit::run(
++            Step::Direnv,
++            load_direnv_environment(&envs, &dir),
++            "Failed to load direnv environment",
++            &tx,
++            &executor,
++        )
++        .await
++        .context("load direnv environment")
++        .log_err(),
+     };
+     if let Some(direnv_environment) = direnv_environment {
+         for (key, value) in direnv_environment {
+@@ -401,14 +411,13 @@ async fn load_direnv_environment(
+     };
+ 
+     let args = &["export", "json"];
+-    let direnv_output = new_command(&direnv_path)
++    let mut direnv = new_std_command(&direnv_path);
++    direnv
+         .args(args)
+         .envs(env)
+         .env("TERM", "dumb")
+-        .current_dir(dir)
+-        .output()
+-        .await
+-        .context("running direnv")?;
++        .current_dir(dir);
++    let direnv_output = run_to_end::output(direnv).await.context("running direnv")?;
+ 
+     if !direnv_output.status.success() {
+         bail!(
+@@ -426,3 +435,7 @@ async fn load_direnv_environment(
+ 
+     serde_json::from_str(&output).context("parsing direnv json")
+ }
++
++#[cfg(test)]
++#[path = "environment_limit_tests.rs"]
++mod limit_tests;
+diff --git a/crates/project/src/environment_limit.rs b/crates/project/src/environment_limit.rs
+new file mode 100644
+index 0000000..f56bc17
+--- /dev/null
++++ b/crates/project/src/environment_limit.rs
+@@ -0,0 +1,73 @@
++//! Zeo (Zed #66805, #65630, #50355, #51212): a time limit for the programs a project's environment
++//! comes from.
++//!
++//! Terminals, agents, MCP servers, language servers and git all wait for that environment. It is
++//! what the user's login shell has after its start-up files ran, and what `direnv` adds for the
++//! project's `.envrc`. One of them that waits for an answer nobody can give, or never ends, kept
++//! everything else waiting for good.
++
++use std::{future::Future, time::Duration};
++
++use anyhow::{Result, anyhow};
++use futures::channel::mpsc;
++use gpui::{BackgroundExecutor, FutureExt as _};
++use zeo_i18n::t;
++
++/// How long each step may take. An `.envrc` that builds what it needs can be slow without anything
++/// being wrong, so this is well above what a step normally takes, and the notice says which one was
++/// stopped and after how long.
++pub const STEP_LIMIT: Duration = Duration::from_secs(30);
++
++/// One of the programs the environment comes from.
++#[derive(Clone, Copy, Debug)]
++pub(crate) enum Step {
++    LoginShell,
++    Direnv,
++}
++
++impl Step {
++    fn stopped_notice(self) -> String {
++        let seconds = STEP_LIMIT.as_secs();
++        match self {
++            Self::LoginShell => t!("environment-shell-stopped", seconds = seconds),
++            Self::Direnv => t!("environment-direnv-stopped", seconds = seconds),
++        }
++    }
++}
++
++/// Waits for `work`, but no longer than [`STEP_LIMIT`]. Without a result it sends what the status
++/// bar shows: `failed`, or that the step was stopped.
++///
++/// Giving up drops `work`, which has to stop its program then.
++pub(crate) async fn run<T>(
++    step: Step,
++    work: impl Future<Output = Result<T>>,
++    failed: &str,
++    notices: &mpsc::UnboundedSender<String>,
++    executor: &BackgroundExecutor,
++) -> Result<T> {
++    let (notice, error) = match work.with_timeout(STEP_LIMIT, executor).await {
++        Ok(Ok(value)) => return Ok(value),
++        Ok(Err(error)) => (failed.to_string(), error),
++        Err(_) => (step.stopped_notice(), stopped()),
++    };
++    notices.unbounded_send(notice).ok();
++    Err(error)
++}
++
++fn stopped() -> anyhow::Error {
++    anyhow!("stopped after {} s", STEP_LIMIT.as_secs())
++}
++
++/// [`util::load_login_shell_environment`] with the same limit. Node, and with it every agent and
++/// MCP server, waits for this at start-up; without it they get the environment Zeo was started with.
++#[cfg(unix)]
++pub async fn load_login_shell_environment(executor: &BackgroundExecutor) {
++    let result = util::load_login_shell_environment()
++        .with_timeout(STEP_LIMIT, executor)
++        .await
++        .unwrap_or_else(|_| Err(stopped()));
++    if let Err(error) = result {
++        log::error!("Failed to load the environment of the login shell: {error:#}");
++    }
++}
+diff --git a/crates/project/src/environment_limit_tests.rs b/crates/project/src/environment_limit_tests.rs
+new file mode 100644
+index 0000000..8d12d6d
+--- /dev/null
++++ b/crates/project/src/environment_limit_tests.rs
+@@ -0,0 +1,144 @@
++//! Zeo (Zed #66805): a login shell or `direnv` that never ends does not keep the project waiting.
++
++use super::*;
++use crate::environment_limit::STEP_LIMIT;
++use gpui::TestAppContext;
++use std::time::Duration;
++
++const FAILED: &str = "Failed to load it";
++const SHELL_STOPPED: &str =
++    "The login shell was stopped after 30 s: its environment variables were not loaded";
++
++/// Runs `work` as a step in the background, with everything it has to say to the user.
++fn start<T: Send + 'static>(
++    work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
++    cx: &TestAppContext,
++) -> (Task<anyhow::Result<T>>, mpsc::UnboundedReceiver<String>) {
++    let (tx, notices) = mpsc::unbounded();
++    let executor = cx.executor();
++    let step = cx.background_spawn(async move {
++        environment_limit::run(Step::Direnv, work, FAILED, &tx, &executor).await
++    });
++    (step, notices)
++}
++
++#[gpui::test]
++async fn a_step_that_never_ends_is_given_up_at_the_limit(cx: &mut TestAppContext) {
++    let (step, mut notices) = start(futures::future::pending::<anyhow::Result<()>>(), cx);
++
++    cx.executor()
++        .advance_clock(STEP_LIMIT - Duration::from_millis(1));
++    cx.run_until_parked();
++    assert!(!step.is_ready(), "given up too early");
++
++    cx.executor().advance_clock(Duration::from_millis(1));
++    cx.run_until_parked();
++    assert!(step.is_ready(), "still waiting after the limit");
++    assert_eq!(step.await.unwrap_err().to_string(), "stopped after 30 s");
++    assert_eq!(
++        notices.next().await.unwrap(),
++        "direnv was stopped after 30 s: its environment variables were not loaded"
++    );
++    assert_eq!(notices.next().await, None);
++}
++
++#[gpui::test]
++async fn a_slow_step_within_the_limit_is_not_cut_short(cx: &mut TestAppContext) {
++    let slow = cx
++        .executor()
++        .timer(STEP_LIMIT - Duration::from_millis(1))
++        .map(|()| Ok("ready"));
++    let (step, mut notices) = start(slow, cx);
++    assert_eq!(step.await.unwrap(), "ready");
++    assert_eq!(notices.next().await, None);
++}
++
++#[gpui::test]
++async fn a_step_that_fails_is_reported_as_before(cx: &mut TestAppContext) {
++    let (step, mut notices) = start(async { anyhow::bail!("no such shell") }, cx);
++    let result: anyhow::Result<()> = step.await;
++    assert_eq!(result.unwrap_err().to_string(), "no such shell");
++    assert_eq!(notices.next().await.unwrap(), FAILED);
++    assert_eq!(notices.next().await, None);
++}
++
++/// The whole way, with a real program that stands in for a login shell whose start-up files wait
++/// for good.
++#[cfg(target_os = "linux")]
++#[gpui::test]
++async fn a_login_shell_that_never_ends_is_given_up(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let directory = util::test::TempTree::new(serde_json::json!({
++        "shell": "cd \"${0%/*}\"; echo $$ > pid.new; mv pid.new pid; exec sleep 1000",
++    }));
++    let shell = Shell::WithArguments {
++        program: "/bin/sh".into(),
++        args: vec![directory.path().join("shell").display().to_string()],
++        title_override: None,
++    };
++    let (tx, mut notices) = mpsc::unbounded();
++    let environment = cx.background_spawn(load_directory_shell_environment(
++        shell,
++        directory.path().into(),
++        DirenvSettings::ShellHook,
++        tx,
++        cx.executor(),
++    ));
++    let pid = loop {
++        cx.run_until_parked();
++        if let Ok(pid) = std::fs::read_to_string(directory.path().join("pid")) {
++            break pid;
++        }
++        std::thread::yield_now();
++    };
++
++    cx.executor().advance_clock(STEP_LIMIT);
++    let error = environment.await.unwrap_err();
++    assert!(
++        format!("{error:#}").ends_with("stopped after 30 s"),
++        "{error:#}"
++    );
++    assert_eq!(notices.next().await.unwrap(), SHELL_STOPPED);
++
++    let stat = std::path::PathBuf::from(format!("/proc/{}/stat", pid.trim()));
++    // Gone, or dead and not waited for yet.
++    while std::fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z ")) {
++        std::thread::yield_now();
++    }
++}
++
++/// The notice is said in the interface's language (`environment.ftl`): every shipped language words
++/// it itself and keeps the number. The status bar shows its first fifty characters.
++#[test]
++fn every_shipped_language_says_which_step_was_stopped_and_when() {
++    let mut args = zeo_i18n::FluentArgs::new();
++    args.set("seconds", STEP_LIMIT.as_secs());
++    let say = |language: &str, id: &str| {
++        let catalog = zeo_i18n::Catalog::new(&[language.to_string()], zeo_i18n::SHIPPED);
++        assert_eq!(catalog.language(), language, "{language} is shipped");
++        catalog
++            .format(id, Some(&args))
++            .unwrap_or_else(|| panic!("{language}: {id} is missing"))
++    };
++
++    let mut translations = 0;
++    for language in zeo_i18n::SHIPPED.iter().map(|source| source.language) {
++        if language == zeo_i18n::FALLBACK_LANGUAGE {
++            continue;
++        }
++        translations += 1;
++        for id in ["environment-shell-stopped", "environment-direnv-stopped"] {
++            let sentence = say(language, id);
++            assert_ne!(
++                sentence,
++                say(zeo_i18n::FALLBACK_LANGUAGE, id),
++                "{language} falls back to English"
++            );
++            let shown: String = sentence.chars().take(50).collect();
++            assert!(shown.contains("30"), "{language} hides the time: {shown}");
++        }
++        let direnv = say(language, "environment-direnv-stopped");
++        assert!(direnv.contains("direnv"), "{language}: {direnv}");
++    }
++    assert_eq!(translations, 15);
++}
+diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
+index bcbd517..14cd935 100644
+--- a/crates/project/src/project.rs
++++ b/crates/project/src/project.rs
+@@ -26,6 +26,7 @@ pub mod trusted_worktrees;
+ pub mod worktree_store;
+ 
+ mod environment;
++pub mod environment_limit;
+ use buffer_diff::BufferDiff;
+ use context_server_store::ContextServerStore;
+ pub use environment::ProjectEnvironmentEvent;
+diff --git a/crates/remote_server/src/server.rs b/crates/remote_server/src/server.rs
+index d3afc8e..b5d1085 100644
+--- a/crates/remote_server/src/server.rs
++++ b/crates/remote_server/src/server.rs
+@@ -673,8 +673,9 @@ pub fn execute_run(
+ 
+     #[cfg(unix)]
+     let shell_env_loaded = {
+-        app.background_executor().spawn(async {
+-            util::load_login_shell_environment().await.log_err();
++        let executor = app.background_executor();
++        executor.clone().spawn(async move {
++            project::environment_limit::load_login_shell_environment(&executor).await;
+         })
+     };
+     #[cfg(windows)]
+diff --git a/crates/util/src/run_to_end.rs b/crates/util/src/run_to_end.rs
+new file mode 100644
+index 0000000..c7861a7
+--- /dev/null
++++ b/crates/util/src/run_to_end.rs
+@@ -0,0 +1,107 @@
++//! Zeo (Zed #66805): runs a program and collects what it prints, in a way a time limit can stop.
++//!
++//! The login shell and `direnv` run whatever the user's start-up files say, so they may wait for an
++//! answer nobody can give, or never end. Dropping one of these futures kills the program with the
++//! whole process group it leads.
++
++use std::process::{Output, Stdio};
++
++use anyhow::Result;
++
++use crate::process::Child;
++
++/// Runs `command`, with nothing on its standard input, until it ends.
++///
++/// Programs it left running in the background may keep its output open: they are not waited for,
++/// and they are left alone.
++#[cfg(unix)]
++pub async fn output(command: std::process::Command) -> Result<Output> {
++    let (output, _) = output_and(command, futures::io::empty()).await?;
++    Ok(output)
++}
++
++/// A dropped [`Child`] takes its job, and so every process of it, along.
++#[cfg(windows)]
++pub async fn output(command: std::process::Command) -> Result<Output> {
++    Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?
++        .output()
++        .await
++}
++
++/// [`output`], and everything written to `extra`, the reading end of one more pipe `command` has.
++#[cfg(unix)]
++pub(crate) async fn output_and(
++    command: std::process::Command,
++    mut extra: impl futures::AsyncRead + Unpin,
++) -> Result<(Output, Vec<u8>)> {
++    use std::pin::pin;
++
++    use anyhow::Context as _;
++    use futures::{AsyncReadExt as _, FutureExt as _, future::try_join3};
++
++    let mut running = Running {
++        child: Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?,
++        ended: false,
++    };
++    let mut stdout_pipe = running.child.stdout.take().context("no standard output")?;
++    let mut stderr_pipe = running.child.stderr.take().context("no standard error")?;
++    let (mut stdout, mut stderr, mut extra_output) = (Vec::new(), Vec::new(), Vec::new());
++
++    let (status, read) = {
++        // All of them at once: a program that fills the pipe nobody reads stops there for good.
++        let mut read = pin!(
++            try_join3(
++                stdout_pipe.read_to_end(&mut stdout),
++                stderr_pipe.read_to_end(&mut stderr),
++                extra.read_to_end(&mut extra_output),
++            )
++            .fuse()
++        );
++        let mut status = pin!(running.child.status().fuse());
++        let status = loop {
++            futures::select_biased! {
++                result = read => { result?; }
++                status = status => break status,
++            }
++        };
++        // What the program wrote before its end is in the pipes by now, and reading goes on until
++        // there is nothing left or, with a background program still holding them, until it would wait.
++        (status, read.now_or_never())
++    };
++    // The process id may already be another program's.
++    running.ended = true;
++    if let Some(read) = read {
++        read?;
++    }
++    let output = Output {
++        status: status?,
++        stdout,
++        stderr,
++    };
++    Ok((output, extra_output))
++}
++
++/// A child that is killed, with its process group, unless it ended.
++#[cfg(unix)]
++struct Running {
++    child: Child,
++    ended: bool,
++}
++
++#[cfg(unix)]
++impl Drop for Running {
++    fn drop(&mut self) {
++        if !self.ended
++            && let Err(error) = self.child.kill()
++        {
++            log::error!(
++                "could not stop the process group {}: {error:#}",
++                self.child.id()
++            );
++        }
++    }
++}
++
++#[cfg(all(test, target_os = "linux"))]
++#[path = "run_to_end_tests.rs"]
++mod tests;
+diff --git a/crates/util/src/run_to_end_tests.rs b/crates/util/src/run_to_end_tests.rs
+new file mode 100644
+index 0000000..7f4dbeb
+--- /dev/null
++++ b/crates/util/src/run_to_end_tests.rs
+@@ -0,0 +1,126 @@
++//! Zeo (Zed #66805): real programs, most of them standing in for a login shell.
++
++use std::{
++    future::Future,
++    path::Path,
++    sync::mpsc,
++    time::{Duration, Instant},
++};
++
++use anyhow::Result;
++use collections::HashMap;
++
++/// Far above what any of these needs: only a program that is waited for without end gets there.
++const DEADLINE: Duration = Duration::from_secs(20);
++
++/// Runs `work` on a thread of its own, so that code which blocks its thread for good fails the test
++/// instead of hanging it.
++fn finishes<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
++    let (done, result) = mpsc::channel();
++    std::thread::spawn(move || done.send(smol::block_on(work)).ok());
++    result
++        .recv_timeout(DEADLINE)
++        .expect("the program was waited for without end")
++}
++
++/// Captures the environment of a "login shell" that runs `script`, in `directory`, whatever it is
++/// asked for. The environment is what it writes to its standard input.
++fn capture(
++    directory: &Path,
++    script: &str,
++) -> impl Future<Output = Result<HashMap<String, String>>> + Send + 'static {
++    let path = directory.join("script");
++    std::fs::write(&path, format!("cd \"${{0%/*}}\"\n{script}\n")).unwrap();
++    let args = [path.to_str().unwrap().to_string()];
++    let directory = directory.to_path_buf();
++    async move { crate::shell_env::capture("/bin/sh", &args, directory).await }
++}
++
++/// The numbers a script wrote to the file `pids`, once they are there.
++fn pids(directory: &Path) -> Option<Vec<u32>> {
++    let pids = std::fs::read_to_string(directory.join("pids")).ok()?;
++    Some(
++        pids.split_whitespace()
++            .map(|pid| pid.parse().unwrap())
++            .collect(),
++    )
++}
++
++/// Gone, or dead and not waited for yet.
++fn has_ended(pid: u32) -> bool {
++    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
++        Err(_) => true,
++        Ok(stat) => stat
++            .rsplit_once(") ")
++            .is_some_and(|(_, state)| state.starts_with(['Z', 'X'])),
++    }
++}
++
++#[test]
++fn a_shell_that_prints_more_than_a_pipe_holds_goes_on() {
++    let directory = tempfile::tempdir().unwrap();
++    let environment = finishes(capture(
++        directory.path(),
++        r#"head -c 300000 /dev/zero | tr '\0' x >&2
++           head -c 300000 /dev/zero | tr '\0' x
++           printf '{"FROM":"the shell"}' >&0"#,
++    ))
++    .unwrap();
++    assert_eq!(environment["FROM"], "the shell");
++}
++
++#[test]
++fn a_program_left_in_the_background_is_neither_waited_for_nor_stopped() {
++    let directory = tempfile::tempdir().unwrap();
++    let environment = finishes(capture(
++        directory.path(),
++        r#"sleep 1000 & echo $! > pids
++           printf '{"FROM":"the shell"}' >&0"#,
++    ))
++    .unwrap();
++    assert_eq!(environment["FROM"], "the shell");
++
++    let background = pids(directory.path()).unwrap()[0];
++    assert!(!has_ended(background));
++    // SAFETY: a plain system call, for a process this test started and just saw running.
++    unsafe { libc::kill(background as i32, libc::SIGKILL) };
++}
++
++#[test]
++fn a_capture_given_up_stops_the_shell_and_what_it_started() {
++    let directory = tempfile::tempdir().unwrap();
++    let capture = capture(
++        directory.path(),
++        "sleep 1000 & echo $$ $! > pids.new; mv pids.new pids; wait",
++    );
++    let directory = directory.path().to_path_buf();
++    let started: Vec<u32> = finishes(smol::future::or(
++        async move { panic!("the shell never answers: {:?}", capture.await) },
++        // Dropping the capture is how a caller gives up on it.
++        async move {
++            loop {
++                if let Some(pids) = pids(&directory) {
++                    break pids;
++                }
++                smol::future::yield_now().await;
++            }
++        },
++    ));
++
++    assert_eq!(started.len(), 2);
++    let deadline = Instant::now() + DEADLINE;
++    while !started.iter().all(|pid| has_ended(*pid)) {
++        assert!(Instant::now() < deadline, "still running: {started:?}");
++        std::thread::yield_now();
++    }
++}
++
++#[test]
++fn output_has_what_was_printed_and_the_status() {
++    let mut command = crate::command::new_std_command("sh");
++    command.args(["-c", "echo out; echo err >&2; exit 3"]);
++    let output = finishes(super::output(command)).unwrap();
++    assert_eq!(output.stdout, b"out\n");
++    assert_eq!(output.stderr, b"err\n");
++    assert_eq!(output.status.code(), Some(3));
++}
+diff --git a/crates/util/src/shell_env.rs b/crates/util/src/shell_env.rs
+index 5dea7d6..7d1e234 100644
+--- a/crates/util/src/shell_env.rs
++++ b/crates/util/src/shell_env.rs
+@@ -136,8 +136,6 @@ async fn capture_unix(
+ 
+     command.arg(&command_string);
+ 
+-    super::set_pre_exec_to_start_new_session(&mut command);
+-
+     let (env_output, process_output) = spawn_and_read_fd(command, fd_num).await?;
+     let env_output = String::from_utf8_lossy(&env_output);
+ 
+@@ -188,25 +186,19 @@ async fn spawn_and_read_fd(
+     child_fd: std::os::fd::RawFd,
+ ) -> anyhow::Result<(Vec<u8>, std::process::Output)> {
+     use command_fds::{CommandFdExt, FdMapping};
+-    use std::{io::Read, process::Stdio};
+ 
+-    let (mut reader, writer) = std::io::pipe()?;
++    let (reader, writer) = std::io::pipe()?;
+ 
+     command.fd_mappings(vec![FdMapping {
+         parent_fd: writer.into(),
+         child_fd,
+     }])?;
+ 
+-    let process = smol::process::Command::from(command)
+-        .stdin(Stdio::null())
+-        .stdout(Stdio::piped())
+-        .stderr(Stdio::piped())
+-        .spawn()?;
+-
+-    let mut buffer = Vec::new();
+-    reader.read_to_end(&mut buffer)?;
+-
+-    Ok((buffer, process.output().await?))
++    // Zeo (Zed #66805): in a new session, and read without blocking the thread, so that the caller
++    // can give up on a shell that never ends.
++    let reader = smol::Async::new(std::fs::File::from(std::os::fd::OwnedFd::from(reader)))?;
++    let (output, buffer) = crate::run_to_end::output_and(command, reader).await?;
++    Ok((buffer, output))
+ }
+ 
+ #[cfg(windows)]
+@@ -280,7 +272,9 @@ async fn capture_windows(
+     }
+     .stdin(Stdio::null())
+     .stdout(Stdio::piped())
+-    .stderr(Stdio::piped());
++    .stderr(Stdio::piped())
++    // Zeo (Zed #66805): a caller that gives up drops this.
++    .kill_on_drop(true);
+     let output = cmd
+         .output()
+         .await
+diff --git a/crates/util/src/util.rs b/crates/util/src/util.rs
+index 39ca00c..ed627b0 100644
+--- a/crates/util/src/util.rs
++++ b/crates/util/src/util.rs
+@@ -12,6 +12,8 @@ pub mod libc_type;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod process;
+ #[cfg(not(target_family = "wasm"))]
++pub mod run_to_end;
++#[cfg(not(target_family = "wasm"))]
+ pub mod shell;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod shell_builder;
+diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
+index f818979..9d3a469 100644
+--- a/crates/zed/src/main.rs
++++ b/crates/zed/src/main.rs
+@@ -474,9 +474,10 @@ fn main() {
+     );
+ 
+     let shell_env_loaded = if !stdout_is_a_pty() {
+-        app.background_executor().spawn(async {
++        let executor = app.background_executor();
++        executor.clone().spawn(async move {
+             #[cfg(unix)]
+-            util::load_login_shell_environment().await.log_err();
++            project::environment_limit::load_login_shell_environment(&executor).await;
+         })
+     } else {
+         gpui::Task::ready(())
+diff --git a/crates/zeo_i18n/locales/cs/environment.ftl b/crates/zeo_i18n/locales/cs/environment.ftl
+new file mode 100644
+index 0000000..3797f18
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Czech (cs).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Přihlašovací shell byl po { $seconds } s zastaven: jeho proměnné prostředí se nenačetly
++environment-direnv-stopped = direnv byl po { $seconds } s zastaven: jeho proměnné prostředí se nenačetly
+diff --git a/crates/zeo_i18n/locales/de/environment.ftl b/crates/zeo_i18n/locales/de/environment.ftl
+new file mode 100644
+index 0000000..fdf997a
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in German (de).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Die Login-Shell wurde nach { $seconds } s beendet: Ihre Umgebungsvariablen wurden nicht geladen
++environment-direnv-stopped = direnv wurde nach { $seconds } s beendet: Seine Umgebungsvariablen wurden nicht geladen
+diff --git a/crates/zeo_i18n/locales/en-US/environment.ftl b/crates/zeo_i18n/locales/en-US/environment.ftl
+new file mode 100644
+index 0000000..4b0ae44
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/environment.ftl
+@@ -0,0 +1,7 @@
++### A step that loads a project's environment variables took too long and was stopped (project,
++### environment_limit.rs; Zed #66805): the user's login shell, or direnv. Shown in the status bar,
++### which cuts it at 50 characters, and whole in its tooltip: say which step and how long first.
++### $seconds is a number of seconds. direnv is a program name: keep it as written.
++
++environment-shell-stopped = The login shell was stopped after { $seconds } s: its environment variables were not loaded
++environment-direnv-stopped = direnv was stopped after { $seconds } s: its environment variables were not loaded
+diff --git a/crates/zeo_i18n/locales/es/environment.ftl b/crates/zeo_i18n/locales/es/environment.ftl
+new file mode 100644
+index 0000000..1be3c6b
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Spanish (es).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Se detuvo el shell de inicio de sesión tras { $seconds } s: no se han cargado sus variables de entorno
++environment-direnv-stopped = Se detuvo direnv tras { $seconds } s: no se han cargado sus variables de entorno
+diff --git a/crates/zeo_i18n/locales/fr/environment.ftl b/crates/zeo_i18n/locales/fr/environment.ftl
+new file mode 100644
+index 0000000..6578364
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in French (fr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Le shell de connexion a été arrêté après { $seconds } s : ses variables d'environnement n'ont pas été chargées
++environment-direnv-stopped = direnv a été arrêté après { $seconds } s : ses variables d'environnement n'ont pas été chargées
+diff --git a/crates/zeo_i18n/locales/it/environment.ftl b/crates/zeo_i18n/locales/it/environment.ftl
+new file mode 100644
+index 0000000..645539b
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Italian (it).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = La shell di login è stata interrotta dopo { $seconds } s: le sue variabili d'ambiente non sono state caricate
++environment-direnv-stopped = direnv è stato interrotto dopo { $seconds } s: le sue variabili d'ambiente non sono state caricate
+diff --git a/crates/zeo_i18n/locales/ja/environment.ftl b/crates/zeo_i18n/locales/ja/environment.ftl
+new file mode 100644
+index 0000000..10ab611
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Japanese (ja).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = ログインシェルを { $seconds } 秒で停止しました: 環境変数は読み込まれていません
++environment-direnv-stopped = direnv を { $seconds } 秒で停止しました: 環境変数は読み込まれていません
+diff --git a/crates/zeo_i18n/locales/ko/environment.ftl b/crates/zeo_i18n/locales/ko/environment.ftl
+new file mode 100644
+index 0000000..6ee79b6
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Korean (ko).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = 로그인 셸을 { $seconds }초 후 중지했습니다: 환경 변수를 불러오지 못했습니다
++environment-direnv-stopped = direnv를 { $seconds }초 후 중지했습니다: 환경 변수를 불러오지 못했습니다
+diff --git a/crates/zeo_i18n/locales/pl/environment.ftl b/crates/zeo_i18n/locales/pl/environment.ftl
+new file mode 100644
+index 0000000..7a65693
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Polish (pl).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Shell logowania zatrzymano po { $seconds } s: jego zmienne środowiskowe nie zostały załadowane
++environment-direnv-stopped = direnv zatrzymano po { $seconds } s: jego zmienne środowiskowe nie zostały załadowane
+diff --git a/crates/zeo_i18n/locales/pt-BR/environment.ftl b/crates/zeo_i18n/locales/pt-BR/environment.ftl
+new file mode 100644
+index 0000000..2cd7971
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = O shell de login foi interrompido após { $seconds } s: as variáveis de ambiente dele não foram carregadas
++environment-direnv-stopped = O direnv foi interrompido após { $seconds } s: as variáveis de ambiente dele não foram carregadas
+diff --git a/crates/zeo_i18n/locales/pt-PT/environment.ftl b/crates/zeo_i18n/locales/pt-PT/environment.ftl
+new file mode 100644
+index 0000000..a4e8cdb
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in European Portuguese (pt-PT).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = A shell de início de sessão foi parada após { $seconds } s: as suas variáveis de ambiente não foram carregadas
++environment-direnv-stopped = O direnv foi parado após { $seconds } s: as suas variáveis de ambiente não foram carregadas
+diff --git a/crates/zeo_i18n/locales/ru/environment.ftl b/crates/zeo_i18n/locales/ru/environment.ftl
+new file mode 100644
+index 0000000..42b7fe1
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Russian (ru).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Оболочка входа остановлена через { $seconds } с: ее переменные окружения не загружены
++environment-direnv-stopped = direnv остановлен через { $seconds } с: его переменные окружения не загружены
+diff --git a/crates/zeo_i18n/locales/tr/environment.ftl b/crates/zeo_i18n/locales/tr/environment.ftl
+new file mode 100644
+index 0000000..390c32d
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Turkish (tr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Oturum açma shell'i { $seconds } sn sonra durduruldu: ortam değişkenleri yüklenmedi
++environment-direnv-stopped = direnv { $seconds } sn sonra durduruldu: ortam değişkenleri yüklenmedi
+diff --git a/crates/zeo_i18n/locales/uk/environment.ftl b/crates/zeo_i18n/locales/uk/environment.ftl
+new file mode 100644
+index 0000000..09356f5
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Ukrainian (uk).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = Shell входу зупинено через { $seconds } с: його змінні середовища не завантажено
++environment-direnv-stopped = direnv зупинено через { $seconds } с: його змінні середовища не завантажено
+diff --git a/crates/zeo_i18n/locales/zh-CN/environment.ftl b/crates/zeo_i18n/locales/zh-CN/environment.ftl
+new file mode 100644
+index 0000000..04e357d
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = 登录shell在{ $seconds }秒后被停止：其环境变量未加载
++environment-direnv-stopped = direnv在{ $seconds }秒后被停止：其环境变量未加载
+diff --git a/crates/zeo_i18n/locales/zh-TW/environment.ftl b/crates/zeo_i18n/locales/zh-TW/environment.ftl
+new file mode 100644
+index 0000000..f0bd2ea
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/environment.ftl
+@@ -0,0 +1,5 @@
++### Zeo UI strings (environment.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++
++environment-shell-stopped = 登入 shell 在 { $seconds } 秒後被停止：其環境變數未載入
++environment-direnv-stopped = direnv 在 { $seconds } 秒後被停止：其環境變數未載入

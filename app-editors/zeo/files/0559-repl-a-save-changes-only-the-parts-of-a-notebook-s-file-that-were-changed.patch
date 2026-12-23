@@ -1,0 +1,728 @@
+From 3c261a8797243508b17bda9965b2f6fbf0db3f5d Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:21:16 -0300
+Subject: [PATCH] repl: a save changes only the parts of a notebook's file that
+ were changed
+
+A notebook is read into types that hold less than its file, and was written back from them. The
+first save of one typed character dropped the attachments of its Markdown and raw cells, moved
+the file from format 4.4 to 4.5, gave its cells ids and sorted every key again. Seen in a
+failing test first.
+
+The new text is now the old one with only the pieces that differ replaced: the source, the
+execution count and the outputs of a cell, the kernel and the language of the notebook, and the
+cells that were added, moved or deleted. Everything else keeps its bytes, known to Zeo or not,
+and the layout is the file's own, on one line or indented. A cell that nobody touched is not in
+the diff.
+
+- Cells get no id in a file older than 4.5, where the format has none. In a newer one a cell
+  that lacks its id gets one.
+- An empty file and one of format 3 are written whole, as before: there is nothing to keep.
+
+An output of a kind Zeo cannot read stays in the file, and is not shown. If its cell is run again
+and prints nothing, it is still there.
+
+Tests: `zeo_notebook_file` (10). Red: nine of them with the old way of writing. Also run once, and
+not kept, over the sample notebooks of the `nbformat` crate: of the fifteen of format 4 that it can
+read, fourteen come out byte for byte when nothing was changed, and one gets the ids it lacks.
+---
+
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index 6f43240..a81383d 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -48,6 +48,8 @@ use crate::repl_store::ReplStore;
+ 
+ #[path = "zeo_notebook_autosave.rs"]
+ mod zeo_notebook_autosave;
++#[path = "zeo_notebook_file.rs"]
++mod zeo_notebook_file;
+ #[path = "zeo_notebook_sync.rs"]
+ mod zeo_notebook_sync;
+ 
+diff --git a/crates/repl/src/notebook/zeo_notebook_file.rs b/crates/repl/src/notebook/zeo_notebook_file.rs
+new file mode 100644
+index 0000000..06c2ec7
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_file.rs
+@@ -0,0 +1,260 @@
++//! Zeo: writes a notebook over the file it was read from.
++//!
++//! The types a notebook is read into hold less than its file: attachments, outputs of a kind they
++//! do not know, the version of the format, the order of the keys. Written back from them alone, all
++//! that is lost or shuffled the first time a character is typed. So the new text is the old one
++//! with only what differs replaced: a cell nobody touched keeps its bytes.
++
++use std::{collections::HashMap, iter::once};
++
++use anyhow::{Context as _, Result, ensure};
++use language::LineEnding;
++use nbformat::v4::{Cell, CellId, Metadata, Notebook, Output};
++use serde::Deserialize;
++use serde::Serialize as _;
++use serde_json::{Value, json, value::RawValue};
++
++/// The members of a JSON object, as slices of the text it was read from.
++type Members<'a> = HashMap<String, &'a RawValue>;
++
++/// The text of the file that says `notebook`, where `base` is its text until now and `ids` are the
++/// ids by which `notebook` has the cells of `base`.
++pub(super) fn updated_text(base: &str, ids: &[CellId], notebook: Notebook) -> Result<String> {
++    let version = version(base);
++    let Some((4, minor)) = version else {
++        // Empty, or of a format this one replaced: there is nothing to keep as it is.
++        return Ok(nbformat::serialize_notebook(&nbformat::Notebook::V4(
++            notebook,
++        ))?);
++    };
++    let style = Style::of(base);
++    let has_ids = minor >= 5;
++    let members: Members = serde_json::from_str(base)?;
++    let member = |name| members.get(name).with_context(|| format!("no {name}"));
++
++    let old_cells = member("cells")?.get();
++    let pieces: Vec<&RawValue> = serde_json::from_str(old_cells)?;
++    ensure!(pieces.len() == ids.len(), "the file has other cells");
++    let known: HashMap<&CellId, &str> = ids.iter().zip(pieces.iter().map(|it| it.get())).collect();
++    let mut cells = Vec::with_capacity(notebook.cells.len());
++    for cell in &notebook.cells {
++        cells.push(match known.get(cell.id()) {
++            Some(piece) => updated_cell(piece, cell, has_ids, &style)?,
++            None => new_cell(cell, has_ids, &style)?,
++        });
++    }
++    let new_cells = if notebook.cells.iter().map(|cell| cell.id()).eq(ids) {
++        splice(old_cells, pieces.iter().map(|it| it.get()).zip(cells))
++    } else {
++        style.array(&cells, 1)
++    };
++
++    let old_metadata = member("metadata")?.get();
++    let new_metadata = updated_metadata(old_metadata, &notebook.metadata, &style)?;
++
++    let mut replaced = [(old_cells, new_cells), (old_metadata, new_metadata)];
++    replaced.sort_by_key(|(old, _)| old.as_ptr());
++    Ok(splice(base, replaced))
++}
++
++/// The version of the notebook format that `text` says it is in.
++fn version(text: &str) -> Option<(i64, i64)> {
++    #[derive(Deserialize)]
++    struct Version {
++        nbformat: i64,
++        nbformat_minor: i64,
++    }
++    let version: Version = serde_json::from_str(text).ok()?;
++    Some((version.nbformat, version.nbformat_minor))
++}
++
++fn updated_cell(piece: &str, cell: &Cell, has_ids: bool, style: &Style) -> Result<String> {
++    let old: Members = serde_json::from_str(piece)?;
++    let mut text = piece.to_string();
++
++    let mut source = cell.source().concat();
++    let old_source = read(&old, "source")?;
++    let mut old_text = match &old_source {
++        Value::Array(lines) => lines.iter().filter_map(|line| line.as_str()).collect(),
++        text => text.as_str().unwrap_or_default().to_string(),
++    };
++    // An editor has its own ends of lines, and that is no change.
++    LineEnding::normalize(&mut source);
++    LineEnding::normalize(&mut old_text);
++    if source != old_text {
++        let source = if old_source.is_string() {
++            json!(source)
++        } else {
++            json!(cell.source())
++        };
++        text = with_member(&text, "source", source, 2, style)?;
++    }
++
++    if let Cell::Code {
++        execution_count,
++        outputs,
++        ..
++    } = cell
++    {
++        let execution_count = json!(execution_count);
++        if execution_count != read(&old, "execution_count")? {
++            text = with_member(&text, "execution_count", execution_count, 2, style)?;
++        }
++        let outputs = serde_json::to_value(outputs)?;
++        if outputs != known_outputs(read(&old, "outputs")?)? {
++            text = with_member(&text, "outputs", outputs, 2, style)?;
++        }
++    }
++
++    // The format has them since 4.5. One that lacks its own gets the one it goes by here.
++    if has_ids && !old.contains_key("id") {
++        text = with_member(&text, "id", json!(cell.id()), 2, style)?;
++    }
++    Ok(text)
++}
++
++/// The value of a member, null when there is none.
++fn read(members: &Members, name: &str) -> Result<Value> {
++    Ok(match members.get(name) {
++        Some(value) => serde_json::from_str(value.get())?,
++        None => Value::Null,
++    })
++}
++
++/// What is left of `outputs` once a notebook was read: those `nbformat` cannot read are not there.
++fn known_outputs(outputs: Value) -> Result<Value> {
++    let outputs = match outputs {
++        Value::Array(outputs) => outputs,
++        _ => Vec::new(),
++    };
++    let known = outputs
++        .into_iter()
++        .filter_map(|output| serde_json::from_value::<Output>(output).ok());
++    Ok(serde_json::to_value(known.collect::<Vec<_>>())?)
++}
++
++fn new_cell(cell: &Cell, has_ids: bool, style: &Style) -> Result<String> {
++    let mut cell = serde_json::to_value(cell)?;
++    if !has_ids && let Some(cell) = cell.as_object_mut() {
++        cell.remove("id");
++    }
++    style.write(cell, 2)
++}
++
++/// The notebook editor writes these two and nothing else of the metadata.
++fn updated_metadata(old: &str, metadata: &Metadata, style: &Style) -> Result<String> {
++    let known: Metadata = serde_json::from_str(old)?;
++    let mut text = old.to_string();
++    for (name, was, is) in [
++        (
++            "kernelspec",
++            json!(known.kernelspec),
++            json!(metadata.kernelspec),
++        ),
++        (
++            "language_info",
++            json!(known.language_info),
++            json!(metadata.language_info),
++        ),
++    ] {
++        if is != was && !is.is_null() {
++            text = with_member(&text, name, is, 1, style)?;
++        }
++    }
++    Ok(text)
++}
++
++/// The JSON object `object`, which is `depth` levels deep, with its member `name` set to `value`.
++fn with_member(
++    object: &str,
++    name: &str,
++    value: Value,
++    depth: usize,
++    style: &Style,
++) -> Result<String> {
++    let members: Members = serde_json::from_str(object)?;
++    let value = style.write(value, depth + 1)?;
++    if let Some(old) = members.get(name) {
++        return Ok(splice(object, once((old.get(), value))));
++    }
++
++    let line = style.line(depth + 1);
++    let member = format!("{}:{}{value}", json!(name), style.space());
++    // Jupyter sorts them.
++    let before = members.iter().filter(|(other, _)| other.as_str() < name);
++    Ok(match before.max_by_key(|(other, _)| *other) {
++        Some((_, before)) => {
++            let before = before.get();
++            splice(object, once((before, format!("{before},{line}{member}"))))
++        }
++        None if members.is_empty() => format!("{{{line}{member}{}}}", style.line(depth)),
++        None => format!("{{{line}{member},{}", &object[1..]),
++    })
++}
++
++/// `text` with each of the slices of it that `pieces` has, in their order, replaced.
++fn splice<'a>(text: &'a str, pieces: impl IntoIterator<Item = (&'a str, String)>) -> String {
++    let mut result = String::with_capacity(text.len());
++    let mut copied = 0;
++    for (piece, new) in pieces {
++        let start = piece.as_ptr().addr() - text.as_ptr().addr();
++        result.push_str(&text[copied..start]);
++        result.push_str(&new);
++        copied = start + piece.len();
++    }
++    result.push_str(&text[copied..]);
++    result
++}
++
++/// How the file is laid out: the indentation of a level, or none when it is all on one line.
++struct Style<'a>(Option<&'a str>);
++
++impl<'a> Style<'a> {
++    fn of(text: &'a str) -> Self {
++        let indentation = text.trim_start().strip_prefix("{\n").map(|line| {
++            let member = line.trim_start_matches([' ', '\t']);
++            &line[..line.len() - member.len()]
++        });
++        Self(indentation)
++    }
++
++    /// The end of a line, and the start of the next one `depth` levels deep.
++    fn line(&self, depth: usize) -> String {
++        match self.0 {
++            Some(indentation) => format!("\n{}", indentation.repeat(depth)),
++            None => String::new(),
++        }
++    }
++
++    fn space(&self) -> &str {
++        if self.0.is_some() { " " } else { "" }
++    }
++
++    /// `value` as Jupyter writes it, `depth` levels deep.
++    fn write(&self, mut value: Value, depth: usize) -> Result<String> {
++        value.sort_all_objects();
++        let Some(indentation) = self.0 else {
++            return Ok(value.to_string());
++        };
++        let mut text = Vec::new();
++        let formatter = serde_json::ser::PrettyFormatter::with_indent(indentation.as_bytes());
++        value.serialize(&mut serde_json::Serializer::with_formatter(
++            &mut text, formatter,
++        ))?;
++        // Those of a string are escaped, so these are all ends of lines.
++        Ok(String::from_utf8(text)?.replace('\n', &self.line(depth)))
++    }
++
++    fn array(&self, items: &[String], depth: usize) -> String {
++        if items.is_empty() {
++            return "[]".to_string();
++        }
++        let line = self.line(depth + 1);
++        let items = items.join(&format!(",{line}"));
++        format!("[{line}{items}{}]", self.line(depth))
++    }
++}
++
++#[cfg(test)]
++#[path = "zeo_notebook_file_tests.rs"]
++mod tests;
+diff --git a/crates/repl/src/notebook/zeo_notebook_file_tests.rs b/crates/repl/src/notebook/zeo_notebook_file_tests.rs
+new file mode 100644
+index 0000000..5939b48
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_file_tests.rs
+@@ -0,0 +1,363 @@
++//! Filter: `zeo_notebook_file`.
++
++use gpui::TestAppContext;
++use indoc::indoc;
++use jupyter_protocol::{ExecuteInput, ExecutionCount, Status, StreamContent};
++use nbformat::v4::{Cell, KernelSpec, MultilineString, Notebook, Output};
++use serde_json::{Value, json};
++
++use super::super::zeo_notebook_sync::parse_notebook;
++use super::super::zeo_notebook_test_support::open_text;
++use super::updated_text;
++
++/// As Jupyter writes it, with much that the types of the notebook do not hold.
++const NOTEBOOK: &str = indoc! {r##"
++    {
++     "cells": [
++      {
++       "attachments": {
++        "image.png": {
++         "image/png": "iVBORw0KGgo="
++        }
++       },
++       "cell_type": "markdown",
++       "id": "one",
++       "metadata": {},
++       "source": [
++        "# Title\n",
++        "![image](attachment:image.png)"
++       ]
++      },
++      {
++       "cell_type": "code",
++       "execution_count": 1,
++       "id": "two",
++       "metadata": {
++        "custom": {
++         "z": 1,
++         "a": 2
++        }
++       },
++       "outputs": [
++        {
++         "data": {
++          "text/plain": [
++           "Out of a counter"
++          ]
++         },
++         "execution_count": null,
++         "metadata": {},
++         "output_type": "execute_result"
++        }
++       ],
++       "source": [
++        "x = 1\n",
++        "x"
++       ]
++      },
++      {
++       "attachments": {},
++       "cell_type": "raw",
++       "id": "three",
++       "metadata": {
++        "raw_mimetype": "text/x-rst"
++       },
++       "source": [
++        "raw"
++       ],
++       "unknown": true
++      }
++     ],
++     "metadata": {
++      "kernelspec": {
++       "display_name": "Python 3 (ipykernel)",
++       "language": "python",
++       "name": "python3"
++      },
++      "language_info": {
++       "codemirror_mode": null,
++       "name": "python"
++      },
++      "title": "A title"
++     },
++     "nbformat": 4,
++     "nbformat_minor": 5,
++     "unknown": {}
++    }
++"##};
++
++/// The text of the file after `change` was made to the notebook that `text` is.
++fn saved(text: &str, change: impl FnOnce(&mut Notebook)) -> String {
++    let mut notebook = parse_notebook(text).unwrap();
++    let ids: Vec<_> = notebook
++        .cells
++        .iter()
++        .map(|cell| cell.id().clone())
++        .collect();
++    change(&mut notebook);
++    updated_text(text, &ids, notebook).unwrap()
++}
++
++fn set_source(cell: &mut Cell, new: &str) {
++    let (Cell::Code { source, .. } | Cell::Markdown { source, .. } | Cell::Raw { source, .. }) =
++        cell;
++    *source = new.split_inclusive('\n').map(str::to_string).collect();
++}
++
++fn code_cell(source: &str) -> Cell {
++    serde_json::from_value(json!({
++        "cell_type": "code", "execution_count": null, "id": "new", "metadata": {},
++        "outputs": [], "source": [source]
++    }))
++    .unwrap()
++}
++
++/// `NOTEBOOK` as another program would lay it out.
++fn laid_out() -> Vec<String> {
++    let value: Value = serde_json::from_str(NOTEBOOK).unwrap();
++    vec![
++        NOTEBOOK.to_string(),
++        NOTEBOOK.trim_end().to_string(),
++        NOTEBOOK.replace("\n ", "\n\t"),
++        NOTEBOOK.replace("\": ", "\" :   "),
++        serde_json::to_string_pretty(&value).unwrap(),
++        value.to_string(),
++        value.to_string().replace(',', ", ") + "\n",
++    ]
++}
++
++/// The file at version 4.4, when cells had no ids.
++fn without_ids() -> String {
++    let text = NOTEBOOK.replace("\"nbformat_minor\": 5", "\"nbformat_minor\": 4");
++    let lines = text.split_inclusive('\n');
++    lines.filter(|line| !line.contains("\"id\"")).collect()
++}
++
++#[test]
++fn test_zeo_notebook_file_is_the_same_when_nothing_changed() {
++    for text in laid_out().into_iter().chain([without_ids()]) {
++        assert_eq!(saved(&text, |_| {}), text);
++    }
++}
++
++#[test]
++fn test_zeo_notebook_file_changes_where_the_notebook_did() {
++    for text in laid_out().into_iter().chain([without_ids()]) {
++        let new = saved(&text, |notebook| {
++            set_source(&mut notebook.cells[1], "x = 2\nx")
++        });
++        let new: Value = serde_json::from_str(&new).unwrap();
++        let mut expected: Value = serde_json::from_str(&text).unwrap();
++        expected["cells"][1]["source"][0] = json!("x = 2\n");
++        assert_eq!(new, expected);
++    }
++    let new = saved(NOTEBOOK, |notebook| {
++        set_source(&mut notebook.cells[1], "x = 2\nx")
++    });
++    assert_eq!(new, NOTEBOOK.replace("x = 1", "x = 2"));
++}
++
++/// The format allows both, and some programs write the second.
++#[test]
++fn test_zeo_notebook_file_a_source_in_one_string_stays_one() {
++    let lines = "[\n    \"x = 1\\n\",\n    \"x\"\n   ]";
++    let text = NOTEBOOK.replace(lines, r#""x = 1\r\nx""#);
++    assert_ne!(text, NOTEBOOK);
++    assert_eq!(
++        saved(&text, |_| {}),
++        text,
++        "the editor's ends of lines are no change"
++    );
++    let new = saved(&text, |notebook| set_source(&mut notebook.cells[1], "x\ny"));
++    assert_eq!(new, text.replace(r"x = 1\r\nx", r"x\ny"));
++}
++
++#[test]
++fn test_zeo_notebook_file_gets_the_outputs_of_a_run() {
++    let new = saved(NOTEBOOK, |notebook| {
++        let Cell::Code {
++            execution_count,
++            outputs,
++            ..
++        } = &mut notebook.cells[1]
++        else {
++            panic!("the second one is code");
++        };
++        *execution_count = Some(7);
++        *outputs = vec![Output::Stream {
++            name: "stdout".to_string(),
++            text: MultilineString("a\nb".to_string()),
++        }];
++    });
++    let (before, rest) = NOTEBOOK.split_once("   \"outputs\": [\n").unwrap();
++    let (_, after) = rest
++        .split_once("\n   ],\n   \"source\": [\n    \"x")
++        .unwrap();
++    let before = before.replace("\"execution_count\": 1", "\"execution_count\": 7");
++    let outputs = concat!(
++        "    {\n     \"name\": \"stdout\",\n     \"output_type\": \"stream\",\n",
++        "     \"text\": [\n      \"a\\n\",\n      \"b\"\n     ]\n    }",
++    );
++    assert_eq!(
++        new,
++        format!("{before}   \"outputs\": [\n{outputs}\n   ],\n   \"source\": [\n    \"x{after}")
++    );
++}
++
++#[test]
++fn test_zeo_notebook_file_cells_are_moved_deleted_and_added() {
++    let cell = |start: &str, end: &str| {
++        let start = NOTEBOOK.find(start).unwrap();
++        let end = NOTEBOOK.find(end).unwrap() + end.len();
++        &NOTEBOOK[start..end]
++    };
++    let one = cell(
++        "{\n   \"attachments\": {\n    \"image",
++        "image.png)\"\n   ]\n  }",
++    );
++    let two = cell(
++        "{\n   \"cell_type\": \"code\"",
++        "\"x = 1\\n\",\n    \"x\"\n   ]\n  }",
++    );
++    let three = cell(
++        "{\n   \"attachments\": {},",
++        "\"raw\"\n   ],\n   \"unknown\": true\n  }",
++    );
++    let (before, after) = (
++        NOTEBOOK.split_once(one).unwrap().0,
++        NOTEBOOK.split_once(three).unwrap().1,
++    );
++    let file = |cells: &[&str]| format!("{before}{}{after}", cells.join(",\n  "));
++    assert_eq!(file(&[one, two, three]), NOTEBOOK);
++
++    let new = saved(NOTEBOOK, |notebook| notebook.cells.swap(0, 2));
++    assert_eq!(new, file(&[three, two, one]));
++    let new = saved(NOTEBOOK, |notebook| {
++        notebook.cells.remove(1);
++    });
++    assert_eq!(new, file(&[one, three]));
++    let new = saved(NOTEBOOK, |notebook| {
++        notebook.cells.insert(1, code_cell("new"))
++    });
++    let added = concat!(
++        "{\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"id\": \"new\",\n",
++        "   \"metadata\": {},\n   \"outputs\": [],\n   \"source\": [\n    \"new\"\n   ]\n  }",
++    );
++    assert_eq!(new, file(&[one, added, two, three]));
++
++    let new = saved(NOTEBOOK, |notebook| notebook.cells.clear());
++    let empty = NOTEBOOK.split_once("[\n  {").unwrap().0;
++    assert_eq!(
++        new,
++        format!(
++            "{empty}[]{}",
++            after.trim_start_matches("\n ").strip_prefix(']').unwrap()
++        )
++    );
++    let again = saved(&new, |notebook| notebook.cells.push(code_cell("new")));
++    assert_eq!(again, file(&[added]));
++}
++
++#[test]
++fn test_zeo_notebook_file_cells_have_ids_when_its_version_does() {
++    let text = without_ids();
++    let new = saved(&text, |notebook| notebook.cells.push(code_cell("new")));
++    assert!(!new.contains("\"id\""), "{new}");
++    assert!(new.contains("\"nbformat_minor\": 4"));
++
++    let text = NOTEBOOK.replace("   \"id\": \"two\",\n", "");
++    let mut id = String::new();
++    let new = saved(&text, |notebook| id = notebook.cells[1].id().to_string());
++    assert_eq!(new, NOTEBOOK.replace("\"two\"", &format!("\"{id}\"")));
++}
++
++#[test]
++fn test_zeo_notebook_file_gets_the_kernel_that_was_picked() {
++    let picked = |notebook: &mut Notebook| {
++        notebook.metadata.kernelspec = Some(KernelSpec {
++            display_name: "R".to_string(),
++            name: "ir".to_string(),
++            language: Some("R".to_string()),
++            additional: Default::default(),
++        })
++    };
++    let kernelspec =
++        "{\n   \"display_name\": \"R\",\n   \"language\": \"R\",\n   \"name\": \"ir\"\n  }";
++    let (before, rest) = NOTEBOOK.split_once("\"kernelspec\": ").unwrap();
++    let (_, after) = rest.split_once(",\n  \"language_info\"").unwrap();
++    let new = format!("{before}\"kernelspec\": {kernelspec},\n  \"language_info\"{after}");
++    assert_eq!(saved(NOTEBOOK, picked), new);
++
++    let none = format!("{before}\"language_info\"{after}");
++    assert_eq!(saved(&none, picked), new, "the first of the metadata");
++    let other = none.replace("language_info", "authored");
++    assert_eq!(
++        saved(&other, picked),
++        other.replace(
++            "\n  },\n  \"title\"",
++            &format!("\n  }},\n  \"kernelspec\": {kernelspec},\n  \"title\"")
++        ),
++        "between two others"
++    );
++    let empty = r#"{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
++    assert_eq!(
++        saved(empty, picked),
++        empty.replace(
++            "{}",
++            r#"{"kernelspec":{"display_name":"R","language":"R","name":"ir"}}"#
++        )
++    );
++}
++
++/// There is no other text to keep.
++#[test]
++fn test_zeo_notebook_file_is_made_as_jupyter_does() {
++    let new = saved("\n", |notebook| notebook.cells.push(code_cell("new")));
++    assert!(new.starts_with("{\n \"cells\": [\n  {\n"), "{new}");
++    assert!(new.ends_with("\"nbformat_minor\": 5\n}\n"), "{new}");
++    assert_eq!(saved(&new, |_| {}), new);
++
++    let old = r#"{"metadata":{},"nbformat":3,"nbformat_minor":0,"worksheets":[{"cells":[
++        {"cell_type":"code","input":["x"],"language":"python","metadata":{},"outputs":[]}
++    ]}]}"#;
++    let new: Value = serde_json::from_str(&saved(old, |_| {})).unwrap();
++    assert_eq!(new["nbformat"], 4);
++    assert_eq!(new["cells"][0]["source"], json!(["x"]));
++}
++
++/// The whole way. An output that cannot be shown stays, until its cell runs again.
++#[gpui::test]
++async fn test_zeo_notebook_file_keeps_what_the_editor_does_not_show(cx: &mut TestAppContext) {
++    let (notebook, cx) = open_text(NOTEBOOK, cx).await;
++    notebook.type_in(0, "\nmore", cx);
++    notebook.save(cx).await.unwrap();
++    let typed = NOTEBOOK.replace("image.png)\"", "image.png)\\n\",\n    \"more\"");
++    assert_eq!(notebook.on_disk(), typed);
++
++    let run = notebook.run_cell(1, cx);
++    let input = ExecuteInput {
++        code: String::new(),
++        execution_count: ExecutionCount::new(2),
++    };
++    notebook.kernel_says(&run, input, cx);
++    notebook.kernel_says(&run, StreamContent::stdout("1\n"), cx);
++    notebook.kernel_says(&run, Status::idle(), cx);
++    notebook.save(cx).await.unwrap();
++    let mut expected: Value = serde_json::from_str(&typed).unwrap();
++    expected["cells"][1]["execution_count"] = json!(2);
++    expected["cells"][1]["outputs"] =
++        json!([{"name": "stdout", "output_type": "stream", "text": ["1\n"]}]);
++    assert_eq!(notebook.on_disk_json(), expected);
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_file_keeps_its_version(cx: &mut TestAppContext) {
++    let text = without_ids();
++    let (notebook, cx) = open_text(&text, cx).await;
++    for (typed, source) in [("1", "x1"), ("2", "x12")] {
++        notebook.type_in(1, typed, cx);
++        notebook.save(cx).await.unwrap();
++        let expected = text.replace("\"x\"\n", &format!("\"{source}\"\n"));
++        assert_eq!(notebook.on_disk(), expected);
++    }
++}
+diff --git a/crates/repl/src/notebook/zeo_notebook_sync.rs b/crates/repl/src/notebook/zeo_notebook_sync.rs
+index f3f540a..37e7874 100644
+--- a/crates/repl/src/notebook/zeo_notebook_sync.rs
++++ b/crates/repl/src/notebook/zeo_notebook_sync.rs
+@@ -18,12 +18,14 @@ use project::{Project, ProjectItem as _};
+ use uuid::Uuid;
+ use workspace::Item as _;
+ 
++use super::zeo_notebook_file::updated_text;
+ use super::{
+     Cell, CellEvent, MarkdownCellEvent, NotebookEditor, NotebookEditorEvent, NotebookItem,
+ };
+ use crate::notebook::cell::replace_changed_text;
+ 
+ /// The file as this notebook last read it or wrote it.
++#[derive(Clone)]
+ pub(super) struct SyncedFile {
+     /// Its buffer then. At another version that says something this notebook does not know.
+     text: TextBufferSnapshot,
+@@ -133,8 +135,10 @@ impl NotebookItem {
+         self.writes.started += 1;
+         let number = self.writes.started;
+         let cell_ids = cell_ids(&notebook);
++        let known = self.synced.clone();
+         let text = cx.background_spawn(async move {
+-            serde_json::to_string_pretty(&notebook).context("Failed to serialize notebook")
++            updated_text(&known.text.text(), &known.cell_ids, notebook)
++                .context("Failed to serialize notebook")
+         });
+         // Held, so that a tab closed meanwhile does not take the save with it.
+         let this = cx.entity();
+diff --git a/crates/repl/src/notebook/zeo_notebook_test_support.rs b/crates/repl/src/notebook/zeo_notebook_test_support.rs
+index 82db70b..a5f8516 100644
+--- a/crates/repl/src/notebook/zeo_notebook_test_support.rs
++++ b/crates/repl/src/notebook/zeo_notebook_test_support.rs
+@@ -150,7 +150,14 @@ pub(super) async fn open<'a>(
+     cx: &'a mut TestAppContext,
+ ) -> (OpenNotebook, &'a mut VisualTestContext) {
+     let text = serde_json::to_string_pretty(notebook).unwrap() + "\n";
+-    let (fs, project) = project_with(&text, cx).await;
++    open_text(&text, cx).await
++}
++
++pub(super) async fn open_text<'a>(
++    text: &str,
++    cx: &'a mut TestAppContext,
++) -> (OpenNotebook, &'a mut VisualTestContext) {
++    let (fs, project) = project_with(text, cx).await;
+     let path = project.read_with(cx, |project, cx| ProjectPath {
+         worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+         path: rel_path("test.ipynb").into(),

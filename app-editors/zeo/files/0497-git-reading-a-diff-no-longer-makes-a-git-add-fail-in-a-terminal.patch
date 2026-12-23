@@ -1,0 +1,329 @@
+From 1c590d3cdc0fdb32fbac0f48263690f6e23b8de6 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 01:25:17 -0300
+Subject: [PATCH] git: reading a diff no longer makes a git add fail in a
+ terminal
+
+While Zeo counted the changed lines of a repository, a `git add` or `git commit` run in a terminal
+or by an agent could fail with "Another git process seems to be running in this repository" (Zed
+#52265). `--no-optional-locks`, which every command of ours carries, does not cover `git diff`: it
+takes the lock of the index to write back the timestamps it has just compared.
+
+Every command now runs with `diff.autoRefreshIndex=false`. Measured in a scratch repository, 20 s
+each: without it git refused 65 of 3,018 `git add`, with it none of 9,046.
+
+The setting turns off a second thing: a file whose timestamp changed and whose content did not is no
+longer left out of `git diff --raw`, the one form that does not read the files. The branch diff uses
+that form, and would name every file a build had touched. So that one command keeps the refresh and
+does it on a copy of the index, in the temporary directory, which goes when the command ends. The
+copy has the time of the original, by which git knows which files it must read again. When there is
+no copy (an index over 256 MB, no space) git refreshes the real one, as before.
+
+What it costs: only the user's own commands write the index now, so files that were touched and not
+changed are read again at every refresh, until the next `git status` or `git add`. With all 2,959
+files of a 79 MB repository touched, the slowest count took 0.8 s each time instead of 0.4 s once.
+With none touched nothing changes.
+
+Tests: test_reading_a_diff_leaves_the_index_alone and
+test_branch_diff_names_no_file_that_was_only_touched, which fail without the change; the copy is
+exact, goes away, and is only made of a file.
+---
+
+diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
+index d2a7022..9d24066 100644
+--- a/crates/git/src/repository.rs
++++ b/crates/git/src/repository.rs
+@@ -42,6 +42,8 @@ use uuid::Uuid;
+ 
+ pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
+ 
++mod index_copy;
++
+ pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
+ 
+ /// Format string used in graph log to get initial data for the git graph
+@@ -2063,7 +2065,11 @@ impl GitRepository for RealGitRepository {
+             .spawn(async move {
+                 revisions_are_not_options?;
+                 let git = git?;
+-                let output = git.build_command(&args).output().await?;
++                let output = if merge_base_ref.is_some() {
++                    index_copy::output_refreshing_a_copy(&git, &args).await?
++                } else {
++                    git.build_command(&args).output().await?
++                };
+                 if !output.status.success() {
+                     let stderr = String::from_utf8_lossy(&output.stderr);
+                     anyhow::bail!("git diff-tree failed: {stderr}");
+@@ -3968,6 +3974,9 @@ impl GitBinary {
+         command.args(["-c", "core.fsmonitor=false"]);
+         // Prepended signature lines would corrupt our --format parsers.
+         command.args(["-c", "log.showSignature=false"]);
++        // Zeo: `--no-optional-locks` does not cover `git diff`, which takes the index's lock to write
++        // back the timestamps it read. A `git add` that runs meanwhile fails (Zed #52265).
++        command.args(["-c", "diff.autoRefreshIndex=false"]);
+         command.arg("--no-optional-locks");
+         // Internal commands must be non-interactive so background tasks never block on user input.
+         command.arg("--no-pager");
+diff --git a/crates/git/src/repository/index_copy.rs b/crates/git/src/repository/index_copy.rs
+new file mode 100644
+index 0000000..7ec4b53
+--- /dev/null
++++ b/crates/git/src/repository/index_copy.rs
+@@ -0,0 +1,256 @@
++//! Zeo: the one `git diff` that needs git to refresh the index gets a copy to refresh.
++//!
++//! `git diff` rewrites the index when a file's timestamp changed and its content did not, under
++//! the lock a `git add` in a terminal needs, and `--no-optional-locks` does not cover it (Zed
++//! #52265). Every command therefore runs with `diff.autoRefreshIndex=false`. That setting also
++//! turns off the comparison that leaves such files out, which `git diff --raw` cannot do without:
++//! it would name every file a build or a checkout touched as modified.
++
++use super::GitBinary;
++use anyhow::{Context as _, Result, ensure};
++use std::ffi::OsStr;
++use std::fs;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::process::Output;
++use util::ResultExt as _;
++use uuid::Uuid;
++
++/// A million files make an index of over 100 MB. Whoever can write the repository writes this file,
++/// an agent included: past this size it is not copied.
++const MAX_INDEX_SIZE: u64 = 256 * 1024 * 1024;
++
++/// Runs `args` on a copy of the index. Without one (a repository with no index yet, no space to
++/// copy it) git refreshes the repository's own, if nobody holds its lock.
++pub(super) async fn output_refreshing_a_copy<S>(git: &GitBinary, args: &[S]) -> Result<Output>
++where
++    S: AsRef<OsStr>,
++{
++    let copy = IndexCopy::new(&git.git_directory).warn_on_err().flatten();
++    let mut command = git.build_command_with_config(&[("diff.autoRefreshIndex", "true")], args);
++    if let Some(copy) = &copy {
++        command.env("GIT_INDEX_FILE", copy.path());
++    }
++    Ok(command.output().await?)
++}
++
++/// A copy in a directory of its own, which goes when this does. It is not in the git directory: a
++/// file made there wakes the watcher that asked for the diff, in a linked worktree at least.
++struct IndexCopy {
++    directory: PathBuf,
++}
++
++impl IndexCopy {
++    /// `None` when the repository has no index yet.
++    fn new(git_directory: &Path) -> Result<Option<Self>> {
++        let source = git_directory.join("index");
++        // Looked at before it is opened: opening a named pipe waits for whoever writes to it.
++        let metadata = match fs::metadata(&source) {
++            Ok(metadata) => metadata,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
++            Err(error) => {
++                return Err(error).with_context(|| format!("reading {}", source.display()));
++            }
++        };
++        ensure!(
++            metadata.is_file() && metadata.len() <= MAX_INDEX_SIZE,
++            "{} is not a file of at most {MAX_INDEX_SIZE} bytes",
++            source.display()
++        );
++
++        let directory = std::env::temp_dir().join(format!("zeo-git-index-{}", Uuid::new_v4()));
++        let mut builder = fs::DirBuilder::new();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::DirBuilderExt as _;
++            builder.mode(0o700);
++        }
++        builder
++            .create(&directory)
++            .with_context(|| format!("creating {}", directory.display()))?;
++        let copy = Self { directory };
++
++        let path = copy.path();
++        copy_with_time(&source, &metadata, &path)
++            .with_context(|| format!("copying {} to {}", source.display(), path.display()))?;
++        Ok(Some(copy))
++    }
++
++    fn path(&self) -> PathBuf {
++        self.directory.join("index")
++    }
++}
++
++/// Git reads a file again when it is not older than the index. A copy with a time of its own would
++/// hide an edit made right after the index was written. When git replaces the index meanwhile, the
++/// copy is the new one with the older time, and git only reads more than it needs.
++fn copy_with_time(source: &Path, metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
++    let mut file = fs::File::create_new(path)?;
++    io::copy(&mut fs::File::open(source)?, &mut file)?;
++    file.set_modified(metadata.modified()?)
++}
++
++impl Drop for IndexCopy {
++    fn drop(&mut self) {
++        fs::remove_dir_all(&self.directory)
++            .with_context(|| format!("removing {}", self.directory.display()))
++            .warn_on_err();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::repository::{
++        DiffStatType, DiffType, GitRepository as _, RealGitRepository, repo_path,
++    };
++    use crate::status::{DiffTreeType, TreeDiffStatus};
++    use gpui::TestAppContext;
++    use std::time::{Duration, SystemTime};
++
++    #[allow(clippy::disallowed_methods)]
++    #[track_caller]
++    fn git(directory: &Path, args: &[&str]) {
++        let output = std::process::Command::new("git")
++            .current_dir(directory)
++            .env("GIT_CONFIG_GLOBAL", "")
++            .env("GIT_CONFIG_SYSTEM", "")
++            .args(["-c", "user.name=test", "-c", "user.email=test"])
++            .args(args)
++            .output()
++            .expect("git runs");
++        assert!(
++            output.status.success(),
++            "git {args:?}: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++    }
++
++    /// Two commits, `committed.txt` changed by the second. Then `edited.txt` is changed, and
++    /// `touched.txt` and `touched.bin` only get another timestamp, as a build gives them.
++    fn repository_with_touched_files(root: &Path, cx: &TestAppContext) -> RealGitRepository {
++        // SAFETY: the same calls `repository::tests` makes; every test here sets the same values.
++        unsafe {
++            std::env::set_var("GIT_CONFIG_GLOBAL", "");
++            std::env::set_var("GIT_CONFIG_SYSTEM", "");
++        }
++        cx.executor().allow_parking();
++        git(root, &["init", "-q", "-b", "main"]);
++        for name in ["committed.txt", "edited.txt", "touched.txt"] {
++            fs::write(root.join(name), "one\n").unwrap();
++        }
++        fs::write(root.join("touched.bin"), [0, 1, 2]).unwrap();
++        git(root, &["add", "."]);
++        git(root, &["commit", "-q", "-m", "first"]);
++        fs::write(root.join("committed.txt"), "two\n").unwrap();
++        git(root, &["commit", "-q", "-a", "-m", "second"]);
++
++        fs::write(root.join("edited.txt"), "three\n").unwrap();
++        for name in ["touched.txt", "touched.bin"] {
++            fs::File::options()
++                .write(true)
++                .open(root.join(name))
++                .unwrap()
++                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
++                .unwrap();
++        }
++        RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor()).unwrap()
++    }
++
++    #[gpui::test]
++    async fn test_reading_a_diff_leaves_the_index_alone(cx: &mut TestAppContext) {
++        let directory = tempfile::tempdir().unwrap();
++        let root = directory.path();
++        let repository = repository_with_touched_files(root, cx);
++        let index = fs::read(root.join(".git/index")).unwrap();
++
++        for diff_type in [DiffStatType::HeadToWorktree, DiffStatType::IndexToWorktree] {
++            let stat = repository.diff_stat(diff_type, &[]).await.unwrap();
++            let paths = stat.entries.iter().map(|(path, _)| path.clone());
++            assert_eq!(paths.collect::<Vec<_>>(), [repo_path("edited.txt")]);
++        }
++        let base_ref = "HEAD^".into();
++        for diff_type in [DiffType::HeadToWorktree, DiffType::MergeBase { base_ref }] {
++            let patch = repository.diff(diff_type).await.unwrap();
++            assert!(!patch.contains("touched"), "{patch}");
++        }
++        assert!(
++            fs::read(root.join(".git/index")).unwrap() == index,
++            "git rewrote the index"
++        );
++    }
++
++    #[gpui::test]
++    async fn test_branch_diff_names_no_file_that_was_only_touched(cx: &mut TestAppContext) {
++        let directory = tempfile::tempdir().unwrap();
++        let root = directory.path();
++        let repository = repository_with_touched_files(root, cx);
++        let index = fs::read(root.join(".git/index")).unwrap();
++
++        let diff = repository
++            .diff_tree(DiffTreeType::MergeBaseWithWorktree {
++                base: "HEAD^".into(),
++            })
++            .await
++            .unwrap();
++        let mut entries = diff.entries.into_iter().collect::<Vec<_>>();
++        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
++        let paths = entries.iter().map(|(path, _)| path.clone());
++        assert_eq!(
++            paths.collect::<Vec<_>>(),
++            [repo_path("committed.txt"), repo_path("edited.txt")]
++        );
++        assert!(
++            entries
++                .iter()
++                .all(|(_, status)| matches!(status, TreeDiffStatus::Modified { .. }))
++        );
++        assert!(
++            fs::read(root.join(".git/index")).unwrap() == index,
++            "git rewrote the index"
++        );
++    }
++
++    #[test]
++    fn test_the_copy_is_exact_and_goes_away() {
++        let git_directory = tempfile::tempdir().unwrap();
++        let source = git_directory.path().join("index");
++        assert!(IndexCopy::new(git_directory.path()).unwrap().is_none());
++
++        fs::write(&source, "an index").unwrap();
++        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
++        fs::File::options()
++            .write(true)
++            .open(&source)
++            .unwrap()
++            .set_modified(written)
++            .unwrap();
++        let copy = IndexCopy::new(git_directory.path()).unwrap().unwrap();
++        assert_eq!(fs::read(copy.path()).unwrap(), b"an index");
++        let metadata = fs::metadata(copy.path()).unwrap();
++        assert_eq!(metadata.modified().unwrap(), written);
++        assert!(!copy.path().starts_with(git_directory.path()));
++
++        let directory = copy.directory.clone();
++        // Git leaves its lock beside the index when it is killed.
++        fs::write(directory.join("index.lock"), "").unwrap();
++        drop(copy);
++        assert!(!directory.exists());
++        assert!(source.exists());
++    }
++
++    #[test]
++    fn test_what_is_not_an_index_is_not_copied() {
++        let git_directory = tempfile::tempdir().unwrap();
++        let source = git_directory.path().join("index");
++        fs::File::create(&source)
++            .unwrap()
++            .set_len(MAX_INDEX_SIZE + 1)
++            .unwrap();
++        assert!(IndexCopy::new(git_directory.path()).is_err());
++
++        fs::remove_file(&source).unwrap();
++        fs::create_dir(&source).unwrap();
++        assert!(IndexCopy::new(git_directory.path()).is_err());
++    }
++}

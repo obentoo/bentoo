@@ -1,0 +1,511 @@
+From 8a6d57ee86d3c11a119e3dc1c6f69b7446d2e6ac Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:03:48 -0300
+Subject: [PATCH] util, terminal: when memory runs out, what Zeo started goes
+ before the editor does
+
+Zed #63724, the second half. The kernel then ends the process with the highest score: the memory it
+uses, moved by its `oom_score_adj`, which a child inherits. What Zeo starts had Zeo's own value. A
+build in a terminal, made of many processes that are each smaller than the editor, took the editor
+down first, and every project open in it.
+
+Terminals, agents, MCP servers, language servers, debuggers and git now get 100 more than the editor
+(`util::oom_score`): a tenth of the memory and swap, which is more than the editor normally uses,
+and the step systemd puts between a user's service manager and its services. With much more, a shell
+waiting at its prompt would go before the program outside Zeo that uses the memory up. The value
+only goes up, from what the process has, to 1000 at most. The editor keeps its own. A failure is
+logged for debugging and stops nothing.
+
+It is written right after the start, through /proc. Writing it in the child before it runs its
+program would leave no gap, but the standard library then copies the editor's page tables on every
+start instead of using posix_spawn, and git is started all day. The gap: what the program starts
+within those microseconds keeps the old value. posix_spawn also returns a moment before the child
+has memory of its own, and the kernel gives a value written then to every process that shares the
+memory, so to the editor. That moment is waited out.
+
+Kept at the editor's value: the browser that opens links (0441), which goes on without Zeo, and the
+server on a remote machine, which is the editor there. A jail is raised from outside and what runs
+in it inherits the value. Not covered: a few programs that do not start through `util` (the `:!`
+commands of Vim mode, the `cargo` run that asks what a debug task built, the helper commands of the
+jail), and containers, which belong to their engine.
+
+The other half of the issue is systemd, which stops the whole application when the kernel ended one
+process of it. That is a setting of the package (`OOMPolicy=continue`), not of this code.
+---
+
+diff --git a/crates/remote_server/src/server.rs b/crates/remote_server/src/server.rs
+index b5d1085..5d197f7 100644
+--- a/crates/remote_server/src/server.rs
++++ b/crates/remote_server/src/server.rs
+@@ -1201,7 +1201,8 @@ fn spawn_server_windows(binary_name: &Path, paths: &ServerPaths) -> Result<(), S
+ 
+ #[cfg(not(windows))]
+ fn spawn_server_normal(binary_name: &Path, paths: &ServerPaths) -> Result<(), SpawnServerError> {
+-    let mut server_process = new_command(binary_name);
++    // Zeo (Zed #63724): it stands for the editor on this side, and what it starts goes before it.
++    let mut server_process = util::command::new_independent_command(binary_name);
+     server_process
+         .stdin(util::command::Stdio::null())
+         .stdout(util::command::Stdio::null())
+diff --git a/crates/terminal/src/oom_score_tests.rs b/crates/terminal/src/oom_score_tests.rs
+new file mode 100644
+index 0000000..766f7c4
+--- /dev/null
++++ b/crates/terminal/src/oom_score_tests.rs
+@@ -0,0 +1,46 @@
++//! Zeo (Zed #63724): see [`util::oom_score`].
++
++use super::*;
++use gpui::TestAppContext;
++use settings::SettingsStore;
++
++#[gpui::test]
++async fn the_shell_of_a_terminal_goes_before_zeo(cx: &mut TestAppContext) {
++    cx.executor().allow_parking();
++    let builder = cx
++        .update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++            TerminalBuilder::new(
++                None,
++                TerminalMode::interactive(),
++                task::Shell::Program("sh".into()),
++                HashMap::default(),
++                SettingsCursorShape::default(),
++                AlternateScroll::On,
++                None,
++                vec![],
++                Duration::ZERO,
++                false,
++                0,
++                cx,
++                vec![],
++                PathStyle::local(),
++            )
++        })
++        .await
++        .unwrap();
++    let terminal = cx.new(|cx| builder.subscribe(cx));
++    let shell = terminal.read_with(cx, |terminal, _| {
++        terminal.pid_getter().unwrap().fallback_pid()
++    });
++
++    let value_of = |process: &str| -> i32 {
++        std::fs::read_to_string(format!("/proc/{process}/oom_score_adj"))
++            .unwrap()
++            .trim()
++            .parse()
++            .unwrap()
++    };
++    assert_eq!(value_of(&shell.to_string()), value_of("self") + 100);
++}
+diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
+index 7a33235..968048f 100644
+--- a/crates/terminal/src/terminal.rs
++++ b/crates/terminal/src/terminal.rs
+@@ -1,6 +1,8 @@
+ mod mappings;
+ 
+ mod alacritty;
++#[cfg(all(test, target_os = "linux"))]
++mod oom_score_tests;
+ mod pty_info;
+ pub mod terminal_settings;
+ mod zeo_idle;
+@@ -1298,6 +1300,8 @@ impl TerminalBuilder {
+                 };
+ 
+                 let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
++                // Zeo (Zed #63724): the shell, and everything run in it, before the editor.
++                util::oom_score::raise(pty_info.pid_getter().fallback_pid().as_u32());
+ 
+                 //And connect them together
+                 let pty_tx =
+diff --git a/crates/util/src/command.rs b/crates/util/src/command.rs
+index f6c18dd..d0a8088 100644
+--- a/crates/util/src/command.rs
++++ b/crates/util/src/command.rs
+@@ -17,6 +17,22 @@ pub fn new_command(program: impl AsRef<OsStr>) -> Command {
+     Command::new(program)
+ }
+ 
++/// Zeo (Zed #63724): like [`new_command`], for a program that goes on without Zeo, such as a
++/// browser. It stands where Zeo does when memory runs out, not before it: see
++/// [`crate::oom_score`].
++pub fn new_independent_command(program: impl AsRef<OsStr>) -> Command {
++    let command = Command::new(program);
++    #[cfg(not(target_os = "macos"))]
++    let command = Command(
++        command.0,
++        Start {
++            independent: true,
++            ..command.1
++        },
++    );
++    command
++}
++
+ /// Like [`new_command`], but the child gets a `SIGTERM` when the thread that spawns it exits, even
+ /// if this process crashes. Spawn it from a thread that should outlive it, such as the main thread.
+ #[cfg(target_os = "linux")]
+@@ -44,7 +60,7 @@ fn command_tied_to_thread(program: impl AsRef<OsStr>, parent_pid: u32) -> Comman
+             Ok(())
+         });
+     }
+-    Command(command.into())
++    Command(command.into(), Start::default())
+ }
+ 
+ #[cfg(not(target_os = "macos"))]
+@@ -55,7 +71,17 @@ pub use std::process::Stdio;
+ 
+ #[cfg(not(target_os = "macos"))]
+ #[derive(Debug)]
+-pub struct Command(smol::process::Command);
++pub struct Command(smol::process::Command, Start);
++
++/// Zeo (Zed #63724): what [`Command::spawn`] and [`Command::output`] have to know.
++#[cfg(not(target_os = "macos"))]
++#[derive(Debug, Default)]
++struct Start {
++    independent: bool,
++    stdin_given: bool,
++    stdout_given: bool,
++    stderr_given: bool,
++}
+ 
+ #[cfg(not(target_os = "macos"))]
+ impl Command {
+@@ -66,10 +92,10 @@ impl Command {
+             use smol::process::windows::CommandExt;
+             let mut cmd = smol::process::Command::new(program);
+             cmd.creation_flags(CREATE_NO_WINDOW);
+-            Self(cmd)
++            Self(cmd, Start::default())
+         }
+         #[cfg(not(target_os = "windows"))]
+-        Self(smol::process::Command::new(program))
++        Self(smol::process::Command::new(program), Start::default())
+     }
+ 
+     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+@@ -128,16 +154,19 @@ impl Command {
+     }
+ 
+     pub fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
++        self.1.stdin_given = true;
+         self.0.stdin(cfg.into());
+         self
+     }
+ 
+     pub fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
++        self.1.stdout_given = true;
+         self.0.stdout(cfg.into());
+         self
+     }
+ 
+     pub fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
++        self.1.stderr_given = true;
+         self.0.stderr(cfg.into());
+         self
+     }
+@@ -148,15 +177,29 @@ impl Command {
+     }
+ 
+     pub fn spawn(&mut self) -> std::io::Result<Child> {
+-        self.0.spawn()
++        let child = self.0.spawn()?;
++        if !self.1.independent {
++            crate::oom_score::raise(child.id());
++        }
++        Ok(child)
+     }
+ 
+     pub async fn output(&mut self) -> std::io::Result<std::process::Output> {
+-        self.0.output().await
++        // Zeo: what smol does too, but it does not tell the process it starts.
++        if !self.1.stdin_given {
++            self.0.stdin(Stdio::null());
++        }
++        if !self.1.stdout_given {
++            self.0.stdout(Stdio::piped());
++        }
++        if !self.1.stderr_given {
++            self.0.stderr(Stdio::piped());
++        }
++        self.spawn()?.output().await
+     }
+ 
+     pub async fn status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+-        self.0.status().await
++        self.spawn()?.status().await
+     }
+ 
+     pub fn get_program(&self) -> &OsStr {
+diff --git a/crates/util/src/oom_score.rs b/crates/util/src/oom_score.rs
+new file mode 100644
+index 0000000..94c467d
+--- /dev/null
++++ b/crates/util/src/oom_score.rs
+@@ -0,0 +1,91 @@
++//! Zeo (Zed #63724): when memory runs out, what Zeo started goes before Zeo does.
++//!
++//! The kernel ends the process with the highest score: the memory it uses plus its
++//! `oom_score_adj`, which a child inherits. Everything Zeo starts had Zeo's own value, so a build
++//! made of many smaller processes in a terminal, each using less than the editor, took the editor
++//! and every project open in it down first.
++
++/// How much is added, in thousandths of the machine's memory (RAM and swap).
++///
++/// A tenth is more than the editor normally uses, so something it started goes first. It is also
++/// the step systemd puts between a manager and the programs it starts. With much more, a shell
++/// that waits at its prompt would go before the program outside Zeo that uses up the memory.
++#[cfg(target_os = "linux")]
++const STEP: i32 = 100;
++
++/// Raises the value of a process the caller has just started, and has not waited for: it, and
++/// everything it starts from now on, goes before this one.
++///
++/// Nothing stops the program because of this; when it does not work the reason is logged. What the
++/// program starts within the few microseconds this takes keeps the old value.
++#[cfg(target_os = "linux")]
++pub fn raise(pid: u32) {
++    if let Err(error) = try_raise(pid) {
++        log::debug!("process {pid} keeps the oom_score_adj it has: {error:#}");
++    }
++}
++
++/// Only Linux has this value.
++#[cfg(not(target_os = "linux"))]
++pub fn raise(_pid: u32) {}
++
++#[cfg(target_os = "linux")]
++fn try_raise(pid: u32) -> anyhow::Result<()> {
++    use anyhow::Context as _;
++
++    // An instant at most, until the new process gets a processor.
++    let mut looks = 0;
++    while !runs_its_program(pid)? {
++        looks += 1;
++        anyhow::ensure!(looks < 100, "it does not start its program");
++        std::thread::yield_now();
++    }
++    let path = format!("/proc/{pid}/oom_score_adj");
++    let value = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
++    let value = value
++        .trim()
++        .parse()
++        .with_context(|| format!("{path} holds {value:?}"))?;
++    if let Some(value) = raised(value) {
++        std::fs::write(&path, value.to_string()).with_context(|| format!("writing {path}"))?;
++    }
++    Ok(())
++}
++
++/// The value for a process that has `value`, unless that is the highest there is already. It never
++/// goes down: systemd, or the user, may have set one.
++#[cfg(target_os = "linux")]
++fn raised(value: i32) -> Option<i32> {
++    const HIGHEST: i32 = 1000;
++    let raised = value.saturating_add(STEP).min(HIGHEST);
++    (raised > value).then_some(raised)
++}
++
++/// Whether the process has left the memory of the one that started it.
++///
++/// `posix_spawn` returns a moment before that. A value written then is given to every process that
++/// shares the memory, so to Zeo itself, and with thousands of `git` commands a day it would climb to
++/// the highest step by step.
++#[cfg(target_os = "linux")]
++fn runs_its_program(pid: u32) -> anyhow::Result<bool> {
++    use anyhow::Context as _;
++
++    /// "Forked but didn't exec", in the kernel's `sched.h`.
++    const PF_FORKNOEXEC: u32 = 0x40;
++
++    let path = format!("/proc/{pid}/stat");
++    let stat = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
++    let stat = String::from_utf8_lossy(&stat);
++    // "<pid> (<name>) <state> <parent> <group> <session> <terminal> <its group> <flags> …", and a
++    // name may hold spaces and brackets.
++    let flags: u32 = stat
++        .rsplit_once(") ")
++        .and_then(|(_, fields)| fields.split(' ').nth(6))
++        .and_then(|flags| flags.parse().ok())
++        .with_context(|| format!("{path} has no flags"))?;
++    Ok(flags & PF_FORKNOEXEC == 0)
++}
++
++#[cfg(all(test, target_os = "linux"))]
++#[path = "oom_score_tests.rs"]
++mod tests;
+diff --git a/crates/util/src/oom_score_tests.rs b/crates/util/src/oom_score_tests.rs
+new file mode 100644
+index 0000000..1bea54f
+--- /dev/null
++++ b/crates/util/src/oom_score_tests.rs
+@@ -0,0 +1,125 @@
++//! Zeo (Zed #63724): real programs, and the value the kernel has for them.
++
++use std::{
++    fmt::Display,
++    io::{Read as _, Write as _},
++    os::{fd::AsRawFd as _, unix::process::CommandExt as _},
++};
++
++use super::*;
++use crate::{
++    command::{Stdio, new_command, new_independent_command, new_std_command},
++    process::Child,
++};
++
++fn value_of(process: impl Display) -> i32 {
++    std::fs::read_to_string(format!("/proc/{process}/oom_score_adj"))
++        .unwrap()
++        .trim()
++        .parse()
++        .unwrap()
++}
++
++#[test]
++fn the_value_goes_up_and_never_down() {
++    for (value, expected) in [
++        (0, Some(100)),
++        (200, Some(300)),
++        (-500, Some(-400)),
++        (950, Some(1000)),
++        (1000, None),
++    ] {
++        assert_eq!(raised(value), expected, "{value}");
++    }
++}
++
++#[test]
++fn what_zeo_starts_goes_before_zeo() {
++    let own = value_of("self");
++
++    let mut command = new_std_command("sleep");
++    command.arg("1000");
++    let mut agent = Child::spawn(command, Stdio::null(), Stdio::null(), Stdio::null()).unwrap();
++    assert_eq!(value_of(agent.id()), own + STEP);
++    agent.kill().unwrap();
++
++    let started = |mut command: crate::command::Command| {
++        command.arg("1000").kill_on_drop(true).spawn().unwrap()
++    };
++    let server = started(new_command("sleep"));
++    assert_eq!(value_of(server.id()), own + STEP);
++    let browser = started(new_independent_command("sleep"));
++    assert_eq!(value_of(browser.id()), own);
++
++    assert_eq!(value_of("self"), own, "Zeo keeps its own value");
++}
++
++/// [`crate::command::Command::output`] and `status` say nothing about the process, so here it looks
++/// at itself: until it has the value it is given, or a thousand times.
++#[test]
++fn a_command_that_is_waited_for_goes_before_zeo() {
++    const SCRIPT: &str = r#"
++        looks=0
++        until [ "$(cat /proc/$$/oom_score_adj)" = "$0" ] || [ $looks = 1000 ]; do
++            looks=$((looks + 1))
++        done
++        cat /proc/$$/oom_score_adj
++        [ $looks != 1000 ]
++    "#;
++    let expected = (value_of("self") + STEP).to_string();
++    let command = || {
++        let mut command = new_command("sh");
++        command.args(["-c", SCRIPT, &expected]);
++        command
++    };
++
++    let output = smol::block_on(command().output()).unwrap();
++    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
++
++    let status = smol::block_on(command().stdout(Stdio::null()).status()).unwrap();
++    assert!(status.success());
++}
++
++#[test]
++fn output_collects_what_was_not_sent_elsewhere() {
++    let mut command = new_command("sh");
++    command.args(["-c", "cat; echo out; echo err >&2"]);
++    let output = smol::block_on(command.output()).unwrap();
++    assert_eq!(output.stdout, b"out\n");
++    assert_eq!(output.stderr, b"err\n");
++
++    let output = smol::block_on(command.stderr(Stdio::null()).output()).unwrap();
++    assert_eq!(output.stdout, b"out\n");
++    assert_eq!(output.stderr, b"");
++}
++
++/// The moment `runs_its_program` is about cannot be hit on purpose. This is the state it looks for:
++/// a new process, held before it starts its program.
++#[test]
++fn a_process_that_has_not_started_its_program_is_told_apart() {
++    let (mut pid, tell_pid) = std::io::pipe().unwrap();
++    let (wait, mut go_on) = std::io::pipe().unwrap();
++    let mut command = new_std_command("true");
++    // SAFETY: `getpid`, `write` and `read` are plain system calls, so they are safe between fork
++    // and exec.
++    unsafe {
++        command.pre_exec(move || {
++            let pid = libc::getpid().to_ne_bytes();
++            libc::write(tell_pid.as_raw_fd(), pid.as_ptr().cast(), pid.len());
++            let mut byte = 0u8;
++            libc::read(wait.as_raw_fd(), (&raw mut byte).cast(), 1);
++            Ok(())
++        });
++    }
++    let started = std::thread::spawn(|| smol::process::Command::from(command).spawn());
++
++    let mut bytes = [0; 4];
++    pid.read_exact(&mut bytes).unwrap();
++    let pid = u32::from_ne_bytes(bytes);
++    assert!(!runs_its_program(pid).unwrap());
++
++    go_on.write_all(b"!").unwrap();
++    let child = started.join().unwrap().unwrap();
++    assert_eq!(child.id(), pid);
++    assert!(runs_its_program(pid).unwrap());
++}
+diff --git a/crates/util/src/process.rs b/crates/util/src/process.rs
+index 388fa7e..c803a91 100644
+--- a/crates/util/src/process.rs
++++ b/crates/util/src/process.rs
+@@ -49,6 +49,8 @@ impl Child {
+                     crate::redact::redact_command(&format!("{command:?}"))
+                 )
+             })?;
++        // Zeo (Zed #63724): an agent, a server or a debugger, before the editor.
++        crate::oom_score::raise(process.id());
+         Ok(Self { process })
+     }
+ 
+diff --git a/crates/util/src/util.rs b/crates/util/src/util.rs
+index ed627b0..bef5ffa 100644
+--- a/crates/util/src/util.rs
++++ b/crates/util/src/util.rs
+@@ -10,6 +10,8 @@ pub mod fs;
+ #[cfg(target_os = "linux")]
+ pub mod libc_type;
+ #[cfg(not(target_family = "wasm"))]
++pub mod oom_score;
++#[cfg(not(target_family = "wasm"))]
+ pub mod process;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod run_to_end;
+diff --git a/crates/workspace/src/zeo_link_browser.rs b/crates/workspace/src/zeo_link_browser.rs
+index aae6073..955851d 100644
+--- a/crates/workspace/src/zeo_link_browser.rs
++++ b/crates/workspace/src/zeo_link_browser.rs
+@@ -180,7 +180,7 @@ fn zeo_spawn_link_browser(argv: &[String], cx: &App) -> std::io::Result<()> {
+             "open_links_with names no program",
+         ));
+     };
+-    let mut command = util::command::new_command(program);
++    let mut command = util::command::new_independent_command(program);
+     command
+         .args(arguments)
+         .stdin(util::command::Stdio::null())

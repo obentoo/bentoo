@@ -1,0 +1,731 @@
+From 4e0766f59ec3770b5bda830ff3a18b6ba85f0644 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:31:00 -0300
+Subject: [PATCH] agent_ui: an empty thread whose agent died or was reloaded
+ starts again and keeps its text
+
+An agent writes a session down with its first message. When the agent of a thread without messages
+died or was reloaded, that thread asked for its session all the same: "Resource not found", on
+every Retry, and what had been written in the composer was gone. New Thread was no way out: the
+panel keeps one new thread at hand and shows it when the button is pressed, and it went on showing
+the one that had failed, so the button did nothing. These are zed #63868 (a regression) and #66725,
+both open on 2026-12-23.
+
+Now:
+- A thread without messages is opened again with a new session, whatever opens it again: Retry,
+  Reload Agent, a change of account, a restart of the jail. What is written in its composer goes
+  along. It is stored in the moment the thread goes, no longer only a quarter of a second after
+  the last key, so it outlives a restart of Zeo too.
+- When the panel's new thread has failed, New Thread opens it again, in its place and with its
+  text, once for each press: an agent that dies as soon as it starts is not started in a loop. One
+  that is still starting is simply shown.
+- A thread that failed with messages in it gives its place to a new one and stays in the list with
+  its Retry. So does a failed new thread with text in it when another agent is chosen; that used to
+  delete the text.
+- The panel wrote the session of its failed new thread down as the last thread on screen, which is
+  the state #66725 shows. It writes that thread down without a session now, as any new thread.
+
+What it does not do: a thread whose agent died in the middle of its very first turn has a message
+on screen, so its session is still asked for, and an agent that never wrote it down still answers
+"Resource not found"; New Thread gets past it now. A thread keeps asking for its session when the
+agent could not replay its history or never confirmed a prompt, because then only the agent knows
+what is in it. A model or a mode picked in a thread without messages goes back to the agent's
+defaults with the new session, as in any new thread. What a new thread was opened with, a slash
+command or a quote for a sub-thread, is still lost when its very first connection fails.
+---
+
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index a0a5444..717871f 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -1,5 +1,6 @@
+ // Round 28: the Sub-threads panel's state and hooks.
+ mod sub_threads;
++mod unopened_draft;
+ 
+ use std::{
+     cell::Cell,
+@@ -1362,6 +1363,9 @@ impl AgentPanel {
+                         return None;
+                     }
+                     let conversation_view = self.active_conversation_view()?;
++                    if conversation_view.read(cx).is_unopened_new_thread() {
++                        return Some(Self::unopened_draft_state(conversation_view, cx));
++                    }
+                     let session_id = conversation_view.read(cx).root_session_id.clone()?;
+                     let metadata = ThreadMetadataStore::try_global(cx)
+                         .and_then(|store| store.read(cx).entry_by_session(&session_id).cloned());
+@@ -2465,6 +2469,9 @@ impl AgentPanel {
+ 
+         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+ 
++        if self.show_unopened_draft(focus, source, window, cx) {
++            return;
++        }
+         if let Some(draft) = self.draft_thread.clone() {
+             self.reset_empty_thread_only_draft(&draft, cx);
+         }
+@@ -2525,7 +2532,7 @@ impl AgentPanel {
+ 
+     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
+         let cv = draft.read(cx);
+-        if cv.has_pending_selections() || cv.has_saved_input() {
++        if cv.has_pending_selections() || cv.has_saved_input() || cv.holds_content_unopened(cx) {
+             return true;
+         }
+         if let Some(thread_view) = cv.active_thread() {
+@@ -3831,6 +3838,8 @@ impl AgentPanel {
+                     .trim()
+                     .is_empty()
+             });
++            let has_editor_content =
++                has_editor_content || draft.read(cx).holds_content_unopened(cx);
+             // Only retarget the empty draft when the user is actively
+             // viewing it — that's the case where switching agents in the
+             // toolbar should replace the draft with one bound to the
+@@ -8514,6 +8523,8 @@ mod tests {
+ 
+     mod prefilled_prompt_tests;
+ 
++    mod unopened_draft_tests;
++
+     mod slash_command_button_tests;
+ 
+     mod slash_command_contract_tests;
+diff --git a/crates/agent_ui/src/agent_panel/tests/unopened_draft_tests.rs b/crates/agent_ui/src/agent_panel/tests/unopened_draft_tests.rs
+new file mode 100644
+index 0000000..c393550
+--- /dev/null
++++ b/crates/agent_ui/src/agent_panel/tests/unopened_draft_tests.rs
+@@ -0,0 +1,233 @@
++//! Zeo: New Thread while the panel's new thread is not open (Zed #66725).
++//!
++//! Wiring: inside `agent_panel.rs`'s `mod tests { .. }`, `mod unopened_draft_tests;` resolves
++//! to this file.
++
++use std::time::Duration;
++
++use acp_thread::LoadError;
++
++use super::prefilled_prompt_tests::setup_panel_in_workspace;
++use super::*;
++use crate::draft_prompt_store;
++use crate::test_support::FakeProcessAgentServer;
++use crate::thread_metadata_store::ThreadMetadata;
++
++fn an_agent() -> FakeProcessAgentServer {
++    FakeProcessAgentServer::new(StubAgentConnection::new)
++}
++
++/// Shows the panel's new thread on `agent`, watched the way `ensure_draft` does.
++fn open_new_thread(
++    panel: &Entity<AgentPanel>,
++    agent: &FakeProcessAgentServer,
++    cx: &mut VisualTestContext,
++) -> Entity<ConversationView> {
++    let draft = panel.update_in(cx, |panel, window, cx| {
++        panel.open_draft_with_server(Rc::new(agent.clone()), window, cx);
++        let draft = panel.draft_thread.clone().expect("the new thread");
++        panel.observe_draft_editor(&draft, cx);
++        draft
++    });
++    cx.run_until_parked();
++    draft
++}
++
++fn write(panel: &Entity<AgentPanel>, text: &str, cx: &mut VisualTestContext) {
++    let view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
++    view.update_in(cx, |view, window, cx| {
++        view.message_editor
++            .update(cx, |editor, cx| editor.set_text(text, window, cx));
++    });
++    cx.run_until_parked();
++}
++
++fn the_agent_dies(
++    draft: &Entity<ConversationView>,
++    agent: &FakeProcessAgentServer,
++    cx: &mut VisualTestContext,
++) {
++    agent.process().end_process();
++    let thread = draft.read_with(cx, |view, cx| view.root_thread(cx).expect("an open thread"));
++    thread.update(cx, |_, cx| {
++        cx.emit(AcpThreadEvent::LoadError(LoadError::Other(
++            "the process ended".into(),
++        )));
++    });
++    cx.run_until_parked();
++    draft.read_with(cx, |view, _| assert!(view.load_error().is_some()));
++}
++
++fn press_new_thread(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
++    panel.update_in(cx, |panel, window, cx| {
++        panel.new_thread(&NewThread, window, cx);
++    });
++    cx.run_until_parked();
++}
++
++/// The conversation on screen and what its composer says.
++fn on_screen(
++    panel: &Entity<AgentPanel>,
++    cx: &mut VisualTestContext,
++) -> (Entity<ConversationView>, String) {
++    panel.read_with(cx, |panel, cx| {
++        let view = panel.active_conversation_view().expect("a thread").clone();
++        if let Some(error) = view.read(cx).load_error() {
++            panic!("the thread did not open: {error}");
++        }
++        let composer = panel.active_thread_view(cx).expect("an open thread");
++        let text = composer.read(cx).message_editor.read(cx).text(cx);
++        (view, text)
++    })
++}
++
++#[gpui::test]
++async fn new_thread_opens_a_failed_new_thread_again_with_its_text(cx: &mut TestAppContext) {
++    let (panel, _workspace, mut cx) = setup_panel_in_workspace(cx).await;
++    let agent = an_agent();
++    let draft = open_new_thread(&panel, &agent, &mut cx);
++    write(&panel, "typed just before", &mut cx);
++    the_agent_dies(&draft, &agent, &mut cx);
++
++    press_new_thread(&panel, &mut cx);
++
++    let (shown, text) = on_screen(&panel, &mut cx);
++    assert_eq!(shown, draft, "the same thread, open again");
++    assert_eq!(text, "typed just before");
++    assert_eq!(agent.starts(), 2);
++    panel.read_with(&cx, |panel, _| {
++        assert_eq!(panel.draft_thread, Some(draft), "and still the new thread");
++    });
++}
++
++#[gpui::test]
++async fn new_thread_asks_an_agent_that_dies_at_once_one_time_for_each_press(
++    cx: &mut TestAppContext,
++) {
++    let (panel, _workspace, mut cx) = setup_panel_in_workspace(cx).await;
++    let agent = FakeProcessAgentServer::new(|| {
++        let process = StubAgentConnection::new();
++        process.end_process();
++        process
++    });
++    let draft = open_new_thread(&panel, &agent, &mut cx);
++    assert_eq!(agent.starts(), 1);
++    for presses in 1..=3 {
++        press_new_thread(&panel, &mut cx);
++        cx.executor().advance_clock(Duration::from_secs(60));
++        cx.run_until_parked();
++        assert_eq!(agent.starts(), 1 + presses);
++        draft.read_with(&cx, |view, _| assert!(view.load_error().is_some()));
++    }
++}
++
++#[gpui::test]
++async fn a_thread_with_messages_gives_its_place_to_a_new_one(cx: &mut TestAppContext) {
++    let (panel, _workspace, mut cx) = setup_panel_in_workspace(cx).await;
++    // What a restart left behind in Zed #66725: the agent had died before it wrote the session
++    // down, and the thread was also the panel's new thread.
++    let agent = FakeProcessAgentServer::new(|| {
++        let process = StubAgentConnection::new().with_supports_load_session(true);
++        process.set_next_load_error(anyhow!("Resource not found"));
++        process
++    });
++    let gone = acp_v2::SessionId::new("gone");
++    let failed = panel.update_in(&mut cx, |panel, window, cx| {
++        let work_dirs = panel.project.read(cx).default_path_list(cx);
++        let thread_id = ThreadId::new();
++        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
++            store.save(
++                ThreadMetadata {
++                    thread_id,
++                    session_id: Some(gone.clone()),
++                    agent_id: agent.agent_id(),
++                    title: None,
++                    title_override: None,
++                    updated_at: Utc::now(),
++                    created_at: Some(Utc::now()),
++                    interacted_at: None,
++                    worktree_paths: WorktreePaths::from_folder_paths(&work_dirs),
++                    remote_connection: None,
++                    archived: false,
++                },
++                cx,
++            );
++        });
++        panel.open_restored_thread_with_server(Rc::new(agent.clone()), gone.clone(), window, cx);
++        panel.restore_new_draft(thread_id, window, cx);
++        panel.draft_thread.clone().expect("the new thread")
++    });
++    cx.run_until_parked();
++    failed.read_with(&cx, |view, _| assert!(view.load_error().is_some()));
++
++    press_new_thread(&panel, &mut cx);
++
++    let (shown, _) = on_screen(&panel, &mut cx);
++    assert_ne!(shown, failed, "a new thread");
++    let thread_id = failed.read_with(&cx, |view, _| view.thread_id);
++    panel.read_with(&cx, |panel, cx| {
++        assert!(panel.retained_threads.contains_key(&thread_id));
++        let store = ThreadMetadataStore::global(cx).read(cx);
++        let row = store.entry(thread_id).expect("the old one stays listed");
++        assert_eq!(row.session_id, Some(gone));
++    });
++}
++
++#[gpui::test]
++async fn another_agent_leaves_a_failed_new_thread_its_text(cx: &mut TestAppContext) {
++    let (panel, _workspace, mut cx) = setup_panel_in_workspace(cx).await;
++    for still_starting in [false, true] {
++        let agent = an_agent();
++        let draft = open_new_thread(&panel, &agent, &mut cx);
++        write(&panel, "for the first agent", &mut cx);
++        the_agent_dies(&draft, &agent, &mut cx);
++
++        panel.update_in(&mut cx, |panel, window, cx| {
++            if still_starting {
++                panel.new_thread(&NewThread, window, cx);
++                assert!(draft.read(cx).load_error().is_none(), "it is starting");
++            }
++            panel.selected_agent = Agent::Stub;
++            panel.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
++            panel.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
++        });
++        cx.run_until_parked();
++
++        let (shown, text) = on_screen(&panel, &mut cx);
++        assert_ne!(shown, draft);
++        assert_eq!(text, "", "a thread of the other agent");
++        let thread_id = draft.read_with(&cx, |view, _| view.thread_id);
++        panel.read_with(&cx, |panel, cx| {
++            assert!(panel.retained_threads.contains_key(&thread_id));
++            assert_eq!(
++                draft_prompt_store::read(thread_id, cx),
++                Some(vec!["for the first agent".into()])
++            );
++        });
++    }
++}
++
++#[gpui::test]
++async fn a_failed_new_thread_is_written_down_without_its_session(cx: &mut TestAppContext) {
++    let (panel, workspace, mut cx) = setup_panel_in_workspace(cx).await;
++    let workspace_id = workspace.update(&mut cx, |workspace, _| {
++        workspace.set_random_database_id();
++        workspace.database_id().expect("just set")
++    });
++    panel.update(&mut cx, |panel, _| panel.workspace_id = Some(workspace_id));
++    let agent = an_agent();
++    let draft = open_new_thread(&panel, &agent, &mut cx);
++    the_agent_dies(&draft, &agent, &mut cx);
++
++    panel.update(&mut cx, |panel, cx| panel.serialize(cx));
++    cx.run_until_parked();
++
++    let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
++    let saved = read_serialized_panel(workspace_id, &kvp).expect("a saved panel");
++    let thread = saved.last_active_thread.expect("the thread on screen");
++    assert_eq!(thread.session_id, None);
++    assert_eq!(
++        thread.thread_id,
++        Some(draft.read_with(&cx, |view, _| view.thread_id))
++    );
++}
+diff --git a/crates/agent_ui/src/agent_panel/unopened_draft.rs b/crates/agent_ui/src/agent_panel/unopened_draft.rs
+new file mode 100644
+index 0000000..4b5bed3
+--- /dev/null
++++ b/crates/agent_ui/src/agent_panel/unopened_draft.rs
+@@ -0,0 +1,64 @@
++//! Zeo: the panel's new thread while it is not open (Zed #66725).
++//!
++//! The panel keeps one new thread at hand and New Thread shows it. It went on showing that one
++//! after it had failed to load, so the button did nothing.
++
++use gpui::{App, Context, Entity, Window};
++
++use super::{AgentPanel, SerializedActiveThread};
++use crate::AgentThreadSource;
++use crate::conversation_view::ConversationView;
++use crate::thread_metadata_store::ThreadMetadataStore;
++
++impl AgentPanel {
++    /// New Thread while the new thread at hand is not open. One that failed to load is opened
++    /// again, once for each time the user asks, in the same thread and with what was written in
++    /// it; one that is still starting is what the user asked for. Returns false when the caller
++    /// has to go on: a thread of another agent, or one with messages, gives its place to a new
++    /// one and keeps its content.
++    pub(super) fn show_unopened_draft(
++        &mut self,
++        focus: bool,
++        source: AgentThreadSource,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        let Some(draft) = self.draft_thread.clone() else {
++            return false;
++        };
++        let view = draft.read(cx);
++        let failed = view.load_error().is_some();
++        if !view.is_unopened_new_thread()
++            || *view.agent_key() != self.selected_agent
++            || (!failed && view.has_pending_selections())
++        {
++            return false;
++        }
++        if failed {
++            draft.update(cx, |view, cx| view.open_again(window, cx));
++        }
++        self.activate_draft(focus, source, window, cx);
++        true
++    }
++
++    /// What `serialize` writes for an active thread that is not open and has no session: the
++    /// thread itself, as for any draft.
++    pub(super) fn unopened_draft_state(
++        draft: &Entity<ConversationView>,
++        cx: &App,
++    ) -> SerializedActiveThread {
++        let view = draft.read(cx);
++        let metadata = ThreadMetadataStore::try_global(cx)
++            .and_then(|store| store.read(cx).entry(view.thread_id).cloned());
++        SerializedActiveThread {
++            session_id: None,
++            thread_id: Some(view.thread_id),
++            agent_type: view.agent_key().clone(),
++            title: metadata
++                .as_ref()
++                .and_then(|metadata| metadata.title.as_ref())
++                .map(|title| title.to_string()),
++            work_dirs: metadata.map(|metadata| metadata.folder_paths().serialize()),
++        }
++    }
++}
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 3e4d923..403d0b5 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -107,6 +107,7 @@ const TOKEN_THRESHOLD: u64 = 250;
+ pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
+ 
+ pub(crate) mod elicitation;
++mod empty_thread;
+ mod message_queue;
+ mod sent_history;
+ mod session_stats;
+@@ -1317,6 +1318,7 @@ impl ConversationView {
+             self.draft_prompt_persist_task.take();
+             self.recovery = Some(recovery);
+         }
++        self.leave_open_thread(cx);
+         let previous_request_elicitation_connection = self.request_elicitation_connection();
+         let next_request_elicitation_connection =
+             Self::request_elicitation_connection_for_state(&state);
+@@ -1556,7 +1558,7 @@ impl ConversationView {
+                 let tv = thread_view.read(cx);
+                 let thread = tv.thread.read(cx);
+                 (
+-                    Some(thread.session_id().clone()),
++                    tv.session_to_resume(cx),
+                     thread.work_dirs().cloned(),
+                     thread.title(),
+                 )
+@@ -1564,7 +1566,7 @@ impl ConversationView {
+             .or_else(|| {
+                 self.recovery.as_ref().map(|recovery| {
+                     (
+-                        Some(recovery.session_id.clone()),
++                        recovery.session_id.clone(),
+                         recovery.work_dirs.clone(),
+                         recovery.title.clone(),
+                     )
+@@ -1590,6 +1592,10 @@ impl ConversationView {
+ 
+         self.clear_resolved_request_elicitations(cx);
+         self.loading_status = None;
++        let initial_content = match &resume_session_id {
++            Some(_) => None,
++            None => self.input_for_new_session(cx),
++        };
+ 
+         let state = Self::initial_state(
+             self.agent.clone(),
+@@ -1599,7 +1605,7 @@ impl ConversationView {
+             work_dirs,
+             title,
+             self.project.clone(),
+-            None,
++            initial_content,
+             AgentThreadSource::AgentPanel,
+             // Explicit retries, including after a successful login, must reach the agent
+             // even if its last reported snapshot still says signed out.
+@@ -4877,6 +4883,8 @@ pub(crate) mod tests {
+ 
+     mod side_question_tests;
+ 
++    mod empty_thread_tests;
++
+     mod field_spelling_tests;
+ 
+     mod tool_card_display_tests;
+@@ -10299,6 +10307,10 @@ pub(crate) mod tests {
+                 setup_conversation_view(StubAgentServer::new(connection), cx).await;
+             let previous_view = active_thread(&conversation_view, cx);
+             let previous_thread = previous_view.read_with(cx, |view, _| view.thread.clone());
++            // Zeo: only a thread with messages goes back to its session.
++            previous_thread.update(cx, |thread, cx| {
++                thread.push_user_content_block(None, "Hello".into(), cx);
++            });
+             conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+             cx.run_until_parked();
+ 
+diff --git a/crates/agent_ui/src/conversation_view/empty_thread.rs b/crates/agent_ui/src/conversation_view/empty_thread.rs
+new file mode 100644
+index 0000000..63956dd
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/empty_thread.rs
+@@ -0,0 +1,102 @@
++//! Zeo: a thread without messages is started again, not resumed (Zed #63868, #66725).
++//!
++//! An agent writes a session down with its first message. The session of an empty thread that was
++//! reloaded, or whose agent had died, was asked for all the same: "Resource not found", on every
++//! Retry, and New Thread led back to that thread. An empty thread now gets a new session, and
++//! what was written in its composer goes along.
++
++use agent_client_protocol::v2::schema as acp_v2;
++use gpui::{App, Context, Entity, TaskExt as _, Window};
++use workspace::Workspace;
++
++use super::thread_view::ThreadView;
++use super::{ConversationView, stores_draft_prompt_in_kvp};
++use crate::{AgentInitialContent, draft_prompt_store};
++
++impl ThreadView {
++    /// The session to ask the agent for when this thread is opened again: none while the thread
++    /// is empty, unless the agent may have messages this thread does not show, from a history it
++    /// could not replay or a prompt it never confirmed.
++    pub(super) fn session_to_resume(&self, cx: &App) -> Option<acp_v2::SessionId> {
++        let thread = self.thread.read(cx);
++        let has_messages = !thread.is_draft_thread()
++            || self.history_unavailable
++            || thread.recoverable_submissions().next().is_some();
++        has_messages.then(|| thread.session_id().clone())
++    }
++
++    /// What is written in the composer and not sent.
++    fn unsent_input(&self, cx: &App) -> Vec<acp_v2::ContentBlock> {
++        let composer = self.message_editor.read(cx);
++        match self.thread.read(cx).draft_prompt() {
++            // Content the composer cannot edit: it only shows it.
++            Some(draft) if composer.editor().read(cx).read_only(cx) => draft.to_vec(),
++            _ => composer.draft_content_blocks_snapshot(cx),
++        }
++    }
++}
++
++impl ConversationView {
++    /// The thread on screen is about to go, because its agent did or to be opened again. What is
++    /// written in it is stored at once: the task that stores it a moment after the last key
++    /// would find no thread. An empty thread also lets go of its session, so that neither Retry
++    /// nor the next start of Zeo asks for it.
++    pub(super) fn leave_open_thread(&mut self, cx: &mut Context<Self>) {
++        let Some(view) = self.root_thread_view() else {
++            return;
++        };
++        let view = view.read(cx);
++        if view.session_to_resume(cx).is_none() {
++            self.root_session_id = None;
++        }
++        if !stores_draft_prompt_in_kvp(view.thread.read(cx)) {
++            return;
++        }
++        self.draft_prompt_persist_task = None;
++        let input = view.unsent_input(cx);
++        let stored = if input.is_empty() {
++            draft_prompt_store::delete(self.thread_id, cx)
++        } else {
++            draft_prompt_store::write(self.thread_id, &input, cx)
++        };
++        stored.detach_and_log_err(cx);
++    }
++
++    /// What is written in a thread that is opened again with a new session.
++    pub(super) fn input_for_new_session(&self, cx: &App) -> Option<AgentInitialContent> {
++        if self.recovery.is_some() {
++            // It brings the input itself.
++            return None;
++        }
++        let blocks = match self.root_thread_view() {
++            Some(view) => view.read(cx).unsent_input(cx),
++            None => draft_prompt_store::read(self.thread_id, cx)?,
++        };
++        (!blocks.is_empty()).then_some(AgentInitialContent::ContentBlock {
++            blocks,
++            auto_submit: false,
++        })
++    }
++
++    /// Whether this is a new thread that is not open: it is starting, or it failed to.
++    pub(crate) fn is_unopened_new_thread(&self) -> bool {
++        self.root_thread_view().is_none() && self.root_session_id.is_none()
++    }
++
++    /// Whether a thread that is not open holds something all the same: the session of a thread
++    /// with messages, or text that waits in the store.
++    pub(crate) fn holds_content_unopened(&self, cx: &App) -> bool {
++        self.root_thread_view().is_none()
++            && (self.root_session_id.is_some()
++                || draft_prompt_store::draft_has_user_content(
++                    self.thread_id,
++                    std::iter::empty::<&Entity<Workspace>>(),
++                    cx,
++                ))
++    }
++
++    /// Opens a thread that failed to load once more, on the process its agent has now.
++    pub(crate) fn open_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.reset(window, cx);
++    }
++}
+diff --git a/crates/agent_ui/src/conversation_view/tests/empty_thread_tests.rs b/crates/agent_ui/src/conversation_view/tests/empty_thread_tests.rs
+new file mode 100644
+index 0000000..dd8c0e1
+--- /dev/null
++++ b/crates/agent_ui/src/conversation_view/tests/empty_thread_tests.rs
+@@ -0,0 +1,113 @@
++//! Zeo: an empty thread is started again, not resumed, and what was written in it stays (Zed
++//! #63868, #66725).
++//!
++//! Wiring: inside `conversation_view.rs`'s `mod tests { .. }`, `mod empty_thread_tests;`
++//! resolves to this file.
++
++use super::*;
++use crate::draft_prompt_store;
++use crate::test_support::FakeProcessAgentServer;
++
++/// Like the real ones, it does not know the session of a thread without messages.
++fn an_agent(reported_activity: bool) -> FakeProcessAgentServer {
++    FakeProcessAgentServer::new(move || {
++        let process = StubAgentConnection::new()
++            .with_supports_load_session(true)
++            .with_receipt_submissions(reported_activity);
++        process.set_next_load_error(anyhow!("Resource not found"));
++        process
++    })
++}
++
++fn write(view: &Entity<ConversationView>, text: &str, cx: &mut VisualTestContext) {
++    message_editor(view, cx).update_in(cx, |editor, window, cx| {
++        editor.set_text(text, window, cx);
++    });
++    // Less than `DRAFT_PROMPT_PERSIST_DEBOUNCE`: nothing has stored the text yet.
++    cx.run_until_parked();
++}
++
++fn session_and_text(
++    view: &Entity<ConversationView>,
++    cx: &mut VisualTestContext,
++) -> (acp_v2::SessionId, String) {
++    view.read_with(cx, |view, cx| {
++        if let Some(error) = view.load_error() {
++            panic!("the thread did not open: {error}");
++        }
++        let view = view.active_thread().expect("an open thread").read(cx);
++        let session_id = view.thread.read(cx).session_id().clone();
++        (session_id, view.message_editor.read(cx).text(cx))
++    })
++}
++
++fn retry(view: &Entity<ConversationView>, cx: &mut VisualTestContext) {
++    view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn reloading_an_empty_thread_starts_a_new_session_with_its_text(cx: &mut TestAppContext) {
++    init_test(cx);
++    for reported_activity in [false, true] {
++        let agent = an_agent(reported_activity);
++        let (view, cx) = setup_conversation_view(agent.clone(), cx).await;
++        write(&view, "half a question", cx);
++        let (old_session, _) = session_and_text(&view, cx);
++
++        retry(&view, cx);
++
++        let (session, text) = session_and_text(&view, cx);
++        assert_ne!(session, old_session);
++        assert_eq!(text, "half a question");
++        assert_eq!(agent.starts(), 2);
++    }
++}
++
++#[gpui::test]
++async fn an_empty_thread_whose_agent_died_starts_again_with_its_text(cx: &mut TestAppContext) {
++    init_test(cx);
++    for reported_activity in [false, true] {
++        let agent = an_agent(reported_activity);
++        let (view, cx) = setup_conversation_view(agent.clone(), cx).await;
++        write(&view, "typed just before", cx);
++        let (old_session, _) = session_and_text(&view, cx);
++
++        agent.process().end_process();
++        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
++        thread.update(cx, |_, cx| {
++            cx.emit(AcpThreadEvent::LoadError(LoadError::Other(
++                "the process ended".into(),
++            )));
++        });
++        cx.run_until_parked();
++
++        let thread_id = view.read_with(cx, |view, _| {
++            assert!(view.load_error().is_some());
++            assert_eq!(view.root_session_id, None, "nobody may ask for it");
++            view.thread_id
++        });
++        assert_eq!(
++            cx.update(|_, cx| draft_prompt_store::read(thread_id, cx)),
++            Some(vec!["typed just before".into()]),
++            "it outlives a restart of Zeo too"
++        );
++
++        retry(&view, cx);
++
++        let (session, text) = session_and_text(&view, cx);
++        assert_ne!(session, old_session);
++        assert_eq!(text, "typed just before");
++    }
++}
++
++#[gpui::test]
++async fn a_thread_the_agent_could_not_replay_goes_back_to_its_session(cx: &mut TestAppContext) {
++    init_test(cx);
++    let (view, cx) = setup_conversation_view(an_agent(false), cx).await;
++    active_thread(&view, cx).update(cx, |view, cx| {
++        assert_eq!(view.session_to_resume(cx), None);
++        view.history_unavailable = true;
++        assert_eq!(view.session_to_resume(cx), Some(view.session_id.clone()));
++    });
++}
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index dc7265e..057af70 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -94,7 +94,8 @@ pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_se
+ const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
+ 
+ pub(super) struct ThreadRecovery {
+-    pub session_id: acp_v2::SessionId,
++    /// None for a thread without messages, which gets a new session.
++    pub session_id: Option<acp_v2::SessionId>,
+     pub work_dirs: Option<PathList>,
+     pub title: Option<SharedString>,
+     pub submissions: Vec<SavedSubmission>,
+@@ -1096,7 +1097,7 @@ impl ThreadView {
+             editor.draft_content_blocks_snapshot(cx)
+         };
+         Some(ThreadRecovery {
+-            session_id: thread.session_id().clone(),
++            session_id: self.session_to_resume(cx),
+             work_dirs: thread.work_dirs().cloned(),
+             title: thread.title(),
+             submissions: thread

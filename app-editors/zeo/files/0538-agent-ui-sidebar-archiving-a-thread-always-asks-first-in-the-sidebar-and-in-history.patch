@@ -1,0 +1,2054 @@
+From 05d3f85674c96c99d99d1168b3aea095a03173e3 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:15:08 -0300
+Subject: [PATCH] agent_ui, sidebar: archiving a thread always asks first, in
+ the sidebar and in History
+
+One click on a row's archive button, or its shortcut, took a thread out of the list with no
+question (operator, 2026-12-22). Only a thread with work running asked, since 2026-11-23, and only
+in the Threads Sidebar: History archived it unasked and left its turn running.
+
+Now the sidebar's button, menu and shortcut and History's button and shortcut ask the same
+question: the thread's title, and that it goes to History and can come back from there.
+`agent.confirm_archive` is "always", the default, or "when_running", with a row on AI > General
+under the one for sub-threads.
+
+Decided here:
+
+- A thread with work running keeps its stronger warning whatever the setting says, and History
+  gives it too: "Archive" stops the turn there as it does in the sidebar. What counts as working is
+  what a row of the sidebar shows as working. A thread that starts to work while the plain question
+  is open gets the warning after the answer.
+- An empty draft never asks. Discarding a draft from the sidebar is not archiving, and is as it was.
+- "Archive" has the focus, as in the warning and in the approved drawing: Enter archives after the
+  question, not instead of it. "Keep It" is a cancel button by its kind and not by its label, so
+  Escape answers it in every language, in a native dialog and now in the warning too.
+- The title is cut at 160 characters and escaped, because Zeo's dialog reads Markdown.
+- `ArchiveQuestionSettings` reads the key, so `AgentSettings`, which Zed's tests build whole, needs
+  no new field.
+- The sidebar's part leaves sidebar.rs for a module of its own.
+
+No action archives several threads at once, so no question has a count.
+
+The warning's text was in English in every language and is translated with the rest: the dialogs in
+sixteen languages here, the Settings row in 0539. Drafts, not reviewed by a native speaker.
+---
+
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index ad5c183..4cdb4c9 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1277,6 +1277,11 @@
+       // "drill_in": only parents; double-clicking one lists its sub-threads in the sidebar.
+       "sub_threads": "nested",
+     },
++    // When archiving a thread asks first, in the Threads Sidebar and in History (Zeo):
++    // "always": every time;
++    // "when_running": only while the thread still has work running.
++    // An empty draft never asks.
++    "confirm_archive": "always",
+     // Default fixed width when the agent panel is docked to the left or right and
+     // `flexible` is false.
+     "default_width": 640,
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 4b16b65..6471d5e 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -84,6 +84,8 @@ pub mod thread_description_modal;
+ mod thread_import;
+ pub mod thread_metadata_store;
+ pub mod thread_organization;
++// Zeo 0538: archiving a thread asks first, in the sidebar and in History.
++pub mod archive_question;
+ pub mod thread_tag_filter;
+ pub mod thread_tags_picker;
+ pub mod thread_worktree_archive;
+diff --git a/crates/agent_ui/src/archive_question.rs b/crates/agent_ui/src/archive_question.rs
+new file mode 100644
+index 0000000..b240cc9
+--- /dev/null
++++ b/crates/agent_ui/src/archive_question.rs
+@@ -0,0 +1,213 @@
++//! Archiving a thread asks first (Zeo; operator, 2026-12-22): a click on a row's archive button,
++//! or its shortcut, took the thread out of the list with no question, and only a thread with work
++//! running asked (2026-11-23).
++//!
++//! The question is one, wherever the thread is archived from: the Threads Sidebar's row button,
++//! menu and shortcut, and History's button and shortcut. `agent.confirm_archive` limits it to
++//! threads with work running, which keep their stronger warning whatever the setting says.
++
++use std::future::Future;
++
++use acp_thread::subagent_rows::{ChildActivity, any_child_active};
++use acp_thread::{AcpThread, ThreadStatus};
++use gpui::{App, Entity, PromptButton, PromptLevel, SharedString, Window};
++use markdown::Markdown;
++use settings::{ConfirmArchive, RegisterSetting, Settings, SettingsContent};
++use util::truncate_and_trailoff;
++use workspace::{Workspace, WorkspaceSettings};
++use zeo_i18n::t;
++
++use crate::conversation_view::ConversationView;
++use crate::thread_metadata_store::ThreadId;
++use crate::{AgentPanel, draft_prompt_store};
++
++/// The longest title the question shows, in characters: a whole first message as the title would
++/// push the buttons out of a small window.
++const TITLE_MAX_CHARS: usize = 160;
++
++/// The answer that archives, by its place in [`answers`].
++const ARCHIVE: usize = 0;
++
++/// `agent.confirm_archive`, read apart from `AgentSettings` so the setting needs no field in Zed's
++/// settings struct (and none in the tests that build it whole).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, RegisterSetting)]
++pub struct ArchiveQuestionSettings {
++    pub confirm: ConfirmArchive,
++}
++
++impl Settings for ArchiveQuestionSettings {
++    fn from_settings(content: &SettingsContent) -> Self {
++        let confirm = content
++            .agent
++            .as_ref()
++            .and_then(|agent| agent.confirm_archive)
++            .unwrap_or_default();
++        Self { confirm }
++    }
++}
++
++/// What still runs in a working thread, which the warning names: its subagents' work first, then
++/// its background tasks', then its own turn (story 064, R4.3).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WorkRunning {
++    Subagents,
++    Tasks,
++    Turn,
++}
++
++/// What is asked before a thread is archived.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum ArchiveQuestion {
++    /// Nothing runs in the thread: its title, and where it goes.
++    AtRest { title: SharedString },
++    /// Something still runs in it: what, and what archiving stops.
++    Working(WorkRunning),
++}
++
++impl ArchiveQuestion {
++    /// The question for a thread with nothing running; `None` when the setting leaves it unasked.
++    pub fn at_rest(title: SharedString, cx: &App) -> Option<Self> {
++        match ArchiveQuestionSettings::get_global(cx).confirm {
++            ConfirmArchive::Always => Some(Self::AtRest { title }),
++            ConfirmArchive::WhenRunning => None,
++        }
++    }
++
++    /// Asks, and resolves to whether to archive. "Archive" has the focus, so Enter takes it, as it
++    /// has in the warning since 2026-11-23; Escape answers "Keep It", and a window that closes
++    /// with the question open keeps the thread too.
++    pub fn ask(&self, window: &mut Window, cx: &mut App) -> impl Future<Output = bool> + use<> {
++        let (level, title, detail) = match self {
++            Self::AtRest { title } => (
++                PromptLevel::Info,
++                t!("archive-question-title"),
++                rest_detail(title, prompt_reads_markdown(cx)),
++            ),
++            Self::Working(work) => (
++                PromptLevel::Warning,
++                t!("archive-working-title"),
++                working_detail(*work),
++            ),
++        };
++        let answer = window.prompt(level, &title, Some(&detail), &answers(), cx);
++        async move { matches!(answer.await, Ok(ARCHIVE)) }
++    }
++}
++
++/// The buttons, in the order the mockup draws them. "Keep It" is a cancel button, by its kind and
++/// not its label, so Escape answers it in every language and in a native dialog.
++fn answers() -> [PromptButton; 2] {
++    [
++        PromptButton::new(t!("archive-question-archive")),
++        PromptButton::cancel(t!("archive-question-keep")),
++    ]
++}
++
++/// The thread's title in quotes and, on the line under it, where the thread goes. Zeo's own dialog
++/// reads Markdown: a title such as `fix *args` would lose its characters there, and a plain line
++/// break would be drawn as a space.
++fn rest_detail(title: &str, markdown: bool) -> String {
++    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
++    let title = format!("\"{}\"", truncate_and_trailoff(&title, TITLE_MAX_CHARS));
++    let goes_to = t!("archive-question-detail");
++    if markdown {
++        let (title, goes_to) = (Markdown::escape(&title), Markdown::escape(&goes_to));
++        format!("{title}  \n{goes_to}")
++    } else {
++        format!("{title}\n{goes_to}")
++    }
++}
++
++fn working_detail(work: WorkRunning) -> String {
++    let reason = match work {
++        WorkRunning::Subagents => t!("archive-working-subagents"),
++        WorkRunning::Tasks => t!("archive-working-tasks"),
++        WorkRunning::Turn => t!("archive-working-turn"),
++    };
++    t!("archive-working-detail", reason = reason)
++}
++
++/// Whether the dialog is Zeo's own (`ui_prompt`), which reads its text as Markdown, or a native
++/// one, which shows it as it is.
++fn prompt_reads_markdown(cx: &App) -> bool {
++    cfg!(any(target_os = "linux", target_os = "freebsd"))
++        || !WorkspaceSettings::get_global(cx).use_system_prompts
++}
++
++/// What runs in `thread`, which is known to work.
++pub fn work_running(thread: &AcpThread, cx: &App) -> WorkRunning {
++    if any_child_active(thread, cx) != ChildActivity::None {
++        WorkRunning::Subagents
++    } else if has_background_tasks(thread) {
++        WorkRunning::Tasks
++    } else {
++        WorkRunning::Turn
++    }
++}
++
++/// By the agent's count or by its feed of tasks, as the sidebar's row counts them (§6.68): either
++/// one can miss a task the other reports.
++fn has_background_tasks(thread: &AcpThread) -> bool {
++    thread.background_task_count() > 0 || thread.tasks().iter().any(|task| task.status.is_running())
++}
++
++/// Every workspace of `workspace`'s window: a thread can run in a project that is not the one shown.
++fn window_workspaces(workspace: &Entity<Workspace>, cx: &App) -> Vec<Entity<Workspace>> {
++    workspace
++        .read(cx)
++        .multi_workspace()
++        .and_then(|multi_workspace| multi_workspace.upgrade())
++        .map(|multi_workspace| multi_workspace.read(cx).workspaces().cloned().collect())
++        .unwrap_or_else(|| vec![workspace.clone()])
++}
++
++/// The panel of `workspace`'s window that holds `thread_id` and what still runs in it, by the rule
++/// a Threads Sidebar row shows its status by, so History warns about the threads the sidebar would
++/// warn about. `None` when nothing runs or no panel holds the thread.
++pub(crate) fn working_thread(
++    workspace: &Entity<Workspace>,
++    thread_id: ThreadId,
++    cx: &App,
++) -> Option<(Entity<AgentPanel>, WorkRunning)> {
++    window_workspaces(workspace, cx)
++        .iter()
++        .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
++        .find_map(|panel| {
++            let views = panel.read(cx).conversation_views();
++            let view = views
++                .iter()
++                .find(|view| view.read(cx).parent_id() == thread_id)?;
++            let work = work_in_view(view.read(cx), cx)?;
++            Some((panel, work))
++        })
++}
++
++fn work_in_view(view: &ConversationView, cx: &App) -> Option<WorkRunning> {
++    let thread = view.root_thread_view()?.read(cx).thread.clone();
++    let thread = thread.read(cx);
++    let children = any_child_active(thread, cx);
++    let waits = view.root_thread_has_pending_tool_call(cx)
++        || view.root_thread_has_pending_elicitation(cx)
++        || children == ChildActivity::Waiting;
++    let runs = thread.status() != ThreadStatus::Idle
++        || children == ChildActivity::Running
++        || has_background_tasks(thread);
++    // A thread whose last turn failed is at rest, whatever it left behind, unless it waits.
++    (waits || (runs && !thread.had_error())).then(|| work_running(thread, cx))
++}
++
++/// Whether `thread_id` is a draft with nothing written in it, which is archived unasked.
++pub(crate) fn is_empty_draft(
++    workspace: Option<&Entity<Workspace>>,
++    thread_id: ThreadId,
++    cx: &App,
++) -> bool {
++    let workspaces = workspace
++        .map(|workspace| window_workspaces(workspace, cx))
++        .unwrap_or_default();
++    !draft_prompt_store::draft_has_user_content(thread_id, &workspaces, cx)
++}
++
++#[cfg(test)]
++#[path = "archive_question_tests.rs"]
++mod archive_question_tests;
+diff --git a/crates/agent_ui/src/archive_question_tests.rs b/crates/agent_ui/src/archive_question_tests.rs
+new file mode 100644
+index 0000000..66a643b
+--- /dev/null
++++ b/crates/agent_ui/src/archive_question_tests.rs
+@@ -0,0 +1,127 @@
++// Zeo 0538: what is asked before a thread is archived. Filter: `archive_question`. The two places
++// that ask have their own files: `threads_archive_view_question_tests` (History) and, in the
++// sidebar crate, `sidebar_archive_question_tests`.
++
++use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
++use markdown::parser::MarkdownEvent;
++use pretty_assertions::assert_eq;
++use settings::SettingsStore;
++
++use super::*;
++
++const GOES_TO_HISTORY: &str = "It goes to History and can come back from there.";
++
++#[test]
++fn archive_question_setting_asks_always_unless_told_otherwise() {
++    let read = |json: &str| {
++        let content: SettingsContent = serde_json_lenient::from_str(json).expect("parses");
++        ArchiveQuestionSettings::from_settings(&content).confirm
++    };
++    assert_eq!(read("{}"), ConfirmArchive::Always, "unset: always");
++    assert_eq!(
++        read(r#"{"agent":{"confirm_archive":"always"}}"#),
++        ConfirmArchive::Always
++    );
++    assert_eq!(
++        read(r#"{"agent":{"confirm_archive":"when_running"}}"#),
++        ConfirmArchive::WhenRunning
++    );
++}
++
++#[gpui::test]
++fn archive_question_of_a_thread_at_rest_follows_the_setting(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let store = SettingsStore::test(cx);
++        cx.set_global(store);
++        let question = |cx: &App| ArchiveQuestion::at_rest("Fix the parser".into(), cx);
++        assert_eq!(
++            question(cx),
++            Some(ArchiveQuestion::AtRest {
++                title: "Fix the parser".into()
++            }),
++            "default.json asks"
++        );
++        SettingsStore::update_global(cx, |store, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.agent.get_or_insert_default().confirm_archive =
++                    Some(ConfirmArchive::WhenRunning);
++            });
++        });
++        assert_eq!(question(cx), None);
++    });
++}
++
++/// `ui_prompt` answers Escape with the button that is a cancel button by its kind, and Enter with
++/// the first one.
++#[test]
++fn archive_question_escape_keeps_the_thread_in_any_language() {
++    let [archive, keep] = answers();
++    assert_eq!(archive.label(), "Archive");
++    assert!(!archive.is_cancel());
++    assert_eq!(keep.label(), "Keep It");
++    assert!(keep.is_cancel(), "a plain button would leave Escape dead");
++}
++
++/// The text of `source` as Zeo's own dialog draws it.
++fn drawn(source: String, cx: &mut TestAppContext) -> String {
++    let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
++    cx.run_until_parked();
++    markdown.read_with(cx, |markdown, _| {
++        let parsed = markdown.parsed_markdown_snapshot();
++        parsed
++            .events()
++            .iter()
++            .filter_map(|(range, event)| match event {
++                MarkdownEvent::Text => Some(parsed.source()[range.clone()].to_string()),
++                MarkdownEvent::SubstitutedText(text) => Some(text.clone()),
++                MarkdownEvent::HardBreak => Some("\n".to_string()),
++                MarkdownEvent::SoftBreak => Some(" ".to_string()),
++                _ => None,
++            })
++            .collect()
++    })
++}
++
++#[gpui::test]
++fn archive_question_draws_the_title_as_it_is_written(cx: &mut TestAppContext) {
++    for title in [
++        "Fix the parser",
++        "fix *args and **kwargs",
++        "# 1. [link](x) <b>bold</b> `code` ~~no~~",
++        "it's \"quoted\"... -- and C:\\new\\thing",
++        "Corrigir a conta 2 · análise",
++    ] {
++        let plain = format!("\"{title}\"\n{GOES_TO_HISTORY}");
++        assert_eq!(rest_detail(title, false), plain, "a native dialog");
++        assert_eq!(drawn(rest_detail(title, true), cx), plain, "Zeo's dialog");
++    }
++}
++
++/// A thread is named by its first message until it gets a title, and that can be a page long.
++#[test]
++fn archive_question_shows_a_long_title_on_one_line_and_cut() {
++    let title = format!("first line\n\tsecond line {}", "word ".repeat(200));
++    let detail = rest_detail(&title, false);
++    let (shown, goes_to) = detail.split_once('\n').expect("two lines");
++    assert_eq!(goes_to, GOES_TO_HISTORY);
++    assert!(shown.starts_with("\"first line second line word"));
++    assert!(shown.ends_with("…\""), "{shown}");
++    assert_eq!(shown.chars().count(), TITLE_MAX_CHARS + 3);
++}
++
++#[test]
++fn archive_question_warning_names_what_still_runs() {
++    for (work, reason) in [
++        (WorkRunning::Subagents, "This thread has running subagents"),
++        (WorkRunning::Tasks, "This thread has running tasks"),
++        (WorkRunning::Turn, "This thread is still working"),
++    ] {
++        assert_eq!(
++            working_detail(work),
++            format!(
++                "{reason}. Archiving stops its current turn; work it started in the background \
++                 may keep running until the agent ends it."
++            )
++        );
++    }
++}
+diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
+index 86c5f88..00f3efc 100644
+--- a/crates/agent_ui/src/threads_archive_view.rs
++++ b/crates/agent_ui/src/threads_archive_view.rs
+@@ -514,7 +514,7 @@ impl ThreadsArchiveView {
+     fn archive_selected_thread(
+         &mut self,
+         _: &ArchiveSelectedThread,
+-        _window: &mut Window,
++        window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
+         let Some(ix) = self.selection else { return };
+@@ -526,7 +526,8 @@ impl ThreadsArchiveView {
+             return;
+         }
+ 
+-        self.archive_thread(thread.thread_id, cx);
++        let thread = thread.clone();
++        self.archive_thread_or_ask(&thread, window, cx);
+     }
+ 
+     fn unarchive_thread(
+@@ -855,9 +856,9 @@ impl ThreadsArchiveView {
+                                 }
+                             })
+                             .on_click({
+-                                let thread_id = thread.thread_id;
+-                                cx.listener(move |this, _, _, cx| {
+-                                    this.archive_thread(thread_id, cx);
++                                let thread = thread.clone();
++                                cx.listener(move |this, _, window, cx| {
++                                    this.archive_thread_or_ask(&thread, window, cx);
+                                     cx.stop_propagation();
+                                 })
+                             }),
+@@ -2461,3 +2462,11 @@ mod threads_archive_view_tags_tests;
+ #[cfg(test)]
+ #[path = "threads_archive_view_unicode_tests.rs"]
+ mod threads_archive_view_unicode_tests;
++
++// Zeo 0538: asks before a thread is archived from here.
++#[path = "threads_archive_view_question.rs"]
++mod threads_archive_view_question;
++
++#[cfg(test)]
++#[path = "threads_archive_view_question_tests.rs"]
++mod threads_archive_view_question_tests;
+diff --git a/crates/agent_ui/src/threads_archive_view_question.rs b/crates/agent_ui/src/threads_archive_view_question.rs
+new file mode 100644
+index 0000000..9687d76
+--- /dev/null
++++ b/crates/agent_ui/src/threads_archive_view_question.rs
+@@ -0,0 +1,75 @@
++//! History asks before it archives (Zeo 0538), as the Threads Sidebar does: `archive_question` has
++//! the question; here is what the two places of History that archive, a row's button and the
++//! shortcut, do with the answer.
++
++use gpui::{Context, TaskExt as _, Window};
++
++use super::{ArchiveListItem, ThreadsArchiveView};
++use crate::archive_question::{ArchiveQuestion, is_empty_draft, working_thread};
++use crate::thread_metadata_store::{ThreadId, ThreadMetadata};
++
++impl ThreadsArchiveView {
++    pub(super) fn archive_thread_or_ask(
++        &mut self,
++        thread: &ThreadMetadata,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let thread_id = thread.thread_id;
++        let workspace = self.workspace.upgrade();
++        let working = workspace
++            .as_ref()
++            .and_then(|workspace| working_thread(workspace, thread_id, cx));
++        let question = match &working {
++            Some((_, work)) => Some(ArchiveQuestion::Working(*work)),
++            None if thread.is_draft() && is_empty_draft(workspace.as_ref(), thread_id, cx) => None,
++            None => ArchiveQuestion::at_rest(thread.display_title(), cx),
++        };
++        let Some(question) = question else {
++            return self.archive_thread(thread_id, cx);
++        };
++
++        let was_selected = self.selection.is_some() && self.selection == self.index_of(thread_id);
++        let answer = question.ask(window, cx);
++        let thread = thread.clone();
++        cx.spawn_in(window, async move |this, cx| {
++            let confirmed = answer.await;
++            this.update_in(cx, |this, window, cx| {
++                // The dialog took the focus, and a list without the focus drops its selection:
++                // put it back, so the next key still acts on the row the operator was on.
++                if was_selected && this.selection.is_none() {
++                    this.selection = this.index_of(thread_id);
++                    cx.notify();
++                }
++                let Some((panel, _)) = working else {
++                    // It may have started working while the question was open.
++                    let starts_working = this.workspace.upgrade().is_some_and(|workspace| {
++                        working_thread(&workspace, thread_id, cx).is_some()
++                    });
++                    match (confirmed, starts_working) {
++                        (false, _) => {}
++                        (true, true) => this.archive_thread_or_ask(&thread, window, cx),
++                        (true, false) => this.archive_thread(thread_id, cx),
++                    }
++                    return;
++                };
++                log::info!(
++                    "agent_ui event=archive_running_thread thread_id={} outcome={}",
++                    thread_id.to_key_string(),
++                    if confirmed { "archived" } else { "kept" }
++                );
++                if confirmed {
++                    panel.update(cx, |panel, cx| panel.cancel_thread(&thread_id, cx));
++                    this.archive_thread(thread_id, cx);
++                }
++            })
++        })
++        .detach_and_log_err(cx);
++    }
++
++    fn index_of(&self, thread_id: ThreadId) -> Option<usize> {
++        self.items.iter().position(|item| {
++            matches!(item, ArchiveListItem::Entry { thread, .. } if thread.thread_id == thread_id)
++        })
++    }
++}
+diff --git a/crates/agent_ui/src/threads_archive_view_question_tests.rs b/crates/agent_ui/src/threads_archive_view_question_tests.rs
+new file mode 100644
+index 0000000..d1f4024
+--- /dev/null
++++ b/crates/agent_ui/src/threads_archive_view_question_tests.rs
+@@ -0,0 +1,372 @@
++// Zeo 0538: History asks before it archives, as the sidebar does. Filter:
++// `threads_archive_view_question`.
++//
++// The view is the root of a window of its own, so its rows are painted and the button is clicked
++// where it is drawn; the workspace whose threads it lists, with a real agent panel, is in another.
++//
++// Hostile halves first: "Keep It" must leave the thread, the turn and the selected row alone.
++
++use std::cell::RefCell;
++use std::path::Path;
++use std::rc::Rc;
++
++use acp_thread::{StubAgentConnection, ThreadStatus};
++use agent_client_protocol::v2::schema as acp;
++use chrono::Utc;
++use fs::FakeFs;
++use gpui::{
++    AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Modifiers,
++    PromptResponse, Render, TestAppContext, UpdateGlobal as _, VisualTestContext, WeakEntity,
++    Window, div, prelude::*,
++};
++use pretty_assertions::assert_eq;
++use project::Project;
++use serde_json::json;
++use settings::{ConfirmArchive, SettingsStore};
++use workspace::{MultiWorkspace, PathList};
++
++use super::{ArchiveListItem, ThreadsArchiveView};
++use crate::test_support::{
++    active_thread_id, open_draft_with_connection, open_thread_with_connection, send_message,
++    type_draft_prompt,
++};
++use crate::thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore, WorktreePaths};
++use crate::{AgentPanel, ArchiveSelectedThread};
++
++const PROJECT: &str = "/project-a";
++const AT_REST: &str = "Archive this thread?";
++const WORKING: &str = "Archive a thread that is still working?";
++
++struct Rig {
++    view: Entity<ThreadsArchiveView>,
++    panel: Entity<AgentPanel>,
++    /// The window of the workspace, where the agent panel lives.
++    workspace_cx: VisualTestContext,
++}
++
++async fn rig(
++    confirm: Option<ConfirmArchive>,
++    cx: &mut TestAppContext,
++) -> (Rig, &mut VisualTestContext) {
++    crate::test_support::init_test(cx);
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(PROJECT, json!({ "src": {} })).await;
++    cx.update(|cx| {
++        <dyn fs::Fs>::set_global(fs.clone(), cx);
++        language_model::LanguageModelRegistry::test(cx);
++        agent::ThreadStore::init_global(cx);
++        ThreadMetadataStore::init_global(cx);
++        SettingsStore::update_global(cx, |store, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.agent.get_or_insert_default().confirm_archive = confirm;
++            });
++        });
++    });
++    let project = Project::test(fs, [Path::new(PROJECT)], cx).await;
++    let (multi_workspace, workspace_cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++    let workspace = multi_workspace.read_with(workspace_cx, |multi, _| multi.workspace().clone());
++    let panel = workspace.update_in(workspace_cx, |workspace, window, cx| {
++        let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
++        workspace.add_panel(panel.clone(), window, cx);
++        panel
++    });
++    let workspace_cx = workspace_cx.clone();
++    let (view, cx) = cx.add_window_view(|window, cx| {
++        ThreadsArchiveView::new(
++            workspace.downgrade(),
++            WeakEntity::new_invalid(),
++            WeakEntity::new_invalid(),
++            window,
++            cx,
++        )
++    });
++    cx.run_until_parked();
++    (
++        Rig {
++            view,
++            panel,
++            workspace_cx,
++        },
++        cx,
++    )
++}
++
++/// A thread at rest that no panel holds, created `age_minutes` ago.
++fn saved_thread(title: &str, age_minutes: i64, cx: &mut VisualTestContext) -> ThreadId {
++    let created = Utc::now() - chrono::Duration::minutes(age_minutes);
++    let thread_id = ThreadId::new();
++    let metadata = ThreadMetadata {
++        thread_id,
++        session_id: Some(acp::SessionId::new(thread_id.to_key_string())),
++        agent_id: agent::ZED_AGENT_ID.clone(),
++        title: Some(title.to_string().into()),
++        title_override: None,
++        updated_at: created,
++        created_at: Some(created),
++        interacted_at: None,
++        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[Path::new(PROJECT)])),
++        remote_connection: None,
++        archived: false,
++    };
++    cx.update(|_, cx| {
++        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))
++    });
++    cx.run_until_parked();
++    thread_id
++}
++
++fn is_archived(thread_id: ThreadId, cx: &mut VisualTestContext) -> bool {
++    cx.update(|_, cx| {
++        ThreadMetadataStore::global(cx)
++            .read(cx)
++            .entry(thread_id)
++            .expect("the thread is known")
++            .archived
++    })
++}
++
++impl Rig {
++    fn index(&self, thread_id: ThreadId, cx: &mut VisualTestContext) -> usize {
++        self.view.read_with(cx, |view, _| {
++            view.items
++                .iter()
++                .position(|item| {
++                    matches!(item, ArchiveListItem::Entry { thread, .. }
++                        if thread.thread_id == thread_id)
++                })
++                .expect("History lists the thread")
++        })
++    }
++
++    /// Points at the row, which shows its button, and clicks it.
++    fn click_archive(&self, thread_id: ThreadId, cx: &mut VisualTestContext) {
++        let index = self.index(thread_id, cx);
++        self.view.update(cx, |view, cx| {
++            view.hovered_index = Some(index);
++            cx.notify();
++        });
++        cx.run_until_parked();
++        let button = cx.debug_bounds("ICON-Archive").expect("the row's button");
++        cx.simulate_click(button.center(), Modifiers::none());
++        cx.run_until_parked();
++    }
++
++    fn select(&self, thread_id: ThreadId, cx: &mut VisualTestContext) {
++        let index = self.index(thread_id, cx);
++        self.view.update_in(cx, |view, window, cx| {
++            view.focus_handle.clone().focus(window, cx);
++            view.selection = Some(index);
++            cx.notify();
++        });
++        cx.run_until_parked();
++    }
++
++    fn selected(&self, cx: &mut VisualTestContext) -> Option<ThreadId> {
++        self.view.read_with(cx, |view, _| {
++            match view.selection.and_then(|ix| view.items.get(ix)) {
++                Some(ArchiveListItem::Entry { thread, .. }) => Some(thread.thread_id),
++                _ => None,
++            }
++        })
++    }
++
++    /// A thread the panel holds, its turn still running unless `end_turn`.
++    fn live_thread(&mut self, end_turn: bool) -> ThreadId {
++        let connection = StubAgentConnection::new();
++        open_thread_with_connection(&self.panel, connection.clone(), &mut self.workspace_cx);
++        send_message(&self.panel, &mut self.workspace_cx);
++        if end_turn {
++            let session = crate::test_support::active_session_id(&self.panel, &self.workspace_cx);
++            connection.end_turn(
++                session,
++                agent_client_protocol::v1::schema::StopReason::EndTurn,
++            );
++        }
++        self.workspace_cx.run_until_parked();
++        active_thread_id(&self.panel, &self.workspace_cx)
++    }
++
++    fn turn_status(&mut self) -> ThreadStatus {
++        self.panel.read_with(&self.workspace_cx, |panel, cx| {
++            panel
++                .active_agent_thread(cx)
++                .expect("the live thread")
++                .read(cx)
++                .status()
++        })
++    }
++}
++
++fn question(cx: &mut VisualTestContext) -> Option<String> {
++    cx.pending_prompt().map(|(title, _)| title)
++}
++
++#[gpui::test]
++async fn threads_archive_view_question_the_button_asks_and_the_answer_decides(
++    cx: &mut TestAppContext,
++) {
++    let (rig, cx) = rig(None, cx).await;
++    let thread = saved_thread("Fix the parser", 1, cx);
++
++    rig.click_archive(thread, cx);
++    let (title, detail) = cx.pending_prompt().expect("the button asks");
++    assert_eq!(title, AT_REST);
++    assert!(detail.contains("Fix the parser"), "{detail}");
++    assert!(!is_archived(thread, cx), "nothing before the answer");
++    cx.simulate_prompt_answer("Keep It");
++    cx.run_until_parked();
++    assert!(!is_archived(thread, cx));
++
++    rig.click_archive(thread, cx);
++    cx.simulate_prompt_answer("Archive");
++    cx.run_until_parked();
++    assert!(is_archived(thread, cx));
++}
++
++#[gpui::test]
++async fn threads_archive_view_question_only_if_running_leaves_a_thread_at_rest_unasked(
++    cx: &mut TestAppContext,
++) {
++    let (rig, cx) = rig(Some(ConfirmArchive::WhenRunning), cx).await;
++    let thread = saved_thread("Fix the parser", 1, cx);
++    rig.click_archive(thread, cx);
++    assert_eq!(question(cx), None);
++    assert!(is_archived(thread, cx));
++}
++
++/// Whatever the setting says; and archiving stops the turn, as the warning says it does.
++#[gpui::test]
++async fn threads_archive_view_question_a_working_thread_is_warned_about(cx: &mut TestAppContext) {
++    let (mut rig, cx) = rig(Some(ConfirmArchive::WhenRunning), cx).await;
++    let thread = rig.live_thread(false);
++    assert_eq!(rig.turn_status(), ThreadStatus::Generating, "precondition");
++
++    rig.click_archive(thread, cx);
++    let (title, detail) = cx.pending_prompt().expect("a working thread asks");
++    assert_eq!(title, WORKING);
++    assert_eq!(
++        detail,
++        "This thread is still working. Archiving stops its current turn; work it started in the \
++         background may keep running until the agent ends it."
++    );
++    cx.simulate_prompt_answer("Keep It");
++    cx.run_until_parked();
++    assert!(!is_archived(thread, cx));
++    assert_eq!(rig.turn_status(), ThreadStatus::Generating, "kept whole");
++
++    rig.click_archive(thread, cx);
++    cx.simulate_prompt_answer("Archive");
++    cx.run_until_parked();
++    assert!(is_archived(thread, cx));
++    assert_eq!(rig.turn_status(), ThreadStatus::Idle, "the turn stopped");
++}
++
++/// The answer can come long after the click.
++#[gpui::test]
++async fn threads_archive_view_question_a_thread_that_starts_working_meanwhile_is_warned_about(
++    cx: &mut TestAppContext,
++) {
++    let (mut rig, cx) = rig(None, cx).await;
++    let thread = rig.live_thread(true);
++    rig.click_archive(thread, cx);
++    assert_eq!(question(cx).as_deref(), Some(AT_REST));
++
++    send_message(&rig.panel, &mut rig.workspace_cx);
++    assert_eq!(rig.turn_status(), ThreadStatus::Generating, "precondition");
++    cx.simulate_prompt_answer("Archive");
++    cx.run_until_parked();
++    assert!(!is_archived(thread, cx), "not on the first answer");
++    assert_eq!(question(cx).as_deref(), Some(WORKING));
++}
++
++#[gpui::test]
++async fn threads_archive_view_question_an_empty_draft_never_asks(cx: &mut TestAppContext) {
++    let (mut rig, cx) = rig(None, cx).await;
++    open_draft_with_connection(
++        &rig.panel,
++        StubAgentConnection::new(),
++        &mut rig.workspace_cx,
++    );
++    let draft = active_thread_id(&rig.panel, &rig.workspace_cx);
++    cx.run_until_parked();
++
++    type_draft_prompt(&rig.panel, "a few words", &mut rig.workspace_cx);
++    rig.click_archive(draft, cx);
++    assert_eq!(
++        question(cx).as_deref(),
++        Some(AT_REST),
++        "one with text in it asks"
++    );
++    cx.simulate_prompt_answer("Keep It");
++    cx.run_until_parked();
++
++    type_draft_prompt(&rig.panel, "", &mut rig.workspace_cx);
++    rig.click_archive(draft, cx);
++    assert_eq!(question(cx), None);
++    assert!(is_archived(draft, cx));
++}
++
++/// Zeo's own dialog takes the focus, as this one does; the test platform's never does.
++struct FocusedPrompt {
++    focus_handle: FocusHandle,
++}
++
++impl EventEmitter<PromptResponse> for FocusedPrompt {}
++
++impl Focusable for FocusedPrompt {
++    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
++        self.focus_handle.clone()
++    }
++}
++
++impl Render for FocusedPrompt {
++    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
++        div().track_focus(&self.focus_handle)
++    }
++}
++
++/// The list drops its selection when it loses the focus. With a question at each archive, the
++/// shortcut would have worked once: the next press had no row to act on.
++#[gpui::test]
++async fn threads_archive_view_question_the_shortcut_keeps_its_row_selected(
++    cx: &mut TestAppContext,
++) {
++    let (rig, cx) = rig(None, cx).await;
++    let older = saved_thread("Older", 20, cx);
++    let newer = saved_thread("Newer", 10, cx);
++    let open: Rc<RefCell<Option<Entity<FocusedPrompt>>>> = Rc::default();
++    cx.update(|_, cx| {
++        let open = open.clone();
++        cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
++            let prompt = cx.new(|cx| FocusedPrompt {
++                focus_handle: cx.focus_handle(),
++            });
++            *open.borrow_mut() = Some(prompt.clone());
++            handle.with_view(prompt, window, cx)
++        });
++    });
++    let answer = |index: usize, cx: &mut VisualTestContext| {
++        let prompt = open.borrow_mut().take().expect("the shortcut asks");
++        prompt.update(cx, |_, cx| cx.emit(PromptResponse(index)));
++        cx.run_until_parked();
++    };
++
++    rig.select(newer, cx);
++    cx.dispatch_action(ArchiveSelectedThread);
++    cx.run_until_parked();
++    answer(1, cx);
++    assert!(!is_archived(newer, cx));
++    assert_eq!(rig.selected(cx), Some(newer), "Keep It: the same row");
++
++    cx.dispatch_action(ArchiveSelectedThread);
++    cx.run_until_parked();
++    answer(0, cx);
++    assert!(is_archived(newer, cx));
++    assert_eq!(
++        rig.selected(cx),
++        Some(newer),
++        "Archive: as with no question"
++    );
++    assert!(!is_archived(older, cx));
++}
+diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
+index 92f8202..bac5e7f 100644
+--- a/crates/settings_content/src/agent.rs
++++ b/crates/settings_content/src/agent.rs
+@@ -97,6 +97,31 @@ pub enum SubThreadsSidebarMode {
+     DrillIn,
+ }
+ 
++/// When archiving a thread asks first (`agent.confirm_archive`).
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Default,
++    PartialEq,
++    Eq,
++    Serialize,
++    Deserialize,
++    JsonSchema,
++    MergeFrom,
++    strum::VariantArray,
++    strum::VariantNames,
++)]
++#[serde(rename_all = "snake_case")]
++pub enum ConfirmArchive {
++    /// Every thread asks.
++    #[default]
++    Always,
++    /// Only a thread with work running asks.
++    #[strum(serialize = "Only If Running")]
++    WhenRunning,
++}
++
+ #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+ pub enum SidebarSide {
+     #[default]
+@@ -398,6 +423,11 @@ pub struct AgentSettingsContent {
+     pub max_idle_retained_threads: Option<usize>,
+     /// Settings for the threads sidebar.
+     pub threads_sidebar: Option<ThreadsSidebarSettingsContent>,
++    /// When archiving a thread asks first: every time, or only while the thread still has work
++    /// running. An empty draft never asks. Zeo 0538.
++    ///
++    /// Default: always
++    pub confirm_archive: Option<ConfirmArchive>,
+     /// Default fixed width in pixels when the agent panel is docked to the left or right and
+     /// `flexible` is false.
+     ///
+diff --git a/crates/settings_ui/src/confirm_archive_setting_tests.rs b/crates/settings_ui/src/confirm_archive_setting_tests.rs
+new file mode 100644
+index 0000000..da5d686
+--- /dev/null
++++ b/crates/settings_ui/src/confirm_archive_setting_tests.rs
+@@ -0,0 +1,61 @@
++// Zeo 0538: "Ask Before Archiving" on AI › General, under the Threads Sidebar rows, with the
++// badge, the two approved values and `agent.confirm_archive` written and taken away again.
++// Filter: `confirm_archive_setting`.
++
++use gpui::{ReadGlobal as _, TestAppContext, UpdateGlobal as _};
++use pretty_assertions::assert_eq;
++use serde_json::json;
++use settings::{ConfirmArchive, SettingsStore};
++use strum::VariantNames as _;
++
++use crate::zeo_settings_rows_tests::{assert_drawable, find_row, window_pages, write_row};
++use crate::{PROJECT, USER};
++
++const PATH: &str = "agent.confirm_archive";
++
++#[gpui::test]
++fn confirm_archive_setting_has_its_row_after_the_sidebar_s(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        let pages = window_pages(cx);
++        let (page, section, previous, row) = find_row(&pages, PATH);
++        assert_eq!(
++            (page, section, previous),
++            ("AI", "General", Some("agent.threads_sidebar.sub_threads"))
++        );
++        assert_eq!(row.title, "Ask Before Archiving");
++        assert!(row.files.contains(USER) && !row.files.contains(PROJECT));
++        assert_drawable(row, cx);
++        assert_eq!(ConfirmArchive::VARIANTS, ["Always", "Only If Running"]);
++
++        let written = write_row(row, "{}", Some(ConfirmArchive::WhenRunning), cx);
++        assert_eq!(
++            written,
++            json!({ "agent": { "confirm_archive": "when_running" } })
++        );
++        assert_eq!(
++            write_row::<ConfirmArchive>(row, &written.to_string(), None, cx),
++            json!({ "agent": {} })
++        );
++    });
++}
++
++#[gpui::test]
++fn confirm_archive_setting_is_read_back_and_defaults_to_always(cx: &mut TestAppContext) {
++    cx.update(|cx| {
++        window_pages(cx);
++        let read = |cx: &gpui::App| {
++            let settings = SettingsStore::global(cx).merged_settings();
++            settings.agent.as_ref()?.confirm_archive
++        };
++        assert_eq!(
++            read(cx),
++            Some(ConfirmArchive::Always),
++            "default.json names it"
++        );
++        SettingsStore::update_global(cx, |store, cx| {
++            let text = r#"{ "agent": { "confirm_archive": "when_running" } }"#;
++            store.set_user_settings(text, cx).result().expect("parses");
++        });
++        assert_eq!(read(cx), Some(ConfirmArchive::WhenRunning));
++    });
++}
+diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
+index 9c0256c..5fdbca8 100644
+--- a/crates/settings_ui/src/page_data.rs
++++ b/crates/settings_ui/src/page_data.rs
+@@ -9316,7 +9316,7 @@ fn collaboration_page() -> SettingsPage {
+ }
+ 
+ fn ai_page(cx: &App) -> SettingsPage {
+-    fn general_section() -> [SettingsPageItem; 9] {
++    fn general_section() -> [SettingsPageItem; 10] {
+         [
+             SettingsPageItem::SectionHeader("General"),
+             SettingsPageItem::SettingItem(SettingItem {
+@@ -9437,6 +9437,7 @@ fn ai_page(cx: &App) -> SettingsPage {
+                 })),
+                 files: USER,
+             }),
++            crate::zeo_settings_rows::confirm_archive(),
+             SettingsPageItem::SubPageLink(SubPageLink {
+                 title: "LLM Providers".into(),
+                 r#type: Default::default(),
+diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
+index 917d4e7..0c1782e 100644
+--- a/crates/settings_ui/src/settings_ui.rs
++++ b/crates/settings_ui/src/settings_ui.rs
+@@ -2,6 +2,8 @@
+ mod breadcrumb_tests;
+ mod components;
+ #[cfg(test)]
++mod confirm_archive_setting_tests;
++#[cfg(test)]
+ mod drill_double_click_catalog_tests;
+ mod page_data;
+ pub mod pages;
+diff --git a/crates/settings_ui/src/zeo_badge.rs b/crates/settings_ui/src/zeo_badge.rs
+index 38bbaba..9660f57 100644
+--- a/crates/settings_ui/src/zeo_badge.rs
++++ b/crates/settings_ui/src/zeo_badge.rs
+@@ -49,6 +49,8 @@ pub(crate) const ZEO_SETTING_PATHS: &[&str] = &[
+     "ui_language",
+     // Round 28: how the Threads Sidebar shows sub-threads, on AI › General.
+     "agent.threads_sidebar.sub_threads",
++    // 0538: whether archiving a thread asks first, under it.
++    "agent.confirm_archive",
+     // Round 30: the keys that had no control (`zeo_settings_rows`).
+     "open_links_with",
+     // 0485: the switch under it.
+diff --git a/crates/settings_ui/src/zeo_settings_rows.rs b/crates/settings_ui/src/zeo_settings_rows.rs
+index 7b6d8bc..a17aaf7 100644
+--- a/crates/settings_ui/src/zeo_settings_rows.rs
++++ b/crates/settings_ui/src/zeo_settings_rows.rs
+@@ -32,6 +32,7 @@ static NO_TEXT: String = String::new();
+ 
+ pub(crate) fn add_renderers(renderers: &mut SettingFieldRenderer) {
+     renderers
++        .add_basic_renderer::<settings::ConfirmArchive>(render_dropdown)
+         .add_basic_renderer::<settings::DropFolderBehavior>(render_dropdown)
+         .add_basic_renderer::<settings::ElicitationPlacement>(render_dropdown)
+         .add_basic_renderer::<settings::TasksCardPosition>(render_dropdown)
+@@ -163,6 +164,21 @@ pub(crate) fn default_agent() -> SettingsPageItem {
+     )
+ }
+ 
++pub(crate) fn confirm_archive() -> SettingsPageItem {
++    user_row(
++        "Ask Before Archiving",
++        "When archiving a thread asks first, in the Threads Sidebar and in History: every time, or only while the thread still has work running. An empty draft never asks.",
++        SettingField {
++            organization_override: None,
++            json_path: Some("agent.confirm_archive"),
++            pick: |content| content.agent.as_ref()?.confirm_archive.as_ref(),
++            write: |content, value, _| {
++                content.agent.get_or_insert_default().confirm_archive = value;
++            },
++        },
++    )
++}
++
+ pub(crate) fn elicitation_placement() -> SettingsPageItem {
+     user_row(
+         "Question Placement",
+diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
+index f790c22..90c7e4e 100644
+--- a/crates/sidebar/src/sidebar.rs
++++ b/crates/sidebar/src/sidebar.rs
+@@ -35,9 +35,9 @@ use feature_flags::{
+ };
+ use gpui::{
+     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
+-    ExternalPaths, FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, PromptLevel,
+-    Render, SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance,
+-    WindowHandle, linear_color_stop, linear_gradient, list, prelude::*, px,
++    ExternalPaths, FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render,
++    SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle,
++    linear_color_stop, linear_gradient, list, prelude::*, px,
+ };
+ use itertools::Itertools;
+ use language_model::LanguageModelRegistry;
+@@ -99,6 +99,9 @@ use crate::thread_switcher::{
+ #[cfg(test)]
+ mod sidebar_tests;
+ 
++mod sidebar_archive_question;
++#[cfg(test)]
++mod sidebar_archive_question_tests;
+ #[cfg(test)]
+ mod sidebar_child_background_tests;
+ #[cfg(test)]
+@@ -6520,90 +6523,6 @@ impl Sidebar {
+         self.archive_thread_in_loaded_workspace(session_id, metadata, thread_entry, window, cx);
+     }
+ 
+-    /// Operator ask of 2026-11-23: archiving a thread whose turn, subagents or background tasks
+-    /// still run asks first, in a modal, as stopping a turn does. On "Archive" the turn is
+-    /// stopped and the thread archived; "Keep It" leaves both alone.
+-    fn confirm_archive_running_thread(
+-        &mut self,
+-        session_id: acp::SessionId,
+-        thread_id: ThreadId,
+-        workspace: ThreadEntryWorkspace,
+-        window: &mut Window,
+-        cx: &mut Context<Self>,
+-    ) {
+-        let reason = match &workspace {
+-            ThreadEntryWorkspace::Open(workspace) => {
+-                archive_refusal_reason(workspace, &session_id, cx)
+-            }
+-            ThreadEntryWorkspace::Closed { .. } => None,
+-        }
+-        .unwrap_or(ARCHIVE_CONFIRM_TURN);
+-        let detail = format!(
+-            "{reason}. Archiving stops its current turn; work it started in the background may \
+-             keep running until the agent ends it."
+-        );
+-        let answer = window.prompt(
+-            PromptLevel::Warning,
+-            "Archive a thread that is still working?",
+-            Some(&detail),
+-            &["Archive", "Keep It"],
+-            cx,
+-        );
+-        cx.spawn_in(window, async move |this, cx| {
+-            // Index 0 is "Archive"; `Err` is a prompt whose sender was dropped, which keeps it.
+-            let confirmed = matches!(answer.await, Ok(0));
+-            log::info!(
+-                "sidebar event=archive_running_thread session_id={session_id} outcome={}",
+-                if confirmed { "archived" } else { "kept" }
+-            );
+-            if !confirmed {
+-                return;
+-            }
+-            this.update_in(cx, |this, window, cx| {
+-                if let ThreadEntryWorkspace::Open(workspace) = &workspace
+-                    && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
+-                {
+-                    panel.update(cx, |panel, cx| panel.cancel_thread(&thread_id, cx));
+-                }
+-                this.archive_thread(&session_id, window, cx);
+-            })
+-            .log_err();
+-        })
+-        .detach();
+-    }
+-
+-    /// The archive of the row menu and of the row's button: through the confirmation when the
+-    /// thread has work running, straight to the archive otherwise.
+-    fn archive_thread_or_ask(
+-        &mut self,
+-        session_id: &acp::SessionId,
+-        window: &mut Window,
+-        cx: &mut Context<Self>,
+-    ) {
+-        let (_, thread_entry) = self.thread_to_archive(session_id, cx);
+-        match thread_entry {
+-            Some(thread)
+-                if matches!(
+-                    thread.status,
+-                    AgentThreadStatus::Running
+-                        | AgentThreadStatus::WaitingForConfirmation
+-                        | AgentThreadStatus::Unconfirmed
+-                        | AgentThreadStatus::Background
+-                        | AgentThreadStatus::WaitingForAnswer
+-                ) =>
+-            {
+-                self.confirm_archive_running_thread(
+-                    session_id.clone(),
+-                    thread.metadata.thread_id,
+-                    thread.workspace.clone(),
+-                    window,
+-                    cx,
+-                );
+-            }
+-            _ => self.archive_thread(session_id, window, cx),
+-        }
+-    }
+-
+     fn thread_to_archive(
+         &self,
+         session_id: &acp::SessionId,
+@@ -7014,7 +6933,7 @@ impl Sidebar {
+                     let draft_id = thread.metadata.thread_id;
+                     self.remove_draft(draft_id, &workspace, window, cx);
+                 } else if let Some(session_id) = thread.metadata.session_id.clone() {
+-                    self.archive_thread(&session_id, window, cx);
++                    self.archive_thread_or_ask(&session_id, window, cx);
+                 }
+             }
+             Some(ListEntry::Terminal(terminal)) => {
+@@ -9690,12 +9609,6 @@ impl Render for Sidebar {
+     }
+ }
+ 
+-/// R4.3's reasons, shown as the toast's text and its id.
+-pub(crate) const ARCHIVE_REFUSED_SUBAGENTS: &str = "This thread has running subagents";
+-pub(crate) const ARCHIVE_REFUSED_TASKS: &str = "This thread has running tasks";
+-/// What the archive confirmation names when only the thread's own turn runs.
+-pub(crate) const ARCHIVE_CONFIRM_TURN: &str = "This thread is still working";
+-
+ fn all_thread_infos_for_workspace(
+     workspace: &Entity<Workspace>,
+     cx: &App,
+@@ -10056,28 +9969,3 @@ fn thread_row_status(
+         }
+     }
+ }
+-
+-/// Why archiving a thread with work in progress is refused, when the work is a subagent's or
+-/// a background task's (R4.3); `None` for the root's own work, refused silently as before.
+-fn archive_refusal_reason(
+-    workspace: &Entity<Workspace>,
+-    session_id: &acp::SessionId,
+-    cx: &App,
+-) -> Option<&'static str> {
+-    let agent_panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+-    let thread = agent_panel
+-        .read(cx)
+-        .conversation_views()
+-        .into_iter()
+-        .filter_map(|view| view.read(cx).root_thread_view())
+-        .map(|thread_view| thread_view.read(cx).thread.clone())
+-        .find(|thread| thread.read(cx).session_id() == session_id)?;
+-    let thread = thread.read(cx);
+-    if any_child_active(thread, cx) != ChildActivity::None {
+-        Some(ARCHIVE_REFUSED_SUBAGENTS)
+-    } else if thread.background_task_count() > 0 {
+-        Some(ARCHIVE_REFUSED_TASKS)
+-    } else {
+-        None
+-    }
+-}
+diff --git a/crates/sidebar/src/sidebar_archive_question.rs b/crates/sidebar/src/sidebar_archive_question.rs
+new file mode 100644
+index 0000000..081dcb7
+--- /dev/null
++++ b/crates/sidebar/src/sidebar_archive_question.rs
+@@ -0,0 +1,138 @@
++//! The Threads Sidebar asks before it archives (Zeo 0538): a thread at rest with its title and where
++//! it goes, as `agent.confirm_archive` says, and one with work running with the warning it has had
++//! since 2026-11-23. The row's menu, its button and the shortcut all go through
++//! [`Sidebar::archive_thread_or_ask`]; the question itself is agent_ui's, shared with History.
++
++use agent_client_protocol::v2::schema as acp;
++use agent_ui::archive_question::{ArchiveQuestion, WorkRunning, work_running};
++use agent_ui::thread_metadata_store::ThreadMetadata;
++use agent_ui::{AgentPanel, DEFAULT_THREAD_TITLE, ThreadId};
++use gpui::{App, Context, Entity, Window};
++use ui::AgentThreadStatus;
++use util::ResultExt as _;
++use workspace::Workspace;
++
++use crate::{Sidebar, ThreadEntry, ThreadEntryWorkspace};
++
++impl Sidebar {
++    /// Archives the thread of `session_id` once the operator says so: one with work running is
++    /// warned about, one at rest asks unless the setting leaves it to the running ones.
++    pub(crate) fn archive_thread_or_ask(
++        &mut self,
++        session_id: &acp::SessionId,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let (metadata, thread_entry) = self.thread_to_archive(session_id, cx);
++        if let Some(thread) = thread_entry
++            .as_ref()
++            .filter(|thread| has_work_running(thread))
++        {
++            self.confirm_archive_running_thread(
++                session_id.clone(),
++                thread.metadata.thread_id,
++                thread.workspace.clone(),
++                window,
++                cx,
++            );
++            return;
++        }
++        let title = metadata
++            .as_ref()
++            .or(thread_entry.as_ref().map(|thread| &thread.metadata))
++            .map_or_else(
++                || DEFAULT_THREAD_TITLE.into(),
++                ThreadMetadata::display_title,
++            );
++        let Some(question) = ArchiveQuestion::at_rest(title, cx) else {
++            return self.archive_thread(session_id, window, cx);
++        };
++        let answer = question.ask(window, cx);
++        let session_id = session_id.clone();
++        cx.spawn_in(window, async move |this, cx| {
++            if !answer.await {
++                return;
++            }
++            this.update_in(cx, |this, window, cx| {
++                // It may have started working while the question was open.
++                let (_, thread_entry) = this.thread_to_archive(&session_id, cx);
++                if thread_entry.is_some_and(|thread| has_work_running(&thread)) {
++                    this.archive_thread_or_ask(&session_id, window, cx);
++                } else {
++                    this.archive_thread(&session_id, window, cx);
++                }
++            })
++            .log_err();
++        })
++        .detach();
++    }
++
++    /// Operator ask of 2026-11-23: archiving a thread whose turn, subagents or background tasks
++    /// still run asks first, in a modal, as stopping a turn does. On "Archive" the turn is
++    /// stopped and the thread archived; "Keep It" leaves both alone.
++    pub(crate) fn confirm_archive_running_thread(
++        &mut self,
++        session_id: acp::SessionId,
++        thread_id: ThreadId,
++        workspace: ThreadEntryWorkspace,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let work = match &workspace {
++            ThreadEntryWorkspace::Open(workspace) => work_running_in(workspace, &session_id, cx),
++            ThreadEntryWorkspace::Closed { .. } => None,
++        }
++        .unwrap_or(WorkRunning::Turn);
++        let answer = ArchiveQuestion::Working(work).ask(window, cx);
++        cx.spawn_in(window, async move |this, cx| {
++            let confirmed = answer.await;
++            log::info!(
++                "sidebar event=archive_running_thread session_id={session_id} outcome={}",
++                if confirmed { "archived" } else { "kept" }
++            );
++            if !confirmed {
++                return;
++            }
++            this.update_in(cx, |this, window, cx| {
++                if let ThreadEntryWorkspace::Open(workspace) = &workspace
++                    && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
++                {
++                    panel.update(cx, |panel, cx| panel.cancel_thread(&thread_id, cx));
++                }
++                this.archive_thread(&session_id, window, cx);
++            })
++            .log_err();
++        })
++        .detach();
++    }
++}
++
++/// Whether the row shows work in progress, which archiving warns about.
++fn has_work_running(thread: &ThreadEntry) -> bool {
++    match thread.status {
++        AgentThreadStatus::Running
++        | AgentThreadStatus::WaitingForConfirmation
++        | AgentThreadStatus::Unconfirmed
++        | AgentThreadStatus::Background
++        | AgentThreadStatus::WaitingForAnswer => true,
++        AgentThreadStatus::Completed | AgentThreadStatus::Error => false,
++    }
++}
++
++/// What runs in the thread of `session_id`, for the warning to name (story 064, R4.3); `None` when
++/// the workspace's panel holds no such thread.
++fn work_running_in(
++    workspace: &Entity<Workspace>,
++    session_id: &acp::SessionId,
++    cx: &App,
++) -> Option<WorkRunning> {
++    let agent_panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
++    let thread = agent_panel
++        .read(cx)
++        .conversation_views()
++        .into_iter()
++        .filter_map(|view| view.read(cx).root_thread_view())
++        .map(|thread_view| thread_view.read(cx).thread.clone())
++        .find(|thread| thread.read(cx).session_id() == session_id)?;
++    Some(work_running(thread.read(cx), cx))
++}
+diff --git a/crates/sidebar/src/sidebar_archive_question_tests.rs b/crates/sidebar/src/sidebar_archive_question_tests.rs
+new file mode 100644
+index 0000000..a455233
+--- /dev/null
++++ b/crates/sidebar/src/sidebar_archive_question_tests.rs
+@@ -0,0 +1,237 @@
++// Zeo 0538 (operator, 2026-12-22): archiving a thread asks first, from the row's button and menu
++// (both call `archive_thread_or_ask`) and from the shortcut (`ArchiveSelectedThread`).
++// Filter: `archive_question`. The words of the question are agent_ui's (`archive_question_tests`).
++//
++// This crate's other tests archive threads at rest to see what follows, so their setup leaves the
++// question to threads with work running; `rig` puts back the setting under test.
++//
++// Hostile halves first: "Keep It" keeps the thread, a thread that works keeps its stronger warning
++// under both values, and an empty draft goes with no question.
++
++use super::*;
++use crate::sidebar_tests::{
++    focus_sidebar, init_test_project_with_agent_panel, save_test_thread_metadata,
++    setup_sidebar_with_agent_panel,
++};
++use acp_thread::{AcpThread, StubAgentConnection};
++use agent_client_protocol::v1::schema as acp_v1;
++use agent_ui::test_support::{
++    active_session_id, open_draft_with_connection, open_thread_with_connection, send_message,
++};
++use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
++use pretty_assertions::assert_eq;
++use settings::ConfirmArchive;
++
++const AT_REST: &str = "Archive this thread?";
++const WORKING: &str = "Archive a thread that is still working?";
++
++struct Rig {
++    sidebar: Entity<Sidebar>,
++    panel: Entity<AgentPanel>,
++    connection: StubAgentConnection,
++    thread: Entity<AcpThread>,
++    session: acp::SessionId,
++}
++
++/// A sidebar over one project whose agent panel holds a thread that has answered.
++/// `confirm` is `agent.confirm_archive`; `None` leaves default.json's.
++async fn rig(
++    confirm: Option<ConfirmArchive>,
++    cx: &mut TestAppContext,
++) -> (Rig, &mut VisualTestContext) {
++    let project = init_test_project_with_agent_panel("/project-a", cx).await;
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.agent.get_or_insert_default().confirm_archive = confirm;
++            });
++        });
++    });
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
++    let connection = StubAgentConnection::new();
++    open_thread_with_connection(&panel, connection.clone(), cx);
++    send_message(&panel, cx);
++    let session = active_session_id(&panel, cx);
++    save_test_thread_metadata(&session, &project, cx).await;
++    connection.end_turn(session.clone(), acp_v1::StopReason::EndTurn);
++    cx.run_until_parked();
++    let thread = panel.read_with(cx, |panel, cx| {
++        panel.active_agent_thread(cx).expect("the thread")
++    });
++    (
++        Rig {
++            sidebar,
++            panel,
++            connection,
++            thread,
++            session,
++        },
++        cx,
++    )
++}
++
++impl Rig {
++    fn row(&self, cx: &mut VisualTestContext) -> Option<usize> {
++        self.sidebar.read_with(cx, |sidebar, _| {
++            sidebar.contents.entries.iter().position(|entry| {
++                matches!(entry, ListEntry::Thread(thread)
++                    if thread.metadata.session_id.as_ref() == Some(&self.session))
++            })
++        })
++    }
++
++    /// The thread's title as its row shows it.
++    fn title(&self, cx: &mut VisualTestContext) -> SharedString {
++        let row = self.row(cx).expect("the thread is listed");
++        self.sidebar.read_with(cx, |sidebar, _| {
++            let ListEntry::Thread(thread) = &sidebar.contents.entries[row] else {
++                unreachable!("row() finds a thread");
++            };
++            thread.metadata.display_title()
++        })
++    }
++
++    /// What the row's archive button and its menu entry do.
++    fn click(&self, cx: &mut VisualTestContext) {
++        self.sidebar.update_in(cx, |sidebar, window, cx| {
++            sidebar.archive_thread_or_ask(&self.session, window, cx);
++        });
++        cx.run_until_parked();
++    }
++
++    fn press_shortcut(&self, row: usize, cx: &mut VisualTestContext) {
++        focus_sidebar(&self.sidebar, cx);
++        self.sidebar.update_in(cx, |sidebar, _, _| {
++            sidebar.selection = Some(row);
++        });
++        cx.dispatch_action(ArchiveSelectedThread);
++        cx.run_until_parked();
++    }
++
++    fn turn_status(&self, cx: &mut VisualTestContext) -> ThreadStatus {
++        self.thread.read_with(cx, |thread, _| thread.status())
++    }
++}
++
++fn question(cx: &mut VisualTestContext) -> Option<String> {
++    cx.pending_prompt().map(|(title, _)| title)
++}
++
++fn answer(button: &str, cx: &mut VisualTestContext) {
++    cx.simulate_prompt_answer(button);
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn test_archive_question_from_the_button_and_the_menu(cx: &mut TestAppContext) {
++    let (rig, cx) = rig(None, cx).await;
++    let named = format!("\"{}\"", rig.title(cx));
++
++    rig.click(cx);
++    let (title, detail) = cx.pending_prompt().expect("a thread at rest asks too");
++    assert_eq!(title, AT_REST);
++    // The dialog reads Markdown, so the punctuation arrives escaped.
++    let detail = detail.replace('\\', "");
++    assert!(
++        detail.contains(&named),
++        "names the thread {named}: {detail}"
++    );
++    assert!(rig.row(cx).is_some(), "nothing before the answer");
++    answer("Keep It", cx);
++    assert!(rig.row(cx).is_some(), "Keep It keeps it");
++
++    rig.click(cx);
++    answer("Archive", cx);
++    assert_eq!(rig.row(cx), None, "Archive archives it");
++    assert!(!cx.has_pending_prompt(), "and asks once");
++}
++
++#[gpui::test]
++async fn test_archive_question_from_the_shortcut(cx: &mut TestAppContext) {
++    let (rig, cx) = rig(None, cx).await;
++    let row = rig.row(cx).expect("the thread is listed");
++
++    rig.press_shortcut(row, cx);
++    assert_eq!(question(cx).as_deref(), Some(AT_REST));
++    answer("Keep It", cx);
++    assert_eq!(rig.row(cx), Some(row));
++
++    rig.press_shortcut(row, cx);
++    answer("Archive", cx);
++    assert_eq!(rig.row(cx), None);
++}
++
++#[gpui::test]
++async fn test_archive_question_only_if_running_leaves_a_thread_at_rest_unasked(
++    cx: &mut TestAppContext,
++) {
++    let (rig, cx) = rig(Some(ConfirmArchive::WhenRunning), cx).await;
++    let row = rig.row(cx).expect("the thread is listed");
++    rig.press_shortcut(row, cx);
++    assert_eq!(question(cx), None);
++    assert_eq!(rig.row(cx), None);
++}
++
++async fn a_working_thread_keeps_its_warning(confirm: ConfirmArchive, cx: &mut TestAppContext) {
++    let (rig, cx) = rig(Some(confirm), cx).await;
++    send_message(&rig.panel, cx);
++    assert_eq!(rig.turn_status(cx), ThreadStatus::Generating);
++    let row = rig.row(cx).expect("the thread is listed");
++
++    rig.click(cx);
++    assert_eq!(question(cx).as_deref(), Some(WORKING));
++    answer("Keep It", cx);
++    rig.press_shortcut(row, cx);
++    assert_eq!(question(cx).as_deref(), Some(WORKING));
++    answer("Keep It", cx);
++    assert_eq!(rig.turn_status(cx), ThreadStatus::Generating);
++    assert_eq!(rig.row(cx), Some(row));
++}
++
++#[gpui::test]
++async fn test_archive_question_a_working_thread_keeps_its_warning_always(cx: &mut TestAppContext) {
++    a_working_thread_keeps_its_warning(ConfirmArchive::Always, cx).await;
++}
++
++#[gpui::test]
++async fn test_archive_question_a_working_thread_keeps_its_warning_when_running(
++    cx: &mut TestAppContext,
++) {
++    a_working_thread_keeps_its_warning(ConfirmArchive::WhenRunning, cx).await;
++}
++
++/// The answer can come long after the click; a turn that began meanwhile is not archived over.
++#[gpui::test]
++async fn test_archive_question_a_thread_that_starts_working_meanwhile_is_warned_about(
++    cx: &mut TestAppContext,
++) {
++    let (rig, cx) = rig(None, cx).await;
++    rig.click(cx);
++    assert_eq!(question(cx).as_deref(), Some(AT_REST));
++    send_message(&rig.panel, cx);
++
++    answer("Archive", cx);
++    assert!(rig.row(cx).is_some(), "not on the first answer");
++    assert_eq!(question(cx).as_deref(), Some(WORKING));
++    answer("Archive", cx);
++    assert_eq!(rig.row(cx), None);
++    assert_eq!(rig.turn_status(cx), ThreadStatus::Idle, "its turn stopped");
++}
++
++#[gpui::test]
++async fn test_archive_question_an_empty_draft_never_asks(cx: &mut TestAppContext) {
++    let (rig, cx) = rig(None, cx).await;
++    open_draft_with_connection(&rig.panel, rig.connection.clone(), cx);
++    cx.run_until_parked();
++    let draft = rig.sidebar.read_with(cx, |sidebar, _| {
++        sidebar.contents.entries.iter().position(|entry| {
++            matches!(entry, ListEntry::Thread(thread) if thread.draft == Some(DraftKind::Empty))
++        })
++    });
++    let draft = draft.expect("the empty draft has a row");
++    rig.press_shortcut(draft, cx);
++    assert_eq!(question(cx), None);
++    assert!(rig.row(cx).is_some(), "the thread beside it is untouched");
++}
+diff --git a/crates/sidebar/src/sidebar_child_background_tests.rs b/crates/sidebar/src/sidebar_child_background_tests.rs
+index 1075e2b..f6dea5c 100644
+--- a/crates/sidebar/src/sidebar_child_background_tests.rs
++++ b/crates/sidebar/src/sidebar_child_background_tests.rs
+@@ -23,8 +23,9 @@
+ // tasks" for 0029's background tasks (same mechanism). Observed through
+ // `Workspace::notification_ids()` (test-support), the route agent_ui's sandbox tests use for
+ // their toasts. Contract assumed (rename HERE): the toast is shown on the thread's workspace
+-// with id `NotificationId::named(<reason text>)`, so the id carries the exact text; the two
+-// texts are `crate::ARCHIVE_REFUSED_SUBAGENTS` and `crate::ARCHIVE_REFUSED_TASKS`.
++// with id `NotificationId::named(<reason text>)`, so the id carries the exact text. Since
++// 2026-11-23 no toast is shown: the confirmation's detail begins with the reason, in agent_ui's
++// `archive_question` since 0538.
+ //
+ // Hostile halves first:
+ //   - a registered child that has reported NOTHING (unconfirmed) or is Unknown is not activity:
+@@ -362,11 +363,11 @@ async fn test_child_background_archive_asks_while_a_child_runs(cx: &mut TestAppC
+     assert!(rig.is_listed(cx), "Keep It leaves the thread where it was");
+ 
+     rig.archive(cx);
+-    assert!(cx.has_pending_prompt());
++    let (_, detail) = cx.pending_prompt().expect("asks again");
++    assert!(detail.starts_with(SUBAGENTS_REASON), "{detail}");
+     cx.simulate_prompt_answer("Archive");
+     cx.run_until_parked();
+     assert!(!rig.is_listed(cx), "Archive archives it");
+-    assert_eq!(crate::ARCHIVE_REFUSED_SUBAGENTS, SUBAGENTS_REASON);
+ }
+ 
+ /// Converse: with the child idle, the same action archives without asking.
+@@ -425,14 +426,13 @@ async fn test_child_background_archive_asks_for_background_tasks(cx: &mut TestAp
+     );
+ 
+     rig.archive(cx);
+-    assert!(
+-        cx.has_pending_prompt(),
+-        "running tasks ask before archiving"
+-    );
++    let (_, detail) = cx
++        .pending_prompt()
++        .expect("running tasks ask before archiving");
++    assert!(detail.starts_with(TASKS_REASON), "{detail}");
+     cx.simulate_prompt_answer("Keep It");
+     cx.run_until_parked();
+     assert!(rig.is_listed(cx), "Keep It keeps the thread");
+-    assert_eq!(crate::ARCHIVE_REFUSED_TASKS, TASKS_REASON);
+ }
+ 
+ // ── R4.1, R4.2, R4.4 — the benign states, on the child's event alone ────────
+diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
+index b91e57c..9a61f8e 100644
+--- a/crates/sidebar/src/sidebar_tests.rs
++++ b/crates/sidebar/src/sidebar_tests.rs
+@@ -62,11 +62,23 @@ fn set_max_idle_retained_threads(max_idle_retained_threads: usize, cx: &mut App)
+     );
+ }
+ 
++/// Zeo 0538: these tests archive threads at rest to see what follows, so the question is left to
++/// the threads with work running; `sidebar_archive_question_tests` covers it.
++fn ask_only_before_archiving_running_threads(cx: &mut App) {
++    SettingsStore::update_global(cx, |store, cx| {
++        store.update_user_settings(cx, |settings| {
++            settings.agent.get_or_insert_default().confirm_archive =
++                Some(settings::ConfirmArchive::WhenRunning);
++        });
++    });
++}
++
+ pub(super) fn init_test(cx: &mut TestAppContext) {
+     use_unique_metadata_databases(cx);
+     cx.update(|cx| {
+         let settings_store = SettingsStore::test(cx);
+         cx.set_global(settings_store);
++        ask_only_before_archiving_running_threads(cx);
+         // Use an isolated DB so parallel tests can't see each other's
+         // persisted records (e.g. created-worktree records).
+         cx.set_global(db::AppDatabase::test_new());
+@@ -3409,6 +3421,7 @@ pub(super) async fn init_test_project_with_agent_panel(
+     use_unique_metadata_databases(cx);
+     agent_ui::test_support::init_test(cx);
+     cx.update(|cx| {
++        ask_only_before_archiving_running_threads(cx);
+         set_max_idle_retained_threads(1, cx);
+         ThreadStore::init_global(cx);
+         ThreadMetadataStore::init_global(cx);
+diff --git a/crates/zeo_i18n/locales/cs/agent-archive.ftl b/crates/zeo_i18n/locales/cs/agent-archive.ftl
+new file mode 100644
+index 0000000..da3b09f
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Czech (cs).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Archivovat tento thread?
++archive-question-detail = Přejde do Historie a odtud se dá vrátit zpět.
++archive-question-archive = Archivovat
++archive-question-keep = Ponechat
++archive-working-title = Archivovat thread, který stále běží?
++archive-working-detail = { $reason }. Archivace zastaví jeho aktuální tah; práce, kterou spustil na pozadí, může běžet dál, dokud ji agent neukončí.
++archive-working-turn = Tento thread stále běží
++archive-working-tasks = Tento thread má spuštěné úlohy
++archive-working-subagents = Tento thread má spuštěné subagenty
+diff --git a/crates/zeo_i18n/locales/de/agent-archive.ftl b/crates/zeo_i18n/locales/de/agent-archive.ftl
+new file mode 100644
+index 0000000..f5dff9a
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in German (de).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Diesen Thread archivieren?
++archive-question-detail = Er kommt in den Verlauf und kann von dort zurückgeholt werden.
++archive-question-archive = Archivieren
++archive-question-keep = Behalten
++archive-working-title = Einen Thread archivieren, der noch arbeitet?
++archive-working-detail = { $reason }. Das Archivieren stoppt seinen aktuellen Turn; im Hintergrund gestartete Arbeit kann weiterlaufen, bis der Agent sie beendet.
++archive-working-turn = Dieser Thread arbeitet noch
++archive-working-tasks = Dieser Thread hat laufende Tasks
++archive-working-subagents = Dieser Thread hat laufende Subagents
+diff --git a/crates/zeo_i18n/locales/en-US/agent-archive.ftl b/crates/zeo_i18n/locales/en-US/agent-archive.ftl
+new file mode 100644
+index 0000000..47829d1
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/agent-archive.ftl
+@@ -0,0 +1,17 @@
++### Archiving a thread asks first (agent_ui, archive_question.rs; Zeo 0538): one dialog for the
++### Threads Sidebar and for History.
++
++# The dialog's title, for a thread with nothing running.
++archive-question-title = Archive this thread?
++# Under the thread's own title in quotes. History is the view that lists every thread of a project.
++archive-question-detail = It goes to History and can come back from there.
++# The dialog's two buttons; Escape answers the second.
++archive-question-archive = Archive
++archive-question-keep = Keep It
++# The same dialog for a thread with work running: its title, and the text under it. { $reason } is
++# one of the three sentences below, which end without a full stop.
++archive-working-title = Archive a thread that is still working?
++archive-working-detail = { $reason }. Archiving stops its current turn; work it started in the background may keep running until the agent ends it.
++archive-working-turn = This thread is still working
++archive-working-tasks = This thread has running tasks
++archive-working-subagents = This thread has running subagents
+diff --git a/crates/zeo_i18n/locales/es/agent-archive.ftl b/crates/zeo_i18n/locales/es/agent-archive.ftl
+new file mode 100644
+index 0000000..b67b7e5
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Spanish (es).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = ¿Archivar este thread?
++archive-question-detail = Pasa al Historial y puede volver desde ahí.
++archive-question-archive = Archivar
++archive-question-keep = Conservarlo
++archive-working-title = ¿Archivar un thread que todavía está trabajando?
++archive-working-detail = { $reason }. Al archivarlo se detiene su turno actual; el trabajo que inició en segundo plano puede seguir en ejecución hasta que el agente lo termine.
++archive-working-turn = Este thread todavía está trabajando
++archive-working-tasks = Este thread tiene tareas en ejecución
++archive-working-subagents = Este thread tiene subagentes en ejecución
+diff --git a/crates/zeo_i18n/locales/fr/agent-archive.ftl b/crates/zeo_i18n/locales/fr/agent-archive.ftl
+new file mode 100644
+index 0000000..c58b4e7
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in French (fr).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Archiver ce thread ?
++archive-question-detail = Il passe dans l'Historique et peut en revenir.
++archive-question-archive = Archiver
++archive-question-keep = Le conserver
++archive-working-title = Archiver un thread encore en cours ?
++archive-working-detail = { $reason }. L'archiver arrête son tour en cours ; le travail lancé en arrière-plan peut continuer jusqu'à ce que l'agent y mette fin.
++archive-working-turn = Ce thread est encore en cours
++archive-working-tasks = Ce thread a des tâches en cours d'exécution
++archive-working-subagents = Ce thread a des sous-agents en cours d'exécution
+diff --git a/crates/zeo_i18n/locales/it/agent-archive.ftl b/crates/zeo_i18n/locales/it/agent-archive.ftl
+new file mode 100644
+index 0000000..818dd31
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Italian (it).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Archiviare questo thread?
++archive-question-detail = Passa nella Cronologia e da lì può tornare.
++archive-question-archive = Archivia
++archive-question-keep = Mantenere
++archive-working-title = Archiviare un thread ancora in esecuzione?
++archive-working-detail = { $reason }. L'archiviazione interrompe il suo turno attuale; il lavoro avviato in background può continuare finché l'agente non lo termina.
++archive-working-turn = Questo thread è ancora in esecuzione
++archive-working-tasks = Questo thread ha task in esecuzione
++archive-working-subagents = Questo thread ha subagenti in esecuzione
+diff --git a/crates/zeo_i18n/locales/ja/agent-archive.ftl b/crates/zeo_i18n/locales/ja/agent-archive.ftl
+new file mode 100644
+index 0000000..418b5fb
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Japanese (ja).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = この thread をアーカイブしますか？
++archive-question-detail = 履歴に移動し、そこから戻せます。
++archive-question-archive = アーカイブ
++archive-question-keep = そのままにする
++archive-working-title = 実行中の thread をアーカイブしますか？
++archive-working-detail = { $reason }。アーカイブすると現在のターンが停止します。バックグラウンドで始めた作業は、エージェントが終了させるまで続くことがあります。
++archive-working-turn = この thread はまだ実行中です
++archive-working-tasks = この thread には実行中のタスクがあります
++archive-working-subagents = この thread には実行中のサブエージェントがあります
+diff --git a/crates/zeo_i18n/locales/ko/agent-archive.ftl b/crates/zeo_i18n/locales/ko/agent-archive.ftl
+new file mode 100644
+index 0000000..36f4981
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Korean (ko).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = 이 thread를 보관하시겠어요?
++archive-question-detail = 기록으로 이동하며, 거기서 다시 가져올 수 있습니다.
++archive-question-archive = 보관
++archive-question-keep = 유지
++archive-working-title = 아직 진행 중인 thread를 보관하시겠어요?
++archive-working-detail = { $reason }. 보관하면 현재 턴이 중지됩니다. 백그라운드에서 시작한 작업은 에이전트가 끝낼 때까지 계속 실행될 수 있습니다.
++archive-working-turn = 이 thread는 아직 실행 중입니다
++archive-working-tasks = 이 thread에 실행 중인 task가 있습니다
++archive-working-subagents = 이 thread에는 실행 중인 subagent가 있습니다
+diff --git a/crates/zeo_i18n/locales/pl/agent-archive.ftl b/crates/zeo_i18n/locales/pl/agent-archive.ftl
+new file mode 100644
+index 0000000..f652c40
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Polish (pl).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Zarchiwizować ten thread?
++archive-question-detail = Trafi do Historii i może stamtąd wrócić.
++archive-question-archive = Archiwizuj
++archive-question-keep = Zachowaj
++archive-working-title = Zarchiwizować thread, który nadal działa?
++archive-working-detail = { $reason }. Archiwizacja zatrzyma jego bieżącą turę; praca uruchomiona w tle może trwać, dopóki agent jej nie zakończy.
++archive-working-turn = Ten thread nadal działa
++archive-working-tasks = Ten thread ma uruchomione zadania
++archive-working-subagents = Ten thread ma uruchomione subagenty
+diff --git a/crates/zeo_i18n/locales/pt-BR/agent-archive.ftl b/crates/zeo_i18n/locales/pt-BR/agent-archive.ftl
+new file mode 100644
+index 0000000..6bbe227
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Arquivar esta thread?
++archive-question-detail = Ela vai para o Histórico e pode voltar de lá.
++archive-question-archive = Arquivar
++archive-question-keep = Manter
++archive-working-title = Arquivar uma thread que ainda está trabalhando?
++archive-working-detail = { $reason }. Arquivar interrompe o turno atual; o trabalho que ela iniciou em segundo plano pode continuar rodando até o agente encerrar.
++archive-working-turn = Esta thread ainda está trabalhando
++archive-working-tasks = Esta thread tem tarefas em execução
++archive-working-subagents = Esta thread tem subagentes em execução
+diff --git a/crates/zeo_i18n/locales/pt-PT/agent-archive.ftl b/crates/zeo_i18n/locales/pt-PT/agent-archive.ftl
+new file mode 100644
+index 0000000..1675d95
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in European Portuguese (pt-PT).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Arquivar este thread?
++archive-question-detail = Vai para o Histórico e pode voltar de lá.
++archive-question-archive = Arquivar
++archive-question-keep = Manter
++archive-working-title = Arquivar um thread que ainda está ativo?
++archive-working-detail = { $reason }. Arquivar interrompe o turno atual; o trabalho que iniciou em segundo plano pode continuar em execução até o agente o terminar.
++archive-working-turn = Este thread ainda está a trabalhar
++archive-working-tasks = Este thread tem tarefas em execução
++archive-working-subagents = Este thread tem subagents em execução
+diff --git a/crates/zeo_i18n/locales/ru/agent-archive.ftl b/crates/zeo_i18n/locales/ru/agent-archive.ftl
+new file mode 100644
+index 0000000..ed3a434
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Russian (ru).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Архивировать этот thread?
++archive-question-detail = Он переместится в Историю, и оттуда его можно вернуть.
++archive-question-archive = Архивировать
++archive-question-keep = Оставить
++archive-working-title = Архивировать thread, который ещё работает?
++archive-working-detail = { $reason }. Архивирование остановит его текущий ход; работа, запущенная в фоне, может продолжаться, пока агент её не завершит.
++archive-working-turn = Этот thread ещё работает
++archive-working-tasks = В этом thread выполняются задачи
++archive-working-subagents = В этом thread работают субагенты
+diff --git a/crates/zeo_i18n/locales/tr/agent-archive.ftl b/crates/zeo_i18n/locales/tr/agent-archive.ftl
+new file mode 100644
+index 0000000..b3e56a5
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Turkish (tr).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Bu thread arşivlensin mi?
++archive-question-detail = Geçmiş'e taşınır ve oradan geri getirilebilir.
++archive-question-archive = Arşivle
++archive-question-keep = Sakla
++archive-working-title = Hâlâ çalışan bir thread arşivlensin mi?
++archive-working-detail = { $reason }. Arşivlemek geçerli turunu durdurur; arka planda başlattığı iş, ajan sonlandırana kadar sürebilir.
++archive-working-turn = Bu thread hâlâ çalışıyor
++archive-working-tasks = Bu thread'de çalışan görevler var
++archive-working-subagents = Bu thread'de çalışan subagent'ler var
+diff --git a/crates/zeo_i18n/locales/uk/agent-archive.ftl b/crates/zeo_i18n/locales/uk/agent-archive.ftl
+new file mode 100644
+index 0000000..1e5bd2b
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Ukrainian (uk).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = Архівувати цей thread?
++archive-question-detail = Він переміститься до Історії, і звідти його можна повернути.
++archive-question-archive = Архівувати
++archive-question-keep = Залишити
++archive-working-title = Архівувати thread, який досі працює?
++archive-working-detail = { $reason }. Архівування зупинить його поточний хід; робота, запущена у фоні, може тривати, доки агент її не завершить.
++archive-working-turn = Цей thread усе ще працює
++archive-working-tasks = У цьому thread є завдання, що виконуються
++archive-working-subagents = У цьому thread є запущені subagent-и
+diff --git a/crates/zeo_i18n/locales/zh-CN/agent-archive.ftl b/crates/zeo_i18n/locales/zh-CN/agent-archive.ftl
+new file mode 100644
+index 0000000..68f1b42
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = 要归档此thread吗？
++archive-question-detail = 它会移到历史记录，可以从那里恢复。
++archive-question-archive = 归档
++archive-question-keep = 保留
++archive-working-title = 要归档仍在运行的thread吗？
++archive-working-detail = { $reason }。归档会停止它当前的轮次；它在后台启动的工作可能会继续运行，直到智能体将其结束。
++archive-working-turn = 此thread仍在运行
++archive-working-tasks = 此thread有正在运行的任务
++archive-working-subagents = 此thread有正在运行的子智能体
+diff --git a/crates/zeo_i18n/locales/zh-TW/agent-archive.ftl b/crates/zeo_i18n/locales/zh-TW/agent-archive.ftl
+new file mode 100644
+index 0000000..3d9c2a7
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/agent-archive.ftl
+@@ -0,0 +1,12 @@
++### Zeo UI strings (agent-archive.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand from this catalog's own terms (0538, 2026-12-23); NOT reviewed by a native speaker.
++
++archive-question-title = 要封存此 thread 嗎？
++archive-question-detail = 它會移到歷史記錄，可以從那裡還原。
++archive-question-archive = 封存
++archive-question-keep = 保留
++archive-working-title = 要封存仍在運作中的 thread 嗎？
++archive-working-detail = { $reason }。封存會停止它目前的回合；它在背景啟動的工作可能會繼續執行，直到代理程式將其結束。
++archive-working-turn = 此 thread 仍在運作中
++archive-working-tasks = 此 thread 有正在執行的任務
++archive-working-subagents = 此 thread 有正在執行的子代理程式

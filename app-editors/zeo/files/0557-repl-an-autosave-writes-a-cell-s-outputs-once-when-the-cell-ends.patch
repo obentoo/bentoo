@@ -1,0 +1,600 @@
+From e20b7d2600718daa102921ab164d16b32801f603 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 03:03:38 -0300
+Subject: [PATCH] repl: an autosave writes a cell's outputs once, when the cell
+ ends
+
+With 0556 every line a cell prints is an edit. `autosave` after a delay then wrote the whole
+notebook, images included, at each pause of a cell that prints now and then, and nothing at all,
+not even what was typed meanwhile, while one printed without a pause. On a change of focus or
+window the workspace saves as the user leaves, so what a cell printed after that was not saved.
+
+What a running cell prints is unsaved work now, and no reason to save by itself. The end of the
+cell is: its outputs are written once, after the delay. If autosave goes by focus or window and
+the user has left, they are written when the last running cell has ended. What is typed
+meanwhile is saved as in any file, with whatever is printed by then.
+
+- A cell ends when the kernel says `idle` about its request. That comes after its last output and
+  on the same channel; the reply comes on another one and can overtake the outputs.
+- A kernel that died, was shut down or was started again by its server ends every cell it ran.
+  Those cells no longer look as if they were running.
+- Running a cell in a preview tab makes it an ordinary tab, as an edit does. The next file looked
+  at would have replaced it, and the kernel ends with its tab (0459).
+
+What a thread prints after its cell has ended is an edit like any other. The outputs of a cell
+that never ends are written by the next save, whatever the reason for it, and closing asks.
+
+Tests: `zeo_notebook_autosave` (10). Red: six of them with every printed line an edit, as in 0556.
+---
+
+diff --git a/crates/repl/src/notebook/cell.rs b/crates/repl/src/notebook/cell.rs
+index a189573..7b3e466 100644
+--- a/crates/repl/src/notebook/cell.rs
++++ b/crates/repl/src/notebook/cell.rs
+@@ -903,6 +903,12 @@ impl CodeCell {
+         self.is_executing = false;
+     }
+ 
++    /// Zeo: the kernel ended before the cell did, so there is no time to show as its duration.
++    pub fn abandon_execution(&mut self) {
++        self.execution_start_time = None;
++        self.is_executing = false;
++    }
++
+     pub fn is_executing(&self) -> bool {
+         self.is_executing
+     }
+diff --git a/crates/repl/src/notebook/notebook_ui.rs b/crates/repl/src/notebook/notebook_ui.rs
+index aa67731..aeb05dd 100644
+--- a/crates/repl/src/notebook/notebook_ui.rs
++++ b/crates/repl/src/notebook/notebook_ui.rs
+@@ -46,6 +46,9 @@ use crate::kernels::{
+ use crate::notebook::MovementDirection;
+ use crate::repl_store::ReplStore;
+ 
++#[path = "zeo_notebook_autosave.rs"]
++mod zeo_notebook_autosave;
++
+ use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
+ use picker::Picker;
+ use ui::PopoverMenuHandle;
+@@ -146,6 +149,8 @@ pub struct NotebookEditor {
+     /// Zeo (security audit §6.61, finding 2): a kernel held back in a restricted worktree,
+     /// started when the worktree is trusted.
+     kernel_trust_wait: Option<gpui::Subscription>,
++    /// Zeo: what an autosave has to know of the cells that are running.
++    running_cells: zeo_notebook_autosave::RunningCells,
+ }
+ 
+ enum SaveDestination {
+@@ -273,6 +278,7 @@ impl NotebookEditor {
+             execution_requests: HashMap::default(),
+             kernel_picker_handle: PopoverMenuHandle::default(),
+             kernel_trust_wait: None,
++            running_cells: Default::default(),
+         };
+         editor.launch_kernel(window, cx);
+         editor.refresh_language(cx);
+@@ -283,6 +289,8 @@ impl NotebookEditor {
+         })
+         .detach();
+ 
++        Self::autosave_runs_ended_away(window, cx);
++
+         // Zeo: a notebook's kernel is its own and ends with its tab. Dropping a local one kills
+         // its process; one on another machine has to be told, and an SSH one's tunnel killed.
+         cx.on_release_in(window, |this, window, cx| {
+@@ -361,6 +369,7 @@ impl NotebookEditor {
+         self.original_cell_order = self.cell_order.clone();
+         self.has_metadata_changes = false;
+         self.has_output_changes = false;
++        self.running_cells.saved();
+ 
+         for cell in self.cell_map.values() {
+             match cell {
+@@ -620,6 +629,7 @@ impl NotebookEditor {
+ 
+     fn mark_outputs_changed(&mut self, cx: &mut Context<Self>) {
+         self.has_output_changes = true;
++        self.running_cells.finished_output_changed();
+         cx.emit(NotebookEditorEvent::Edited);
+     }
+ 
+@@ -670,6 +680,7 @@ impl NotebookEditor {
+         }
+ 
+         self.execution_requests.clear();
++        self.abandon_runs(cx);
+ 
+         // Only an explicit kernel choice is written to the file: launching the
+         // default kernel when a notebook is opened must not modify it.
+@@ -684,6 +695,7 @@ impl NotebookEditor {
+             }
+ 
+             self.kernel = Kernel::Restarting;
++            self.abandon_runs(cx);
+             cx.notify();
+ 
+             self.launch_kernel_with_spec(spec, window, cx);
+@@ -747,13 +759,14 @@ impl NotebookEditor {
+                 had_outputs
+             });
+             if changed {
+-                self.mark_outputs_changed(cx);
++                self.mark_cell_outputs_changed(true, cx);
+             }
+         }
+ 
+         if let Err(error) = send_result {
+             log::error!("notebook: cannot execute cell: {error}");
+         } else {
++            self.run_started(msg_id.clone(), cx);
+             self.execution_requests.insert(msg_id, cell_id.clone());
+         }
+     }
+@@ -2006,6 +2019,8 @@ pub enum NotebookEditorEvent {
+     Edited,
+     /// Zeo: what the tab shows may have changed, and not by an edit: a save, a reload.
+     TabChanged,
++    /// Zeo: the last cell that was running ended, and what it printed is not saved.
++    RunsEnded,
+ }
+ 
+ impl EventEmitter<NotebookEditorEvent> for NotebookEditor {}
+@@ -2065,6 +2080,7 @@ impl Item for NotebookEditor {
+                 f(ItemEvent::UpdateTab);
+             }
+             NotebookEditorEvent::TabChanged => f(ItemEvent::UpdateTab),
++            NotebookEditorEvent::RunsEnded => {}
+         }
+     }
+ 
+@@ -2150,11 +2166,14 @@ impl Item for NotebookEditor {
+ 
+     fn save(
+         &mut self,
+-        _options: SaveOptions,
++        options: SaveOptions,
+         project: Entity<Project>,
+         _window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> Task<Result<()>> {
++        if options.autosave && self.autosave_waits(cx) {
++            return Task::ready(Ok(()));
++        }
+         self.save_impl(SaveDestination::CurrentPath, project, cx)
+     }
+ 
+@@ -2223,6 +2242,7 @@ impl Item for NotebookEditor {
+                     .update(cx, |item, _| item.notebook.metadata = notebook.metadata);
+                 this.has_metadata_changes = false;
+                 this.has_output_changes = false;
++                this.running_cells.saved();
+                 cx.emit(NotebookEditorEvent::TabChanged);
+                 cx.notify();
+             })?;
+@@ -2294,15 +2314,18 @@ impl KernelSession for NotebookEditor {
+                     let changed =
+                         cell.update(cx, |cell, cx| cell.handle_message(message, window, cx));
+                     if changed {
+-                        self.mark_outputs_changed(cx);
++                        let running = self.running_cells.is_running(&parent_header.msg_id);
++                        self.mark_cell_outputs_changed(running, cx);
+                     }
+                 }
+             }
+         }
++        self.follow_runs(message, cx);
+     }
+ 
+     fn kernel_errored(&mut self, error_message: String, cx: &mut Context<Self>) {
+         self.kernel = Kernel::ErroredLaunch(error_message);
++        self.abandon_runs(cx);
+         cx.notify();
+     }
+ }
+diff --git a/crates/repl/src/notebook/zeo_notebook_autosave.rs b/crates/repl/src/notebook/zeo_notebook_autosave.rs
+new file mode 100644
+index 0000000..1b74c13
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_autosave.rs
+@@ -0,0 +1,146 @@
++//! Zeo: an autosave and the cells that are running.
++//!
++//! A cell that prints changes the notebook with every line. An autosave that followed each of them
++//! would write the whole file, images included, for as long as the cell runs; one that waited for
++//! the printing to pause would not save what is typed meanwhile. So what a running cell prints is
++//! unsaved work, and no reason to save by itself: that comes when the cell ends.
++
++use collections::HashSet;
++use gpui::{App, Context, Focusable as _, TaskExt as _, Window};
++use jupyter_protocol::{ExecutionState, JupyterMessage, JupyterMessageContent};
++use workspace::{AutosaveSetting, ItemHandle as _, Pane};
++
++use super::{Cell, NotebookEditor, NotebookEditorEvent};
++
++/// The cells the kernel has not finished with.
++#[derive(Default)]
++pub(super) struct RunningCells {
++    /// The message ids of their execute requests.
++    requests: HashSet<String>,
++    /// Outputs that no running cell adds to are unsaved.
++    finished_unsaved: bool,
++}
++
++impl RunningCells {
++    pub(super) fn is_running(&self, request: &str) -> bool {
++        self.requests.contains(request)
++    }
++
++    pub(super) fn finished_output_changed(&mut self) {
++        self.finished_unsaved = true;
++    }
++
++    pub(super) fn saved(&mut self) {
++        self.finished_unsaved = false;
++    }
++}
++
++impl NotebookEditor {
++    /// An output or an execution count changed: `running` when the cell may print more.
++    pub(super) fn mark_cell_outputs_changed(&mut self, running: bool, cx: &mut Context<Self>) {
++        if !running {
++            self.mark_outputs_changed(cx);
++        } else if !self.has_output_changes {
++            self.has_output_changes = true;
++            cx.emit(NotebookEditorEvent::TabChanged);
++        }
++    }
++
++    pub(super) fn run_started(&mut self, request: String, cx: &mut Context<Self>) {
++        self.running_cells.requests.insert(request);
++        // An edit, so that a tab in preview becomes one of its own: replaced by the next file
++        // looked at, it would end the kernel, and the run with it.
++        cx.emit(NotebookEditorEvent::Edited);
++    }
++
++    /// Follows what the kernel says about the cells it runs.
++    pub(super) fn follow_runs(&mut self, message: &JupyterMessage, cx: &mut Context<Self>) {
++        let JupyterMessageContent::Status(status) = &message.content else {
++            return;
++        };
++        match &status.execution_state {
++            // Said about a request after its last output and on the same channel. The reply is
++            // not the end: it comes on another one, and can overtake the outputs.
++            ExecutionState::Idle => {
++                if let Some(request) = &message.parent_header
++                    && self.running_cells.requests.remove(&request.msg_id)
++                {
++                    self.run_ended(cx);
++                }
++            }
++            // A server that starts its kernel again says so, and nothing about what was running.
++            ExecutionState::Restarting
++            | ExecutionState::AutoRestarting
++            | ExecutionState::Terminating
++            | ExecutionState::Dead => self.abandon_runs(cx),
++            _ => {}
++        }
++    }
++
++    /// The kernel is gone: nothing more comes from the cells it was running.
++    pub(super) fn abandon_runs(&mut self, cx: &mut Context<Self>) {
++        for cell in self.cell_map.values() {
++            if let Cell::Code(cell) = cell
++                && cell.read(cx).is_executing()
++            {
++                cell.update(cx, |cell, cx| {
++                    cell.abandon_execution();
++                    cx.notify();
++                });
++            }
++        }
++        if !self.running_cells.requests.is_empty() {
++            self.running_cells.requests.clear();
++            self.run_ended(cx);
++        }
++    }
++
++    fn run_ended(&mut self, cx: &mut Context<Self>) {
++        if self.has_output_changes {
++            self.mark_outputs_changed(cx);
++            if self.running_cells.requests.is_empty() {
++                cx.emit(NotebookEditorEvent::RunsEnded);
++            }
++        }
++    }
++
++    /// Whether all that an autosave would write is what running cells have printed so far.
++    pub(super) fn autosave_waits(&self, cx: &App) -> bool {
++        !self.running_cells.requests.is_empty()
++            && !self.running_cells.finished_unsaved
++            && !self.has_metadata_changes
++            && !self.has_structural_changes()
++            && !self.has_content_changes(cx)
++    }
++
++    /// Saves the outputs of cells that end while the notebook is not in front. `autosave` on a
++    /// change of focus or window happens when the user leaves, and those came later.
++    pub(super) fn autosave_runs_ended_away(window: &mut Window, cx: &mut Context<Self>) {
++        cx.subscribe_in(&cx.entity(), window, |this, view, event, window, cx| {
++            if !matches!(event, NotebookEditorEvent::RunsEnded) {
++                return;
++            }
++            let view = view.clone();
++            let project = this.project.clone();
++            // The pane reads the notebook, which this is an update of.
++            window.defer(cx, move |window, cx| {
++                let in_front = match view.workspace_settings(cx).autosave {
++                    AutosaveSetting::OnFocusChange => {
++                        window.is_window_active()
++                            && view.focus_handle(cx).contains_focused(window, cx)
++                    }
++                    AutosaveSetting::OnWindowChange => window.is_window_active(),
++                    AutosaveSetting::Off | AutosaveSetting::AfterDelay { .. } => return,
++                };
++                if !in_front {
++                    Pane::autosave_item(&view, project, window, cx).detach_and_log_err(cx);
++                }
++            });
++        })
++        .detach();
++    }
++}
++
++#[cfg(test)]
++#[path = "zeo_notebook_autosave_tests.rs"]
++mod tests;
+diff --git a/crates/repl/src/notebook/zeo_notebook_autosave_tests.rs b/crates/repl/src/notebook/zeo_notebook_autosave_tests.rs
+new file mode 100644
+index 0000000..3b68190
+--- /dev/null
++++ b/crates/repl/src/notebook/zeo_notebook_autosave_tests.rs
+@@ -0,0 +1,192 @@
++//! Filter: `zeo_notebook_autosave`.
++
++use std::time::Duration;
++
++use gpui::{TestAppContext, VisualTestContext};
++use jupyter_protocol::{ExecuteReply, ExecutionState, JupyterMessage, Status, StreamContent};
++use settings::AutosaveSetting;
++
++use super::super::zeo_notebook_test_support::{
++    OpenNotebook, autosave_after_a_delay, open, set_autosave, two_cells,
++};
++use crate::kernels::KernelSession as _;
++
++fn prints(notebook: &OpenNotebook, run: &JupyterMessage, cx: &mut VisualTestContext) {
++    notebook.kernel_says(run, StreamContent::stdout("line\n"), cx);
++}
++
++/// The reply can overtake outputs, which come on another channel: only `idle` is the end.
++fn ends(notebook: &OpenNotebook, run: &JupyterMessage, cx: &mut VisualTestContext) {
++    notebook.kernel_says(run, ExecuteReply::default(), cx);
++    prints(notebook, run, cx);
++    notebook.kernel_says(run, Status::idle(), cx);
++}
++
++fn after(delay: Duration, cx: &mut VisualTestContext) {
++    cx.executor().advance_clock(delay);
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_autosave_writes_once_when_a_cell_ends(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let delay = autosave_after_a_delay(cx);
++    let writes = notebook.writes();
++    let run = notebook.run_cell(0, cx);
++    for _ in 0..5 {
++        prints(&notebook, &run, cx);
++        assert!(notebook.is_dirty(cx), "closing now has to ask");
++        after(delay, cx);
++    }
++    assert_eq!(notebook.writes(), writes, "nothing for each line");
++    assert!(
++        notebook.on_disk().contains("before\\n"),
++        "nor the cell without its outputs"
++    );
++
++    ends(&notebook, &run, cx);
++    after(delay, cx);
++    assert_eq!(notebook.writes(), writes + 1);
++    assert_eq!(notebook.on_disk().matches("line\\n").count(), 6);
++    assert!(!notebook.is_dirty(cx));
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_autosave_saves_typed_text_while_a_cell_prints(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let delay = autosave_after_a_delay(cx);
++    let run = notebook.run_cell(0, cx);
++    notebook.type_in(1, " # typed", cx);
++    let writes = notebook.writes();
++    // More often than the delay: lines must not put the save off.
++    for _ in 0..4 {
++        prints(&notebook, &run, cx);
++        after(delay / 4, cx);
++    }
++    assert!(notebook.on_disk().contains("# typed"));
++    assert_eq!(notebook.writes(), writes + 1);
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_autosave_saves_each_cell_that_ends(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let delay = autosave_after_a_delay(cx);
++    let first = notebook.run_cell(0, cx);
++    let second = notebook.run_cell(1, cx);
++    let writes = notebook.writes();
++    ends(&notebook, &first, cx);
++    after(delay, cx);
++    assert_eq!(notebook.writes(), writes + 1, "the second may take hours");
++    prints(&notebook, &second, cx);
++    after(delay, cx);
++    assert_eq!(notebook.writes(), writes + 1);
++    ends(&notebook, &second, cx);
++    after(delay, cx);
++    assert_eq!(notebook.writes(), writes + 2);
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_autosave_on_window_change(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    set_autosave(AutosaveSetting::OnWindowChange, cx);
++    let run = notebook.run_cell(1, cx);
++    ends(&notebook, &run, cx);
++    let writes = notebook.writes();
++    assert!(notebook.is_dirty(cx), "in front, it waits for the change");
++    cx.deactivate_window();
++    assert_eq!(notebook.writes(), writes + 1);
++    assert!(notebook.on_disk().contains("line\\n"));
++}
++
++/// A long cell, and another window meanwhile.
++#[gpui::test]
++async fn test_zeo_notebook_autosave_of_a_cell_that_ends_behind_another_window(
++    cx: &mut TestAppContext,
++) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    set_autosave(AutosaveSetting::OnWindowChange, cx);
++    let run = notebook.run_cell(0, cx);
++    prints(&notebook, &run, cx);
++    let writes = notebook.writes();
++    cx.deactivate_window();
++    prints(&notebook, &run, cx);
++    assert_eq!(notebook.writes(), writes, "it is still running");
++    ends(&notebook, &run, cx);
++    assert_eq!(notebook.writes(), writes + 1);
++    assert_eq!(notebook.on_disk().matches("line\\n").count(), 3);
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_autosave_of_a_cell_that_ends_behind_another_tab(
++    cx: &mut TestAppContext,
++) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    set_autosave(AutosaveSetting::OnFocusChange, cx);
++    let run = notebook.run_cell(0, cx);
++    prints(&notebook, &run, cx);
++    let writes = notebook.writes();
++    notebook.focus_another_file(cx).await;
++    assert_eq!(notebook.writes(), writes, "it is still running");
++    ends(&notebook, &run, cx);
++    assert_eq!(notebook.writes(), writes + 1);
++    assert_eq!(notebook.on_disk().matches("line\\n").count(), 2);
++}
++
++#[gpui::test]
++async fn test_zeo_notebook_autosave_off_saves_nothing(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    set_autosave(AutosaveSetting::Off, cx);
++    let writes = notebook.writes();
++    let run = notebook.run_cell(0, cx);
++    cx.deactivate_window();
++    ends(&notebook, &run, cx);
++    assert_eq!(notebook.writes(), writes);
++    assert!(notebook.is_dirty(cx));
++}
++
++/// The outputs are all there will be, and no cell is left "Running…".
++#[gpui::test]
++async fn test_zeo_notebook_autosave_when_the_kernel_dies(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let delay = autosave_after_a_delay(cx);
++    let run = notebook.run_cell(1, cx);
++    prints(&notebook, &run, cx);
++    notebook.view.update(cx, |view, cx| {
++        view.kernel_errored("the kernel exited".to_string(), cx)
++    });
++    after(delay, cx);
++    assert!(notebook.on_disk().contains("line\\n"));
++    assert!(!notebook.is_running(1, cx));
++}
++
++/// A Jupyter server says so, and nothing about the cells that were running.
++#[gpui::test]
++async fn test_zeo_notebook_autosave_when_a_server_restarts_its_kernel(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let delay = autosave_after_a_delay(cx);
++    let run = notebook.run_cell(1, cx);
++    prints(&notebook, &run, cx);
++    let restarts = Status {
++        execution_state: ExecutionState::AutoRestarting,
++    };
++    notebook.kernel_broadcasts(restarts, cx);
++    after(delay, cx);
++    assert!(notebook.on_disk().contains("line\\n"));
++    assert!(!notebook.is_running(1, cx));
++}
++
++/// Replacing the tab in preview would end the kernel in the middle of the run.
++#[gpui::test]
++async fn test_zeo_notebook_autosave_a_run_keeps_the_tab(cx: &mut TestAppContext) {
++    let (notebook, cx) = open(&two_cells(), cx).await;
++    let id = notebook.view.entity_id();
++    notebook.pane.update_in(cx, |pane, window, cx| {
++        pane.replace_preview_item_id(id, window, cx);
++        assert_eq!(pane.preview_item_id(), Some(id));
++    });
++    let run = notebook.run_cell(1, cx);
++    notebook.pane.read_with(cx, |pane, _| {
++        assert_eq!(pane.preview_item_id(), None, "the tab stays")
++    });
++    ends(&notebook, &run, cx);
++}
+diff --git a/crates/repl/src/notebook/zeo_notebook_test_support.rs b/crates/repl/src/notebook/zeo_notebook_test_support.rs
+index f7864cf..a7207e4 100644
+--- a/crates/repl/src/notebook/zeo_notebook_test_support.rs
++++ b/crates/repl/src/notebook/zeo_notebook_test_support.rs
+@@ -22,7 +22,9 @@ use util::rel_path::rel_path;
+ use workspace::{Item as _, ItemHandle as _, MultiWorkspace, Pane, SaveIntent, Workspace};
+ 
+ use super::{NotebookEditor, NotebookItem};
+-use crate::kernels::{Kernel, KernelSpecification, LocalKernelSpecification, RunningKernel};
++use crate::kernels::{
++    Kernel, KernelSession as _, KernelSpecification, LocalKernelSpecification, RunningKernel,
++};
+ use crate::notebook::Cell;
+ use crate::repl_store::ReplStore;
+ 
+@@ -237,14 +239,34 @@ impl OpenNotebook {
+         content: impl Into<JupyterMessageContent>,
+         cx: &mut VisualTestContext,
+     ) {
+-        let message = JupyterMessage::new(content, Some(request));
+-        self.view.update_in(cx, |view, window, cx| {
+-            use crate::kernels::KernelSession as _;
+-            view.route(&message, window, cx)
+-        });
++        self.route(JupyterMessage::new(content, Some(request)), cx);
++    }
++
++    /// What the kernel says about nothing it was asked.
++    pub fn kernel_broadcasts(
++        &self,
++        content: impl Into<JupyterMessageContent>,
++        cx: &mut VisualTestContext,
++    ) {
++        self.route(JupyterMessage::new(content, None), cx);
++    }
++
++    fn route(&self, message: JupyterMessage, cx: &mut VisualTestContext) {
++        self.view
++            .update_in(cx, |view, window, cx| view.route(&message, window, cx));
+         cx.run_until_parked();
+     }
+ 
++    /// Whether the `index`th cell shows that it is running.
++    pub fn is_running(&self, index: usize, cx: &mut VisualTestContext) -> bool {
++        self.view.read_with(cx, |view, cx| {
++            let Cell::Code(cell) = &view.cell_map[&view.cell_order[index]] else {
++                panic!("only a code cell runs");
++            };
++            cell.read(cx).is_executing()
++        })
++    }
++
+     /// What a kernel says of a cell that prints `text` and ends.
+     pub fn kernel_prints(
+         &self,

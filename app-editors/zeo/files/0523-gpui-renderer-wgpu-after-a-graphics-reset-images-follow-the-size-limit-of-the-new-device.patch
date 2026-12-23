@@ -1,0 +1,139 @@
+From 3c0e7eff79da5ca09e149ae586622258aef34e74 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 02:06:28 -0300
+Subject: [PATCH] gpui_renderer_wgpu: after a graphics reset, images follow the
+ size limit of the new device
+
+GPUI commit 86601094a (#703, by Veykril, closes GPUI #699), merged there on 2026-12-16, after the revision
+Zed uses (ae352876). Taken as it is; it goes with the GPUI bump that brings it.
+
+When the graphics driver resets, Zeo makes a new device, perhaps on another card, and goes on. The store of
+glyphs and images (the atlas) took the new device but kept the old one's limit for the size of a texture.
+With a smaller limit it asked for textures the device refuses; with a larger one it refused images that fit.
+The limit is now read from the new device.
+
+Security review: the whole diff read, test included: one line of code, one function made visible inside its
+crate for the test, a release note. No `unsafe`, no dependency, no file, process or network access.
+
+Test: device_replacement_updates_texture_limit, which fails without the change. It is run by hand, as the
+one of 0520.
+---
+
+diff --git a/gpui/crates/gpui_renderer_wgpu/src/wgpu_atlas.rs b/gpui/crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
+index d0e6504..377dc9a 100644
+--- a/gpui/crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
++++ b/gpui/crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
+@@ -258,6 +258,7 @@ impl WgpuAtlas {
+         self.state.lock().clear(|textures| {
+             textures.device = context.device.clone();
+             textures.queue = context.queue.clone();
++            textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
+             textures.color_texture_format = context.color_texture_format();
+             textures.storage = WgpuAtlasStorage::default();
+             textures.pending_uploads.clear();
+@@ -675,6 +676,13 @@ mod tests {
+     use std::sync::Arc;
+ 
+     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
++        let (_, _, device, queue) = test_device(None)?;
++        Ok((Arc::new(device), Arc::new(queue)))
++    }
++
++    fn test_device(
++        max_texture_size: Option<u32>,
++    ) -> anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+         block_on(async {
+             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                 backends: wgpu::Backends::all(),
+@@ -692,13 +700,17 @@ mod tests {
+                 })
+                 .await
+                 .map_err(|error| anyhow::anyhow!("failed to request adapter: {error}"))?;
++            let mut required_limits = wgpu::Limits::downlevel_defaults()
++                .using_resolution(adapter.limits())
++                .using_alignment(adapter.limits());
++            if let Some(limit) = max_texture_size {
++                required_limits.max_texture_dimension_2d = limit;
++            }
+             let (device, queue) = adapter
+                 .request_device(&wgpu::DeviceDescriptor {
+                     label: Some("wgpu_atlas_test_device"),
+                     required_features: wgpu::Features::empty(),
+-                    required_limits: wgpu::Limits::downlevel_defaults()
+-                        .using_resolution(adapter.limits())
+-                        .using_alignment(adapter.limits()),
++                    required_limits,
+                     memory_hints: wgpu::MemoryHints::MemoryUsage,
+                     trace: wgpu::Trace::Off,
+                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
+@@ -706,10 +718,48 @@ mod tests {
+                 })
+                 .await
+                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
+-            Ok((Arc::new(device), Arc::new(queue)))
++            Ok((instance, adapter, device, queue))
+         })
+     }
+ 
++    #[test]
++    fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
++        let context = |limit| -> anyhow::Result<_> {
++            let (instance, adapter, device, queue) = test_device(Some(limit))?;
++            Ok(WgpuContext::from_native_adapter_and_device(
++                instance,
++                adapter,
++                device,
++                queue,
++                false,
++                wgpu::TextureFormat::Bgra8Unorm,
++            ))
++        };
++        let small = context(1024)?;
++        let large = context(2048)?;
++        let atlas = WgpuAtlas::from_context(&small);
++        let key = AtlasKey::Image(RenderImageParams {
++            image_id: ImageId(1),
++            frame_index: 0,
++        });
++        let size = Size {
++            width: DevicePixels(1025),
++            height: DevicePixels(1),
++        };
++        let insert = || {
++            atlas.get_or_insert_with(key.clone(), &mut || {
++                Ok(Some((size, Cow::Owned(vec![0; 1025 * 4]))))
++            })
++        };
++
++        assert!(insert().is_err());
++        atlas.handle_device_lost(&large);
++        assert!(insert()?.is_some());
++        atlas.handle_device_lost(&small);
++        assert!(insert().is_err());
++        Ok(())
++    }
++
+     #[test]
+     fn before_frame_skips_uploads_for_removed_texture() -> anyhow::Result<()> {
+         let (device, queue) = test_device_and_queue()?;
+diff --git a/gpui/crates/gpui_renderer_wgpu/src/wgpu_context.rs b/gpui/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+index 271725e..8ba41e7 100644
+--- a/gpui/crates/gpui_renderer_wgpu/src/wgpu_context.rs
++++ b/gpui/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+@@ -284,7 +284,7 @@ impl WgpuContext {
+     }
+ 
+     #[cfg(not(target_family = "wasm"))]
+-    fn from_native_adapter_and_device(
++    pub(crate) fn from_native_adapter_and_device(
+         instance: wgpu::Instance,
+         adapter: wgpu::Adapter,
+         device: wgpu::Device,
+diff --git a/gpui/release_notes/fixed/wgpu-atlas-device-limits.md b/gpui/release_notes/fixed/wgpu-atlas-device-limits.md
+new file mode 100644
+index 0000000..1e16913
+--- /dev/null
++++ b/gpui/release_notes/fixed/wgpu-atlas-device-limits.md
+@@ -0,0 +1,2 @@
++gpui_renderer_wgpu: Use the replacement device's texture size limit after
++device loss so the atlas accepts supported images and rejects oversized ones.
