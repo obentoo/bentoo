@@ -10,6 +10,11 @@ EAPI=8
 # Based on ::gentoo's 9.6.2 ebuild, bumped ahead of ::gentoo to 9.7.2; python3_15 added.
 # vtk-9.6.2-ioss-libfmt-12.patch (obentoo/bentoo#107) is dropped: 9.7.2's
 # Ioex_Internals.C already includes VTK_FMT(fmt/format.h) upstream.
+# So are the patches ::gentoo's 9.6.2 fetches for USE=gdal (VTK PR13291),
+# USE="python test" (VTK PR13147) and USE="cuda vtkm" (viskores PR290, PR314 and
+# PR336): 9.7.2 has all five, and applying them again stopped src_prepare.
+# BENTOO-DIVERGENCE: SRC_URI - the five merged patches above are not fetched.
+# BENTOO-DIVERGENCE: SRC_PREPARE - nor applied; cccl-3.0 is still needed.
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
 # BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
@@ -40,14 +45,6 @@ if [[ ${PV} = *9999* ]] ; then
 else
 	SRC_URI="
 		https://www.vtk.org/files/release/${MY_PV}/VTK-${PV}.tar.gz
-		cuda? ( vtkm? (
-			https://github.com/Viskores/viskores/commit/92cbfd81199208f79d1644469c1514fe91ba0e2e.patch
-				-> ${PN}-9.6.2-viscores-PR290.patch
-			https://github.com/Viskores/viskores/commit/0bb528866ae2263a7f37aee23b63f275d4bcaf40.patch
-				-> ${PN}-9.6.2-viscores-PR314.patch
-			https://github.com/Viskores/viskores/commit/7ca23d4e594864b816b3335ddf0c741e0988d84e.patch
-				-> ${PN}-9.6.2-viscores-PR336.patch
-		) )
 		doc? (
 			https://www.vtk.org/files/release/${MY_PV}/vtkDocHtml-${PV}.tar.gz
 		)
@@ -55,19 +52,11 @@ else
 			https://www.vtk.org/files/release/${MY_PV}/VTKLargeData-${PV}.tar.gz
 			https://www.vtk.org/files/release/${MY_PV}/VTKLargeDataFiles-${PV}.tar.gz
 		)
-		gdal? (
-			https://github.com/Kitware/VTK/commit/2395603fdddc40c29efc64c632ae98225ca2a58e.patch
-				-> ${PN}-9.6.2-PR13291-github.patch
-		)
 		test? (
 			https://www.vtk.org/files/release/${MY_PV}/VTKData-${PV}.tar.gz
 			https://www.vtk.org/files/release/${MY_PV}/VTKDataFiles-${PV}.tar.gz
 			https://www.vtk.org/files/release/${MY_PV}/VTKLargeData-${PV}.tar.gz
 			https://www.vtk.org/files/release/${MY_PV}/VTKLargeDataFiles-${PV}.tar.gz
-			python? (
-				https://github.com/Kitware/VTK/commit/8f1eef77be1accab6c536f53a03439b0d732eb84.patch
-				-> ${PN}-9.6.2-PR13147-github.patch
-			)
 		)
 	"
 	S="${WORKDIR}/VTK-${PV}"
@@ -216,11 +205,6 @@ PATCHES=(
 
 	"${FILESDIR}/${PN}-9.4.2-pegtl-3.x.patch"
 	"${FILESDIR}/${PN}-9.5.2-gcc17-include-string.patch"
-
-	# "${DISTDIR}/${PN}-9.6.2-viscores-PR290.patch"
-	# "${DISTDIR}/${PN}-9.6.2-viscores-PR314.patch"
-	# "${DISTDIR}/${PN}-9.6.2-viscores-PR336.patch"
-	# "${FILESDIR}/${PN}-9.6.2-cccl-3.0.patch"
 )
 
 DOCS=( CONTRIBUTING.md README.md )
@@ -439,20 +423,7 @@ src_prepare() {
 	fi
 
 	if use cuda && use vtkm; then
-		pushd ThirdParty/viskores/vtkviskores/viskores >/dev/null || die
-		eapply "${DISTDIR}/${PN}-9.6.2-viscores-PR290.patch"
-		eapply "${DISTDIR}/${PN}-9.6.2-viscores-PR314.patch"
-		eapply "${DISTDIR}/${PN}-9.6.2-viscores-PR336.patch"
-		popd >/dev/null || die
 		eapply "${FILESDIR}/${PN}-9.6.2-cccl-3.0.patch"
-	fi
-
-	if use gdal; then
-		eapply "${DISTDIR}/${PN}-9.6.2-PR13291-github.patch"
-	fi
-
-	if use python && use test; then
-		eapply "${DISTDIR}/${PN}-9.6.2-PR13147-github.patch"
 	fi
 
 	cmake_src_prepare
