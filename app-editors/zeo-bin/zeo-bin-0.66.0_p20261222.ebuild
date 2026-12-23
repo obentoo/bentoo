@@ -15,7 +15,7 @@ inherit xdg
 # module is: the aes crate's VAES backend, since 0.54.0). PROVENANCE.txt inside
 # the tarball names the commit, every patch with its sha256, the toolchains and
 # the flags.
-EGIT_COMMIT="424843ec7fd80495be12ed3d7daaa4f4dbc4dacf"
+EGIT_COMMIT="f8d55a03a6e2e625a8e26b69aee45035e07a6e0f"
 
 DESCRIPTION="Zeo - the Zed editor, rebranded, with the bentoo patch series (binary)"
 HOMEPAGE="https://github.com/zeo-workspace/zeo https://zed.dev"
@@ -63,7 +63,10 @@ KEYWORDS="-* ~amd64"
 # claude-agent-acp-plus >= 0.45.0 since 0.64.0: the first release with session/rewind, which
 # takes an edited message's own thread back (0450), as app-editors/zeo requires.
 # kyomei >= 0.10.1 since 0.64.1: its exit code says whether a badge left the folder (0478).
-IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei +voice gnome kde pdf"
+# spell and jupyter since 0.66.0 (operator, 2026-12-23), as in app-editors/zeo: hunspell with
+# its L10N dictionaries for the message box, and the Python kernel of a notebook (off).
+IUSE="+azukari +kekkai +claude-agent-acp-plus +claude-agent-acp-tui +claude-code-ide +kyomei
+	+spell +voice gnome jupyter kde pdf"
 # Never bindist: redistributing this binary is the reason the package exists.
 RESTRICT="mirror strip"
 
@@ -78,7 +81,10 @@ RESTRICT="mirror strip"
 # pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
 # inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
 # neither -> mupdf.
+# dev-vcs/git since 0.66.0: the git panel, blame, branches, worktrees and the agents' file
+# checkpoints all run the git command, as app-editors/zeo requires.
 RDEPEND="
+	dev-vcs/git
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo
@@ -103,6 +109,8 @@ RDEPEND="
 	voice? ( app-accessibility/whisper-models[base] )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
 	claude-code-ide? ( dev-util/claude-code )
+	jupyter? ( dev-python/ipykernel )
+	spell? ( app-text/hunspell )
 	pdf? (
 		kde? ( kde-apps/okular )
 		gnome? ( app-text/papers )
@@ -181,5 +189,14 @@ pkg_postinst() {
 		elog "It activates automatically in Zeo-spawned terminals via environment"
 		elog "variables; no settings.json configuration is needed."
 		elog "Verify the connection by running /ide inside 'claude'."
+	fi
+
+	elog ""
+	elog "Zeo also uses these when they are installed, and works without them:"
+	elog "  direnv  loads a project's .envrc into its terminals, tasks and servers"
+	elog "  uv      (dev-python/uv) installs the notebook kernel into a uv project"
+	if ! use jupyter; then
+		elog "To run Python notebooks, set USE=jupyter or install ipykernel in the"
+		elog "project's own virtual environment."
 	fi
 }
