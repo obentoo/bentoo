@@ -11,6 +11,7 @@ LLVM_COMPAT=( {18..23} )
 LLVM_OPTIONAL=1
 CARGO_OPTIONAL=1
 PYTHON_COMPAT=( python3_{12..15} )
+MESON_MIN_VER="1.7.0"
 
 # BENTOO-DIVERGENCE: INHERIT - no toolchain-funcs, which ::gentoo inherits for
 # tc-check-openmp. Nothing here calls a tc-* function at all: get_libdir comes
@@ -55,32 +56,8 @@ fi
 # but there are "stale" distfiles on the mirrors with the wrong names.
 # export MESON_PACKAGE_CACHE_DIR="${DISTDIR}"
 SRC_URI+="
-	${CARGO_CRATE_URIS}
-"
-
-# Since 26.3 the Venus protocol headers live out of tree and are pulled in as a
-# [wrap-git] meson subproject (subprojects/venus-protocol.wrap), which the
-# sandbox cannot clone (--wrap-mode nodownload).  It cannot become a system
-# dependency either: upstream installs nothing and ships no pkg-config file,
-# it only *generates* headers at build time, so the subproject fallback is the
-# only consumable form.  Keep VENUS_PROTOCOL_REV in sync with the "revision"
-# field of that wrap file on every bump; src_unpack hard-fails when it drifts,
-# because meson only checks the *declared* version of whatever is on disk
-# (== 1.1.3 here) and a stale pin silently builds against wrong headers.
-#
-# The wrap pins by tag since 26.3.0_pre20260901 (it used to name a bare sha),
-# so the two are separate variables: REV is whatever the wrap literally says
-# and is what the drift check compares against, COMMIT is the sha that tag
-# resolved to.  SRC_URI must fetch the sha -- a tag can be moved upstream, and
-# a moved tag would change the distfile under a Manifest that still verifies.
-VENUS_PROTOCOL_REV="v1.1.3"
-VENUS_PROTOCOL_COMMIT="ca19b6358d7cc491bc3e4de76f04c6700876a8fa"
-VENUS_PROTOCOL_P="venus-protocol-${VENUS_PROTOCOL_COMMIT}"
-# Only the virtio Vulkan driver needs it (with_virtio_vk in meson.build).
-SRC_URI+="
-	vulkan? ( video_cards_virgl? (
-		https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/${VENUS_PROTOCOL_COMMIT}/${VENUS_PROTOCOL_P}.tar.gz
-	) )
+	opencl? ( ${CARGO_CRATE_URIS} )
+	!opencl? ( video_cards_nvk? ( ${CARGO_CRATE_URIS} ) )
 "
 
 S="${WORKDIR}/${PN}-${GIT_COMMIT}"
@@ -99,13 +76,14 @@ done
 IUSE="${IUSE_VIDEO_CARDS}
 	cpu_flags_x86_sse2 debug +llvm
 	lm-sensors opencl +opengl +proprietary-codecs
-	sysprof test unwind vaapi valgrind vulkan
+	sysprof test unwind vaapi valgrind virtio vulkan
 	wayland +X +zstd"
 RESTRICT="!test? ( test )"
 # BENTOO-DIVERGENCE: REQUIRED_USE - llvm_slot_23 in the ^^ group, the same slot
 # the IUSE tag above adds. One LLVM_COMPAT edit, two divergent axes.
 REQUIRED_USE="
 	llvm? ( ${LLVM_REQUIRED_USE} )
+	virtio? ( || ( video_cards_freedreno video_cards_intel video_cards_panfrost video_cards_radeonsi ) )
 	video_cards_i915? ( llvm )
 	video_cards_lavapipe? ( llvm vulkan )
 	video_cards_radeon? ( x86? ( llvm ) amd64? ( llvm ) )
@@ -150,6 +128,9 @@ RDEPEND="
 	video_cards_i915? (
 		${LIBDRM_DEPSTRING}[video_cards_intel]
 	)
+	video_cards_nvk? (
+		virtual/libelf:0=[${MULTILIB_USEDEP}]
+	)
 	video_cards_radeonsi? (
 		${LIBDRM_DEPSTRING}[video_cards_amdgpu]
 		virtual/libelf:0=[${MULTILIB_USEDEP}]
@@ -172,11 +153,17 @@ RDEPEND="
 	zstd? ( app-arch/zstd:=[${MULTILIB_USEDEP}] )
 "
 
+# meson.build pins venus-protocol with "==", so the version below moves with
+# subprojects/venus-protocol.wrap on every bump.  When they differ, configure
+# stops at "Dependency venus-protocol found: NO"; if ::gentoo does not have the
+# new version yet, package it here instead of bundling the subproject again.
+# directx-headers and wayland-protocols follow meson.build too, not ::gentoo.
 DEPEND="${RDEPEND}
 	sysprof? ( >=dev-util/sysprof-capture-49.0[${MULTILIB_USEDEP}] )
-	video_cards_d3d12? ( >=dev-util/directx-headers-1.619.1[${MULTILIB_USEDEP}] )
+	video_cards_d3d12? ( >=dev-util/directx-headers-1.620.2[${MULTILIB_USEDEP}] )
 	valgrind? ( dev-debug/valgrind )
-	wayland? ( >=dev-libs/wayland-protocols-1.41 )
+	video_cards_virgl? ( vulkan? ( ~media-libs/venus-protocol-1.1.3 ) )
+	wayland? ( >=dev-libs/wayland-protocols-1.50 )
 	X? (
 		x11-libs/libXrandr[${MULTILIB_USEDEP}]
 		x11-base/xorg-proto
@@ -190,10 +177,11 @@ CLC_DEPSTRING="
 # BENTOO-DIVERGENCE: BDEPEND - app-alternatives/lex where ::gentoo names
 # sys-devel/flex directly. The virtual is the current spelling and lets a
 # system provide another lex; ::gentoo has it too, it just has not migrated.
+# bindgen starts at 0.72.1: meson.build refuses 0.72.0 as a known-buggy release.
 BDEPEND="
 	${PYTHON_DEPS}
 	opencl? (
-		>=dev-util/bindgen-0.71.1
+		>=dev-util/bindgen-0.72.1
 		${RUST_DEPEND}
 	)
 	>=dev-build/meson-1.7.0
@@ -210,9 +198,10 @@ BDEPEND="
 	video_cards_panfrost? ( ${CLC_DEPSTRING} )
 	vulkan? (
 		dev-util/glslang
+		video_cards_imagination? ( ${CLC_DEPSTRING} )
 		video_cards_nvk? (
-			>=dev-util/bindgen-0.71.1
-			>=dev-util/cbindgen-0.26.0
+			>=dev-util/bindgen-0.72.1
+			>=dev-util/cbindgen-0.28.0
 			${RUST_DEPEND}
 			${CLC_DEPSTRING}
 		)
@@ -233,79 +222,16 @@ src_unpack() {
 		unpack ${MY_P}.tar.gz
 	fi
 
-	if use vulkan && use video_cards_virgl; then
-		unpack "${VENUS_PROTOCOL_P}.tar.gz"
-		# meson resolves the wrap from disk instead of cloning only when the
-		# tree sits at the exact "directory" field, so read it from the wrap
-		# rather than hardcoding it: upstream renamed it venus-protocol-1.0 ->
-		# -1.1 mid-series and a hardcoded path fails as a generic "Subproject
-		# is buildable: NO".  "revision" is checked for the same reason.
-		local vn_wrap="${S}/subprojects/venus-protocol.wrap"
-		local vn_dir vn_rev
-		vn_dir=$(sed -n 's/^[[:space:]]*directory[[:space:]]*=[[:space:]]*//p' \
-			"${vn_wrap}") || die
-		vn_rev=$(sed -n 's/^[[:space:]]*revision[[:space:]]*=[[:space:]]*//p' \
-			"${vn_wrap}") || die
-		[[ -n ${vn_dir} ]] || die "no 'directory' field in ${vn_wrap}"
-		[[ ${vn_rev} == "${VENUS_PROTOCOL_REV}" ]] ||
-			die "VENUS_PROTOCOL_REV is stale: the wrap wants ${vn_rev}"
-
-		# Agreeing with "revision" is not proof the pinned sha carries the
-		# right headers now that the wrap names a tag: a tag can be moved, and
-		# VENUS_PROTOCOL_COMMIT is resolved by hand at bump time.  Compare what
-		# the subproject declares against what mesa demands, which is the check
-		# that actually matters.  meson would catch it too, but only as the
-		# generic "Subproject venus-protocol is buildable: NO".
-		local vn_want vn_have
-		vn_want=$(sed -n "/dependency('venus-protocol'/,/^[[:space:]]*)/{
-			s/^[[:space:]]*version[[:space:]]*:[[:space:]]*'==[[:space:]]*\([0-9.]\+\)'.*/\1/p
-		}" "${S}/meson.build") || die
-		vn_have=$(sed -n "/^project(/,/^)/{
-			s/^[[:space:]]*version:[[:space:]]*'\([0-9.]\+\)'.*/\1/p
-		}" "${WORKDIR}/${VENUS_PROTOCOL_P}/meson.build") || die
-		[[ -n ${vn_want} ]] || die "no venus-protocol version constraint in ${S}/meson.build"
-		[[ -n ${vn_have} ]] || die "no project() version in the venus-protocol tarball"
-		[[ ${vn_want} == "${vn_have}" ]] ||
-			die "VENUS_PROTOCOL_COMMIT declares ${vn_have}, mesa requires ${vn_want}"
-
-		mv "${WORKDIR}/${VENUS_PROTOCOL_P}" "${S}/subprojects/${vn_dir}" || die
-
-		# venus-protocol used to install a venus-protocol.pc advertising headers
-		# it never installed: pkg.generate() ran unconditionally, while the
-		# custom_targets that generate those headers carry "install: not_subproj".
-		# Merged, that .pc poisoned the NEXT mesa build -- dependency() found it
-		# by name, skipped the fallback, and handed the compiler
-		# -I/usr/include/venus-protocol, a directory nobody created, so the build
-		# died far from the cause on a missing vn_protocol_driver_*.h.  It only
-		# bit when the leftover .pc matched the "== <ver>" mesa asks for, which
-		# made it look intermittent: measured 2026-09-06, 26.3.0_pre20260905
-		# installed a 1.1.2 .pc and 26.3.0_pre20260906, which also wants
-		# == 1.1.2, failed to compile.
-		#
-		# v1.1.3 moved pkg.generate() inside "if not_subproj", so a subproject
-		# build now installs nothing and the sed that used to strip the call is
-		# gone.  What replaces it is an assertion, not blind trust: a regression
-		# would leave no trace in THIS build and would only surface one snapshot
-		# later, as that same missing-header compile error.  Counting is what
-		# makes it hold -- a second, ungated call added next to the gated one
-		# would still satisfy a plain "is it inside the block" test.
-		local vn_meson="${S}/subprojects/${vn_dir}/meson.build"
-		local vn_pkg_all vn_pkg_gated
-		vn_pkg_all=$(grep -cF "pkg.generate(" "${vn_meson}")
-		vn_pkg_gated=$(sed -n '/^if not_subproj$/,/^endif$/p' "${vn_meson}" |
-			grep -cF "pkg.generate(")
-		[[ ${vn_pkg_all} == "${vn_pkg_gated}" ]] ||
-			die "venus-protocol calls pkg.generate() outside 'if not_subproj'"
+	if use opencl || use video_cards_nvk; then
+		# We need this because we cannot tell meson to use DISTDIR yet
+		mkdir -p "${S}"/subprojects/packagecache || die
+		local i
+		for i in ${CRATES}; do
+			i=${i/@/-}
+			ln -s "${DISTDIR}/${i}.crate" \
+				"${S}/subprojects/packagecache/${i}.tar.gz" || die
+		done
 	fi
-
-	# We need this because we cannot tell meson to use DISTDIR yet
-	pushd "${DISTDIR}" >/dev/null || die
-	mkdir -p "${S}"/subprojects/packagecache || die
-	local i
-	for i in *.crate; do
-		ln -s "${PWD}/${i}" "${S}/subprojects/packagecache/${i/.crate/}.tar.gz" || die
-	done
-	popd >/dev/null || die
 }
 
 pkg_pretend() {
@@ -414,6 +340,18 @@ multilib_src_configure() {
 	use wayland && platforms+=",wayland"
 	emesonargs+=(-Dplatforms=${platforms#,})
 
+	local amd_options
+	use llvm && amd_options+="use-llvm"
+
+	if use virtio; then
+		use video_cards_freedreno && emesonargs+=(-Dfreedreno-kmds=msm,virtio)
+		use video_cards_intel && emesonargs+=(-Dintel-virtio-experimental=true)
+		use video_cards_panfrost && emesonargs+=(-Dpanfrost-virtio=true)
+		use video_cards_radeonsi && amd_options+=",virtio"
+	fi
+
+	emesonargs+=(-Damd-options=${amd_options#,})
+
 	if use video_cards_d3d12 ||
 	   use video_cards_nouveau ||
 	   use video_cards_r600 ||
@@ -498,21 +436,14 @@ multilib_src_configure() {
 	if use video_cards_asahi ||
 	   use video_cards_intel ||
 	   use video_cards_nvk ||
-	   use video_cards_panfrost; then
+	   use video_cards_panfrost ||
+	   { use vulkan && use video_cards_imagination; }; then
 	   emesonargs+=(-Dmesa-clc=system)
 	fi
 
 	if use video_cards_asahi ||
 	   use video_cards_panfrost; then
 	    emesonargs+=(-Dprecomp-compiler=system)
-	fi
-
-	# Never resolve venus-protocol from the system.  Nothing packages it --
-	# upstream only generates headers at build time -- so any .pc on the host
-	# is the stray one an older mesa left behind (see src_unpack), and it
-	# would win over the subproject purely by being found first.
-	if use vulkan && use video_cards_virgl; then
-		emesonargs+=(--force-fallback-for=venus-protocol)
 	fi
 
 	use debug && EMESON_BUILDTYPE=debug
@@ -531,9 +462,6 @@ multilib_src_configure() {
 		$(meson_feature unwind libunwind)
 		$(meson_feature vulkan display-info)
 		$(meson_feature zstd)
-		# amd-use-llvm (bool) became the amd-options array; meson forwards
-		# the deprecated bool as the literal "true", which the array rejects.
-		-Damd-options=$(usex llvm use-llvm '')
 		$(meson_use sysprof)
 		$(meson_use cpu_flags_x86_sse2 sse2)
 		-Dvalgrind=$(usex valgrind auto disabled)
