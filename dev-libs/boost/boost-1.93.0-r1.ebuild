@@ -5,11 +5,11 @@ EAPI=8
 
 # Keep an eye on releases: https://www.boost.org/releases/
 
-# Based on ::gentoo's 1.92.0-r1 ebuild; python3_15 added and keyworded
-# ~amd64. ::gentoo ships 1.92.0-r1 unkeyworded on purpose (as it did 1.91.0
-# until bug 983597): consumers are tinderboxed first, tracker bug 983599.
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64, where ::gentoo keeps 1.92 unkeyworded
-# pending its consumer tracker (bug 983599).
+# ::gentoo's 1.93.0 with python3_15 added and keyworded ~amd64. ::gentoo keeps
+# it unkeyworded while its consumers are tinderboxed (tracker bug 983599).
+# -r1 because 1.93.0 here was a rename of 1.92.0-r1, made before ::gentoo had
+# its own: it lacked the three 1.93.0 patches and built the libraries as C++17.
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64, where ::gentoo keeps 1.93 unkeyworded.
 # BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
 # BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
 # BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
@@ -49,7 +49,7 @@ RDEPEND="
 	zlib? ( virtual/zlib:=[${MULTILIB_USEDEP}] )
 	zstd? ( app-arch/zstd:=[${MULTILIB_USEDEP}] )"
 DEPEND="${RDEPEND}"
-BDEPEND=">=dev-build/b2-5.1.0"
+BDEPEND=">=dev-build/b2-5.2.0"
 
 PATCHES=(
 	"${FILESDIR}"/${PN}-1.92.0-disable_icu_rpath.patch
@@ -67,6 +67,9 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-1.91.0-spirit-test.patch
 	"${FILESDIR}"/${PN}-1.91.0-uninitialised-buffer.patch
 	"${FILESDIR}"/${PN}-1.91.0-wave-test-cfg.patch
+	"${FILESDIR}"/${PN}-1.93.0-decimal-u256-no-avx2.patch
+	"${FILESDIR}"/${PN}-1.93.0-thread-fib_task_region-x86.patch
+	"${FILESDIR}"/${PN}-1.93.0-leaf-so_dll_test-bound-threads.patch
 )
 
 create_user-config.jam() {
@@ -216,8 +219,8 @@ src_configure() {
 		append-ldflags -Wl,-headerpad_max_install_names
 	fi
 
-	# Use C++17 globally as of 1.80
-	append-cxxflags -std=c++17
+	# Use C++20 globally as of 1.93
+	append-cxxflags -std=c++20
 
 	if [[ ${CHOST} != *-darwin* ]]; then
 		# On modern macOS, file I/O is already 64-bit by default,
@@ -252,6 +255,8 @@ multilib_src_test() {
 
 	# The following libraries do not compile or fail their tests:
 	local libs_excluded=(
+		# tests link against -lOpenCL, which is not a dependency
+		"compute"
 		# test output comparison failure
 		"config"
 		# undefined reference to `boost::math::concepts::real_concept boost::math::bernoulli_b2n<boost::math::concepts::real_concept>(int)
