@@ -158,8 +158,8 @@ declare -A ALLOWLIST=(
 	[sys-power/upower]=$'its unit is D-Bus activated, not supervised: upower.service is\nType=dbus with BusName=org.freedesktop.UPower, and the package installs\n/usr/share/dbus-1/system-services/org.freedesktop.UPower.service. The\nactivating process is dbus-daemon, which OpenRC systems run too, so the\ndaemon already starts on demand there -- with no init script and no\nsystemd. Adding one would not close a gap, it would open a second start\npath racing the bus activation for the same well-known name.\nThe ebuild is byte-identical to ::gentoo\'s upower-1.91.3 (bentoo mirrors\nit one release ahead), and ::gentoo ships no init script either, so there\nis no downstream decision here to correct.'
 	[dev-util/sysprof]=$'its unit is D-Bus activated, not supervised: sysprof3.service is\nType=dbus with BusName=org.gnome.Sysprof3, and the package installs the\nmatching org.gnome.Sysprof3.service system bus activation file. dbus-daemon\nstarts sysprofd on demand on OpenRC too, so an init script would only add a\nsecond start path racing the bus activation, as with sys-power/upower.\nGNOME 51 mirror (2026-10-03); ::gentoo ships no init script either.'
 	[dev-util/sysprof-capture]=$'a false positive of the classifier: the ebuild passes\n-Dsystemdunitdir only because meson.build reads the option, but it also\npasses -Dsysprofd=none, so no unit is built or installed -- the unit lives in\ndev-util/sysprof, which is allowlisted above for its own reason.'
-	[app-accessibility/at-spi2-core]=$'its user unit is D-Bus activated: at-spi-dbus-bus.service is\nType=dbus with BusName=org.a11y.Bus, and the package installs the\norg.a11y.Bus session bus activation file. The session bus starts it on demand\nunder OpenRC; a user init script would race that activation.\nGNOME 51 mirror (2026-10-03); ::gentoo ships none either.'
 	[gnome-base/gvfs]=$'every user unit is D-Bus activated: gvfs-daemon, gvfs-metadata and\nthe five volume monitors are all Type=dbus with a BusName, each paired with an\norg.gtk.vfs.*.service session bus activation file the package installs. The\nsession bus starts them on demand under OpenRC.\nGNOME 51 mirror (2026-10-03); ::gentoo ships none either.'
+	[app-editors/zeo]=$'it installs no unit of its own: two 10-oom.conf drop-ins\n(app-dev.zeo.Zeo@.service.d and app-gnome-dev.zeo.Zeo-.scope.d) set\nOOMPolicy=continue on the units systemd makes when KDE and GNOME start an\napplication. No daemon is started, so an OpenRC script would have nothing to\nrun (2026-12-23).'
 	[gnome-base/gnome-session]=$'its user units are the systemd flavour of the GNOME session\nitself (gnome-session-manager@, -monitor, -signal-init, -restart-dbus). The\nOpenRC flavour is a separate package by design: gnome-base/gnome-session-openrc\n(the session leader plus its user-scope OpenRC scripts), which this ebuild\nRDEPENDs on under !systemd. The counterpart exists; it lives one package over.'
 	[gnome-base/gdm]=$'its system unit is covered by gui-libs/display-manager-init, which\nthis ebuild RDEPENDs on unconditionally (bentoo addition, 2026-10-03):\nDISPLAYMANAGER=gdm in /etc/conf.d/display-manager plus rc-update add\ndisplay-manager starts gdm under OpenRC. KNOWN GAP, kept visible here on\npurpose: the user unit gnome-headless-session@.service (remote headless login,\nsee net-misc/gnome-remote-desktop) has no OpenRC equivalent.'
 	[app-admin/system-config-printer]=$'its unit is a udev-triggered template, not a daemon:\nconfigure-printer@.service runs udev-configure-printer add once per plugged\nUSB printer, started through SYSTEMD_WANTS in 70-printers.rules. An init\nscript cannot stand in for a per-device template. Without systemd the add\ntrigger does not fire (the remove rule uses RUN and still works), exactly as\nin ::gentoo; closing that would take an extra udev rule, not an init script.\nCarried only as a python3_15 mirror (2026-11-04).'
@@ -1204,9 +1204,13 @@ self_test_assertions() {
 	# REPINNED 2026-11-20, 1.28.0_pre -> 1.30.1_pre (four ebuilds now: 1.28.1,
 	# 1.29.1_pre, 1.29.2, 1.30.1_pre); vercmp('1.30.1_pre', '1.29.2') == 1 was
 	# run. Still the weak form (1.30 > 1.29).
+	#
+	# REPINNED 2026-12-23, 1.30.1_pre -> 1.34.0_pre (zed-bin-1.33.0 beside
+	# zed-bin-1.34.0_pre); vercmp('1.34.0_pre', '1.33.0') == 1 was run. Still the
+	# weak form (1.34 > 1.33).
 	assert_eq A06 \
 		'app-editors/zed-bin: several ebuilds, one row, and the _pre outranks the release (R3.11)' \
-		'rows=1 ebuild=zed-bin-1.30.1_pre.ebuild' \
+		'rows=1 ebuild=zed-bin-1.34.0_pre.ebuild' \
 		"$(pkg_selection app-editors/zed-bin)"
 
 	# --- the five pins this story MOVED (all six predicted below) -----
@@ -1369,6 +1373,9 @@ self_test_assertions() {
 	# make install.
 	# 13 since 2026-12-21: sys-fs/zfs left the overlay (::gentoo ships 2.4.5), and
 	# sys-auth/polkit had already left it without this pin being moved.
+	# Still 13 on 2026-12-23: app-accessibility/at-spi2-core left the overlay
+	# (::gentoo's copy lists python3_15) and app-editors/zeo 0.66.0 came in, with
+	# systemd drop-ins and no unit.
 	assert_eq A12 \
 		'a run with no system-scope gap exits 0 and prints the allowlist (was R3.5)' \
 		'exit=0 rows=1 findings=1 allowlisted=13' \
