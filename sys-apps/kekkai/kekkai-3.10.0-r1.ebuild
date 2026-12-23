@@ -283,6 +283,11 @@ PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-macos-capabilities.patch )
 # on each other's .ai-jail placeholder. Before the rename.
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-concurrent-launch.patch )
 
+# kekkai's own (-r1): --forward-host LISTEN=HOST:PORT, one port of one host of
+# the network on the jail's loopback, for programs that do not use the egress
+# proxy (a database client). Before the rename.
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-forward-host.patch )
+
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-rename.patch )
 
 src_prepare() {
