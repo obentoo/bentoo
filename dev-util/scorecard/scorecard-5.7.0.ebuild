@@ -20,7 +20,8 @@ KEYWORDS="~amd64"
 # access and GitHub credentials.
 RESTRICT="network-sandbox test"
 
-BDEPEND=">=dev-lang/go-1.26.5"
+# go.mod: go 1.27.4.
+BDEPEND=">=dev-lang/go-1.27.4"
 
 src_unpack() {
 	default

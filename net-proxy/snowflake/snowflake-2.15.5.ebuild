@@ -27,7 +27,7 @@ IUSE="test"
 RESTRICT="!test? ( test )"
 
 # go.mod: go 1.26.10.
-BDEPEND=">=dev-lang/go-1.26"
+BDEPEND=">=dev-lang/go-1.26.10"
 
 src_prepare() {
 	sed -i -e "s|./client|/usr/bin/snowflake-client|" \

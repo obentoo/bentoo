@@ -23,7 +23,8 @@ KEYWORDS="~amd64"
 # disabled.
 RESTRICT="network-sandbox"
 
-BDEPEND=">=dev-lang/go-1.25"
+# go.mod: go 1.26.0.
+BDEPEND=">=dev-lang/go-1.26.0"
 
 # Every command shipped by cmd/. Note that the repository root also contains
 # directories literally named "staticcheck" and "structlayout", so the binaries
