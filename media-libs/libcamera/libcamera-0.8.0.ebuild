@@ -3,11 +3,12 @@
 
 EAPI=8
 
-PYTHON_COMPAT=( python3_{11..14} )
+PYTHON_COMPAT=( python3_{11..15} )
 
 inherit meson python-any-r1
 
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
+# BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
 # BENTOO-DIVERGENCE: files/content - libcamera-no-automagic-flags.patch is much
 # smaller than ::gentoo's. Upstream de-automagicked most of the optional
 # dependencies in 0.7.x - cam-output-kms, cam-output-sdl2, cam-jpeg,
