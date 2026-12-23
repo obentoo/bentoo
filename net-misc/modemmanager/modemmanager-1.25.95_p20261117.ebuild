@@ -11,6 +11,13 @@ HOMEPAGE="https://www.freedesktop.org/wiki/Software/ModemManager/ https://gitlab
 
 GIT_COMMIT="2c0ecd73fc024f3f906a38b4490f31bee65b437e"
 SRC_URI="https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/archive/${GIT_COMMIT}/ModemManager-${GIT_COMMIT}.tar.gz"
+# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
+# format is asked for, so this file comes back wrong at times (2026-12-23).  The
+# mirror holds the one the Manifest describes.  Tied to this version on purpose:
+# the mirror remembers a 404 for a year, so it must not be asked for a file that
+# nobody uploaded yet.
+[[ ${PV} == 1.25.95_p20261117 ]] &&
+	SRC_URI+=" https://distfiles.obentoo.org/ModemManager-${GIT_COMMIT}.tar.gz"
 
 LICENSE="GPL-2+"
 SLOT="0/1" # subslot = dbus interface version, i.e. N in org.freedesktop.ModemManager${N}

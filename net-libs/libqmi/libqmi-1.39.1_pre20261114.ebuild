@@ -9,6 +9,13 @@ if [[ ${PV} == "9999" ]] ; then
 else
 	GIT_COMMIT="1cad48593c8335b9b18992f97bf5320b110a112a"
 	SRC_URI="https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/archive/${GIT_COMMIT}/libqmi-${GIT_COMMIT}.tar.gz"
+	# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
+	# format is asked for, so this file comes back wrong at times (2026-12-23).  The
+	# mirror holds the one the Manifest describes.  Tied to this version on purpose:
+	# the mirror remembers a 404 for a year, so it must not be asked for a file that
+	# nobody uploaded yet.
+	[[ ${PV} == 1.39.1_pre20261114 ]] &&
+		SRC_URI+=" https://distfiles.obentoo.org/libqmi-${GIT_COMMIT}.tar.gz"
 	KEYWORDS="~amd64"
 	S="${WORKDIR}/libqmi-${GIT_COMMIT}"
 fi
