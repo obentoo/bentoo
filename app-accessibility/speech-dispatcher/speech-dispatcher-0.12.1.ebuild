@@ -3,13 +3,11 @@
 
 EAPI=8
 
-# Mirrored from ::gentoo only to add python3_15: no code change is needed
-# for it. Drop this copy once ::gentoo lists python3_15.
-# BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: RDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-PYTHON_COMPAT=( python3_{11..15} )
+# ::gentoo's ebuild plus OpenRC scripts for its two units (see src_install).
+# ::gentoo lists python3_15 too since 2026-12-22, so that is no longer a reason
+# for this copy. Drop it once ::gentoo installs an OpenRC script for each unit.
+# BENTOO-DIVERGENCE: SRC_INSTALL - system and user OpenRC scripts added.
+PYTHON_COMPAT=( python3_{12..15} )
 inherit python-r1 systemd toolchain-funcs
 
 DESCRIPTION="Speech synthesis interface"

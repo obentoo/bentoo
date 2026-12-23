@@ -25,8 +25,8 @@ KEYWORDS="~amd64"
 # need network/docker fixtures and are restricted.
 RESTRICT="network-sandbox test"
 
-# go.mod declares "go 1.26.10"; the go-module eclass floor (1.24.11) is lower.
-BDEPEND=">=dev-lang/go-1.26.10"
+# go.mod declares "go 1.26.11"; the go-module eclass floor (1.24.11) is lower.
+BDEPEND=">=dev-lang/go-1.26.11"
 
 src_unpack() {
 	default

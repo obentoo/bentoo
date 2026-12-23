@@ -12,6 +12,7 @@ EAPI=8
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
 PYTHON_COMPAT=( python3_{11..15} )
 PYTHON_REQ_USE="xml(+)"
+MESON_MIN_VER="1.4.0"
 inherit gnome.org meson python-single-r1 xdg
 
 DESCRIPTION="Introspection system for GObject-based libraries"

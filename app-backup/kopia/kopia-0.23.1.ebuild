@@ -33,8 +33,8 @@ IUSE="+webui"
 # restricted.
 RESTRICT="network-sandbox test"
 
-# go.mod requires go 1.25.
-BDEPEND=">=dev-lang/go-1.25"
+# go.mod: go 1.25.8.
+BDEPEND=">=dev-lang/go-1.25.8"
 
 src_unpack() {
 	if [[ ${PV} == 9999 ]]; then

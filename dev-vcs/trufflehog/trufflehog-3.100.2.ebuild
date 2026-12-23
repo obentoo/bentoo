@@ -22,7 +22,8 @@ LICENSE+=" Apache-2.0 BSD BSD-2 CC0-1.0 ISC LGPL-3 MIT MPL-2.0 public-domain"
 SLOT="0"
 KEYWORDS="~amd64"
 
-BDEPEND=">=dev-lang/go-1.25"
+# go.mod: go 1.26.0.
+BDEPEND=">=dev-lang/go-1.26.0"
 
 # The suite reaches live credential-verification endpoints.
 RESTRICT="test"

@@ -7,6 +7,7 @@ EAPI=8
 # for it. Drop this copy once ::gentoo lists python3_15.
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
 PYTHON_COMPAT=( python3_{11..15} )
+MESON_MIN_VER="1.3.0"
 inherit flag-o-matic meson-multilib python-any-r1
 
 if [[ ${PV} == *9999* ]]; then

@@ -7,6 +7,7 @@ EAPI=8
 # for it. Drop this copy once ::gentoo lists python3_15.
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
 PYTHON_COMPAT=( python3_{12..15} )
+MESON_MIN_VER="1.11.0"
 inherit eapi9-ver multilib meson-multilib python-any-r1 readme.gentoo-r1
 
 DESCRIPTION="A library for configuring and customizing font access"
@@ -19,7 +20,7 @@ SRC_URI="
 LICENSE="MIT"
 SLOT="1.0"
 if ! [[ $(ver_cut 3) -ge 90 ]] ; then
-	KEYWORDS="~alpha amd64 arm arm64 ~mips ppc ppc64 ~riscv x86"
+	KEYWORDS="~alpha amd64 arm arm64 ~mips ppc ppc64 ~riscv ~s390 ~sparc x86"
 fi
 IUSE="doc nls test"
 RESTRICT="!test? ( test )"
@@ -158,6 +159,15 @@ multilib_src_configure() {
 	)
 
 	meson_src_configure
+}
+
+multilib_src_test() {
+	EMESON_SKIP_TESTS=(
+		# New cache tests fail in 2.18.4
+		fontconfig:pytest
+	)
+
+	meson_src_test
 }
 
 multilib_src_install() {

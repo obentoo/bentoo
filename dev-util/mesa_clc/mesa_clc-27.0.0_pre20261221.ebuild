@@ -13,6 +13,7 @@ EAPI=8
 # axis too. One LLVM_COMPAT edit, two divergent axes.
 LLVM_COMPAT=( {18..23} )
 PYTHON_COMPAT=( python3_{12..15} )
+MESON_MIN_VER="1.7.0"
 
 inherit llvm-r2 meson python-any-r1
 
@@ -29,7 +30,7 @@ if [[ ${PV} == 9999 ]]; then
 else
 	GIT_COMMIT="05a72d92000b03034952e0216239ebdf4abb4503"
 	S="${WORKDIR}/mesa-${GIT_COMMIT}"
-	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> ${PF}.tar.gz"
+	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> mesa-${MY_PV}.tar.gz"
 	KEYWORDS="~amd64"
 fi
 
