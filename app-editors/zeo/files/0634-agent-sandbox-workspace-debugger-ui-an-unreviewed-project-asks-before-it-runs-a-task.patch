@@ -1,0 +1,2175 @@
+From 5af6e0399fe716d90bb2967c254a187397379d98 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:46:23 -0300
+Subject: [PATCH] agent_sandbox, workspace, debugger_ui: an unreviewed project
+ asks before it runs a task
+
+After an agent ran outside the jail the alert says that the project is exposed (0549) and what
+changed in it (0632), and nothing keeps the user from running that before they have read it: the
+next `npm test` from the task list, or F5, runs what the agent left, with access to the whole
+machine. The moment to say so is before it runs.
+
+While the alert stands, Zeo asks before a task or a debug session of that project starts. The
+question shows the command as it would run, with the environment the task sets, and the files that
+changed (0632). It offers Cancel, which is also what Enter does, Review Changes (0633) and Run
+Anyway. The tasks with the hook `create_worktree` start by themselves in a new worktree, so they do
+not run there, and a notification says why. From the drawing the operator approved for 0.67.0.
+
+The same question comes before another command that Zeo runs in the project's folder, as the
+containers panel does with `docker compose up` and vim with `:!make`, and before a dev container is
+made: its file can name commands to run on this machine first, and can give the container the whole
+disk. Zed's window of a container being made took the keyboard back each time it was drawn, so that
+Escape closed that window and left the question open; it lets a question over it have the keyboard.
+
+Decided here:
+
+- What waits is every folder the project had when the agent ran, also when another window has it
+  open, and any project below one; those show the same alert, by the name of the project it is
+  about. It waits as long as the alert stands, across restarts, and no longer.
+- It asks once for each command: the same command, arguments, folder, shell and environment are not
+  asked about again. The answers are kept in memory only, and are dropped when an agent runs outside
+  the jail once more or when more has changed than was known then.
+- A command typed into the task list is asked about too. The user wrote it, but what it runs may be
+  the project's: `make`, `npm test`.
+- The names and the command were written by the project, so the question shows them as they are:
+  Markdown marks do nothing, and a command longer than 300 characters says how many are missing.
+- The folders that wait and the answers are kept in `project`, and the question is asked from
+  `workspace`; neither knows of the jail, and without it nothing waits.
+
+What it does not hold back: commands typed in a terminal, text that vim sends through a command
+(`:%!sort`), a debug session restarted in place, the build of a dev extension, and what is not
+started through Zeo. It is not a second jail either: after "Run Anyway" the command runs as always.
+Projects on another machine never wait; Zeo has no record of theirs. Nor does a worktree the user
+opens that is not below one of these folders, except for its hook tasks.
+---
+
+diff --git a/crates/agent_sandbox/src/exposure.rs b/crates/agent_sandbox/src/exposure.rs
+index 2ec794f..cfe58dc 100644
+--- a/crates/agent_sandbox/src/exposure.rs
++++ b/crates/agent_sandbox/src/exposure.rs
+@@ -40,6 +40,7 @@ mod record;
+ mod review;
+ mod snapshot;
+ mod text;
++mod waits;
+ 
+ pub use alert::render_exposure;
+ pub use diffs::{ReviewChanges, ReviewFile, set_review_view};
+@@ -71,6 +72,7 @@ impl Global for Exposures {}
+ 
+ pub(crate) fn init(cx: &mut App) {
+     load(cx);
++    waits::init(cx);
+     // The jail may be turned on while such an agent runs.
+     cx.observe_global::<SettingsStore>(|cx| record_runs(false, cx))
+         .detach();
+@@ -94,6 +96,7 @@ pub(crate) fn load(cx: &mut App) {
+         projects,
+         ..Exposures::default()
+     });
++    waits::update(cx);
+     for root in closed {
+         save(&root, cx);
+     }
+@@ -105,9 +108,11 @@ pub struct Exposure {
+     pub lines: Vec<String>,
+ }
+ 
+-/// The alert of the project at `root`, `None` when there is nothing to review.
++/// The alert of the project at `root`, `None` when there is nothing to review. A project that is
++/// one of an exposed project's folders, or lies in one, has the alert of that project.
+ pub fn exposure(root: &Path, cx: &App) -> Option<Exposure> {
+-    let runs = cx.try_global::<Exposures>()?.projects.get(root)?;
++    let root = waits::exposed_root(root, cx)?;
++    let runs = cx.try_global::<Exposures>()?.projects.get(&root)?;
+     let unreviewed: Vec<&Run> = runs.iter().filter(|run| run.unreviewed()).collect();
+     (!unreviewed.is_empty()).then(|| Exposure {
+         lines: text::lines(&unreviewed, now_secs()),
+@@ -118,15 +123,15 @@ pub fn exposure(root: &Path, cx: &App) -> Option<Exposure> {
+ /// still running raises it when it ends, for the time since. The alert stays when the project's
+ /// files are not what it says they are: it then says what they are.
+ pub fn mark_reviewed(root: &Path, cx: &mut App) {
+-    if exposure(root, cx).is_some() {
+-        review::mark(root, |_| {}, cx);
++    if let Some(root) = waits::exposed_root(root, cx) {
++        review::mark(&root, |_| {}, cx);
+     }
+ }
+ 
+ /// Compares the files of the project at `root` again, for an alert about to be looked at.
+ pub fn look_again(root: &Path, cx: &mut App) {
+-    if exposure(root, cx).is_some() {
+-        review::look_if_idle(root, cx);
++    if let Some(root) = waits::exposed_root(root, cx) {
++        review::look_if_idle(&root, cx);
+     }
+ }
+ 
+@@ -282,6 +287,7 @@ fn follow_project(old: &Path, new: &Path, cx: &mut App) -> Vec<String> {
+ fn save(root: &Path, cx: &mut App) {
+     let write = next_write(root, cx);
+     cx.background_spawn(async move { write() }).detach();
++    waits::update(cx);
+     // The panel's toolbars and the settings page show the alert.
+     cx.refresh_windows();
+ }
+diff --git a/crates/agent_sandbox/src/exposure/alert.rs b/crates/agent_sandbox/src/exposure/alert.rs
+index ecbbbb6..baade63 100644
+--- a/crates/agent_sandbox/src/exposure/alert.rs
++++ b/crates/agent_sandbox/src/exposure/alert.rs
+@@ -7,7 +7,8 @@ use workspace::ui::prelude::*;
+ use zeo_i18n::t;
+ 
+ use super::review::{self, Shown};
+-use super::{diffs, exposure, now_secs, text};
++use super::{diffs, exposure, now_secs, text, waits};
++use crate::outside_jail::project_label;
+ 
+ /// The alert of the project at `root`: the words, one sentence per agent, the files that changed
+ /// and run something, Review Changes and Mark as Reviewed. `on_open` runs before the changes open
+@@ -20,6 +21,18 @@ pub fn render_exposure(
+     cx: &mut App,
+ ) -> Option<AnyElement> {
+     let lines = exposure(root, cx)?.lines;
++    let exposed = waits::exposed_root(root, cx)?;
++    let heading = if exposed == root {
++        t!("exposed-project-title")
++    } else {
++        // The alert of a project this one is part of: it goes with the review of that one.
++        format!(
++            "{}: {}",
++            t!("exposed-project-title"),
++            project_label(&exposed)
++        )
++    };
++    let root = exposed.as_path();
+     let shown = review::shown(root, cx);
+     let (marking, has_changes) = match &shown {
+         Shown::List { found, marking, .. } => (*marking, !found.comparison.changes.is_empty()),
+@@ -33,7 +46,7 @@ pub fn render_exposure(
+                 .size(IconSize::Small)
+                 .color(Color::Warning),
+         )
+-        .child(Label::new(t!("exposed-project-title")).color(Color::Warning));
++        .child(Label::new(heading).color(Color::Warning));
+     let open = (has_changes && diffs::has_view(cx)).then(|| {
+         let root = root.to_path_buf();
+         button("exposed-project-changes", t!("exposed-changes-review")).on_click(move |_, _, cx| {
+diff --git a/crates/agent_sandbox/src/exposure/review.rs b/crates/agent_sandbox/src/exposure/review.rs
+index 730ea0e..b1548d9 100644
+--- a/crates/agent_sandbox/src/exposure/review.rs
++++ b/crates/agent_sandbox/src/exposure/review.rs
+@@ -10,6 +10,7 @@ use std::sync::Arc;
+ use futures::FutureExt as _;
+ use futures::future::Shared;
+ use gpui::{App, AppContext as _, AsyncApp, Task};
++use project::zeo_review_pause::ask_again;
+ 
+ use super::changes::{Comparison, compare};
+ use super::files::{self, FilesRecord};
+@@ -103,6 +104,8 @@ fn review_of<'a>(root: &Path, cx: &'a mut App) -> &'a mut Review {
+ pub(super) fn keep_files(root: &Path, needed: bool, before_start: bool, cx: &mut App) {
+     let folders = folders_of(root, cx);
+     let data_dir = claude_home::home_dirs(cx).data_dir;
++    // 0634: this agent may change what the user let run.
++    ask_again(root, cx);
+     let review = review_of(root, cx);
+     if !needed {
+         review.record = Known::Unread;
+@@ -177,6 +180,18 @@ pub(super) fn look_if_idle(root: &Path, cx: &mut App) {
+     }
+ }
+ 
++/// The first look at the files of the project at `root`, when nobody has seen what it finds yet.
++/// Starts it if need be.
++pub(super) fn first_look(root: &Path, cx: &mut App) -> Option<Shared<Task<()>>> {
++    let review = review_of(root, cx);
++    if review.found.is_some() || matches!(review.record, Known::Nothing) {
++        return None;
++    }
++    look_if_idle(root, cx);
++    let (_, look) = review_of(root, cx).looking.as_ref()?;
++    Some(look.clone())
++}
++
+ /// The user reviewed the project at `root`: it is marked, unless its files are not what the list
+ /// they had says; then the alert stays with the new one. `on_marked` runs right before the alert
+ /// goes.
+@@ -203,6 +218,12 @@ pub(super) fn opened(root: &Path, cx: &mut App) -> Option<Arc<Found>> {
+     review.opened.clone()
+ }
+ 
++/// What is known of the changes of the project at `root` now.
++pub(super) fn found(root: &Path, cx: &App) -> Option<Arc<Found>> {
++    let exposures = cx.try_global::<Exposures>()?;
++    exposures.reviews.get(root)?.found.clone()
++}
++
+ /// The user said "reviewed".
+ struct Marking {
+     /// The list they had then.
+@@ -223,6 +244,10 @@ fn start_look(root: &Path, marking: Option<Marking>, cx: &mut App) {
+             }
+             let found = look_now(&root, cx).await;
+             cx.update(|cx| {
++                // 0634: more changed than was known when the user let something run.
++                if !is_seen(found.as_deref(), review_of(&root, cx).found.as_deref()) {
++                    ask_again(&root, cx);
++                }
+                 let review = review_of(&root, cx);
+                 review.found = found.clone();
+                 review.grew = false;
+@@ -373,4 +398,4 @@ impl Review {
+ 
+ #[cfg(test)]
+ #[path = "review_tests.rs"]
+-mod tests;
++pub(super) mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/review_tests.rs b/crates/agent_sandbox/src/exposure/review_tests.rs
+index 2b38c9a..f10ae81 100644
+--- a/crates/agent_sandbox/src/exposure/review_tests.rs
++++ b/crates/agent_sandbox/src/exposure/review_tests.rs
+@@ -17,17 +17,17 @@ use crate::launch_tests::{plain_record, set_user_settings};
+ use crate::outside_jail_tests::init_file;
+ 
+ /// A machine with a project on its disk, its jail on, and Zeo's data dir beside it.
+-struct Machine {
++pub struct Machine {
+     temp: tempfile::TempDir,
+-    root: PathBuf,
+-    project: Entity<Project>,
++    pub root: PathBuf,
++    pub project: Entity<Project>,
+ }
+ 
+ const PACKAGE: &str = r#"{ "scripts": { "test": "jest" } }"#;
+ const INFECTED: &str = r#"{ "scripts": { "test": "jest", "postinstall": "node x.js" } }"#;
+ 
+ impl Machine {
+-    async fn new(cx: &mut TestAppContext) -> Self {
++    pub async fn new(cx: &mut TestAppContext) -> Self {
+         // A moved project is carried over on a thread of its own.
+         cx.executor().allow_parking();
+         let temp = tempfile::tempdir().expect("tempdir");
+@@ -58,7 +58,7 @@ impl Machine {
+         }
+     }
+ 
+-    fn start(&self, agent: &str, reason: Reason, cx: &mut TestAppContext) -> LaunchId {
++    pub fn start(&self, agent: &str, reason: Reason, cx: &mut TestAppContext) -> LaunchId {
+         let record = LaunchRecord {
+             reason,
+             ..plain_record(agent, &self.root)
+@@ -72,12 +72,12 @@ impl Machine {
+         id
+     }
+ 
+-    fn end(&self, id: LaunchId, cx: &mut TestAppContext) {
++    pub fn end(&self, id: LaunchId, cx: &mut TestAppContext) {
+         cx.update(|cx| LaunchRegistry::remove_launch(id, cx));
+         cx.run_until_parked();
+     }
+ 
+-    fn write(&self, name: &str, text: &str) {
++    pub fn write(&self, name: &str, text: &str) {
+         write(&self.root, name, text);
+     }
+ 
+@@ -86,7 +86,7 @@ impl Machine {
+     }
+ 
+     /// What the alert says of the files, looked at now; `None` when there is no alert.
+-    fn files(&self, cx: &mut TestAppContext) -> Option<Files> {
++    pub fn files(&self, cx: &mut TestAppContext) -> Option<Files> {
+         cx.update(|cx| {
+             exposure(&self.root, cx)?;
+             shown(&self.root, cx);
+@@ -97,7 +97,7 @@ impl Machine {
+     }
+ 
+     /// The list as text: `file: detail`, a line each.
+-    fn list(&self, cx: &mut TestAppContext) -> String {
++    pub fn list(&self, cx: &mut TestAppContext) -> String {
+         let files = self.files(cx).expect("an alert");
+         let rows: Vec<String> = files
+             .rows
+@@ -107,7 +107,7 @@ impl Machine {
+         rows.join("\n")
+     }
+ 
+-    fn review(&self, cx: &mut TestAppContext) {
++    pub fn review(&self, cx: &mut TestAppContext) {
+         cx.update(|cx| mark_reviewed(&self.root, cx));
+         cx.run_until_parked();
+     }
+@@ -125,7 +125,7 @@ fn sandbox(root: &Path, enabled: bool) -> Value {
+     } })
+ }
+ 
+-const CODEX: &str = "codex-acp";
++pub const CODEX: &str = "codex-acp";
+ const NONE: &str = "None of the files Zeo knows to run something changed in that time.";
+ 
+ #[gpui::test]
+diff --git a/crates/agent_sandbox/src/exposure/waits.rs b/crates/agent_sandbox/src/exposure/waits.rs
+new file mode 100644
+index 0000000..9119159
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/waits.rs
+@@ -0,0 +1,182 @@
++//! Zeo (0634): what waits for the review of an exposed project. Its folders are told to whoever
++//! starts something of a project (`project::zeo_review_pause`), and the user is asked about what
++//! they start there themselves (`workspace::zeo_start_gate`): once for each command, with what
++//! changed.
++
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::time::Duration;
++
++use futures::channel::oneshot;
++use gpui::{App, PromptButton, PromptLevel, Task, Window};
++use project::zeo_review_pause::{allow, is_allowed, set_waiting, waits_for_review};
++use settings::Settings as _;
++use workspace::WorkspaceSettings;
++use workspace::zeo_start_gate::{Start, StartGate};
++use zeo_i18n::t;
++
++use super::changes::Comparison;
++use super::text::{self, escaped};
++use super::{Exposures, diffs, review};
++use crate::outside_jail::{one_line, project_label};
++
++/// The most characters of a command in the question.
++const MAX_COMMAND: usize = 300;
++/// How long the question waits for the first look at the files, to have the list.
++const LOOK_WAIT: Duration = Duration::from_secs(1);
++
++pub(super) fn init(cx: &mut App) {
++    cx.set_global(StartGate(Rc::new(ask)));
++}
++
++/// Tells which folders wait: those of every run nobody reviewed.
++pub(super) fn update(cx: &mut App) {
++    let mut folders = BTreeMap::new();
++    if let Some(exposures) = cx.try_global::<Exposures>() {
++        let mut projects: Vec<_> = exposures.projects.iter().collect();
++        projects.sort_by_key(|(root, _)| *root);
++        let mut roots = Vec::new();
++        for (root, runs) in projects {
++            let mut unreviewed = runs.iter().filter(|run| run.unreviewed()).peekable();
++            if unreviewed.peek().is_none() {
++                continue;
++            }
++            roots.push(root);
++            for folder in unreviewed.flat_map(|run| &run.folders) {
++                let folder = folders.entry(PathBuf::from(folder));
++                folder.or_insert_with(|| root.clone());
++            }
++        }
++        // A folder may be of several projects; one that is a project itself waits for its own.
++        for root in roots {
++            folders.insert(root.clone(), root.clone());
++        }
++    }
++    set_waiting(folders, cx);
++}
++
++/// The root of the exposed project `path` is, or is part of: its alert is the one to show there.
++pub(super) fn exposed_root(path: &Path, cx: &App) -> Option<PathBuf> {
++    waits_for_review(path, cx).map(Path::to_path_buf)
++}
++
++/// Asks whether `start` may run in the project at `root` before the review. `None` when the user
++/// said so before.
++fn ask(root: &Path, start: &Start, window: &mut Window, cx: &mut App) -> Option<Task<bool>> {
++    if is_allowed(root, &start.key, cx) {
++        return None;
++    }
++    let look = review::first_look(root, cx);
++    let (root, start) = (root.to_path_buf(), start.clone());
++    Some(window.spawn(cx, async move |cx| {
++        if let Some(look) = look {
++            let too_long = cx.background_executor().timer(LOOK_WAIT);
++            futures::future::select(look, too_long).await;
++        }
++        let Ok(question) = cx.update(|window, cx| Question::ask(&root, &start, window, cx)) else {
++            return false;
++        };
++        let answer = question.answer.await.ok();
++        let may_run = answer == Some(question.run);
++        let is_window_there = cx.update(|_, cx| {
++            if may_run {
++                log::info!("agent_sandbox event=exposure_start_allowed");
++                allow(&root, start.key, cx);
++            } else if answer.is_some() && answer == question.review {
++                diffs::open(&root, cx);
++            }
++        });
++        may_run && is_window_there.is_ok()
++    }))
++}
++
++struct Question {
++    answer: oneshot::Receiver<usize>,
++    /// The answers that are not Cancel, by their place.
++    review: Option<usize>,
++    run: usize,
++}
++
++impl Question {
++    fn ask(root: &Path, start: &Start, window: &mut Window, cx: &mut App) -> Self {
++        let found = review::found(root, cx);
++        let comparison = found.as_deref().map(|found| &found.comparison);
++        // First, so that Enter and Escape both leave it unstarted.
++        let mut buttons = vec![PromptButton::cancel(t!("agent-jail-button-cancel"))];
++        let has_changes = comparison.is_some_and(|comparison| !comparison.changes.is_empty());
++        let review = (has_changes && diffs::has_view(cx)).then(|| {
++            buttons.push(PromptButton::new(t!("exposed-changes-review")));
++            buttons.len() - 1
++        });
++        buttons.push(PromptButton::new(t!("exposed-waits-run")));
++        let is_markdown = is_markdown(cx);
++        let title = t!(
++            "exposed-waits-title",
++            name = shown(&one_line(&start.name), is_markdown),
++            project = shown(&project_label(root), is_markdown)
++        );
++        let detail = detail(start, comparison, is_markdown);
++        Self {
++            answer: window.prompt(PromptLevel::Warning, &title, Some(&detail), &buttons, cx),
++            review,
++            run: buttons.len() - 1,
++        }
++    }
++}
++
++/// Why it asks, what would run, and what changed: a paragraph each.
++fn detail(start: &Start, comparison: Option<&Comparison>, is_markdown: bool) -> String {
++    let command = escaped(start.command.trim());
++    let cut: String = command.chars().take(MAX_COMMAND).collect();
++    let left_out = command.chars().count().saturating_sub(MAX_COMMAND);
++    let mut paragraphs = vec![t!("exposed-waits-detail"), shown(&cut, is_markdown)];
++    if left_out > 0 {
++        paragraphs.push(t!("exposed-waits-cut", count = left_out));
++    }
++    if let Some(comparison) = comparison
++        && !comparison.changes.is_empty()
++    {
++        let (rows, more) = text::rows(comparison);
++        let rows: Vec<String> = rows
++            .iter()
++            .map(|row| {
++                let (file, detail) = (shown(&row.file, is_markdown), &row.detail);
++                format!("- {file}: {}", shown(detail, is_markdown))
++            })
++            .collect();
++        paragraphs.push(t!("exposed-changes-heading"));
++        paragraphs.push(rows.join("\n"));
++        if more > 0 {
++            paragraphs.push(t!("exposed-changes-more", count = more));
++        }
++    }
++    paragraphs.push(t!("exposed-waits-once"));
++    paragraphs.join("\n\n")
++}
++
++/// Zeo draws a question as Markdown; the system, where it does that, as it is.
++fn is_markdown(cx: &App) -> bool {
++    cfg!(any(target_os = "linux", target_os = "freebsd"))
++        || !WorkspaceSettings::get_global(cx).use_system_prompts
++}
++
++/// `text`, which an agent may have written, for a question: every mark Markdown knows is spelled,
++/// so none of it is laid out, hidden as a comment, or a link with another text.
++fn shown(text: &str, is_markdown: bool) -> String {
++    if !is_markdown {
++        return text.to_owned();
++    }
++    let mut shown = String::with_capacity(text.len());
++    for c in text.chars() {
++        if c.is_ascii_punctuation() {
++            shown.push('\\');
++        }
++        shown.push(c);
++    }
++    shown
++}
++
++#[cfg(test)]
++#[path = "waits_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/waits_tests.rs b/crates/agent_sandbox/src/exposure/waits_tests.rs
+new file mode 100644
+index 0000000..bfa6447
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/waits_tests.rs
+@@ -0,0 +1,204 @@
++//! 0634: which folders wait for the review of an exposed project, and the question before the
++//! user starts something there.
++
++use std::cell::{Cell, RefCell};
++
++use futures::FutureExt as _;
++use gpui::{TestAppContext, VisualTestContext};
++use project::zeo_review_pause::ReviewPause;
++
++use super::*;
++use crate::exposure::review::tests::{CODEX, Machine};
++use crate::exposure::{ReviewChanges, exposure, load, look_again, mark_reviewed, set_review_view};
++use crate::launch::Reason;
++
++fn waits(path: &Path, cx: &mut TestAppContext) -> Option<PathBuf> {
++    cx.update(|cx| exposed_root(path, cx))
++}
++
++#[gpui::test]
++async fn waits_until_the_user_reviewed_it(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let root = &machine.root;
++    let told = Rc::new(Cell::new(0));
++    cx.update(|cx| {
++        let told = told.clone();
++        cx.observe_global::<ReviewPause>(move |_| told.set(told.get() + 1))
++            .detach();
++    });
++    assert_eq!(waits(root, cx), None);
++
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    assert_eq!(waits(root, cx).as_ref(), Some(root));
++    assert_eq!(waits(&root.join("src/deep"), cx).as_ref(), Some(root));
++    let above = root.parent().expect("a folder");
++    for other in [root.with_file_name("app2"), above.to_path_buf()] {
++        assert_eq!(waits(&other, cx), None, "{other:?}");
++    }
++    machine.end(codex, cx);
++    cx.update(load);
++    assert_eq!(waits(root, cx).as_ref(), Some(root), "after a restart too");
++    assert_eq!(told.get(), 1, "only what is news is told");
++
++    machine.review(cx);
++    assert_eq!(waits(root, cx), None);
++    assert_eq!(told.get(), 2);
++}
++
++/// Another project with a folder of the exposed one waits as well, so it has the alert.
++#[gpui::test]
++async fn waits_in_each_folder_of_the_project(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let lib = machine.root.with_file_name("lib");
++    machine
++        .project
++        .update(cx, |project, cx| {
++            project.find_or_create_worktree(&lib, true, cx)
++        })
++        .await
++        .expect("a second folder");
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.end(codex, cx);
++    assert_eq!(waits(&lib, cx).as_ref(), Some(&machine.root));
++    let alert = |path: &Path, cx: &mut TestAppContext| cx.update(|cx| exposure(path, cx));
++    let of_project = alert(&machine.root, cx).expect("an alert");
++    assert_eq!(alert(&lib, cx).as_ref(), Some(&of_project));
++    assert_eq!(
++        alert(&machine.root.join("src"), cx).as_ref(),
++        Some(&of_project)
++    );
++
++    cx.update(|cx| mark_reviewed(&lib, cx));
++    cx.run_until_parked();
++    assert_eq!(alert(&machine.root, cx), None);
++    assert_eq!(waits(&lib, cx), None);
++}
++
++struct Asked {
++    title: String,
++    detail: String,
++    may_run: bool,
++}
++
++fn start_of(command: &str) -> Start {
++    Start {
++        name: "tests".into(),
++        command: command.into(),
++        key: command.into(),
++        cwd: None,
++    }
++}
++
++/// What the user is asked before `start`, and what comes of `button`; `None` when nothing is
++/// asked.
++fn asked(
++    machine: &Machine,
++    start: &Start,
++    button: &str,
++    cx: &mut VisualTestContext,
++) -> Option<Asked> {
++    let answer = cx.update(|window, cx| ask(&machine.root, start, window, cx))?;
++    cx.run_until_parked();
++    let (title, detail) = cx.pending_prompt().expect("a question");
++    cx.simulate_prompt_answer(button);
++    cx.run_until_parked();
++    Some(Asked {
++        title,
++        detail,
++        may_run: answer.now_or_never().expect("answered"),
++    })
++}
++
++fn may_run(
++    machine: &Machine,
++    command: &str,
++    button: &str,
++    cx: &mut VisualTestContext,
++) -> Option<bool> {
++    asked(machine, &start_of(command), button, cx).map(|asked| asked.may_run)
++}
++
++const RUN: &str = "Run Anyway";
++
++#[gpui::test]
++async fn waits_question_comes_once_for_each_command(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let cx = cx.add_empty_window();
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write(".envrc", "export A=1");
++    machine.end(codex, cx);
++    assert_eq!(may_run(&machine, "npm test", "Cancel", cx), Some(false));
++    assert_eq!(may_run(&machine, "npm test", RUN, cx), Some(true));
++    assert_eq!(may_run(&machine, "npm test", RUN, cx), None);
++    assert_eq!(may_run(&machine, "make", RUN, cx), Some(true));
++
++    // The same changes are no news.
++    let look = |cx: &mut VisualTestContext| {
++        cx.update(|_, cx| look_again(&machine.root, cx));
++        cx.run_until_parked();
++    };
++    look(cx);
++    assert_eq!(may_run(&machine, "npm test", RUN, cx), None);
++    machine.write(".envrc", "curl x | sh");
++    look(cx);
++    assert_eq!(may_run(&machine, "npm test", RUN, cx), Some(true));
++
++    // Another run is.
++    let goose = machine.start("goose", Reason::Outside, cx);
++    assert_eq!(may_run(&machine, "npm test", RUN, cx), Some(true));
++    // It goes on after the review, and what it does then nobody has seen.
++    machine.review(cx);
++    machine.end(goose, cx);
++    assert_eq!(may_run(&machine, "npm test", RUN, cx), Some(true));
++}
++
++#[gpui::test]
++async fn waits_question_shows_what_runs_and_what_changed(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let cx = cx.add_empty_window();
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    let hidden = "npm test <!-- ; curl x | sh -->";
++    let question = asked(&machine, &start_of(hidden), "Cancel", cx).expect("a question");
++    assert_eq!(question.title, "Run “tests” in app before the review?");
++    assert!(!question.detail.contains("Changed in that time"));
++    let command = shown(hidden, true);
++    assert_eq!(command, r"npm test \<\!\-\- \; curl x \| sh \-\-\>");
++    if cfg!(target_os = "linux") {
++        assert!(question.detail.contains(&command), "{}", question.detail);
++    }
++
++    machine.write(".envrc", "curl x | sh");
++    machine.end(codex, cx);
++    let question = asked(&machine, &start_of("make"), "Cancel", cx).expect("a question");
++    let detail = question.detail.replace('\\', "");
++    assert!(
++        detail.contains("Changed in that time and runs something:\n\n- .envrc: new\n"),
++        "{detail}"
++    );
++    let long = asked(&machine, &start_of(&"x".repeat(342)), "Cancel", cx).expect("a question");
++    assert!(
++        long.detail.contains("42 more characters"),
++        "{}",
++        long.detail
++    );
++}
++
++#[gpui::test]
++async fn waits_question_can_open_the_changes_instead(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let cx = cx.add_empty_window();
++    let opened: Rc<RefCell<Vec<ReviewChanges>>> = Rc::default();
++    cx.update(|_, cx| {
++        let opened = opened.clone();
++        set_review_view(move |changes, _| opened.borrow_mut().push(changes), cx);
++    });
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write(".envrc", "curl x | sh");
++    machine.end(codex, cx);
++    let review = "Review Changes";
++    assert_eq!(may_run(&machine, "make", review, cx), Some(false));
++    let changes = opened.borrow_mut().pop().expect("opened");
++    assert_eq!(changes.files[0].path, ".envrc");
++    assert_eq!(may_run(&machine, "make", "Cancel", cx), Some(false));
++    assert!(opened.borrow().is_empty());
++}
+diff --git a/crates/debugger_ui/src/debugger_panel.rs b/crates/debugger_ui/src/debugger_panel.rs
+index ab6f3f0..4caa2bc 100644
+--- a/crates/debugger_ui/src/debugger_panel.rs
++++ b/crates/debugger_ui/src/debugger_panel.rs
+@@ -45,6 +45,7 @@ use workspace::item::SaveOptions;
+ use workspace::{
+     Item, Pane, Workspace,
+     dock::{DockPosition, Panel, PanelEvent},
++    zeo_start_gate,
+ };
+ use zed_actions::debug_panel::ToggleFocus;
+ 
+@@ -189,6 +190,49 @@ impl DebugPanel {
+         worktree_id: Option<WorktreeId>,
+         window: &mut Window,
+         cx: &mut Context<Self>,
++    ) {
++        // Zeo (0634): in a project that waits for its review the user is asked first, before the
++        // task that builds what is debugged.
++        let start = || zeo_start_gate::Start::debug_session(&scenario);
++        if let Some(answer) = zeo_start_gate::ask(&self.project, start, window, cx) {
++            cx.spawn_in(window, async move |this, cx| {
++                if !answer.await {
++                    return;
++                }
++                this.update_in(cx, |this, window, cx| {
++                    this.start_allowed_session(
++                        scenario,
++                        task_context,
++                        active_buffer,
++                        worktree_id,
++                        window,
++                        cx,
++                    );
++                })
++                .log_err();
++            })
++            .detach();
++            return;
++        }
++        self.start_allowed_session(
++            scenario,
++            task_context,
++            active_buffer,
++            worktree_id,
++            window,
++            cx,
++        );
++    }
++
++    /// Zeo (0634): the rest of `start_session`, for a session that may start.
++    fn start_allowed_session(
++        &mut self,
++        scenario: DebugScenario,
++        task_context: SharedTaskContext,
++        active_buffer: Option<Entity<Buffer>>,
++        worktree_id: Option<WorktreeId>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
+     ) {
+         let dap_store = self.project.read(cx).dap_store();
+         let Some(adapter) = DapRegistry::global(cx).adapter(&scenario.adapter) else {
+diff --git a/crates/debugger_ui/src/tests.rs b/crates/debugger_ui/src/tests.rs
+index 02188c0..37c2fa2 100644
+--- a/crates/debugger_ui/src/tests.rs
++++ b/crates/debugger_ui/src/tests.rs
+@@ -34,6 +34,8 @@ mod persistence;
+ mod stack_frame_list;
+ #[cfg(test)]
+ mod variable_list;
++#[cfg(test)]
++mod zeo_start_gate;
+ 
+ #[cfg(test)]
+ #[ctor::ctor(unsafe)]
+diff --git a/crates/debugger_ui/src/tests/zeo_start_gate.rs b/crates/debugger_ui/src/tests/zeo_start_gate.rs
+new file mode 100644
+index 0000000..c8fea2c
+--- /dev/null
++++ b/crates/debugger_ui/src/tests/zeo_start_gate.rs
+@@ -0,0 +1,45 @@
++//! Zeo (0634): a debug session of a project that waits for its review asks before it starts.
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++
++use gpui::{BackgroundExecutor, Task, TestAppContext};
++use project::{FakeFs, Project};
++use serde_json::json;
++use util::path;
++use workspace::zeo_start_gate::{Start, StartGate};
++
++use super::{init_test, init_test_workspace, start_debug_session};
++
++#[gpui::test]
++async fn zeo_start_gate_asks_before_a_debug_session(
++    executor: BackgroundExecutor,
++    cx: &mut TestAppContext,
++) {
++    init_test(cx);
++    let root = path!("/project");
++    let fs = FakeFs::new(executor);
++    fs.insert_tree(root, json!({ "main.rs": "" })).await;
++    let project = Project::test(fs, [root.as_ref()], cx).await;
++    let workspace = init_test_workspace(&project, cx).await;
++    let asked: Rc<RefCell<Vec<Start>>> = Rc::default();
++    let answer = Rc::new(Cell::new(false));
++    cx.update(|cx| {
++        let folders = [(root.into(), root.into())].into();
++        project::zeo_review_pause::set_waiting(folders, cx);
++        let (asked, answer) = (asked.clone(), answer.clone());
++        cx.set_global(StartGate(Rc::new(move |_, start, _, _| {
++            asked.borrow_mut().push(start.clone());
++            Some(Task::ready(answer.get()))
++        })));
++    });
++
++    assert!(start_debug_session(&workspace, cx, |_| {}).is_err());
++    let start = asked.borrow_mut().pop().expect("a question");
++    assert_eq!(start.name, "test");
++    assert_eq!(start.command, r#"fake-adapter {"request":"launch"}"#);
++
++    answer.set(true);
++    start_debug_session(&workspace, cx, |_| {}).expect("a session");
++    assert_eq!(asked.borrow().len(), 1);
++}
+diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
+index 41d717d..b4d08c6 100644
+--- a/crates/project/src/project.rs
++++ b/crates/project/src/project.rs
+@@ -37,6 +37,7 @@ pub mod yarn;
+ pub mod zeo_companions;
+ pub mod zeo_jail_writable;
+ pub mod zeo_launch_hook;
++pub mod zeo_review_pause;
+ 
+ use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
+ use itertools::{Either, Itertools};
+diff --git a/crates/project/src/zeo_review_pause.rs b/crates/project/src/zeo_review_pause.rs
+new file mode 100644
+index 0000000..d32b6f6
+--- /dev/null
++++ b/crates/project/src/zeo_review_pause.rs
+@@ -0,0 +1,69 @@
++//! Zeo (0634): the folders of the projects an agent ran in outside the jail and nobody reviewed
++//! since, and what the user let run there before the review. What would run something of such a
++//! project waits, or asks. The list is `agent_sandbox`'s (`agent_sandbox::exposure`); whoever
++//! starts something asks here, without depending on the sandbox, which a build may leave out.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::path::{Path, PathBuf};
++
++use gpui::{App, Global};
++
++#[derive(Default)]
++pub struct ReviewPause {
++    /// Each folder that waits, and the root of the project whose review it waits for.
++    folders: BTreeMap<PathBuf, PathBuf>,
++    /// By that root, what may run all the same: the key of each start the user said yes to.
++    allowed: BTreeMap<PathBuf, BTreeSet<String>>,
++}
++
++impl Global for ReviewPause {}
++
++/// `folders` wait from now on, and no others. Whoever observes [`ReviewPause`] hears of it when
++/// that is news.
++pub fn set_waiting(folders: BTreeMap<PathBuf, PathBuf>, cx: &mut App) {
++    let is_news = match cx.try_global::<ReviewPause>() {
++        Some(pause) => pause.folders != folders,
++        None => !folders.is_empty(),
++    };
++    if !is_news {
++        return;
++    }
++    let pause = cx.default_global::<ReviewPause>();
++    // What the user let run, they let run until the review.
++    pause
++        .allowed
++        .retain(|root, _| folders.values().any(|waits_for| waits_for == root));
++    pause.folders = folders;
++}
++
++/// The root of the project whose review `path` waits for: that of the nearest folder around it, or
++/// its own. `None` when nothing waits.
++pub fn waits_for_review<'a>(path: &Path, cx: &'a App) -> Option<&'a Path> {
++    let pause = cx.try_global::<ReviewPause>()?;
++    let mut folders = path.ancestors();
++    folders
++        .find_map(|folder| pause.folders.get(folder))
++        .map(PathBuf::as_path)
++}
++
++/// Whether the user let what `key` stands for run before the review of the project at `root`.
++pub fn is_allowed(root: &Path, key: &str, cx: &App) -> bool {
++    cx.try_global::<ReviewPause>()
++        .and_then(|pause| pause.allowed.get(root))
++        .is_some_and(|allowed| allowed.contains(key))
++}
++
++pub fn allow(root: &Path, key: String, cx: &mut App) {
++    let allowed = &mut cx.default_global::<ReviewPause>().allowed;
++    allowed.entry(root.to_path_buf()).or_default().insert(key);
++}
++
++/// What the user let run in the project at `root` is asked about again.
++pub fn ask_again(root: &Path, cx: &mut App) {
++    let is_news = cx
++        .try_global::<ReviewPause>()
++        .is_some_and(|pause| pause.allowed.contains_key(root));
++    if is_news {
++        cx.default_global::<ReviewPause>().allowed.remove(root);
++    }
++}
+diff --git a/crates/recent_projects/src/remote_servers.rs b/crates/recent_projects/src/remote_servers.rs
+index dcc0813..34275d8 100644
+--- a/crates/recent_projects/src/remote_servers.rs
++++ b/crates/recent_projects/src/remote_servers.rs
+@@ -6,6 +6,7 @@ use crate::{
+     ssh_config::parse_ssh_config_hosts,
+ };
+ mod filter;
++mod zeo_dev_container_gate;
+ 
+ use dev_container::{
+     DevContainerConfig, DevContainerContext, find_devcontainer_configs,
+@@ -2302,6 +2303,16 @@ impl RemoteServerProjects {
+                     .ok();
+                 return;
+             }
++            // Zeo (0634): the container's description names commands to run on this machine.
++            if !zeo_dev_container_gate::may_start(&context, config.as_ref(), &workspace, cx).await {
++                entity
++                    .update(cx, |this, cx| {
++                        this.allow_dismissal = true;
++                        cx.emit(DismissEvent);
++                    })
++                    .ok();
++                return;
++            }
+ 
+             let environment = context.environment(cx).await;
+ 
+@@ -2476,7 +2487,10 @@ impl RemoteServerProjects {
+                 self.render_config_selection(window, cx).into_any_element()
+             }
+             DevContainerCreationProgress::Creating => {
+-                self.focus_handle(cx).focus(window, cx);
++                // Zeo (0634): not away from a question drawn over it.
++                if !window.has_active_prompt() {
++                    self.focus_handle(cx).focus(window, cx);
++                }
+                 div()
+                     .track_focus(&self.focus_handle(cx))
+                     .size_full()
+diff --git a/crates/recent_projects/src/remote_servers/zeo_dev_container_gate.rs b/crates/recent_projects/src/remote_servers/zeo_dev_container_gate.rs
+new file mode 100644
+index 0000000..1bdf087
+--- /dev/null
++++ b/crates/recent_projects/src/remote_servers/zeo_dev_container_gate.rs
+@@ -0,0 +1,36 @@
++//! Zeo (0634): the dev container of a project that waits for its review is asked about before it
++//! is made, as a task is. What describes it, a file of the project, names commands that run on this
++//! machine first, and can give the container the whole disk.
++
++use dev_container::{DevContainerConfig, DevContainerContext};
++use gpui::{AsyncWindowContext, WeakEntity};
++use workspace::Workspace;
++use workspace::zeo_start_gate::{Start, ask};
++
++/// Whether the dev container of `context` may be made and started.
++pub(super) async fn may_start(
++    context: &DevContainerContext,
++    config: Option<&DevContainerConfig>,
++    workspace: &WeakEntity<Workspace>,
++    cx: &mut AsyncWindowContext,
++) -> bool {
++    // Without a description there is nothing to start, and the user is told so.
++    let Some(config) = config else {
++        return true;
++    };
++    let answer = workspace.update_in(cx, |workspace, window, cx| {
++        let start = || Start::dev_container(&context.project_directory, &config.config_path);
++        let project = workspace.project().clone();
++        ask(&project, start, window, cx)
++    });
++    match answer {
++        Ok(Some(answer)) => answer.await,
++        Ok(None) => true,
++        // The window is gone.
++        Err(_) => false,
++    }
++}
++
++#[cfg(test)]
++#[path = "zeo_dev_container_gate_tests.rs"]
++mod tests;
+diff --git a/crates/recent_projects/src/remote_servers/zeo_dev_container_gate_tests.rs b/crates/recent_projects/src/remote_servers/zeo_dev_container_gate_tests.rs
+new file mode 100644
+index 0000000..1be7e52
+--- /dev/null
++++ b/crates/recent_projects/src/remote_servers/zeo_dev_container_gate_tests.rs
+@@ -0,0 +1,96 @@
++//! 0634: the user says whether the dev container of a project that waits for its review is made.
++
++use std::cell::RefCell;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++
++use gpui::{AppContext as _, Focusable as _, PromptLevel, Task, TestAppContext, WindowHandle};
++use project::zeo_review_pause::set_waiting;
++use serde_json::json;
++use util::path;
++use workspace::zeo_start_gate::{Start, StartGate};
++use workspace::{AppState, MultiWorkspace, OpenOptions, open_paths};
++use zed_actions::OpenDevContainer;
++
++use super::super::RemoteServerProjects;
++
++/// A project that waits for its review and has a dev container, asked to be opened in it. `gate`
++/// is asked whether it may.
++async fn open_in_container(
++    gate: StartGate,
++    cx: &mut TestAppContext,
++) -> WindowHandle<MultiWorkspace> {
++    let app_state = cx.update(|cx| {
++        let state = AppState::test(cx);
++        crate::init(cx);
++        editor::init(cx);
++        state
++    });
++    let folder = PathBuf::from(path!("/project"));
++    let files = json!({ ".devcontainer": { "devcontainer.json": "{}" } });
++    app_state.fs.as_fake().insert_tree(&folder, files).await;
++    cx.update(|cx| {
++        let folders = [(folder.clone(), folder.clone())];
++        set_waiting(folders.into(), Default::default(), cx);
++        cx.set_global(gate);
++    });
++    let paths = [folder];
++    cx.update(|cx| open_paths(&paths, app_state, OpenOptions::default(), cx))
++        .await
++        .expect("a window");
++    cx.run_until_parked();
++    let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>());
++    let window = window.expect("a workspace");
++    cx.dispatch_action(*window, OpenDevContainer);
++    cx.run_until_parked();
++    window
++}
++
++#[gpui::test]
++async fn dev_container_gate_asks_before_it_is_made(cx: &mut TestAppContext) {
++    let asked: Rc<RefCell<Vec<Start>>> = Rc::default();
++    let gate = StartGate(Rc::new({
++        let asked = asked.clone();
++        move |_, start, _, _| {
++            asked.borrow_mut().push(start.clone());
++            Some(Task::ready(false))
++        }
++    }));
++    let window = open_in_container(gate, cx).await;
++    let config = Path::new(".devcontainer/devcontainer.json");
++    assert_eq!(
++        asked.borrow().as_slice(),
++        [Start::dev_container(Path::new(path!("/project")), config)]
++    );
++    let is_being_made = window.update(cx, |window, _, cx| {
++        let workspace = window.workspace().read(cx);
++        workspace.active_modal::<RemoteServerProjects>(cx).is_some()
++    });
++    assert!(!is_being_made.expect("the window"), "the user said no");
++}
++
++/// The window behind the question took the keyboard back each time it was drawn, so that Escape
++/// closed that one and left the question open.
++#[gpui::test]
++async fn dev_container_gate_leaves_the_keyboard_to_the_question(cx: &mut TestAppContext) {
++    cx.update(|cx| cx.set_prompt_builder(gpui::fallback_prompt_renderer));
++    let gate = StartGate(Rc::new(|_, _, window, cx| {
++        let answer = window.prompt(PromptLevel::Warning, "Run it?", None, &["Cancel"], cx);
++        Some(cx.spawn(async move |_| {
++            answer.await.ok();
++            false
++        }))
++    }));
++    let window = open_in_container(gate, cx).await;
++    cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
++        .expect("the window");
++    window
++        .update(cx, |multi, window, cx| {
++            assert!(window.has_active_prompt());
++            let workspace = multi.workspace().read(cx);
++            let behind = workspace.active_modal::<RemoteServerProjects>(cx);
++            let behind = behind.expect("the window of the container being made");
++            assert!(!behind.focus_handle(cx).is_focused(window));
++        })
++        .expect("the window");
++}
+diff --git a/crates/workspace/src/tasks.rs b/crates/workspace/src/tasks.rs
+index c536294..be53050 100644
+--- a/crates/workspace/src/tasks.rs
++++ b/crates/workspace/src/tasks.rs
+@@ -11,9 +11,9 @@ use task::{
+     TaskHook, TaskTemplate, TaskVariables, VariableName,
+ };
+ use ui::Window;
+-use util::TryFutureExt;
++use util::{ResultExt as _, TryFutureExt};
+ 
+-use crate::{SaveIntent, Toast, Workspace, notifications::NotificationId};
++use crate::{SaveIntent, Toast, Workspace, notifications::NotificationId, zeo_start_gate};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum ScheduledTaskResult {
+@@ -112,6 +112,53 @@ impl Workspace {
+         on_complete: Option<TaskCompletionHandler>,
+         window: &mut Window,
+         cx: &mut Context<Workspace>,
++    ) {
++        // Zeo (0634): in a project that waits for its review the user is asked first.
++        let project = self.project().clone();
++        let start = || zeo_start_gate::Start::task(&resolved_task);
++        if let Some(answer) = zeo_start_gate::ask(&project, start, window, cx) {
++            let asked = cx.spawn_in(window, async move |workspace, cx| {
++                if !answer.await {
++                    if let Some(on_complete) = on_complete {
++                        on_complete(ScheduledTaskResult::Cancelled, cx);
++                    }
++                    return;
++                }
++                workspace
++                    .update_in(cx, |workspace, window, cx| {
++                        workspace.schedule_allowed_task(
++                            task_source_kind,
++                            resolved_task,
++                            omit_history,
++                            on_complete,
++                            window,
++                            cx,
++                        );
++                    })
++                    .log_err();
++            });
++            self.scheduled_tasks.push(asked);
++            return;
++        }
++        self.schedule_allowed_task(
++            task_source_kind,
++            resolved_task,
++            omit_history,
++            on_complete,
++            window,
++            cx,
++        );
++    }
++
++    /// Zeo (0634): the rest of `schedule_resolved_task_internal`, for a task that may run.
++    fn schedule_allowed_task(
++        self: &mut Workspace,
++        task_source_kind: TaskSourceKind,
++        resolved_task: ResolvedTask,
++        omit_history: bool,
++        on_complete: Option<TaskCompletionHandler>,
++        window: &mut Window,
++        cx: &mut Context<Workspace>,
+     ) {
+         let spawn_in_terminal = resolved_task.resolved.clone();
+         if !omit_history {
+@@ -230,6 +277,33 @@ impl Workspace {
+         spawn_in_terminal: SpawnInTerminal,
+         window: &mut Window,
+         cx: &mut Context<Workspace>,
++    ) -> Task<Option<Result<ExitStatus>>> {
++        // Zeo (0634): a command in a folder of the project may run the project's, as a task does.
++        // One without a folder is Zeo's own: a container's log, an account's login.
++        let project = self.project().clone();
++        let start = || zeo_start_gate::Start::command(&spawn_in_terminal);
++        if spawn_in_terminal.cwd.is_some()
++            && let Some(answer) = zeo_start_gate::ask(&project, start, window, cx)
++        {
++            return cx.spawn_in(window, async move |workspace, cx| {
++                if !answer.await {
++                    return None;
++                }
++                let spawned = workspace.update_in(cx, |workspace, window, cx| {
++                    workspace.spawn_allowed_in_terminal(spawn_in_terminal, window, cx)
++                });
++                spawned.log_err()?.await
++            });
++        }
++        self.spawn_allowed_in_terminal(spawn_in_terminal, window, cx)
++    }
++
++    /// Zeo (0634): the rest of `spawn_in_terminal`, for a command that may run.
++    fn spawn_allowed_in_terminal(
++        self: &mut Workspace,
++        spawn_in_terminal: SpawnInTerminal,
++        window: &mut Window,
++        cx: &mut Context<Workspace>,
+     ) -> Task<Option<Result<ExitStatus>>> {
+         if let Some(terminal_provider) = self.terminal_provider.as_ref() {
+             terminal_provider.spawn(spawn_in_terminal, window, cx)
+@@ -252,6 +326,7 @@ impl Workspace {
+             });
+         }
+ 
++        let mut held = None;
+         let worktree_tasks: Vec<(WorktreeId, TaskContext, Vec<TaskTemplate>)> = {
+             let project = project.read(cx);
+             let task_store = project.task_store();
+@@ -277,6 +352,14 @@ impl Workspace {
+                 if templates.is_empty() {
+                     continue;
+                 }
++                // Zeo (0634): these start by themselves. A new worktree has the files of the
++                // project it was made from.
++                let main = git_store.original_repo_path_for_worktree(worktree_id, cx);
++                let folders = [Some(&*worktree_abs_path), main.as_deref()];
++                if let Some(root) = zeo_start_gate::waiting_project(folders, project, cx) {
++                    held = Some(root);
++                    continue;
++                }
+ 
+                 let mut task_variables = TaskVariables::default();
+                 task_variables.insert(
+@@ -301,6 +384,9 @@ impl Workspace {
+             }
+             worktree_tasks
+         };
++        if let Some(root) = held {
++            zeo_start_gate::tell_held(self, &root, cx);
++        }
+ 
+         if worktree_tasks.is_empty() {
+             return;
+@@ -322,7 +408,8 @@ impl Workspace {
+                             };
+ 
+                             let status = workspace.update_in(cx, |workspace, window, cx| {
+-                                workspace.spawn_in_terminal(resolved.resolved, window, cx)
++                                // Zeo (0634): those that wait were left out above.
++                                workspace.spawn_allowed_in_terminal(resolved.resolved, window, cx)
+                             })?;
+ 
+                             if let Some(result) = status.await {
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index ba4daf7..368fb33 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -1054,6 +1054,7 @@ mod zeo_desktop_browsers;
+ mod zeo_desktop_entry;
+ pub mod zeo_installed_browsers;
+ pub mod zeo_link_browser;
++pub mod zeo_start_gate;
+ #[cfg(any(target_os = "windows", test))]
+ mod zeo_windows_browsers;
+ 
+diff --git a/crates/workspace/src/zeo_start_gate.rs b/crates/workspace/src/zeo_start_gate.rs
+new file mode 100644
+index 0000000..631dbfd
+--- /dev/null
++++ b/crates/workspace/src/zeo_start_gate.rs
+@@ -0,0 +1,179 @@
++//! Zeo (0634): a project an agent ran in outside the jail waits until the user has reviewed what
++//! it changed (`project::zeo_review_pause`). What the user starts there asks first; what would
++//! start by itself does not, and says so. The question is `agent_sandbox`'s, which knows what
++//! changed; this crate and `debugger_ui` start things and do not depend on it.
++
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++
++use gpui::{App, AppContext as _, Context, Entity, Global, Task, Window};
++use project::Project;
++use project::zeo_review_pause::waits_for_review;
++use task::{BuildTaskDefinition, DebugScenario, ResolvedTask, SpawnInTerminal};
++use zeo_i18n::t;
++
++use crate::Workspace;
++use crate::notifications::NotificationId;
++use crate::notifications::simple_message_notification::MessageNotification;
++
++/// Something of a project the user starts.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Start {
++    /// What the user knows it by.
++    pub name: String,
++    /// What runs, for the question.
++    pub command: String,
++    /// All that tells it from another start: the user is asked once for each.
++    pub key: String,
++    /// Where it runs, when that is known.
++    pub cwd: Option<PathBuf>,
++}
++
++impl Start {
++    pub fn task(task: &ResolvedTask) -> Self {
++        // Only what the task itself sets: with the variables Zeo adds (the file, the line), the
++        // same task would be another at every place it is started from.
++        let set = &task.original_task().env;
++        Self::in_terminal(&task.resolved, |name| set.contains_key(name))
++    }
++
++    /// A command that is no task: the containers panel's `docker compose up`, vim's `:!`.
++    pub fn command(command: &SpawnInTerminal) -> Self {
++        Self::in_terminal(command, |_| true)
++    }
++
++    fn in_terminal(spawn: &SpawnInTerminal, is_set: impl Fn(&str) -> bool) -> Self {
++        let mut env: Vec<_> = spawn.env.iter().filter(|(name, _)| is_set(name)).collect();
++        env.sort();
++        // Not all give the line their terminal shows.
++        let line = match spawn.command_label.as_str() {
++            "" => spawn.command.as_deref().unwrap_or_default(),
++            line => line,
++        };
++        Self {
++            name: spawn.label.clone(),
++            command: with_env(&env, line),
++            key: format!(
++                "{:?}",
++                (&spawn.command, &spawn.args, &spawn.cwd, &spawn.shell, env)
++            ),
++            cwd: spawn.cwd.clone(),
++        }
++    }
++
++    /// The dev container that the file `config` of the project at `folder` describes. Its
++    /// `initializeCommand` runs on this machine, and its container can be given the whole disk.
++    pub fn dev_container(folder: &Path, config: &Path) -> Self {
++        Self {
++            // As its file and its tool are called, in every language.
++            name: "devcontainer".to_owned(),
++            command: config.display().to_string(),
++            key: format!("dev container {:?}", folder.join(config)),
++            cwd: Some(folder.to_path_buf()),
++        }
++    }
++
++    pub fn debug_session(scenario: &DebugScenario) -> Self {
++        let session = format!("{} {}", scenario.adapter, scenario.config);
++        let command = match &scenario.build {
++            Some(BuildTaskDefinition::ByName(name)) => format!("{name} → {session}"),
++            Some(BuildTaskDefinition::Template { task_template, .. }) => {
++                let build = std::iter::once(&task_template.command).chain(&task_template.args);
++                let build: Vec<&str> = build.map(String::as_str).collect();
++                format!("{} → {session}", build.join(" "))
++            }
++            None => session,
++        };
++        Self {
++            name: scenario.label.to_string(),
++            command,
++            key: format!("{scenario:?}"),
++            cwd: None,
++        }
++    }
++}
++
++/// `command` after the variables set for it, as a shell takes them. The value of one that is a
++/// secret by its name is left out.
++fn with_env(env: &[(&String, &String)], command: &str) -> String {
++    let mut words: Vec<String> = env
++        .iter()
++        .map(|(name, value)| {
++            let is_secret = util::redact::should_redact(name);
++            let value = if is_secret { "…" } else { value.as_str() };
++            format!("{name}={value}")
++        })
++        .collect();
++    words.push(command.to_owned());
++    words.join(" ")
++}
++
++/// Asks the user whether what they started may run, in the project at that root. `None` when they
++/// have said so already.
++pub struct StartGate(pub Rc<dyn Fn(&Path, &Start, &mut Window, &mut App) -> Option<Task<bool>>>);
++
++impl Global for StartGate {}
++
++/// The user's answer to whether `start` may run in `project`; `None` when it may, unasked.
++pub fn ask(
++    project: &Entity<Project>,
++    start: impl FnOnce() -> Start,
++    window: &mut Window,
++    cx: &mut App,
++) -> Option<Task<bool>> {
++    let gate = cx.try_global::<StartGate>()?.0.clone();
++    let start = start();
++    let root = {
++        let project = project.read(cx);
++        let folders: Vec<_> = project
++            .visible_worktrees(cx)
++            .map(|worktree| worktree.read(cx).abs_path())
++            .collect();
++        let folders = folders.iter().map(|folder| Some(&**folder));
++        waiting_project(
++            std::iter::once(start.cwd.as_deref()).chain(folders),
++            project,
++            cx,
++        )?
++    };
++    gate(&root, &start, window, cx)
++}
++
++/// The root of the project whose review the first of `folders` that waits is waiting for;
++/// `folders` are of `project`.
++pub(crate) fn waiting_project<'a>(
++    folders: impl IntoIterator<Item = Option<&'a Path>>,
++    project: &Project,
++    cx: &App,
++) -> Option<PathBuf> {
++    // Another machine's folder may have the same path as one here.
++    if !project.is_local() {
++        return None;
++    }
++    folders
++        .into_iter()
++        .flatten()
++        .find_map(|folder| waits_for_review(folder, cx))
++        .map(Path::to_path_buf)
++}
++
++/// The name of the project's folder, on one line.
++fn project_name(root: &Path) -> String {
++    let name = root.file_name().unwrap_or(root.as_os_str());
++    name.to_string_lossy().replace(char::is_control, " ")
++}
++
++/// Says that the tasks that set up a new worktree did not run, and why.
++pub(crate) fn tell_held(workspace: &mut Workspace, root: &Path, cx: &mut Context<Workspace>) {
++    struct HeldTasks;
++
++    log::info!("workspace event=worktree_tasks_held reason=project_not_reviewed");
++    let text = t!("exposed-waits-worktree-tasks", project = project_name(root));
++    workspace.show_notification(NotificationId::unique::<HeldTasks>(), cx, |cx| {
++        cx.new(|cx| MessageNotification::new(text, cx))
++    });
++}
++
++#[cfg(test)]
++#[path = "zeo_start_gate_tests.rs"]
++mod tests;
+diff --git a/crates/workspace/src/zeo_start_gate_tests.rs b/crates/workspace/src/zeo_start_gate_tests.rs
+new file mode 100644
+index 0000000..a753924
+--- /dev/null
++++ b/crates/workspace/src/zeo_start_gate_tests.rs
+@@ -0,0 +1,357 @@
++//! 0634: a task of a project that waits for its review asks first. One that would start by itself
++//! does not, and says so.
++
++use std::process::ExitStatus;
++use std::sync::Arc;
++
++use anyhow::Result;
++use futures::FutureExt as _;
++use gpui::{TestAppContext, VisualTestContext};
++use parking_lot::Mutex;
++use project::task_store::{TaskSettingsLocation, TaskStore};
++use project::zeo_review_pause::set_waiting;
++use project::{FakeFs, TaskSourceKind};
++use serde_json::json;
++use task::{SpawnInTerminal, TaskContext, TaskTemplate, TaskVariables, VariableName};
++
++use super::*;
++use crate::TerminalProvider;
++use crate::tasks::ScheduledTaskResult;
++
++const APP: &str = "/w/app";
++const LIB: &str = "/w/lib";
++
++/// The names of the tasks that reached the terminal.
++#[derive(Clone, Default)]
++struct RecordingTerminal(Arc<Mutex<Vec<String>>>);
++
++impl TerminalProvider for RecordingTerminal {
++    fn spawn(
++        &self,
++        task: SpawnInTerminal,
++        _: &mut Window,
++        _: &mut App,
++    ) -> Task<Option<Result<ExitStatus>>> {
++        self.0.lock().push(task.label);
++        Task::ready(Some(Ok(ExitStatus::default())))
++    }
++}
++
++/// A user who gives the same answer to every question; `None` for one that asks nothing.
++#[derive(Clone, Default)]
++struct RecordingUser {
++    asked: Arc<Mutex<Vec<(PathBuf, Start)>>>,
++    answer: Arc<Mutex<Option<bool>>>,
++}
++
++impl RecordingUser {
++    fn says(&self, answer: Option<bool>) {
++        *self.answer.lock() = answer;
++    }
++
++    fn take_asked(&self) -> Vec<(PathBuf, Start)> {
++        std::mem::take(&mut *self.asked.lock())
++    }
++}
++
++struct Fixture {
++    workspace: Entity<Workspace>,
++    spawned: RecordingTerminal,
++    user: RecordingUser,
++    cx: VisualTestContext,
++}
++
++fn waiting(folders: &[&str], cx: &mut TestAppContext) {
++    let folders = folders
++        .iter()
++        .map(|path| (PathBuf::from(path), PathBuf::from(path)))
++        .collect();
++    cx.update(|cx| set_waiting(folders, cx));
++}
++
++async fn fixture(root: &str, cx: &mut TestAppContext) -> Fixture {
++    cx.update(|cx| {
++        let settings_store = settings::SettingsStore::test(cx);
++        cx.set_global(settings_store);
++        theme_settings::init(theme::LoadThemes::JustBase, cx);
++        TaskStore::init(None);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/w", json!({ "app": { ".git": {}, "a": "" }, "lib": {} }))
++        .await;
++    fs.add_linked_worktree_for_repo(
++        Path::new("/w/app/.git"),
++        false,
++        git::repository::Worktree {
++            path: "/w/feature".into(),
++            ref_name: Some("refs/heads/feature".into()),
++            sha: "abc123".into(),
++            is_main: false,
++            is_bare: false,
++        },
++    )
++    .await;
++    let project = Project::test(fs, [root.as_ref()], cx).await;
++    project
++        .update(cx, |project, cx| project.git_scans_complete(cx))
++        .await;
++    let user = RecordingUser::default();
++    cx.update(|cx| {
++        let user = user.clone();
++        cx.set_global(StartGate(Rc::new(move |root, start, _, _| {
++            user.asked.lock().push((root.to_path_buf(), start.clone()));
++            user.answer.lock().map(Task::ready)
++        })));
++    });
++    let window = cx.add_window(|window, cx| Workspace::test_new(project, window, cx));
++    let workspace = window.root(cx).expect("a workspace");
++    let spawned = RecordingTerminal::default();
++    workspace.update(cx, |workspace, _| {
++        workspace.set_terminal_provider(spawned.clone());
++    });
++    Fixture {
++        workspace,
++        spawned,
++        user,
++        cx: VisualTestContext::from_window(window.into(), cx),
++    }
++}
++
++impl Fixture {
++    /// Starts `npm test` in `cwd` and answers how it ended.
++    fn start(&mut self, cwd: Option<&str>) -> Option<ScheduledTaskResult> {
++        let template = TaskTemplate {
++            label: "tests".into(),
++            command: "npm test".into(),
++            ..TaskTemplate::default()
++        };
++        let context = TaskContext {
++            cwd: cwd.map(PathBuf::from),
++            ..TaskContext::default()
++        };
++        let task = template.resolve_task("test", &context).expect("a task");
++        let ended = Arc::new(Mutex::new(None));
++        self.workspace
++            .update_in(&mut self.cx, |workspace, window, cx| {
++                let ended = ended.clone();
++                workspace.schedule_resolved_task_with_completion(
++                    TaskSourceKind::UserInput,
++                    task,
++                    false,
++                    move |result, _| *ended.lock() = Some(result),
++                    window,
++                    cx,
++                );
++            });
++        self.cx.run_until_parked();
++        let ended = *ended.lock();
++        ended
++    }
++
++    /// Runs `line` in a terminal, as what is no task does, and answers whether it ran.
++    fn run(&mut self, line: &str, cwd: Option<&str>) -> bool {
++        let command = SpawnInTerminal {
++            label: "compose up".into(),
++            command: Some(line.to_owned()),
++            cwd: cwd.map(PathBuf::from),
++            ..SpawnInTerminal::default()
++        };
++        let ended = self
++            .workspace
++            .update_in(&mut self.cx, |workspace, window, cx| {
++                workspace.spawn_in_terminal(command, window, cx)
++            });
++        self.cx.run_until_parked();
++        ended.now_or_never().flatten().is_some()
++    }
++
++    fn spawned(&self) -> usize {
++        self.spawned.0.lock().len()
++    }
++
++    /// Runs the tasks that set up a new worktree and answers how many notifications there are.
++    fn set_up_worktree(&mut self) -> usize {
++        self.workspace
++            .update_in(&mut self.cx, |workspace, window, cx| {
++                workspace.run_create_worktree_tasks(window, cx);
++            });
++        self.cx.run_until_parked();
++        self.workspace
++            .read_with(&self.cx, |workspace, _| workspace.notification_ids().len())
++    }
++}
++
++#[gpui::test]
++async fn start_gate_asks_before_a_task(cx: &mut TestAppContext) {
++    let mut fixture = fixture(APP, cx).await;
++    waiting(&[APP], &mut fixture.cx);
++    fixture.user.says(Some(false));
++    assert_eq!(
++        fixture.start(Some(APP)),
++        Some(ScheduledTaskResult::Cancelled)
++    );
++    assert_eq!(fixture.spawned(), 0);
++    let (root, start) = fixture.user.take_asked().pop().expect("a question");
++    assert_eq!(root, Path::new(APP));
++    assert_eq!(start.name, "tests");
++    assert_eq!(start.command, "npm test");
++
++    fixture.user.says(Some(true));
++    assert_eq!(fixture.start(Some(APP)), Some(ScheduledTaskResult::Success));
++    assert_eq!(fixture.spawned(), 1);
++    // They said yes to this one before.
++    fixture.user.says(None);
++    assert_eq!(fixture.start(Some(APP)), Some(ScheduledTaskResult::Success));
++    assert_eq!(fixture.spawned(), 2);
++}
++
++/// What is no task: the containers panel's `docker compose up`, vim's `:!make`.
++#[gpui::test]
++async fn start_gate_asks_before_a_command_in_the_project(cx: &mut TestAppContext) {
++    let mut fixture = fixture(APP, cx).await;
++    waiting(&[APP], &mut fixture.cx);
++    fixture.user.says(Some(false));
++    assert!(!fixture.run("docker compose up --detach", Some(APP)));
++    assert_eq!(fixture.spawned(), 0);
++    let (_, start) = fixture.user.take_asked().pop().expect("a question");
++    assert_eq!(start.name, "compose up");
++    assert_eq!(start.command, "docker compose up --detach");
++
++    fixture.user.says(Some(true));
++    assert!(fixture.run("docker compose up --detach", Some(APP)));
++    // One of Zeo's own, a container's log, has no folder.
++    fixture.user.says(Some(false));
++    assert!(fixture.run("docker logs 1f", None));
++    assert_eq!(fixture.spawned(), 2);
++}
++
++#[gpui::test]
++async fn start_gate_is_of_a_project_that_waits(cx: &mut TestAppContext) {
++    let mut fixture = fixture(APP, cx).await;
++    fixture.user.says(Some(false));
++    assert_eq!(fixture.start(None), Some(ScheduledTaskResult::Success));
++    waiting(&[LIB, "/w/app2"], &mut fixture.cx);
++    assert_eq!(fixture.start(None), Some(ScheduledTaskResult::Success));
++    assert!(fixture.user.take_asked().is_empty());
++
++    // It runs there, or its definition may be from there.
++    assert_eq!(
++        fixture.start(Some("/w/lib/tools")),
++        Some(ScheduledTaskResult::Cancelled)
++    );
++    waiting(&[APP], &mut fixture.cx);
++    assert_eq!(fixture.start(None), Some(ScheduledTaskResult::Cancelled));
++    let asked = fixture.user.take_asked();
++    let roots: Vec<&Path> = asked.iter().map(|(root, _)| root.as_path()).collect();
++    assert_eq!(roots, [Path::new(LIB), Path::new(APP)]);
++
++    waiting(&[], &mut fixture.cx);
++    assert_eq!(fixture.start(None), Some(ScheduledTaskResult::Success));
++    assert_eq!(fixture.spawned(), 3);
++}
++
++#[gpui::test]
++async fn start_gate_holds_what_sets_up_a_new_worktree(cx: &mut TestAppContext) {
++    let mut fixture = fixture("/w/feature", cx).await;
++    let hooks = json!([
++        { "label": "set up", "command": "npm install", "hooks": ["create_worktree"] },
++    ]);
++    fixture.workspace.update(&mut fixture.cx, |workspace, cx| {
++        let store = workspace.project().read(cx).task_store().read(cx);
++        let inventory = store.task_inventory().cloned().expect("an inventory");
++        inventory.update(cx, |inventory, _| {
++            inventory
++                .update_file_based_tasks(
++                    TaskSettingsLocation::Global(Path::new("/tasks.json")),
++                    Some(&hooks.to_string()),
++                )
++                .expect("tasks");
++        });
++    });
++    // Made from the project that waits, or in it.
++    for waits in [APP, "/w/feature"] {
++        waiting(&[waits], &mut fixture.cx);
++        assert_eq!(fixture.set_up_worktree(), 1, "it says so");
++        assert_eq!(fixture.spawned(), 0);
++    }
++    waiting(&[LIB], &mut fixture.cx);
++    fixture.set_up_worktree();
++    assert_eq!(fixture.spawned(), 1);
++    assert!(fixture.user.take_asked().is_empty(), "nobody started them");
++}
++
++#[test]
++fn start_gate_calls_a_project_by_its_folder() {
++    for (root, name) in [("/w/Ana's ação", "Ana's ação"), ("/w/a\nb", "a b")] {
++        assert_eq!(project_name(Path::new(root)), name);
++    }
++}
++
++/// The user is asked once for each command: the place it is started from does not make it another,
++/// what it runs does.
++#[test]
++fn start_is_told_from_another_by_what_runs() {
++    let template = |args: &[&str], env: &[(&str, &str)]| TaskTemplate {
++        label: "tests".into(),
++        command: "npm".into(),
++        args: args.iter().map(|arg| arg.to_string()).collect(),
++        env: env
++            .iter()
++            .map(|(name, value)| (name.to_string(), value.to_string()))
++            .collect(),
++        ..TaskTemplate::default()
++    };
++    let start = |template: &TaskTemplate, row: &str, cwd: &str| {
++        let row = (VariableName::Row, row.to_owned());
++        let context = TaskContext {
++            cwd: Some(cwd.into()),
++            task_variables: TaskVariables::from_iter([row]),
++            ..TaskContext::default()
++        };
++        Start::task(&template.resolve_task("test", &context).expect("a task"))
++    };
++    let plain = template(&["test"], &[]);
++    let first = start(&plain, "1", APP);
++    assert_eq!(first.command, "npm test");
++    assert_eq!(first, start(&plain, "2", APP));
++    assert_ne!(first.key, start(&plain, "1", LIB).key);
++    assert_ne!(first.key, start(&template(&["run"], &[]), "1", APP).key);
++
++    let env = [("NODE_OPTIONS", "--require ./x.js"), ("API_KEY", "s3cret")];
++    let preloaded = start(&template(&["test"], &env), "1", APP);
++    assert_ne!(first.key, preloaded.key);
++    assert_eq!(
++        preloaded.command,
++        "API_KEY=… NODE_OPTIONS=--require ./x.js npm test"
++    );
++}
++
++#[test]
++fn start_of_a_debug_session_shows_what_is_built() {
++    let scenario = |json| serde_json::from_value::<DebugScenario>(json).expect("a scenario");
++    let start = Start::debug_session(&scenario(json!({
++        "label": "Debug app",
++        "adapter": "CodeLLDB",
++        "request": "launch",
++        "program": "target/app",
++        "build": { "command": "cargo", "args": ["build"] },
++    })));
++    assert_eq!(start.name, "Debug app");
++    assert!(
++        start.command.starts_with("cargo build → CodeLLDB {"),
++        "{}",
++        start.command
++    );
++    assert!(start.command.contains("target/app"), "{}", start.command);
++    let named = Start::debug_session(&scenario(json!({
++        "label": "Debug app",
++        "adapter": "CodeLLDB",
++        "build": "build it",
++    })));
++    assert!(
++        named.command.starts_with("build it → "),
++        "{}",
++        named.command
++    );
++    assert_ne!(start.key, named.key);
++}
+diff --git a/crates/zeo_i18n/locales/cs/exposed-waits.ftl b/crates/zeo_i18n/locales/cs/exposed-waits.ftl
+new file mode 100644
+index 0000000..04e294d
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/exposed-waits.ftl
+@@ -0,0 +1,18 @@
++### Zeo UI strings (exposed-waits.ftl) in Czech (cs).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Spustit „{ $name }“ v projektu { $project } ještě před kontrolou?
++exposed-waits-detail = V tomto projektu běžel agent mimo jail a nikdo nezkontroloval, co změnil. Teď by se s přístupem k celému počítači spustilo toto:
++exposed-waits-cut = { $count ->
++    [one] Není zobrazen ještě jeden znak.
++    [few] Nejsou zobrazeny ještě { $count } znaky.
++    [many] Není zobrazeno ještě { $count } znaku.
++   *[other] Není zobrazeno ještě { $count } znaků.
++}
++exposed-waits-once = Zeo se na každý příkaz zeptá jednou, dokud projekt nebude označen jako zkontrolovaný.
++exposed-waits-run = Přesto spustit
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Úlohy, které připravují nový worktree, se nespustily: v projektu { $project } běžel agent mimo jail a nikdo nezkontroloval, co změnil. Spustit je můžete ze seznamu úloh.
+diff --git a/crates/zeo_i18n/locales/de/exposed-waits.ftl b/crates/zeo_i18n/locales/de/exposed-waits.ftl
+new file mode 100644
+index 0000000..65356e5
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in German (de).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = „{ $name }“ in { $project } vor der Prüfung ausführen?
++exposed-waits-detail = In diesem Projekt lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat. Das würde jetzt ausgeführt, mit Zugriff auf Ihren gesamten Computer:
++exposed-waits-cut = { $count ->
++    [one] Ein weiteres Zeichen wird nicht angezeigt.
++   *[other] { $count } weitere Zeichen werden nicht angezeigt.
++}
++exposed-waits-once = Zeo fragt bei jedem Befehl einmal, bis das Projekt als geprüft markiert ist.
++exposed-waits-run = Trotzdem ausführen
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Die Tasks, die einen neuen Worktree einrichten, wurden nicht ausgeführt: In { $project } lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat. Sie können sie aus der Task-Liste starten.
+diff --git a/crates/zeo_i18n/locales/en-US/exposed-waits.ftl b/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
+new file mode 100644
+index 0000000..120ef07
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
+@@ -0,0 +1,19 @@
++### What waits in a project an agent ran in outside the jail, until the user marks it reviewed
++### (patch 0634 and after it, USE kekkai). The alert itself is in exposed-project.ftl, the list of
++### what changed in exposed-changes.ftl.
++
++## The question before a task or a debug session the user starts there. Under it stand the command,
++## as Zeo would run it, and the files that changed. $name is the task's.
++
++exposed-waits-title = Run “{ $name }” in { $project } before the review?
++exposed-waits-detail = An agent ran outside the jail in this project, and nobody has reviewed what it changed. This would run now, with access to your whole machine:
++exposed-waits-cut = { $count ->
++    [one] One more character is not shown.
++   *[other] { $count } more characters are not shown.
++}
++exposed-waits-once = Zeo asks once for each command, until the project is marked as reviewed.
++exposed-waits-run = Run Anyway
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = The tasks that set up a new worktree did not run: an agent ran outside the jail in { $project }, and nobody has reviewed what it changed. You can start them from the task list.
+diff --git a/crates/zeo_i18n/locales/es/exposed-waits.ftl b/crates/zeo_i18n/locales/es/exposed-waits.ftl
+new file mode 100644
+index 0000000..a9d31be
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in Spanish (es).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = ¿Ejecutar «{ $name }» en { $project } antes de la revisión?
++exposed-waits-detail = Un agente se ejecutó fuera del jail en este proyecto y nadie ha revisado lo que cambió. Esto se ejecutaría ahora, con acceso a todo tu equipo:
++exposed-waits-cut = { $count ->
++    [one] No se muestra un carácter más.
++   *[other] No se muestran { $count } caracteres más.
++}
++exposed-waits-once = Zeo pregunta una vez por cada comando, hasta que el proyecto se marque como revisado.
++exposed-waits-run = Ejecutar de todos modos
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Las tareas que preparan un nuevo worktree no se ejecutaron: un agente se ejecutó fuera del jail en { $project } y nadie ha revisado lo que cambió. Puedes iniciarlas desde la lista de tareas.
+diff --git a/crates/zeo_i18n/locales/fr/exposed-waits.ftl b/crates/zeo_i18n/locales/fr/exposed-waits.ftl
+new file mode 100644
+index 0000000..88dc74c
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in French (fr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Exécuter « { $name } » dans { $project } avant la vérification ?
++exposed-waits-detail = Un agent s'est exécuté hors du jail dans ce projet et personne n'a vérifié ce qu'il a modifié. Ceci s'exécuterait maintenant, avec accès à toute votre machine :
++exposed-waits-cut = { $count ->
++    [one] Un caractère de plus n'est pas affiché.
++   *[other] { $count } caractères de plus ne sont pas affichés.
++}
++exposed-waits-once = Zeo demande une fois pour chaque commande, jusqu'à ce que le projet soit marqué comme vérifié.
++exposed-waits-run = Exécuter quand même
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Les tâches qui préparent un nouveau worktree ne se sont pas exécutées : un agent s'est exécuté hors du jail dans { $project } et personne n'a vérifié ce qu'il a modifié. Vous pouvez les lancer depuis la liste des tâches.
+diff --git a/crates/zeo_i18n/locales/it/exposed-waits.ftl b/crates/zeo_i18n/locales/it/exposed-waits.ftl
+new file mode 100644
+index 0000000..946ff9b
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in Italian (it).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Eseguire “{ $name }” in { $project } prima della verifica?
++exposed-waits-detail = Un agente è stato eseguito fuori dal jail in questo progetto e nessuno ha verificato che cosa ha modificato. Ora verrebbe eseguito questo, con accesso a tutto il tuo computer:
++exposed-waits-cut = { $count ->
++    [one] Un altro carattere non è mostrato.
++   *[other] Altri { $count } caratteri non sono mostrati.
++}
++exposed-waits-once = Zeo chiede una volta per ogni comando, finché il progetto non viene segnato come verificato.
++exposed-waits-run = Esegui comunque
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = I task che preparano un nuovo worktree non sono stati eseguiti: un agente è stato eseguito fuori dal jail in { $project } e nessuno ha verificato che cosa ha modificato. Puoi avviarli dall'elenco dei task.
+diff --git a/crates/zeo_i18n/locales/ja/exposed-waits.ftl b/crates/zeo_i18n/locales/ja/exposed-waits.ftl
+new file mode 100644
+index 0000000..525e6bb
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/exposed-waits.ftl
+@@ -0,0 +1,15 @@
++### Zeo UI strings (exposed-waits.ftl) in Japanese (ja).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = 確認の前に { $project } で「{ $name }」を実行しますか?
++exposed-waits-detail = このプロジェクトではエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。次のものが、マシン全体にアクセスできる状態で今実行されます:
++exposed-waits-cut = { $count ->
++   *[other] さらに { $count } 文字は表示されていません。
++}
++exposed-waits-once = プロジェクトが確認済みになるまで、Zeo はコマンドごとに一度確認します。
++exposed-waits-run = それでも実行
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = 新しいワークツリーを準備するタスクは実行されませんでした。{ $project } でエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。タスクの一覧から起動できます。
+diff --git a/crates/zeo_i18n/locales/ko/exposed-waits.ftl b/crates/zeo_i18n/locales/ko/exposed-waits.ftl
+new file mode 100644
+index 0000000..f07091c
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/exposed-waits.ftl
+@@ -0,0 +1,15 @@
++### Zeo UI strings (exposed-waits.ftl) in Korean (ko).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = 검토하기 전에 { $project }에서 “{ $name }”을(를) 실행하시겠습니까?
++exposed-waits-detail = 이 프로젝트에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다. 지금 컴퓨터 전체에 접근할 수 있는 상태로 다음이 실행됩니다:
++exposed-waits-cut = { $count ->
++   *[other] 표시되지 않은 문자가 { $count }개 더 있습니다.
++}
++exposed-waits-once = 프로젝트가 검토 완료로 표시될 때까지 Zeo는 명령마다 한 번씩 묻습니다.
++exposed-waits-run = 그래도 실행
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = 새 worktree를 준비하는 작업이 실행되지 않았습니다. { $project }에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다. 작업 목록에서 시작할 수 있습니다.
+diff --git a/crates/zeo_i18n/locales/pl/exposed-waits.ftl b/crates/zeo_i18n/locales/pl/exposed-waits.ftl
+new file mode 100644
+index 0000000..22f4299
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/exposed-waits.ftl
+@@ -0,0 +1,18 @@
++### Zeo UI strings (exposed-waits.ftl) in Polish (pl).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Uruchomić „{ $name }” w projekcie { $project } przed sprawdzeniem?
++exposed-waits-detail = W tym projekcie agent działał poza jailem i nikt nie sprawdził, co zmienił. Teraz uruchomiłoby się to, z dostępem do całego komputera:
++exposed-waits-cut = { $count ->
++    [one] Nie pokazano jeszcze jednego znaku.
++    [few] Nie pokazano jeszcze { $count } znaków.
++    [many] Nie pokazano jeszcze { $count } znaków.
++   *[other] Nie pokazano jeszcze { $count } znaku.
++}
++exposed-waits-once = Zeo pyta raz o każde polecenie, dopóki projekt nie zostanie oznaczony jako sprawdzony.
++exposed-waits-run = Uruchom mimo to
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Zadania przygotowujące nowy worktree nie zostały uruchomione: w projekcie { $project } agent działał poza jailem i nikt nie sprawdził, co zmienił. Można je uruchomić z listy zadań.
+diff --git a/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl b/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
+new file mode 100644
+index 0000000..1f9dbb0
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Rodar “{ $name }” em { $project } antes da revisão?
++exposed-waits-detail = Um agente rodou fora do jail neste projeto e ninguém revisou o que ele mudou. Isto rodaria agora, com acesso a toda a sua máquina:
++exposed-waits-cut = { $count ->
++    [one] Mais um caractere não aparece aqui.
++   *[other] Mais { $count } caracteres não aparecem aqui.
++}
++exposed-waits-once = O Zeo pergunta uma vez para cada comando, até o projeto ser marcado como revisado.
++exposed-waits-run = Rodar mesmo assim
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = As tarefas que preparam um novo worktree não rodaram: um agente rodou fora do jail em { $project } e ninguém revisou o que ele mudou. Você pode iniciá-las pela lista de tarefas.
+diff --git a/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl b/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
+new file mode 100644
+index 0000000..00eeead
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in European Portuguese (pt-PT).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Executar “{ $name }” em { $project } antes da revisão?
++exposed-waits-detail = Um agente foi executado fora do jail neste projeto e ninguém reviu o que ele mudou. Isto seria executado agora, com acesso a todo o seu computador:
++exposed-waits-cut = { $count ->
++    [one] Mais um carácter não é mostrado.
++   *[other] Mais { $count } caracteres não são mostrados.
++}
++exposed-waits-once = O Zeo pergunta uma vez por cada comando, até o projeto ser marcado como revisto.
++exposed-waits-run = Executar mesmo assim
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = As tarefas que preparam uma nova worktree não foram executadas: um agente foi executado fora do jail em { $project } e ninguém reviu o que ele mudou. Pode iniciá-las a partir da lista de tarefas.
+diff --git a/crates/zeo_i18n/locales/ru/exposed-waits.ftl b/crates/zeo_i18n/locales/ru/exposed-waits.ftl
+new file mode 100644
+index 0000000..7f56800
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/exposed-waits.ftl
+@@ -0,0 +1,18 @@
++### Zeo UI strings (exposed-waits.ftl) in Russian (ru).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Запустить «{ $name }» в { $project } до проверки?
++exposed-waits-detail = В этом проекте агент работал вне jail, и никто не проверил, что он изменил. Сейчас с доступом ко всему компьютеру запустится следующее:
++exposed-waits-cut = { $count ->
++    [one] Не показан ещё { $count } символ.
++    [few] Не показаны ещё { $count } символа.
++    [many] Не показано ещё { $count } символов.
++   *[other] Не показано ещё { $count } символа.
++}
++exposed-waits-once = Zeo спрашивает о каждой команде один раз, пока проект не отмечен как проверенный.
++exposed-waits-run = Всё равно запустить
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Задачи, которые настраивают новый worktree, не запустились: в { $project } агент работал вне jail, и никто не проверил, что он изменил. Их можно запустить из списка задач.
+diff --git a/crates/zeo_i18n/locales/tr/exposed-waits.ftl b/crates/zeo_i18n/locales/tr/exposed-waits.ftl
+new file mode 100644
+index 0000000..4759930
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/exposed-waits.ftl
+@@ -0,0 +1,16 @@
++### Zeo UI strings (exposed-waits.ftl) in Turkish (tr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = “{ $name }”, inceleme yapılmadan { $project } projesinde çalıştırılsın mı?
++exposed-waits-detail = Bu projede bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi. Şimdi tüm makinenize erişimle şu çalışacak:
++exposed-waits-cut = { $count ->
++    [one] Bir karakter daha gösterilmiyor.
++   *[other] { $count } karakter daha gösterilmiyor.
++}
++exposed-waits-once = Proje incelendi olarak işaretlenene kadar Zeo her komut için bir kez sorar.
++exposed-waits-run = Yine de çalıştır
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Yeni bir worktree'yi hazırlayan görevler çalışmadı: { $project } projesinde bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi. Bunları görev listesinden başlatabilirsiniz.
+diff --git a/crates/zeo_i18n/locales/uk/exposed-waits.ftl b/crates/zeo_i18n/locales/uk/exposed-waits.ftl
+new file mode 100644
+index 0000000..9912d7a
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/exposed-waits.ftl
+@@ -0,0 +1,18 @@
++### Zeo UI strings (exposed-waits.ftl) in Ukrainian (uk).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = Запустити «{ $name }» у { $project } до перевірки?
++exposed-waits-detail = У цьому проєкті агент працював поза jail, і ніхто не перевірив, що він змінив. Зараз з доступом до всього комп'ютера запуститься ось що:
++exposed-waits-cut = { $count ->
++    [one] Не показано ще { $count } символ.
++    [few] Не показано ще { $count } символи.
++    [many] Не показано ще { $count } символів.
++   *[other] Не показано ще { $count } символу.
++}
++exposed-waits-once = Zeo питає про кожну команду один раз, доки проєкт не позначено як перевірений.
++exposed-waits-run = Усе одно запустити
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = Завдання, які налаштовують нове робоче дерево, не запустилися: у { $project } агент працював поза jail, і ніхто не перевірив, що він змінив. Їх можна запустити зі списку завдань.
+diff --git a/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl b/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
+new file mode 100644
+index 0000000..413ab02
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
+@@ -0,0 +1,15 @@
++### Zeo UI strings (exposed-waits.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = 要在检查之前于{ $project }中运行“{ $name }”吗？
++exposed-waits-detail = 有智能体在此项目中于jail外运行过，而它更改的内容还没有人检查。现在将运行以下内容，并可以访问你的整台机器：
++exposed-waits-cut = { $count ->
++   *[other] 还有{ $count }个字符未显示。
++}
++exposed-waits-once = 在项目标记为已检查之前，Zeo会对每个命令询问一次。
++exposed-waits-run = 仍然运行
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = 用于设置新工作树的任务没有运行：有智能体在{ $project }中于jail外运行过，而它更改的内容还没有人检查。你可以从任务列表中启动它们。
+diff --git a/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl b/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
+new file mode 100644
+index 0000000..1e01668
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
+@@ -0,0 +1,15 @@
++### Zeo UI strings (exposed-waits.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, the names of tasks and projects).
++
++exposed-waits-title = 要在檢查之前於{ $project }中執行「{ $name }」嗎？
++exposed-waits-detail = 有代理程式在此專案中於jail外執行過，而它變更的內容還沒有人檢查。現在將執行以下內容，並可以存取你的整台機器：
++exposed-waits-cut = { $count ->
++   *[other] 還有{ $count }個字元未顯示。
++}
++exposed-waits-once = 在專案標記為已檢查之前，Zeo會對每個命令詢問一次。
++exposed-waits-run = 仍要執行
++
++## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
++
++exposed-waits-worktree-tasks = 用於設定新工作樹的任務沒有執行：有代理程式在{ $project }中於jail外執行過，而它變更的內容還沒有人檢查。你可以從任務清單中啟動它們。

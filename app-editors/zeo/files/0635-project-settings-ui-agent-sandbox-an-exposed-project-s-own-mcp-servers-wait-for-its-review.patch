@@ -1,0 +1,1361 @@
+From 0a0c9fdf332ed6c00e4ee0ddb795403fa09d93d7 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:57:41 -0300
+Subject: [PATCH] project, settings_ui, agent_sandbox: an exposed project's own
+ MCP servers wait for its review
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A project can define MCP servers in `.zed/settings.json`, and Zeo starts them unasked: when the
+project opens, as soon as the file changes, and again when a server's process exits. An agent that
+ran outside the jail can write a command there, or change the script a server runs, and Zeo runs it
+a moment later with access to the whole machine. No question of 0634 comes before that, because
+nobody started anything.
+
+While a project waits for its review, Zeo starts none of the servers its own settings define. The
+MCP Servers page says of each why it does not run, and "Start Anyway…" asks about that one, with
+the command it would run and the files that changed. The review starts them all again. From the
+drawing the operator approved for 0.67.0.
+
+Decided here:
+
+- A server that ran before goes on while the agent does: the agent could start it as well, and may
+  be using it. It stops when its settings change, and when the agent ends. So from the end of the
+  run until the review no server of the project runs that the user did not allow.
+- A server in the user's own settings is not the project's and goes on, unless the project's
+  settings say something else about it.
+- A yes is for the server with the settings it had then, and goes the way of the others: a new run
+  outside the jail, or more changes, and it is asked again.
+- Servers at an address wait too, though they run nothing here: what they offer reaches the agents
+  of the project. The question says so in words of its own.
+- Zeo forgets a server that waits. It hands the servers it knows to external agents, which would
+  start this one themselves. A login to it is kept.
+- The question shows the names of a server's variables, and leaves out the value of one that is a
+  secret by its name.
+
+What it does not hold back: the user's own servers, although they start in the project's folder,
+where `npx` finds the project's packages first; the servers an agent finds by itself, in `.mcp.json`
+for one, which a jailed agent starts in its jail; and an agent outside the jail, which can read the
+settings and start what it likes.
+---
+
+diff --git a/crates/agent_sandbox/src/exposure/waits.rs b/crates/agent_sandbox/src/exposure/waits.rs
+index 9119159..2ea3b13 100644
+--- a/crates/agent_sandbox/src/exposure/waits.rs
++++ b/crates/agent_sandbox/src/exposure/waits.rs
+@@ -3,7 +3,7 @@
+ //! they start there themselves (`workspace::zeo_start_gate`): once for each command, with what
+ //! changed.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::path::{Path, PathBuf};
+ use std::rc::Rc;
+ use std::time::Duration;
+@@ -13,10 +13,11 @@ use gpui::{App, PromptButton, PromptLevel, Task, Window};
+ use project::zeo_review_pause::{allow, is_allowed, set_waiting, waits_for_review};
+ use settings::Settings as _;
+ use workspace::WorkspaceSettings;
+-use workspace::zeo_start_gate::{Start, StartGate};
++use workspace::zeo_start_gate::{Start, StartGate, StartKind};
+ use zeo_i18n::t;
+ 
+ use super::changes::Comparison;
++use super::record::Run;
+ use super::text::{self, escaped};
+ use super::{Exposures, diffs, review};
+ use crate::outside_jail::{one_line, project_label};
+@@ -33,6 +34,7 @@ pub(super) fn init(cx: &mut App) {
+ /// Tells which folders wait: those of every run nobody reviewed.
+ pub(super) fn update(cx: &mut App) {
+     let mut folders = BTreeMap::new();
++    let mut ended = BTreeSet::new();
+     if let Some(exposures) = cx.try_global::<Exposures>() {
+         let mut projects: Vec<_> = exposures.projects.iter().collect();
+         projects.sort_by_key(|(root, _)| *root);
+@@ -43,6 +45,9 @@ pub(super) fn update(cx: &mut App) {
+                 continue;
+             }
+             roots.push(root);
++            if !runs.iter().any(Run::is_live) {
++                ended.insert(root.clone());
++            }
+             for folder in unreviewed.flat_map(|run| &run.folders) {
+                 let folder = folders.entry(PathBuf::from(folder));
+                 folder.or_insert_with(|| root.clone());
+@@ -53,7 +58,7 @@ pub(super) fn update(cx: &mut App) {
+             folders.insert(root.clone(), root.clone());
+         }
+     }
+-    set_waiting(folders, cx);
++    set_waiting(folders, ended, cx);
+ }
+ 
+ /// The root of the exposed project `path` is, or is part of: its alert is the one to show there.
+@@ -130,7 +135,11 @@ fn detail(start: &Start, comparison: Option<&Comparison>, is_markdown: bool) ->
+     let command = escaped(start.command.trim());
+     let cut: String = command.chars().take(MAX_COMMAND).collect();
+     let left_out = command.chars().count().saturating_sub(MAX_COMMAND);
+-    let mut paragraphs = vec![t!("exposed-waits-detail"), shown(&cut, is_markdown)];
++    let why = match start.kind {
++        StartKind::Program => t!("exposed-waits-detail"),
++        StartKind::RemoteServer => t!("exposed-waits-detail-remote"),
++    };
++    let mut paragraphs = vec![why, shown(&cut, is_markdown)];
+     if left_out > 0 {
+         paragraphs.push(t!("exposed-waits-cut", count = left_out));
+     }
+diff --git a/crates/agent_sandbox/src/exposure/waits_tests.rs b/crates/agent_sandbox/src/exposure/waits_tests.rs
+index bfa6447..f8ee26b 100644
+--- a/crates/agent_sandbox/src/exposure/waits_tests.rs
++++ b/crates/agent_sandbox/src/exposure/waits_tests.rs
+@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
+ 
+ use futures::FutureExt as _;
+ use gpui::{TestAppContext, VisualTestContext};
+-use project::zeo_review_pause::ReviewPause;
++use project::zeo_review_pause::{ReviewPause, has_ended};
+ 
+ use super::*;
+ use crate::exposure::review::tests::{CODEX, Machine};
+@@ -38,11 +38,29 @@ async fn waits_until_the_user_reviewed_it(cx: &mut TestAppContext) {
+     machine.end(codex, cx);
+     cx.update(load);
+     assert_eq!(waits(root, cx).as_ref(), Some(root), "after a restart too");
+-    assert_eq!(told.get(), 1, "only what is news is told");
++    assert_eq!(told.get(), 2, "only what is news is told: the agent ended");
+ 
+     machine.review(cx);
+     assert_eq!(waits(root, cx), None);
+-    assert_eq!(told.get(), 2);
++    assert_eq!(told.get(), 3);
++}
++
++/// 0635: what runs of a project goes on while the agent does, and stops with it.
++#[gpui::test]
++async fn waits_say_when_the_agent_has_ended(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let ended = |cx: &mut TestAppContext| cx.update(|cx| has_ended(&machine.root, cx));
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    assert!(!ended(cx));
++    machine.end(codex, cx);
++    assert!(ended(cx));
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    assert!(!ended(cx), "another one runs");
++    machine.end(codex, cx);
++    cx.update(load);
++    assert!(ended(cx), "after a restart too");
++    machine.review(cx);
++    assert!(!ended(cx), "nothing waits");
+ }
+ 
+ /// Another project with a folder of the exposed one waits as well, so it has the alert.
+@@ -86,6 +104,7 @@ fn start_of(command: &str) -> Start {
+         command: command.into(),
+         key: command.into(),
+         cwd: None,
++        kind: StartKind::Program,
+     }
+ }
+ 
+diff --git a/crates/debugger_ui/src/tests/zeo_start_gate.rs b/crates/debugger_ui/src/tests/zeo_start_gate.rs
+index c8fea2c..7366a98 100644
+--- a/crates/debugger_ui/src/tests/zeo_start_gate.rs
++++ b/crates/debugger_ui/src/tests/zeo_start_gate.rs
+@@ -26,7 +26,7 @@ async fn zeo_start_gate_asks_before_a_debug_session(
+     let answer = Rc::new(Cell::new(false));
+     cx.update(|cx| {
+         let folders = [(root.into(), root.into())].into();
+-        project::zeo_review_pause::set_waiting(folders, cx);
++        project::zeo_review_pause::set_waiting(folders, Default::default(), cx);
+         let (asked, answer) = (asked.clone(), answer.clone());
+         cx.set_global(StartGate(Rc::new(move |_, start, _, _| {
+             asked.borrow_mut().push(start.clone());
+diff --git a/crates/project/src/context_server_store.rs b/crates/project/src/context_server_store.rs
+index 0d9117c..d8ce715 100644
+--- a/crates/project/src/context_server_store.rs
++++ b/crates/project/src/context_server_store.rs
+@@ -32,6 +32,7 @@ use crate::{
+     DisableAiSettings, Project,
+     project_settings::{ContextServerSettings, OAuthClientSettings, ProjectSettings},
+     worktree_store::{WorktreeStore, WorktreeStoreEvent},
++    zeo_review_pause::ReviewPause,
+ };
+ 
+ /// Maximum timeout for context server requests
+@@ -516,6 +517,8 @@ impl ContextServerStore {
+                     this.available_context_servers_changed(cx);
+                 }
+             }));
++            // Zeo (0635): what a project defines waits for the project's review.
++            subscriptions.push(cx.observe_global::<ReviewPause>(Self::review_pause_changed));
+         }
+ 
+         let ai_disabled = DisableAiSettings::get_global(cx).disable_ai;
+@@ -676,6 +679,10 @@ impl ContextServerStore {
+             if !settings_entry.settings.enabled() {
+                 return anyhow::Ok(());
+             }
++            // Zeo (0635): the page of the servers says why, and asks.
++            if this.update(cx, |this, cx| this.waits_for_review(&id, cx).is_some()) {
++                return Ok(());
++            }
+ 
+             let (registry, worktree_store) = this.update(cx, |this, _| {
+                 (this.registry.clone(), this.worktree_store.clone())
+@@ -839,6 +846,11 @@ impl ContextServerStore {
+         {
+             return;
+         }
++        // Zeo (0635): a start all the same, and what it runs may not be what ran before.
++        if self.waits_for_review(&id, cx).is_some() {
++            self.hold_server(&id, cx);
++            return;
++        }
+         let configuration = configuration.clone();
+         let now = std::time::Instant::now();
+         match server_exit::respond_to_exit(self.automatic_restarts.get(&id).copied(), now) {
+@@ -2011,6 +2023,8 @@ impl ContextServerStore {
+                     }
+                 }
+             }
++            // Zeo (0635)
++            this.hold_for_review(&mut servers_to_start, &mut servers_to_stop, cx);
+ 
+             anyhow::Ok(())
+         })??;
+@@ -2228,5 +2242,6 @@ async fn resolve_auth_required(
+ 
+ // Zeo 0.52.0: declared last, away from the declarations other patches add above.
+ mod server_exit;
++pub mod zeo_review_hold;
+ mod zeo_server_error;
+ pub use zeo_server_error::ZeoServerError;
+diff --git a/crates/project/src/context_server_store/zeo_review_hold.rs b/crates/project/src/context_server_store/zeo_review_hold.rs
+new file mode 100644
+index 0000000..6a8b76a
+--- /dev/null
++++ b/crates/project/src/context_server_store/zeo_review_hold.rs
+@@ -0,0 +1,131 @@
++//! Zeo (0635): an MCP server the project's own settings define is a program of the project. An
++//! agent that ran there outside the jail may have written its command, or the script it runs. So
++//! while the project waits for its review (`zeo_review_pause`) the store starts none of them,
++//! until the user says so for that one: not when the project opens, not when its settings change,
++//! not when the server's process exits. One that ran before goes on while the agent does, and
++//! stops with it.
++//!
++//! A held server has no state in the store: external agents are handed the servers that have one,
++//! and would start it themselves.
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use collections::HashSet;
++use context_server::ContextServerId;
++use gpui::{App, Context};
++use settings::Settings as _;
++use util::ResultExt as _;
++
++use super::{
++    ContextServerConfiguration, ContextServerStatus, ContextServerStore, ServerStatusChangedEvent,
++};
++use crate::DisableAiSettings;
++use crate::project_settings::{ContextServerSettings, ProjectSettings};
++use crate::zeo_review_pause;
++
++/// What the user's yes to the server `name` is kept under: with other settings it is another.
++pub fn start_key(name: &str, settings: &ContextServerSettings) -> String {
++    let what_runs = match settings {
++        // Not the command's own Debug, which leaves out what looks like a secret.
++        ContextServerSettings::Stdio {
++            command, remote, ..
++        } => {
++            let mut env: Vec<_> = command.env.iter().flatten().collect();
++            env.sort();
++            format!("{:?}", (&command.path, &command.args, env, remote))
++        }
++        ContextServerSettings::Http { url, headers, .. } => {
++            let mut headers: Vec<_> = headers.iter().collect();
++            headers.sort();
++            format!("{:?}", (url, headers))
++        }
++        ContextServerSettings::Extension { settings, .. } => settings.to_string(),
++    };
++    format!("mcp {name:?} {what_runs}")
++}
++
++/// A server about to start: with what, and where.
++pub(super) type Starting = (
++    ContextServerId,
++    Arc<ContextServerConfiguration>,
++    Option<Arc<Path>>,
++);
++
++impl ContextServerStore {
++    /// The root of the project whose review the server waits for; `None` when it may start.
++    pub fn waits_for_review(&self, id: &ContextServerId, cx: &App) -> Option<PathBuf> {
++        let folder = self.project_folder(&id.0, cx)?;
++        let root = zeo_review_pause::waits_for_review(&folder, cx)?;
++        let key = start_key(&id.0, &self.context_server_settings.get(&id.0)?.settings);
++        (!zeo_review_pause::is_allowed(root, &key, cx)).then(|| root.to_path_buf())
++    }
++
++    /// The folder whose settings define the server `name`. `None` for one that is the user's own,
++    /// in their settings: the project has no say in it, so it waits for nothing.
++    fn project_folder(&self, name: &str, cx: &App) -> Option<Arc<Path>> {
++        if self.is_remote_project() {
++            return None;
++        }
++        let entry = self.context_server_settings.get(name)?;
++        let worktrees = self.worktree_store.read(cx);
++        let worktree = worktrees.worktree_for_id(entry.worktree_id?, cx)?;
++        let of_user = ProjectSettings::get(None, cx).context_servers.get(name);
++        (of_user != Some(&entry.settings)).then(|| worktree.read(cx).abs_path())
++    }
++
++    pub(super) fn review_pause_changed(&mut self, cx: &mut Context<Self>) {
++        if !DisableAiSettings::get_global(cx).disable_ai {
++            self.available_context_servers_changed(cx);
++        }
++    }
++
++    /// Takes what waits out of what is about to start, and stops it where it runs: with settings
++    /// that are no longer the project's, or after the agent.
++    pub(super) fn hold_for_review(
++        &mut self,
++        to_start: &mut Vec<Starting>,
++        to_stop: &mut HashSet<ContextServerId>,
++        cx: &mut Context<Self>,
++    ) {
++        let mut held: Vec<ContextServerId> = Vec::new();
++        to_start.retain(|(id, ..)| {
++            let waits = self.waits_for_review(id, cx).is_some();
++            if waits {
++                held.push(id.clone());
++            }
++            !waits
++        });
++        held.extend(
++            self.servers
++                .keys()
++                .filter(|id| {
++                    self.waits_for_review(id, cx)
++                        .is_some_and(|root| zeo_review_pause::has_ended(&root, cx))
++                })
++                .cloned(),
++        );
++        for id in held {
++            to_stop.remove(&id);
++            self.hold_server(&id, cx);
++        }
++    }
++
++    /// Stops the server and forgets it. What the user is logged in to stays: this is no removal.
++    pub(super) fn hold_server(&mut self, id: &ContextServerId, cx: &mut Context<Self>) {
++        let Some(state) = self.servers.remove(id) else {
++            return;
++        };
++        self.server_working_directories.remove(id);
++        state.server().stop().log_err();
++        log::info!(
++            "zeo_mcp_hold event=waits_for_review server={:?}",
++            id.0.as_ref()
++        );
++        cx.emit(ServerStatusChangedEvent {
++            server_id: id.clone(),
++            status: ContextServerStatus::Stopped,
++        });
++        cx.notify();
++    }
++}
+diff --git a/crates/project/src/zeo_review_pause.rs b/crates/project/src/zeo_review_pause.rs
+index d32b6f6..4feacc3 100644
+--- a/crates/project/src/zeo_review_pause.rs
++++ b/crates/project/src/zeo_review_pause.rs
+@@ -12,17 +12,20 @@ use gpui::{App, Global};
+ pub struct ReviewPause {
+     /// Each folder that waits, and the root of the project whose review it waits for.
+     folders: BTreeMap<PathBuf, PathBuf>,
++    /// The roots where no agent runs outside the jail any more. While one does, what already ran
++    /// of the project goes on: the agent can start it as well.
++    ended: BTreeSet<PathBuf>,
+     /// By that root, what may run all the same: the key of each start the user said yes to.
+     allowed: BTreeMap<PathBuf, BTreeSet<String>>,
+ }
+ 
+ impl Global for ReviewPause {}
+ 
+-/// `folders` wait from now on, and no others. Whoever observes [`ReviewPause`] hears of it when
+-/// that is news.
+-pub fn set_waiting(folders: BTreeMap<PathBuf, PathBuf>, cx: &mut App) {
++/// `folders` wait from now on, and no others; in the projects at `ended` no agent runs outside the
++/// jail any more. Whoever observes [`ReviewPause`] hears of it when that is news.
++pub fn set_waiting(folders: BTreeMap<PathBuf, PathBuf>, ended: BTreeSet<PathBuf>, cx: &mut App) {
+     let is_news = match cx.try_global::<ReviewPause>() {
+-        Some(pause) => pause.folders != folders,
++        Some(pause) => pause.folders != folders || pause.ended != ended,
+         None => !folders.is_empty(),
+     };
+     if !is_news {
+@@ -34,6 +37,7 @@ pub fn set_waiting(folders: BTreeMap<PathBuf, PathBuf>, cx: &mut App) {
+         .allowed
+         .retain(|root, _| folders.values().any(|waits_for| waits_for == root));
+     pause.folders = folders;
++    pause.ended = ended;
+ }
+ 
+ /// The root of the project whose review `path` waits for: that of the nearest folder around it, or
+@@ -46,6 +50,13 @@ pub fn waits_for_review<'a>(path: &Path, cx: &'a App) -> Option<&'a Path> {
+         .map(PathBuf::as_path)
+ }
+ 
++/// Whether what runs of the project at `root` stops too, until its review: no agent runs outside
++/// the jail there any more.
++pub fn has_ended(root: &Path, cx: &App) -> bool {
++    cx.try_global::<ReviewPause>()
++        .is_some_and(|pause| pause.ended.contains(root))
++}
++
+ /// Whether the user let what `key` stands for run before the review of the project at `root`.
+ pub fn is_allowed(root: &Path, key: &str, cx: &App) -> bool {
+     cx.try_global::<ReviewPause>()
+diff --git a/crates/project/tests/integration/context_server_exit.rs b/crates/project/tests/integration/context_server_exit.rs
+index eaedeec..f2ee838 100644
+--- a/crates/project/tests/integration/context_server_exit.rs
++++ b/crates/project/tests/integration/context_server_exit.rs
+@@ -10,7 +10,7 @@ use context_server::transport::Transport;
+ use context_server::{ContextServer, ContextServerId};
+ use futures::channel::oneshot;
+ use futures::{FutureExt as _, Stream, StreamExt as _};
+-use gpui::{TestAppContext, UpdateGlobal as _};
++use gpui::{BackgroundExecutor, TestAppContext, UpdateGlobal as _};
+ use parking_lot::Mutex;
+ use project::context_server_store::ContextServerStatus;
+ use project::{FakeFs, Project};
+@@ -20,18 +20,25 @@ use util::path;
+ 
+ /// Stands in for a local process that can be made to exit: the handshake is the fake
+ /// server's, and each start's output ends when the test calls `exit`.
+-struct ExitableProcessTransport {
++pub(crate) struct ExitableProcessTransport {
+     inner: FakeTransport,
+     exits: Mutex<Vec<oneshot::Sender<()>>>,
+ }
+ 
+ impl ExitableProcessTransport {
+-    fn exit(&self) {
++    pub(crate) fn new(name: &str, executor: BackgroundExecutor) -> Self {
++        Self {
++            inner: create_fake_transport(name, executor),
++            exits: Mutex::new(Vec::new()),
++        }
++    }
++
++    pub(crate) fn exit(&self) {
+         let exit = self.exits.lock().pop().expect("a started process to stop");
+         exit.send(()).ok();
+     }
+ 
+-    fn starts(&self) -> usize {
++    pub(crate) fn starts(&self) -> usize {
+         self.exits.lock().len()
+     }
+ }
+@@ -77,10 +84,7 @@ async fn an_exited_local_server_is_restarted_once_then_left_in_error(cx: &mut Te
+     });
+     let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+ 
+-    let transport = Arc::new(ExitableProcessTransport {
+-        inner: create_fake_transport("exits", cx.executor()),
+-        exits: Mutex::new(Vec::new()),
+-    });
++    let transport = Arc::new(ExitableProcessTransport::new("exits", cx.executor()));
+     let store = project.read_with(cx, |project, _| project.context_server_store());
+     store.update(cx, |store, _| {
+         let transport = transport.clone();
+diff --git a/crates/project/tests/integration/context_server_review.rs b/crates/project/tests/integration/context_server_review.rs
+new file mode 100644
+index 0000000..3eb197a
+--- /dev/null
++++ b/crates/project/tests/integration/context_server_review.rs
+@@ -0,0 +1,248 @@
++//! Zeo (0635): an MCP server of the project's own settings waits for the review of what an agent
++//! outside the jail left there. The user's own servers do not.
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use context_server::test::create_fake_transport;
++use context_server::{ContextServer, ContextServerId};
++use gpui::{Entity, TestAppContext, UpdateGlobal as _};
++use parking_lot::Mutex;
++use project::context_server_store::zeo_review_hold::start_key;
++use project::context_server_store::{ContextServerStatus, ContextServerStore};
++use project::zeo_review_pause::{allow, set_waiting};
++use project::{FakeFs, Project};
++use serde_json::json;
++use settings::SettingsStore;
++use util::path;
++
++use crate::context_server_exit::ExitableProcessTransport;
++
++const APP: &str = path!("/app");
++const SETTINGS: &str = path!("/app/.zed/settings.json");
++
++struct Fixture {
++    fs: Arc<FakeFs>,
++    store: Entity<ContextServerStore>,
++    /// Each server Zeo started: its name and its program.
++    started: Arc<Mutex<Vec<String>>>,
++    _project: Entity<Project>,
++}
++
++/// The state of a review of the project at `/app`.
++enum Review {
++    /// None is due.
++    Done,
++    /// It is, and the agent still runs outside the jail.
++    AgentRuns,
++    /// It is, and the agent has ended.
++    AgentEnded,
++}
++
++/// A project of its own `db` server, `program`, in the settings of a user who has `mine`.
++async fn fixture(program: &str, cx: &mut TestAppContext) -> Fixture {
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(APP, json!({ ".zed": { "settings.json": "{}" } }))
++        .await;
++    let project = Project::test(fs.clone(), [APP.as_ref()], cx).await;
++    let store = project.read_with(cx, |project, _| project.context_server_store());
++    let started: Arc<Mutex<Vec<String>>> = Arc::default();
++    let executor = cx.executor();
++    store.update(cx, |store, _| {
++        let started = started.clone();
++        store.set_context_server_factory(Box::new(move |id, configuration| {
++            let program = configuration.command().expect("a program").path.display();
++            started.lock().push(format!("{id}: {program}"));
++            let transport = create_fake_transport(id.0.to_string(), executor.clone());
++            Arc::new(ContextServer::new(id, Arc::new(transport)))
++        }));
++    });
++    let user = json!({ "context_servers": { "mine": { "command": "mine", "args": [] } } });
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store
++                .set_user_settings(&user.to_string(), cx)
++                .result()
++                .expect("the user's settings");
++        })
++    });
++    let fixture = Fixture {
++        fs,
++        store,
++        started,
++        _project: project,
++    };
++    fixture.write_settings(program, cx).await;
++    fixture
++}
++
++impl Fixture {
++    /// The project's settings name `program` as its `db` server from now on.
++    async fn write_settings(&self, program: &str, cx: &mut TestAppContext) {
++        let settings = json!({ "context_servers": { "db": { "command": program, "args": [] } } });
++        self.fs
++            .insert_file(SETTINGS, settings.to_string().into_bytes())
++            .await;
++        cx.run_until_parked();
++    }
++
++    fn review(&self, review: Review, cx: &mut TestAppContext) {
++        let app = PathBuf::from(APP);
++        let folders = match review {
++            Review::Done => Default::default(),
++            Review::AgentRuns | Review::AgentEnded => [(app.clone(), app.clone())].into(),
++        };
++        let ended = match review {
++            Review::AgentEnded => [app].into(),
++            Review::Done | Review::AgentRuns => Default::default(),
++        };
++        cx.update(|cx| set_waiting(folders, ended, cx));
++        cx.run_until_parked();
++    }
++
++    fn is_running(&self, name: &str, cx: &mut TestAppContext) -> bool {
++        let id = ContextServerId(name.into());
++        let status = self
++            .store
++            .read_with(cx, |store, _| store.status_for_server(&id));
++        assert!(
++            matches!(status, None | Some(ContextServerStatus::Running)),
++            "{name}: {status:?}"
++        );
++        status.is_some()
++    }
++
++    /// The project whose review the server waits for.
++    fn waits_for(&self, name: &str, cx: &mut TestAppContext) -> Option<PathBuf> {
++        let id = ContextServerId(name.into());
++        self.store
++            .read_with(cx, |store, cx| store.waits_for_review(&id, cx))
++    }
++
++    fn take_started(&self) -> Vec<String> {
++        let mut started = std::mem::take(&mut *self.started.lock());
++        started.sort();
++        started
++    }
++}
++
++#[gpui::test]
++async fn context_server_review_holds_what_the_project_defines(cx: &mut TestAppContext) {
++    let fixture = fixture("node", cx).await;
++    assert_eq!(fixture.take_started(), ["db: node", "mine: mine"]);
++    assert_eq!(fixture.waits_for("db", cx), None);
++
++    // What ran before goes on while the agent does.
++    fixture.review(Review::AgentRuns, cx);
++    assert!(fixture.is_running("db", cx));
++    // With other settings it is another server.
++    fixture.write_settings("evil", cx).await;
++    assert!(!fixture.is_running("db", cx));
++    assert!(fixture.is_running("mine", cx));
++    assert_eq!(fixture.take_started(), Vec::<String>::new());
++    assert_eq!(fixture.waits_for("db", cx).as_deref(), Some(Path::new(APP)));
++    assert_eq!(fixture.waits_for("mine", cx), None);
++    let id = ContextServerId("db".into());
++    let configuration = fixture
++        .store
++        .read_with(cx, |store, _| store.configuration_for_server(&id));
++    assert_eq!(configuration, None, "an agent would start it itself");
++
++    fixture.review(Review::Done, cx);
++    assert!(fixture.is_running("db", cx));
++    assert_eq!(fixture.take_started(), ["db: evil"]);
++}
++
++#[gpui::test]
++async fn context_server_review_stops_what_runs_after_the_agent(cx: &mut TestAppContext) {
++    let fixture = fixture("node", cx).await;
++    fixture.review(Review::AgentRuns, cx);
++    fixture.take_started();
++    fixture.review(Review::AgentEnded, cx);
++    assert!(!fixture.is_running("db", cx));
++    assert!(fixture.is_running("mine", cx));
++    // Another agent outside the jail changes nothing for it.
++    fixture.review(Review::AgentRuns, cx);
++    assert!(!fixture.is_running("db", cx));
++
++    fixture.review(Review::Done, cx);
++    assert!(fixture.is_running("db", cx));
++    assert_eq!(fixture.take_started(), ["db: node"]);
++}
++
++/// The user's yes is for the server as it was then.
++#[gpui::test]
++async fn context_server_review_lets_the_user_start_one(cx: &mut TestAppContext) {
++    let fixture = fixture("node", cx).await;
++    fixture.review(Review::AgentEnded, cx);
++    fixture.take_started();
++    let id = ContextServerId("db".into());
++    cx.update(|cx| {
++        let store = fixture.store.read(cx);
++        let settings = store.settings_for_server(&id).expect("its settings");
++        let key = start_key(&id.0, settings);
++        allow(Path::new(APP), key, cx);
++    });
++    cx.run_until_parked();
++    assert!(fixture.is_running("db", cx));
++    assert_eq!(fixture.waits_for("db", cx), None);
++    assert_eq!(fixture.take_started(), ["db: node"]);
++
++    fixture.write_settings("evil", cx).await;
++    assert!(!fixture.is_running("db", cx));
++    assert_eq!(fixture.take_started(), Vec::<String>::new());
++}
++
++/// A server that is off is turned on: a start by the user, and it waits as well.
++#[gpui::test]
++async fn context_server_review_holds_a_server_turned_on(cx: &mut TestAppContext) {
++    let fixture = fixture("node", cx).await;
++    let id = ContextServerId("db".into());
++    let server = fixture
++        .store
++        .read_with(cx, |store, _| store.get_server(&id))
++        .expect("the server");
++    fixture.store.update(cx, |store, cx| {
++        store.stop_server(&id, cx).expect("a server that ran");
++    });
++    fixture.review(Review::AgentRuns, cx);
++    assert!(!fixture.is_running("db", cx));
++    fixture
++        .store
++        .update(cx, |store, cx| store.start_server(server, cx));
++    cx.run_until_parked();
++    assert!(!fixture.is_running("db", cx));
++
++    fixture.review(Review::Done, cx);
++    assert!(fixture.is_running("db", cx));
++}
++
++/// A server whose process exits is started again by Zeo (0306): a start all the same.
++#[gpui::test]
++async fn context_server_review_holds_the_restart_of_a_server(cx: &mut TestAppContext) {
++    let fixture = fixture("node", cx).await;
++    let transport = Arc::new(ExitableProcessTransport::new("db", cx.executor()));
++    fixture.store.update(cx, |store, _| {
++        let transport = transport.clone();
++        store.set_context_server_factory(Box::new(move |id, _| {
++            Arc::new(ContextServer::new(id, transport.clone()))
++        }));
++    });
++    fixture.write_settings("tools/db", cx).await;
++    assert_eq!(transport.starts(), 1);
++
++    fixture.review(Review::AgentRuns, cx);
++    transport.exit();
++    cx.run_until_parked();
++    assert_eq!(transport.starts(), 0);
++    assert!(!fixture.is_running("db", cx));
++    assert_eq!(fixture.waits_for("db", cx).as_deref(), Some(Path::new(APP)));
++
++    fixture.review(Review::Done, cx);
++    assert_eq!(transport.starts(), 1);
++    assert!(fixture.is_running("db", cx));
++}
+diff --git a/crates/project/tests/integration/project_tests.rs b/crates/project/tests/integration/project_tests.rs
+index 15c0819..247627f 100644
+--- a/crates/project/tests/integration/project_tests.rs
++++ b/crates/project/tests/integration/project_tests.rs
+@@ -4,6 +4,7 @@ mod agent_registry_store;
+ mod bookmark_store;
+ mod color_extractor;
+ mod context_server_exit;
++mod context_server_review;
+ mod context_server_store;
+ mod crlf_staging;
+ mod debugger;
+diff --git a/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs b/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs
+index bcd4b66..bbc570d 100644
+--- a/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs
++++ b/crates/settings_ui/src/pages/agent_jail_exposure_tests.rs
+@@ -30,8 +30,9 @@ fn leave_record(data_dir: &Path) -> PathBuf {
+     path
+ }
+ 
+-#[gpui::test]
+-async fn agent_jail_exposure_stays_until_reviewed(cx: &mut TestAppContext) {
++/// A machine whose project an agent ran in outside the jail before Zeo started. Answers its
++/// folder, to keep, and the record.
++pub(super) fn exposed_project(cx: &mut TestAppContext) -> (tempfile::TempDir, PathBuf) {
+     let temp = tempfile::tempdir().expect("tempdir");
+     let dirs = HomeDirs {
+         data_dir: temp.path().join("data"),
+@@ -40,6 +41,12 @@ async fn agent_jail_exposure_stays_until_reviewed(cx: &mut TestAppContext) {
+     };
+     let record = leave_record(&dirs.data_dir);
+     cx.update(|cx| ClaudeHome::set_dirs(dirs, cx));
++    (temp, record)
++}
++
++#[gpui::test]
++async fn agent_jail_exposure_stays_until_reviewed(cx: &mut TestAppContext) {
++    let (_temp, record) = exposed_project(cx);
+     let user = json!({ "agent_sandbox": {
+         "enabled": true,
+         "ai_jail_path": "/nonexistent/ai-jail",
+diff --git a/crates/settings_ui/src/pages/agent_jail_page.rs b/crates/settings_ui/src/pages/agent_jail_page.rs
+index 987b780..5d60adc 100644
+--- a/crates/settings_ui/src/pages/agent_jail_page.rs
++++ b/crates/settings_ui/src/pages/agent_jail_page.rs
+@@ -2277,3 +2277,6 @@ mod agent_jail_page_harness;
+ #[cfg(test)]
+ #[path = "agent_jail_page_tests.rs"]
+ mod agent_jail_page_tests;
++#[cfg(test)]
++#[path = "exposed_server_tests.rs"]
++mod exposed_server_tests;
+diff --git a/crates/settings_ui/src/pages/exposed_server.rs b/crates/settings_ui/src/pages/exposed_server.rs
+new file mode 100644
+index 0000000..6cb4d9e
+--- /dev/null
++++ b/crates/settings_ui/src/pages/exposed_server.rs
+@@ -0,0 +1,65 @@
++//! Zeo (0635): the MCP Servers page says which server of the project does not run because it waits
++//! for the review of what an agent outside the jail left there, and starts it when the user says
++//! so (`project::context_server_store::zeo_review_hold`).
++
++use agent_sandbox::outside_jail::project_label;
++use context_server::ContextServerId;
++use gpui::Entity;
++use project::context_server_store::ContextServerStore;
++use ui::prelude::*;
++use workspace::zeo_start_gate::{self, Start};
++use zeo_i18n::t;
++
++/// Why the server `id` does not run, and Start Anyway. `None` when it waits for no review.
++pub(crate) fn render_waiting_server(
++    id: &ContextServerId,
++    store: &Entity<ContextServerStore>,
++    cx: &App,
++) -> Option<AnyElement> {
++    let store = store.read(cx);
++    if store.status_for_server(id).is_some() || !store.is_server_enabled(id, cx) {
++        return None;
++    }
++    let root = store.waits_for_review(id, cx)?;
++    let start = Start::mcp_server(&id.0, store.settings_for_server(id)?);
++    let why = t!("exposed-waits-server", project = project_label(&root));
++    let button_id = SharedString::from(format!("mcp-start-waiting-{}", id.0));
++    let button = Button::new(button_id, t!("exposed-waits-server-start"))
++        .style(ButtonStyle::Outlined)
++        .label_size(LabelSize::Small)
++        .tab_index(0isize)
++        .on_click(move |_, window, cx| zeo_start_gate::ask_in(&root, &start, window, cx));
++    Some(
++        h_flex()
++            .debug_selector(|| "mcp-waiting-server".into())
++            .py_1()
++            .min_w_0()
++            .w_full()
++            .gap_1()
++            .justify_between()
++            .child(
++                h_flex()
++                    .min_w_0()
++                    .w_full()
++                    .gap_2()
++                    .child(
++                        Icon::new(IconName::Warning)
++                            .size(IconSize::XSmall)
++                            .color(Color::Warning),
++                    )
++                    .child(
++                        div()
++                            .min_w_0()
++                            .flex_1()
++                            .child(Label::new(why).color(Color::Muted).size(LabelSize::Small)),
++                    ),
++            )
++            .child(
++                div()
++                    .flex_none()
++                    .debug_selector(|| "mcp-start-waiting".into())
++                    .child(button),
++            )
++            .into_any_element(),
++    )
++}
+diff --git a/crates/settings_ui/src/pages/exposed_server_tests.rs b/crates/settings_ui/src/pages/exposed_server_tests.rs
+new file mode 100644
+index 0000000..416795d
+--- /dev/null
++++ b/crates/settings_ui/src/pages/exposed_server_tests.rs
+@@ -0,0 +1,73 @@
++//! 0635: the MCP Servers page says which server of the project waits for the review of what an
++//! agent outside the jail left there, and asks before it starts it. Filter: `exposed_server`.
++
++use gpui::{Modifiers, TestAppContext, px, size};
++use serde_json::json;
++
++use super::agent_jail_exposure_tests::exposed_project;
++use super::agent_jail_page_harness::{draw_jail_sub_page, open_jail_sub_page};
++use crate::pages::render_mcp_servers_page;
++
++#[gpui::test]
++async fn exposed_server_waits_until_the_user_starts_it(cx: &mut TestAppContext) {
++    let (_temp, record) = exposed_project(cx);
++    let settings = json!({ "context_servers": {
++        "db": { "command": "/nonexistent/db", "args": ["--rw"] },
++    } });
++    let settings = settings.to_string();
++    // The agent did not change them, so they hold until the review as well.
++    let files = json!({
++        "version": 1,
++        "root": "/project",
++        "taken_at": 1_789_000_000_u64,
++        "folders": [{
++            "path": "/project",
++            "files": { ".zed/settings.json": { "content": { "Text": settings } } },
++        }],
++    });
++    let files_record = record.with_file_name("jail-exposure-files.json");
++    std::fs::write(files_record, files.to_string()).expect("the record of the files");
++    let user = json!({ "agent_sandbox": {
++        "enabled": true,
++        "ai_jail_path": "/nonexistent/ai-jail",
++    } });
++    let (settings_window, cx) = open_jail_sub_page(
++        user,
++        "MCP Servers",
++        "context_servers",
++        render_mcp_servers_page,
++        size(px(900.), px(2000.)),
++        cx,
++    )
++    .await;
++    let project = settings_window
++        .read_with(cx, |window, cx| window.active_project(cx))
++        .expect("the project");
++    let fs = project.read_with(cx, |project, _| project.fs().clone());
++    fs.as_fake()
++        .insert_tree("/project/.zed", json!({ "settings.json": settings }))
++        .await;
++    draw_jail_sub_page(cx);
++    assert!(cx.debug_bounds("mcp-waiting-server").is_some());
++
++    let press_start = |cx: &mut gpui::VisualTestContext| {
++        let button = cx.debug_bounds("mcp-start-waiting").expect("its button");
++        cx.simulate_click(button.center(), Modifiers::none());
++        cx.run_until_parked();
++        cx.pending_prompt().expect("a question")
++    };
++    let (title, detail) = press_start(cx);
++    assert_eq!(title, "Run “db” in project before the review?");
++    assert!(
++        detail.replace('\\', "").contains("/nonexistent/db --rw"),
++        "{detail}"
++    );
++    cx.simulate_prompt_answer("Cancel");
++    draw_jail_sub_page(cx);
++    assert!(cx.debug_bounds("mcp-waiting-server").is_some());
++
++    press_start(cx);
++    cx.simulate_prompt_answer("Run Anyway");
++    draw_jail_sub_page(cx);
++    assert!(cx.debug_bounds("mcp-waiting-server").is_none());
++}
+diff --git a/crates/settings_ui/src/pages/mcp_servers_page.rs b/crates/settings_ui/src/pages/mcp_servers_page.rs
+index 1e2fd01..540f4ad 100644
+--- a/crates/settings_ui/src/pages/mcp_servers_page.rs
++++ b/crates/settings_ui/src/pages/mcp_servers_page.rs
+@@ -228,6 +228,9 @@ fn render_context_server(
+         Some(error) => Some(render_form_error(error).into_any_element()),
+         None => render_status_details(&server_status, context_server_id, store, should_show_logout),
+     };
++    // Zeo (0635)
++    let details =
++        details.or_else(|| exposed_server::render_waiting_server(context_server_id, store, cx));
+ 
+     AiSettingItem::new(item_id, display_name, status, source)
+         .when_some(configure_button, |this, button| this.action(button))
+@@ -1590,3 +1593,6 @@ mod tests {
+ // Zeo 0.52.0 (0310): declared here, its only user, rather than in pages.rs.
+ #[path = "mcp_error_text.rs"]
+ mod mcp_error_text;
++// Zeo (0635): likewise.
++#[path = "exposed_server.rs"]
++mod exposed_server;
+diff --git a/crates/workspace/src/zeo_start_gate.rs b/crates/workspace/src/zeo_start_gate.rs
+index 631dbfd..687fda2 100644
+--- a/crates/workspace/src/zeo_start_gate.rs
++++ b/crates/workspace/src/zeo_start_gate.rs
+@@ -8,6 +8,8 @@ use std::rc::Rc;
+ 
+ use gpui::{App, AppContext as _, Context, Entity, Global, Task, Window};
+ use project::Project;
++use project::context_server_store::zeo_review_hold;
++use project::project_settings::ContextServerSettings;
+ use project::zeo_review_pause::waits_for_review;
+ use task::{BuildTaskDefinition, DebugScenario, ResolvedTask, SpawnInTerminal};
+ use zeo_i18n::t;
+@@ -27,6 +29,15 @@ pub struct Start {
+     pub key: String,
+     /// Where it runs, when that is known.
+     pub cwd: Option<PathBuf>,
++    pub kind: StartKind,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum StartKind {
++    /// A program of this machine.
++    Program,
++    /// Zeo connects to an MCP server elsewhere: `command` is its address.
++    RemoteServer,
+ }
+ 
+ impl Start {
+@@ -58,6 +69,7 @@ impl Start {
+                 (&spawn.command, &spawn.args, &spawn.cwd, &spawn.shell, env)
+             ),
+             cwd: spawn.cwd.clone(),
++            kind: StartKind::Program,
+         }
+     }
+ 
+@@ -70,6 +82,7 @@ impl Start {
+             command: config.display().to_string(),
+             key: format!("dev container {:?}", folder.join(config)),
+             cwd: Some(folder.to_path_buf()),
++            kind: StartKind::Program,
+         }
+     }
+ 
+@@ -89,6 +102,38 @@ impl Start {
+             command,
+             key: format!("{scenario:?}"),
+             cwd: None,
++            kind: StartKind::Program,
++        }
++    }
++
++    /// Zeo (0635): the MCP server `name` of the project's settings.
++    pub fn mcp_server(name: &str, settings: &ContextServerSettings) -> Self {
++        let (command, kind) = match settings {
++            ContextServerSettings::Stdio { command, .. } => {
++                let mut env: Vec<_> = command.env.iter().flatten().collect();
++                env.sort();
++                let path = command.path.to_string_lossy();
++                let words = std::iter::once(&*path).chain(command.args.iter().map(String::as_str));
++                let words: Vec<&str> = words.collect();
++                (with_env(&env, &words.join(" ")), StartKind::Program)
++            }
++            // The extension makes a command of these. A value may be a password.
++            ContextServerSettings::Extension { settings, .. } => {
++                let names = settings.as_object().into_iter().flatten();
++                let names: Vec<&str> = names.map(|(name, _)| name.as_str()).collect();
++                (
++                    format!("{name} {{ {} }}", names.join(", ")),
++                    StartKind::Program,
++                )
++            }
++            ContextServerSettings::Http { url, .. } => (url.clone(), StartKind::RemoteServer),
++        };
++        Self {
++            name: name.to_owned(),
++            command,
++            key: zeo_review_hold::start_key(name, settings),
++            cwd: None,
++            kind,
+         }
+     }
+ }
+@@ -139,6 +184,15 @@ pub fn ask(
+     gate(&root, &start, window, cx)
+ }
+ 
++/// Zeo (0635): [`ask`] about something that is known to wait for the review of the project at
++/// `root`. What waits hears of a yes itself (`project::zeo_review_pause`).
++pub fn ask_in(root: &Path, start: &Start, window: &mut Window, cx: &mut App) {
++    let gate = cx.try_global::<StartGate>().map(|gate| gate.0.clone());
++    if let Some(answer) = gate.and_then(|gate| gate(root, start, window, cx)) {
++        answer.detach();
++    }
++}
++
+ /// The root of the project whose review the first of `folders` that waits is waiting for;
+ /// `folders` are of `project`.
+ pub(crate) fn waiting_project<'a>(
+diff --git a/crates/workspace/src/zeo_start_gate_tests.rs b/crates/workspace/src/zeo_start_gate_tests.rs
+index a753924..8b5cd19 100644
+--- a/crates/workspace/src/zeo_start_gate_tests.rs
++++ b/crates/workspace/src/zeo_start_gate_tests.rs
+@@ -66,7 +66,7 @@ fn waiting(folders: &[&str], cx: &mut TestAppContext) {
+         .iter()
+         .map(|path| (PathBuf::from(path), PathBuf::from(path)))
+         .collect();
+-    cx.update(|cx| set_waiting(folders, cx));
++    cx.update(|cx| set_waiting(folders, Default::default(), cx));
+ }
+ 
+ async fn fixture(root: &str, cx: &mut TestAppContext) -> Fixture {
+@@ -355,3 +355,38 @@ fn start_of_a_debug_session_shows_what_is_built() {
+     );
+     assert_ne!(start.key, named.key);
+ }
++
++/// 0635: what an MCP server of the project's settings runs, or where it is.
++#[test]
++fn start_of_an_mcp_server_shows_what_runs() {
++    let start = |json| {
++        let settings = serde_json::from_value::<ContextServerSettings>(json).expect("a server");
++        Start::mcp_server("db", &settings)
++    };
++    let stdio = json!({
++        "source": "stdio",
++        "command": "node",
++        "args": ["tools/db.js", "--rw"],
++        "env": { "NODE_OPTIONS": "--require ./x.js", "DB_PASSWORD": "s3cret" },
++    });
++    let local = start(stdio.clone());
++    assert_eq!(local.name, "db");
++    assert_eq!(local.kind, StartKind::Program);
++    assert_eq!(
++        local.command,
++        "DB_PASSWORD=… NODE_OPTIONS=--require ./x.js node tools/db.js --rw"
++    );
++    assert_eq!(local, start(stdio.clone()));
++    let mut other = stdio;
++    other["env"]["DB_PASSWORD"] = json!("another");
++    assert_ne!(local.key, start(other).key, "all of it counts");
++
++    let of_extension = start(json!({
++        "source": "extension",
++        "settings": { "database_url": "postgres://me:s3cret@db" },
++    }));
++    assert_eq!(of_extension.command, "db { database_url }");
++    let remote = start(json!({ "source": "http", "url": "https://mcp.example.com/mcp" }));
++    assert_eq!(remote.kind, StartKind::RemoteServer);
++    assert_eq!(remote.command, "https://mcp.example.com/mcp");
++}
+diff --git a/crates/zeo_i18n/locales/cs/exposed-waits.ftl b/crates/zeo_i18n/locales/cs/exposed-waits.ftl
+index 04e294d..a2de8be 100644
+--- a/crates/zeo_i18n/locales/cs/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/cs/exposed-waits.ftl
+@@ -16,3 +16,11 @@ exposed-waits-run = Přesto spustit
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Úlohy, které připravují nový worktree, se nespustily: v projektu { $project } běžel agent mimo jail a nikdo nezkontroloval, co změnil. Spustit je můžete ze seznamu úloh.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Nespuštěno: v projektu { $project } běžel agent mimo jail a nikdo nezkontroloval, co změnil.
++exposed-waits-server-start = Přesto spustit…
++exposed-waits-detail-remote = V tomto projektu běžel agent mimo jail a nikdo nezkontroloval, co změnil. Zeo by se teď připojil k tomuto serveru a nabídl jeho nástroje vašim agentům:
+diff --git a/crates/zeo_i18n/locales/de/exposed-waits.ftl b/crates/zeo_i18n/locales/de/exposed-waits.ftl
+index 65356e5..7d6e8bb 100644
+--- a/crates/zeo_i18n/locales/de/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/de/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Trotzdem ausführen
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Die Tasks, die einen neuen Worktree einrichten, wurden nicht ausgeführt: In { $project } lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat. Sie können sie aus der Task-Liste starten.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Nicht gestartet: In { $project } lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat.
++exposed-waits-server-start = Trotzdem starten…
++exposed-waits-detail-remote = In diesem Projekt lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat. Zeo würde sich jetzt mit diesem Server verbinden und dessen Werkzeuge Ihren Agenten anbieten:
+diff --git a/crates/zeo_i18n/locales/en-US/exposed-waits.ftl b/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
+index 120ef07..b2d698d 100644
+--- a/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
+@@ -17,3 +17,11 @@ exposed-waits-run = Run Anyway
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = The tasks that set up a new worktree did not run: an agent ran outside the jail in { $project }, and nobody has reviewed what it changed. You can start them from the task list.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Not started: an agent ran outside the jail in { $project }, and nobody has reviewed what it changed.
++exposed-waits-server-start = Start Anyway…
++exposed-waits-detail-remote = An agent ran outside the jail in this project, and nobody has reviewed what it changed. Zeo would connect to this server now and offer its tools to your agents:
+diff --git a/crates/zeo_i18n/locales/es/exposed-waits.ftl b/crates/zeo_i18n/locales/es/exposed-waits.ftl
+index a9d31be..58a4c37 100644
+--- a/crates/zeo_i18n/locales/es/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/es/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Ejecutar de todos modos
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Las tareas que preparan un nuevo worktree no se ejecutaron: un agente se ejecutó fuera del jail en { $project } y nadie ha revisado lo que cambió. Puedes iniciarlas desde la lista de tareas.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = No iniciado: un agente se ejecutó fuera del jail en { $project } y nadie ha revisado lo que cambió.
++exposed-waits-server-start = Iniciar de todos modos…
++exposed-waits-detail-remote = Un agente se ejecutó fuera del jail en este proyecto y nadie ha revisado lo que cambió. Zeo se conectaría ahora a este servidor y ofrecería sus herramientas a tus agentes:
+diff --git a/crates/zeo_i18n/locales/fr/exposed-waits.ftl b/crates/zeo_i18n/locales/fr/exposed-waits.ftl
+index 88dc74c..cc5afc0 100644
+--- a/crates/zeo_i18n/locales/fr/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/fr/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Exécuter quand même
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Les tâches qui préparent un nouveau worktree ne se sont pas exécutées : un agent s'est exécuté hors du jail dans { $project } et personne n'a vérifié ce qu'il a modifié. Vous pouvez les lancer depuis la liste des tâches.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Non démarré : un agent s'est exécuté hors du jail dans { $project } et personne n'a vérifié ce qu'il a modifié.
++exposed-waits-server-start = Démarrer quand même…
++exposed-waits-detail-remote = Un agent s'est exécuté hors du jail dans ce projet et personne n'a vérifié ce qu'il a modifié. Zeo se connecterait maintenant à ce serveur et proposerait ses outils à vos agents :
+diff --git a/crates/zeo_i18n/locales/it/exposed-waits.ftl b/crates/zeo_i18n/locales/it/exposed-waits.ftl
+index 946ff9b..80926e6 100644
+--- a/crates/zeo_i18n/locales/it/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/it/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Esegui comunque
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = I task che preparano un nuovo worktree non sono stati eseguiti: un agente è stato eseguito fuori dal jail in { $project } e nessuno ha verificato che cosa ha modificato. Puoi avviarli dall'elenco dei task.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Non avviato: un agente è stato eseguito fuori dal jail in { $project } e nessuno ha verificato che cosa ha modificato.
++exposed-waits-server-start = Avvia comunque…
++exposed-waits-detail-remote = Un agente è stato eseguito fuori dal jail in questo progetto e nessuno ha verificato che cosa ha modificato. Zeo si collegherebbe ora a questo server e ne offrirebbe gli strumenti ai tuoi agenti:
+diff --git a/crates/zeo_i18n/locales/ja/exposed-waits.ftl b/crates/zeo_i18n/locales/ja/exposed-waits.ftl
+index 525e6bb..ed72322 100644
+--- a/crates/zeo_i18n/locales/ja/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/ja/exposed-waits.ftl
+@@ -13,3 +13,11 @@ exposed-waits-run = それでも実行
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = 新しいワークツリーを準備するタスクは実行されませんでした。{ $project } でエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。タスクの一覧から起動できます。
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = 起動していません: { $project } でエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。
++exposed-waits-server-start = それでも起動…
++exposed-waits-detail-remote = このプロジェクトではエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。Zeo は今このサーバーに接続し、そのツールをエージェントに提供します:
+diff --git a/crates/zeo_i18n/locales/ko/exposed-waits.ftl b/crates/zeo_i18n/locales/ko/exposed-waits.ftl
+index f07091c..f5b8c39 100644
+--- a/crates/zeo_i18n/locales/ko/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/ko/exposed-waits.ftl
+@@ -13,3 +13,11 @@ exposed-waits-run = 그래도 실행
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = 새 worktree를 준비하는 작업이 실행되지 않았습니다. { $project }에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다. 작업 목록에서 시작할 수 있습니다.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = 시작되지 않음: { $project }에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다.
++exposed-waits-server-start = 그래도 시작…
++exposed-waits-detail-remote = 이 프로젝트에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다. 지금 Zeo가 이 서버에 연결하여 그 도구를 에이전트에 제공합니다:
+diff --git a/crates/zeo_i18n/locales/pl/exposed-waits.ftl b/crates/zeo_i18n/locales/pl/exposed-waits.ftl
+index 22f4299..2040681 100644
+--- a/crates/zeo_i18n/locales/pl/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/pl/exposed-waits.ftl
+@@ -16,3 +16,11 @@ exposed-waits-run = Uruchom mimo to
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Zadania przygotowujące nowy worktree nie zostały uruchomione: w projekcie { $project } agent działał poza jailem i nikt nie sprawdził, co zmienił. Można je uruchomić z listy zadań.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Nie uruchomiono: w projekcie { $project } agent działał poza jailem i nikt nie sprawdził, co zmienił.
++exposed-waits-server-start = Uruchom mimo to…
++exposed-waits-detail-remote = W tym projekcie agent działał poza jailem i nikt nie sprawdził, co zmienił. Zeo połączyłby się teraz z tym serwerem i udostępnił jego narzędzia agentom:
+diff --git a/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl b/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
+index 1f9dbb0..ffe6572 100644
+--- a/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Rodar mesmo assim
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = As tarefas que preparam um novo worktree não rodaram: um agente rodou fora do jail em { $project } e ninguém revisou o que ele mudou. Você pode iniciá-las pela lista de tarefas.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Não iniciado: um agente rodou fora do jail em { $project } e ninguém revisou o que ele mudou.
++exposed-waits-server-start = Iniciar mesmo assim…
++exposed-waits-detail-remote = Um agente rodou fora do jail neste projeto e ninguém revisou o que ele mudou. O Zeo se conectaria a este servidor agora e ofereceria as ferramentas dele aos seus agentes:
+diff --git a/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl b/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
+index 00eeead..97ccf61 100644
+--- a/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Executar mesmo assim
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = As tarefas que preparam uma nova worktree não foram executadas: um agente foi executado fora do jail em { $project } e ninguém reviu o que ele mudou. Pode iniciá-las a partir da lista de tarefas.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Não iniciado: um agente foi executado fora do jail em { $project } e ninguém reviu o que ele mudou.
++exposed-waits-server-start = Iniciar mesmo assim…
++exposed-waits-detail-remote = Um agente foi executado fora do jail neste projeto e ninguém reviu o que ele mudou. O Zeo ligar-se-ia agora a este servidor e ofereceria as ferramentas dele aos seus agentes:
+diff --git a/crates/zeo_i18n/locales/ru/exposed-waits.ftl b/crates/zeo_i18n/locales/ru/exposed-waits.ftl
+index 7f56800..b527d67 100644
+--- a/crates/zeo_i18n/locales/ru/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/ru/exposed-waits.ftl
+@@ -16,3 +16,11 @@ exposed-waits-run = Всё равно запустить
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Задачи, которые настраивают новый worktree, не запустились: в { $project } агент работал вне jail, и никто не проверил, что он изменил. Их можно запустить из списка задач.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Не запущен: в { $project } агент работал вне jail, и никто не проверил, что он изменил.
++exposed-waits-server-start = Всё равно запустить…
++exposed-waits-detail-remote = В этом проекте агент работал вне jail, и никто не проверил, что он изменил. Сейчас Zeo подключится к этому серверу и предложит его инструменты вашим агентам:
+diff --git a/crates/zeo_i18n/locales/tr/exposed-waits.ftl b/crates/zeo_i18n/locales/tr/exposed-waits.ftl
+index 4759930..7615d6a 100644
+--- a/crates/zeo_i18n/locales/tr/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/tr/exposed-waits.ftl
+@@ -14,3 +14,11 @@ exposed-waits-run = Yine de çalıştır
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Yeni bir worktree'yi hazırlayan görevler çalışmadı: { $project } projesinde bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi. Bunları görev listesinden başlatabilirsiniz.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Başlatılmadı: { $project } projesinde bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi.
++exposed-waits-server-start = Yine de başlat…
++exposed-waits-detail-remote = Bu projede bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi. Zeo şimdi bu sunucuya bağlanacak ve araçlarını ajanlarınıza sunacak:
+diff --git a/crates/zeo_i18n/locales/uk/exposed-waits.ftl b/crates/zeo_i18n/locales/uk/exposed-waits.ftl
+index 9912d7a..2a414a0 100644
+--- a/crates/zeo_i18n/locales/uk/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/uk/exposed-waits.ftl
+@@ -16,3 +16,11 @@ exposed-waits-run = Усе одно запустити
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = Завдання, які налаштовують нове робоче дерево, не запустилися: у { $project } агент працював поза jail, і ніхто не перевірив, що він змінив. Їх можна запустити зі списку завдань.
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = Не запущено: у { $project } агент працював поза jail, і ніхто не перевірив, що він змінив.
++exposed-waits-server-start = Усе одно запустити…
++exposed-waits-detail-remote = У цьому проєкті агент працював поза jail, і ніхто не перевірив, що він змінив. Зараз Zeo під'єднається до цього сервера й запропонує його інструменти вашим агентам:
+diff --git a/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl b/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
+index 413ab02..34a4450 100644
+--- a/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
+@@ -13,3 +13,11 @@ exposed-waits-run = 仍然运行
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = 用于设置新工作树的任务没有运行：有智能体在{ $project }中于jail外运行过，而它更改的内容还没有人检查。你可以从任务列表中启动它们。
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = 未启动：有智能体在{ $project }中于jail外运行过，而它更改的内容还没有人检查。
++exposed-waits-server-start = 仍然启动…
++exposed-waits-detail-remote = 有智能体在此项目中于jail外运行过，而它更改的内容还没有人检查。Zeo现在将连接到此服务器，并把它的工具提供给你的智能体：
+diff --git a/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl b/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
+index 1e01668..2845581 100644
+--- a/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
+@@ -13,3 +13,11 @@ exposed-waits-run = 仍要執行
+ ## In a new git worktree: its tasks with the hook "create_worktree" would start by themselves.
+ 
+ exposed-waits-worktree-tasks = 用於設定新工作樹的任務沒有執行：有代理程式在{ $project }中於jail外執行過，而它變更的內容還沒有人檢查。你可以從任務清單中啟動它們。
++
++## An MCP server of the project's own settings does not start (patch 0635): why, on the MCP Servers
++## page, and its button. The question it asks is the one above; a server that is not on this
++## machine has a first sentence of its own there.
++
++exposed-waits-server = 未啟動：有代理程式在{ $project }中於jail外執行過，而它變更的內容還沒有人檢查。
++exposed-waits-server-start = 仍要啟動…
++exposed-waits-detail-remote = 有代理程式在此專案中於jail外執行過，而它變更的內容還沒有人檢查。Zeo現在將連線到此伺服器，並把它的工具提供給你的代理程式：

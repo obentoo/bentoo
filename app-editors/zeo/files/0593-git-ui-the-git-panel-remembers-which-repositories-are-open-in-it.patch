@@ -1,0 +1,228 @@
+From 9a9e3fd12337147a178fbaa95d7e4294d10efff9 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 09:22:02 -0300
+Subject: [PATCH] git_ui: the git panel remembers which repositories are open
+ in it
+
+Of the sections that 0592 gives the repositories of a project, every start opened the one of the
+active repository and closed the others. In a workspace of sixteen, those one works with had to be
+opened again each time.
+
+What the user opens and closes is kept with the workspace now, by the path of the repository, and is
+the same at the next start. A section that nobody touched does as before: it is open while its
+repository is the one that the panel would show by itself.
+
+It is an entry of its own in Zeo's database, beside the panel's, because the format of that one
+belongs to upstream. It holds the paths of those repositories, as the panel's does for the commit
+messages. An entry that cannot be read is logged, and is as none. A repository that leaves the
+project stays in it, so its section is as it was when the folder is added again.
+
+The pull request behind 0592 names this as missing.
+
+Tests: test_open_sections_are_remembered, test_open_sections_that_cannot_be_read_are_forgotten.
+---
+
+diff --git a/crates/git_ui/src/git_panel.rs b/crates/git_ui/src/git_panel.rs
+index 4622839..7c75ac3 100644
+--- a/crates/git_ui/src/git_panel.rs
++++ b/crates/git_ui/src/git_panel.rs
+@@ -10231,8 +10231,13 @@ impl GitPanel {
+             None => None,
+         };
+ 
++        let open_sections = Self::load_open_sections(&workspace, &cx).await;
++
+         workspace.update_in(&mut cx, |workspace, window, cx| {
+-            GitPanel::new_with_serialized_panel(workspace, serialized_panel, window, cx)
++            let panel =
++                GitPanel::new_with_serialized_panel(workspace, serialized_panel, window, cx);
++            panel.update(cx, |panel, _| panel.restore_open_sections(open_sections));
++            panel
+         })
+     }
+ 
+diff --git a/crates/git_ui/src/git_panel/repository_sections.rs b/crates/git_ui/src/git_panel/repository_sections.rs
+index ca71ff9..e3779b4 100644
+--- a/crates/git_ui/src/git_panel/repository_sections.rs
++++ b/crates/git_ui/src/git_panel/repository_sections.rs
+@@ -21,6 +21,7 @@ mod active;
+ mod delegation;
+ mod diffs;
+ mod handover;
++mod memory;
+ mod render;
+ #[cfg(test)]
+ mod test_support;
+@@ -67,6 +68,7 @@ pub(super) struct RepositorySections {
+     scroll_handle: ScrollHandle,
+     is_update_scheduled: bool,
+     layout_retry: Option<Task<()>>,
++    save_task: Option<Task<()>>,
+ }
+ 
+ struct SectionRow {
+@@ -457,7 +459,9 @@ impl GitPanel {
+         let Some(key) = self.section_row(id).map(|row| row.key.clone()) else {
+             return;
+         };
+-        self.sections.toggled.insert(key, is_open);
++        if self.sections.toggled.insert(key, is_open) != Some(is_open) {
++            self.save_open_sections(cx);
++        }
+         if is_open {
+             self.sections.revealed = Some(id);
+         }
+diff --git a/crates/git_ui/src/git_panel/repository_sections/handover.rs b/crates/git_ui/src/git_panel/repository_sections/handover.rs
+index 4f09915..ad0595c 100644
+--- a/crates/git_ui/src/git_panel/repository_sections/handover.rs
++++ b/crates/git_ui/src/git_panel/repository_sections/handover.rs
+@@ -82,6 +82,7 @@ impl GitPanel {
+         let rows = std::mem::take(&mut self.sections.rows);
+         self.sections = RepositorySections {
+             toggled: std::mem::take(&mut self.sections.toggled),
++            save_task: self.sections.save_task.take(),
+             ..Default::default()
+         };
+         for row in &rows {
+diff --git a/crates/git_ui/src/git_panel/repository_sections/memory.rs b/crates/git_ui/src/git_panel/repository_sections/memory.rs
+new file mode 100644
+index 0000000..db7540e
+--- /dev/null
++++ b/crates/git_ui/src/git_panel/repository_sections/memory.rs
+@@ -0,0 +1,70 @@
++//! Which sections the user opened and which they closed, from one start to the next.
++
++use super::*;
++
++impl GitPanel {
++    /// An entry of its own, because the format of the panel's belongs to upstream.
++    fn sections_key(workspace: &Workspace) -> Option<String> {
++        Self::serialization_key(workspace).map(|key| format!("{key}-sections"))
++    }
++
++    pub(in crate::git_panel) async fn load_open_sections(
++        workspace: &WeakEntity<Workspace>,
++        cx: &AsyncWindowContext,
++    ) -> BTreeMap<String, bool> {
++        let entry = workspace
++            .read_with(cx, |workspace, cx| {
++                Self::sections_key(workspace).map(|key| (key, KeyValueStore::global(cx)))
++            })
++            .ok()
++            .flatten();
++        let Some((key, kvp)) = entry else {
++            return BTreeMap::default();
++        };
++        cx.background_spawn(async move {
++            let toggled = match kvp.read_kvp(&key)? {
++                Some(saved) => serde_json::from_str(&saved)?,
++                None => BTreeMap::default(),
++            };
++            anyhow::Ok(toggled)
++        })
++        .await
++        .context("loading which sections of the git panel are open")
++        .log_err()
++        .unwrap_or_default()
++    }
++
++    /// For a new panel, whose sections are not made yet.
++    pub(in crate::git_panel) fn restore_open_sections(&mut self, toggled: BTreeMap<String, bool>) {
++        self.sections.toggled = toggled;
++    }
++
++    pub(super) fn save_open_sections(&mut self, cx: &mut Context<Self>) {
++        let kvp = KeyValueStore::global(cx);
++        self.sections.save_task = Some(cx.spawn(async move |this, cx| {
++            cx.background_executor()
++                .timer(SERIALIZATION_THROTTLE_TIME)
++                .await;
++            let entry = this
++                .read_with(cx, |this, cx| {
++                    let key = this
++                        .workspace
++                        .read_with(cx, |workspace, _| Self::sections_key(workspace))
++                        .ok()
++                        .flatten()?;
++                    Some((key, this.sections.toggled.clone()))
++                })
++                .ok()
++                .flatten();
++            let Some((key, toggled)) = entry else {
++                return;
++            };
++            cx.background_spawn(async move {
++                kvp.write_kvp(key, serde_json::to_string(&toggled)?).await
++            })
++            .await
++            .context("saving which sections of the git panel are open")
++            .log_err();
++        }));
++    }
++}
+diff --git a/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests.rs b/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests.rs
+index 42e0456..429792f 100644
+--- a/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests.rs
++++ b/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests.rs
+@@ -8,6 +8,7 @@ mod actions;
+ mod diffs;
+ mod focus;
+ mod layout;
++mod memory;
+ mod upstream;
+ 
+ /// A project with a repository in each of some folders, and its git panel, open in the dock of a window
+diff --git a/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests/memory.rs b/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests/memory.rs
+new file mode 100644
+index 0000000..befabe7
+--- /dev/null
++++ b/crates/git_ui/src/git_panel/tests/zeo_repository_sections_tests/memory.rs
+@@ -0,0 +1,48 @@
++//! Which sections are open is remembered.
++
++use super::*;
++
++impl SectionsTest {
++    /// Puts a new panel in the place of this one, made from what it saved, as the next start does.
++    async fn restart_panel(&mut self, cx: &mut VisualTestContext) {
++        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
++        cx.run_until_parked();
++        let window = cx.update(|window, cx| window.to_async(cx));
++        self.panel = GitPanel::load(self.workspace.downgrade(), window)
++            .await
++            .unwrap();
++        settle(cx);
++    }
++}
++
++#[gpui::test]
++async fn test_open_sections_are_remembered(cx: &mut TestAppContext) {
++    let (mut test, mut cx) = SectionsTest::open(&["a", "b", "c"], cx).await;
++    let cx = &mut cx;
++    test.set_open("a", false, cx);
++    test.set_open("b", true, cx);
++
++    test.restart_panel(cx).await;
++    assert_eq!(test.active_name(cx).as_deref(), Some("a"));
++    let is_open = ["a", "b", "c"].map(|name| test.is_open(name, cx));
++    assert_eq!(is_open, [false, true, false]);
++}
++
++#[gpui::test]
++async fn test_open_sections_that_cannot_be_read_are_forgotten(cx: &mut TestAppContext) {
++    let (mut test, mut cx) = SectionsTest::open(&["a", "b"], cx).await;
++    let cx = &mut cx;
++    test.set_open("a", false, cx);
++    cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
++    cx.run_until_parked();
++    let (key, kvp) = test.workspace.read_with(cx, |workspace, cx| {
++        let key = GitPanel::serialization_key(workspace).unwrap();
++        (format!("{key}-sections"), KeyValueStore::global(cx))
++    });
++    assert!(kvp.read_kvp(&key).unwrap().is_some());
++    kvp.write_kvp(key, "not json".into()).await.unwrap();
++
++    test.restart_panel(cx).await;
++    let is_open = ["a", "b"].map(|name| test.is_open(name, cx));
++    assert_eq!(is_open, [true, false]);
++}

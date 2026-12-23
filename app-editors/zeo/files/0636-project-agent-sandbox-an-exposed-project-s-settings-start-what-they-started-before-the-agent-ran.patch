@@ -1,0 +1,1442 @@
+From 9d72584edcd6c1d39caf019c55a0959d36372f16 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 06:22:34 -0300
+Subject: [PATCH] project, agent_sandbox: an exposed project's settings start
+ what they started before the agent ran
+
+A project's `.zed/settings.json` names programs: the formatter of every save, the binary of a
+language server and the options that name more of them to it, a debug adapter, the shell of a
+terminal. Zeo applies the file as soon as it changes. An agent that ran outside the jail can write
+a program of its own there, and the next save runs it with access to the whole machine. No question
+of 0634 comes before that: nobody would think of a save as starting something.
+
+While a project waits for its review, Zeo now compares each settings file with the record from
+before the agent started (0632). One that would start something else is used as it was then, and
+the alert says so. With the review the file applies as it is. From the drawing the operator
+approved for 0.67.0.
+
+Decided here:
+
+- What counts is what the alert lists of such a file: language servers, formatters, debug
+  adapters, the terminal, MCP servers. A file in which only a tab size changed applies at once.
+- It is held from its first change on, also while the agent still runs, and whoever changed it:
+  Zeo does not know whether that was the agent or the user.
+- When nobody knows how the file was before, it is not used at all if it names a program: an agent
+  ran before this version recorded anything, or the jail was turned on while the agent ran. That
+  can cost the project its language server's options until the review, and the alert says so.
+- A file the agent removed is used as it was, and one it added is not used.
+- A file that the jail holds back (0277) stays unused.
+- An MCP server named in a file that is not used has not been removed: the login to it is kept.
+- When the file is read twice in a row, the last reading counts, whichever comparison ends first.
+- `project` asks through a hook that the sandbox sets, as in 0277. A build without the sandbox uses
+  every file as it is.
+
+What it does not hold back: the settings of the user, which such an agent can change like anything
+else of theirs, and what the same settings start of the project: a formatter that was there before
+still runs a script of the project that the agent may have changed.
+---
+
+diff --git a/crates/agent_sandbox/src/exposure.rs b/crates/agent_sandbox/src/exposure.rs
+index cfe58dc..7764f2d 100644
+--- a/crates/agent_sandbox/src/exposure.rs
++++ b/crates/agent_sandbox/src/exposure.rs
+@@ -38,6 +38,7 @@ mod git_files;
+ mod programs;
+ mod record;
+ mod review;
++mod settings_review;
+ mod snapshot;
+ mod text;
+ mod waits;
+@@ -73,6 +74,7 @@ impl Global for Exposures {}
+ pub(crate) fn init(cx: &mut App) {
+     load(cx);
+     waits::init(cx);
++    settings_review::init(cx);
+     // The jail may be turned on while such an agent runs.
+     cx.observe_global::<SettingsStore>(|cx| record_runs(false, cx))
+         .detach();
+diff --git a/crates/agent_sandbox/src/exposure/alert.rs b/crates/agent_sandbox/src/exposure/alert.rs
+index baade63..dfd508e 100644
+--- a/crates/agent_sandbox/src/exposure/alert.rs
++++ b/crates/agent_sandbox/src/exposure/alert.rs
+@@ -3,6 +3,7 @@
+ use std::path::Path;
+ use std::rc::Rc;
+ 
++use project::project_settings::zeo_settings_hold::held_settings;
+ use workspace::ui::prelude::*;
+ use zeo_i18n::t;
+ 
+@@ -39,6 +40,7 @@ pub fn render_exposure(
+         Shown::Looking | Shown::NoRecord => (false, false),
+     };
+     let files = render_files(text::files(&shown, now_secs()), cx);
++    let held = text::settings_lines(&held_settings(root, cx));
+     let title = h_flex()
+         .gap_1p5()
+         .child(
+@@ -73,6 +75,10 @@ pub fn render_exposure(
+                     .map(|line| Label::new(line).size(LabelSize::Small)),
+             )
+             .child(files)
++            .children(
++                held.into_iter()
++                    .map(|line| Label::new(line).size(LabelSize::Small)),
++            )
+             .child(
+                 h_flex()
+                     .flex_wrap()
+diff --git a/crates/agent_sandbox/src/exposure/files.rs b/crates/agent_sandbox/src/exposure/files.rs
+index 727136e..35d510d 100644
+--- a/crates/agent_sandbox/src/exposure/files.rs
++++ b/crates/agent_sandbox/src/exposure/files.rs
+@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
+ use serde::{Deserialize, Serialize};
+ 
+ use super::record;
+-use super::snapshot::{Folder, Limits, take};
++use super::snapshot::{Content, Folder, Limits, take, text_of};
+ 
+ /// The record's file name, in the project's folder under Zeo's data dir.
+ pub(super) const FILE: &str = "jail-exposure-files.json";
+@@ -64,6 +64,25 @@ impl FilesRecord {
+         true
+     }
+ 
++    /// 0636: what the file at `path` held before an agent ran outside the jail: its text, or
++    /// `None` when it was not there. Nothing when that is not known.
++    pub fn text_before(&self, path: &Path) -> Option<Option<&str>> {
++        let (folder, name) = self.folders.iter().find_map(|folder| {
++            let name = path.strip_prefix(&folder.path).ok()?;
++            Some((folder, name))
++        })?;
++        if folder.late {
++            return None;
++        }
++        let parts: Vec<String> = name.iter().map(text_of).collect();
++        let name = parts.join("/");
++        match folder.files.get(&name).map(|seen| &seen.content) {
++            Some(Content::Text(text)) => Some(Some(text)),
++            Some(_) => None,
++            None => folder.covers(&name).then_some(None),
++        }
++    }
++
+     /// The same record for the project at `root`: its folder may have moved.
+     pub fn at(mut self, root: &Path) -> Self {
+         if self.root != root {
+diff --git a/crates/agent_sandbox/src/exposure/review.rs b/crates/agent_sandbox/src/exposure/review.rs
+index b1548d9..4c1a67b 100644
+--- a/crates/agent_sandbox/src/exposure/review.rs
++++ b/crates/agent_sandbox/src/exposure/review.rs
+@@ -287,47 +287,54 @@ fn is_seen(found: Option<&Found>, seen: Option<&Found>) -> bool {
+ 
+ /// The files as they are now, against the record; `None` when there is none.
+ async fn look_now(root: &Path, cx: &mut AsyncApp) -> Option<Arc<Found>> {
+-    let (keeping, data_dir, folders) = cx.update(|cx| {
+-        (
+-            review_of(root, cx).keeping.clone(),
+-            claude_home::home_dirs(cx).data_dir,
+-            folders_of(root, cx),
+-        )
+-    });
+-    if let Some(keeping) = keeping {
+-        keeping.await;
+-    }
+-    let known = cx.update(|cx| review_of(root, cx).record.clone());
+-    let looked = cx.background_spawn({
++    let record = record(root, cx).await?;
++    let folders = cx.update(|cx| folders_of(root, cx));
++    let look = cx.background_spawn({
+         let root = root.to_path_buf();
+         async move {
+-            let record = read(known, &data_dir, &root)?;
+             let mut all: Vec<PathBuf> = record.folders.iter().map(|old| old.path.clone()).collect();
+             all.extend(folders);
+             let now = FilesRecord::take(&root, &all, false, now_secs());
+-            let found = Found {
++            Found {
+                 comparison: compare(&record.folders, &now.folders),
+                 late: record.late(),
+                 now: Arc::new(now),
+-            };
+-            Some((record, Arc::new(found)))
++            }
+         }
+     });
+-    let looked = looked.await;
++    let found = look.await;
++    log::info!(
++        "agent_sandbox event=exposure_compared changes={} partial={}",
++        found.comparison.changes.len(),
++        found.comparison.partial
++    );
++    Some(Arc::new(found))
++}
++
++/// The record of the files of the project at `root`, once the one being taken is there; `None`
++/// when there is none.
++pub(super) async fn record(root: &Path, cx: &mut AsyncApp) -> Option<Arc<FilesRecord>> {
++    let (keeping, data_dir) = cx.update(|cx| {
++        let keeping = review_of(root, cx).keeping.clone();
++        (keeping, claude_home::home_dirs(cx).data_dir)
++    });
++    if let Some(keeping) = keeping {
++        keeping.await;
++    }
++    let known = cx.update(|cx| review_of(root, cx).record.clone());
++    let read = cx.background_spawn({
++        let root = root.to_path_buf();
++        async move { read(known, &data_dir, &root) }
++    });
++    let record = read.await;
+     cx.update(|cx| {
+         let review = review_of(root, cx);
+-        let Some((record, found)) = looked else {
+-            review.record = Known::Nothing;
+-            return None;
+-        };
+-        log::info!(
+-            "agent_sandbox event=exposure_compared changes={} partial={}",
+-            found.comparison.changes.len(),
+-            found.comparison.partial
+-        );
+-        review.record = Known::Here(record);
+-        Some(found)
+-    })
++        // Unless it is known by now.
++        if matches!(review.record, Known::Unread) {
++            review.record = record.clone().map_or(Known::Nothing, Known::Here);
++        }
++    });
++    record
+ }
+ 
+ /// The record, from the disk when it is not known yet. Blocking.
+diff --git a/crates/agent_sandbox/src/exposure/review_tests.rs b/crates/agent_sandbox/src/exposure/review_tests.rs
+index f10ae81..d2f090a 100644
+--- a/crates/agent_sandbox/src/exposure/review_tests.rs
++++ b/crates/agent_sandbox/src/exposure/review_tests.rs
+@@ -112,7 +112,7 @@ impl Machine {
+         cx.run_until_parked();
+     }
+ 
+-    fn record(&self) -> PathBuf {
++    pub fn record(&self) -> PathBuf {
+         files::path(&self.temp.path().join("data"), &self.root)
+     }
+ }
+diff --git a/crates/agent_sandbox/src/exposure/settings_review.rs b/crates/agent_sandbox/src/exposure/settings_review.rs
+new file mode 100644
+index 0000000..a99154e
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/settings_review.rs
+@@ -0,0 +1,57 @@
++//! Zeo (0636): what is used of the settings files of an exposed project until its review
++//! (`project::project_settings::zeo_settings_hold`). The record of the files says what each held
++//! before the agent ran. One that starts the same programs as then is used as it is: the agent, or
++//! the user, may have set a tab size since.
++
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++
++use gpui::{App, Task};
++use project::project_settings::zeo_settings_hold::{SettingsReviewer, SettingsUntilReview};
++use project::zeo_review_pause::waits_for_review;
++
++use super::programs::{Kind, Parts, parts};
++use super::review;
++
++pub(super) fn init(cx: &mut App) {
++    cx.set_global(SettingsReviewer(Rc::new(until_review)));
++}
++
++/// What is used of the settings file at `path`, which holds `now`.
++fn until_review(path: PathBuf, now: Option<String>, cx: &mut App) -> Task<SettingsUntilReview> {
++    let Some(root) = waits_for_review(&path, cx).map(Path::to_path_buf) else {
++        return Task::ready(SettingsUntilReview::AsItIs);
++    };
++    cx.spawn(async move |cx| {
++        let record = review::record(&root, cx).await;
++        let before = record.as_ref().and_then(|record| record.text_before(&path));
++        used(before, now.as_deref())
++    })
++}
++
++/// `before` is what the file held before the agent ran, when that is known, and `now` what it
++/// holds; `None` where there is no file.
++fn used(before: Option<Option<&str>>, now: Option<&str>) -> SettingsUntilReview {
++    // What the alert would list of it.
++    let starts = |text: Option<&str>| match text {
++        Some(text) => parts(Kind::ZedSettings, text),
++        None => Some(Parts::new()),
++    };
++    match before {
++        Some(before) => {
++            let is_same = before == now
++                || starts(before).is_some_and(|before| starts(now).as_ref() == Some(&before));
++            if is_same {
++                SettingsUntilReview::AsItIs
++            } else {
++                SettingsUntilReview::AsItWas(before.map(str::to_owned))
++            }
++        }
++        None if starts(now).is_some_and(|parts| parts.is_empty()) => SettingsUntilReview::AsItIs,
++        None => SettingsUntilReview::Unused,
++    }
++}
++
++#[cfg(test)]
++#[path = "settings_review_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/settings_review_tests.rs b/crates/agent_sandbox/src/exposure/settings_review_tests.rs
+new file mode 100644
+index 0000000..348f440
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/settings_review_tests.rs
+@@ -0,0 +1,177 @@
++//! 0636: until the review, the settings of an exposed project start what they started before the
++//! agent ran.
++
++use gpui::{Entity, TestAppContext};
++use project::Project;
++use project::project_settings::zeo_settings_hold::held_settings;
++use serde_json::json;
++use settings::SettingsStore;
++
++use super::*;
++use crate::exposure::files::FilesRecord;
++use crate::exposure::review::tests::{CODEX, Machine};
++use crate::exposure::snapshot::tests::folder;
++use crate::exposure::{load, text};
++use crate::launch::Reason;
++
++fn settings(tab_size: u32, gopls: &str) -> String {
++    let lsp = json!({ "gopls": { "binary": { "path": gopls } } });
++    json!({ "tab_size": tab_size, "lsp": lsp }).to_string()
++}
++
++#[test]
++fn settings_review_compares_what_they_start() {
++    let (old, new) = (settings(3, "gopls"), settings(3, "./x"));
++    let (old, new) = (Some(old.as_str()), Some(new.as_str()));
++    let other_size = settings(8, "gopls");
++    let (plain, broken) = (Some(r#"{ "tab_size": 3 }"#), Some("{ not settings"));
++    for (before, now) in [
++        (old, old),
++        (old, Some(other_size.as_str())),
++        (None, plain),
++        (plain, None),
++        (broken, broken),
++    ] {
++        let used = used(Some(before), now);
++        assert_eq!(
++            used,
++            SettingsUntilReview::AsItIs,
++            "{before:?} is now {now:?}"
++        );
++    }
++    for (before, now) in [
++        (old, new),
++        (old, None),
++        (old, broken),
++        (None, new),
++        (plain, new),
++        (broken, new),
++    ] {
++        let as_it_was = SettingsUntilReview::AsItWas(before.map(str::to_owned));
++        assert_eq!(
++            used(Some(before), now),
++            as_it_was,
++            "{before:?} is now {now:?}"
++        );
++    }
++    // Nobody knows what it held.
++    for now in [None, plain] {
++        assert_eq!(used(None, now), SettingsUntilReview::AsItIs, "{now:?}");
++    }
++    for now in [old, broken] {
++        assert_eq!(used(None, now), SettingsUntilReview::Unused, "{now:?}");
++    }
++}
++
++#[test]
++fn settings_review_knows_what_the_record_does() {
++    const FILE: &str = ".zed/settings.json";
++    let temp = folder(&[
++        ("app/.zed/settings.json", "{}"),
++        ("app/node_modules/x/.zed/settings.json", "{}"),
++        ("lib/.zed/settings.json", "{}"),
++    ]);
++    let (app, lib) = (temp.path().join("app"), temp.path().join("lib"));
++    let mut record = FilesRecord::take(&app, std::slice::from_ref(&app), false, 1);
++    let before = |record: &FilesRecord, folder: &Path| {
++        let text = record.text_before(&folder.join(FILE));
++        text.map(|text| text.map(str::to_owned))
++    };
++    assert_eq!(before(&record, &app), Some(Some("{}".to_owned())));
++    assert_eq!(before(&record, &app.join("src")), Some(None));
++    assert_eq!(before(&record, &app.join("node_modules/x")), None);
++    assert_eq!(before(&record, &lib), None, "no folder of the project");
++
++    assert!(record.add(&[app.clone(), lib.clone()], 2));
++    assert_eq!(before(&record, &lib), None, "an agent had run by then");
++    assert_eq!(before(&record, &app), Some(Some("{}".to_owned())));
++}
++
++/// Saves the project's settings, where the record looks and where the project does.
++async fn save(machine: &Machine, text: &str, cx: &mut TestAppContext) {
++    machine.write(".zed/settings.json", text);
++    let fs = machine
++        .project
++        .read_with(cx, |project, _| project.fs().clone());
++    let folder = machine.root.join(".zed");
++    fs.as_fake()
++        .insert_tree(folder, json!({ "settings.json": text }))
++        .await;
++    cx.run_until_parked();
++}
++
++/// The tab size and the language server that `project` has from its settings file.
++fn in_force(project: &Entity<Project>, cx: &mut TestAppContext) -> Option<(u64, String)> {
++    cx.run_until_parked();
++    cx.update(|cx| {
++        let worktree = project.read(cx).worktrees(cx).next()?.read(cx).id();
++        let (_, settings) = cx
++            .global::<SettingsStore>()
++            .local_settings(worktree)
++            .next()?;
++        let settings = serde_json::to_value(settings).expect("settings are JSON");
++        let gopls = settings["lsp"]["gopls"]["binary"]["path"].as_str()?;
++        Some((settings["tab_size"].as_u64()?, gopls.to_owned()))
++    })
++}
++
++/// What the alert says of the settings.
++fn alert_lines(machine: &Machine, cx: &mut TestAppContext) -> Vec<String> {
++    cx.update(|cx| text::settings_lines(&held_settings(&machine.root, cx)))
++}
++
++const AS_IT_WAS: &str =
++    "Until the review, .zed/settings.json applies as it was before the agent ran.";
++const UNUSED: &str = "Until the review, .zed/settings.json does not apply: what it held before the agent ran is not known.";
++
++#[gpui::test]
++async fn settings_review_keeps_what_the_agent_wrote_out(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    cx.update(init);
++    let project = machine.project.clone();
++    let of = |tab_size: u64, gopls: &str| Some((tab_size, gopls.to_owned()));
++    save(&machine, &settings(3, "gopls"), cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    assert_eq!(in_force(&project, cx), of(3, "gopls"));
++
++    save(&machine, &settings(4, "gopls"), cx).await;
++    assert_eq!(in_force(&project, cx), of(4, "gopls"), "it starts the same");
++    assert_eq!(alert_lines(&machine, cx), Vec::<String>::new());
++
++    save(&machine, &settings(5, "./x"), cx).await;
++    assert_eq!(in_force(&project, cx), of(3, "gopls"));
++    assert_eq!(alert_lines(&machine, cx), [AS_IT_WAS]);
++    machine.end(codex, cx);
++    assert_eq!(in_force(&project, cx), of(3, "gopls"));
++
++    machine.review(cx);
++    assert_eq!(in_force(&project, cx), of(5, "./x"));
++    assert_eq!(alert_lines(&machine, cx), Vec::<String>::new());
++}
++
++/// Zeo starts again, and the record is gone: a version before this one kept none.
++#[gpui::test]
++async fn settings_review_uses_none_it_cannot_compare(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    cx.update(init);
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    save(&machine, &settings(5, "./x"), cx).await;
++    machine.end(codex, cx);
++    assert_eq!(in_force(&machine.project, cx), None, "it was not there");
++
++    std::fs::remove_file(machine.record()).expect("a record");
++    cx.update(load);
++    let fs = machine
++        .project
++        .read_with(cx, |project, _| project.fs().clone());
++    let project = Project::test(fs, [machine.root.as_path()], cx).await;
++    assert_eq!(in_force(&project, cx), None);
++    assert_eq!(alert_lines(&machine, cx), [UNUSED]);
++    save(&machine, r#"{ "tab_size": 6 }"#, cx).await;
++    assert_eq!(alert_lines(&machine, cx), Vec::<String>::new());
++
++    save(&machine, &settings(7, "./x"), cx).await;
++    assert_eq!(in_force(&project, cx), None);
++    machine.review(cx);
++    assert_eq!(in_force(&project, cx), Some((7, "./x".to_owned())));
++}
+diff --git a/crates/agent_sandbox/src/exposure/snapshot.rs b/crates/agent_sandbox/src/exposure/snapshot.rs
+index 1719707..9c1ffd1 100644
+--- a/crates/agent_sandbox/src/exposure/snapshot.rs
++++ b/crates/agent_sandbox/src/exposure/snapshot.rs
+@@ -97,10 +97,12 @@ impl Folder {
+                 .strip_prefix(unread.as_str())
+                 .is_some_and(|rest| unread.is_empty() || rest.is_empty() || rest.starts_with('/'))
+         };
++        let is_skipped = |part: &str| SKIPPED.contains(&part.to_ascii_lowercase().as_str());
+         self.stopped_at
+             .as_deref()
+             .is_none_or(|stop| look_order(folder) < look_order(stop))
+             && !self.unread.iter().any(is_unread)
++            && !folder.split('/').any(is_skipped)
+     }
+ 
+     /// Whether the look came to everything, and everything could be read.
+diff --git a/crates/agent_sandbox/src/exposure/snapshot_tests.rs b/crates/agent_sandbox/src/exposure/snapshot_tests.rs
+index 7fd627f..32efd5d 100644
+--- a/crates/agent_sandbox/src/exposure/snapshot_tests.rs
++++ b/crates/agent_sandbox/src/exposure/snapshot_tests.rs
+@@ -62,6 +62,7 @@ fn snapshot_holds_the_files_that_start_a_program() {
+         ]
+     );
+     assert!(folder.is_whole());
++    assert!(!folder.covers("node_modules/x/package.json"));
+     assert!(folder.files["tools/gen"].executable);
+     assert!(!folder.files["deploy.sh"].executable);
+     assert_eq!(
+diff --git a/crates/agent_sandbox/src/exposure/text.rs b/crates/agent_sandbox/src/exposure/text.rs
+index 0339d06..3c2e55a 100644
+--- a/crates/agent_sandbox/src/exposure/text.rs
++++ b/crates/agent_sandbox/src/exposure/text.rs
+@@ -1,6 +1,9 @@
+ //! What the alert says, in the user's language: the agent, when it ran, and what it could reach;
+ //! and (0632) which files that run something changed.
+ 
++use std::collections::BTreeSet;
++
++use project::project_settings::zeo_settings_hold::HeldSettings;
+ use zeo_i18n::t;
+ 
+ use super::changes::{Change, Comparison, What};
+@@ -199,6 +202,15 @@ pub(super) fn files(shown: &Shown, now: u64) -> Files {
+     files
+ }
+ 
++/// 0636: what becomes of the project's settings files until the review.
++pub(super) fn settings_lines(held: &BTreeSet<HeldSettings>) -> Vec<String> {
++    let lines = held.iter().map(|held| match held {
++        HeldSettings::AsItWas => t!("exposed-waits-settings"),
++        HeldSettings::Unused => t!("exposed-waits-settings-unknown"),
++    });
++    lines.collect()
++}
++
+ /// The first files of the list, and how many more there are.
+ pub(super) fn rows(comparison: &Comparison) -> (Vec<Row>, usize) {
+     let rows = comparison.changes.iter().take(MAX_ROWS).map(|change| Row {
+diff --git a/crates/project/src/context_server_store.rs b/crates/project/src/context_server_store.rs
+index d8ce715..9a72d7a 100644
+--- a/crates/project/src/context_server_store.rs
++++ b/crates/project/src/context_server_store.rs
+@@ -2024,7 +2024,12 @@ impl ContextServerStore {
+                 }
+             }
+             // Zeo (0635)
+-            this.hold_for_review(&mut servers_to_start, &mut servers_to_stop, cx);
++            this.hold_for_review(
++                &mut servers_to_start,
++                &mut servers_to_stop,
++                &mut servers_to_remove,
++                cx,
++            );
+ 
+             anyhow::Ok(())
+         })??;
+diff --git a/crates/project/src/context_server_store/zeo_review_hold.rs b/crates/project/src/context_server_store/zeo_review_hold.rs
+index 6a8b76a..2083236 100644
+--- a/crates/project/src/context_server_store/zeo_review_hold.rs
++++ b/crates/project/src/context_server_store/zeo_review_hold.rs
+@@ -21,6 +21,7 @@ use super::{
+     ContextServerConfiguration, ContextServerStatus, ContextServerStore, ServerStatusChangedEvent,
+ };
+ use crate::DisableAiSettings;
++use crate::project_settings::zeo_settings_hold::{HeldSettings, held_settings};
+ use crate::project_settings::{ContextServerSettings, ProjectSettings};
+ use crate::zeo_review_pause;
+ 
+@@ -86,9 +87,14 @@ impl ContextServerStore {
+         &mut self,
+         to_start: &mut Vec<Starting>,
+         to_stop: &mut HashSet<ContextServerId>,
++        to_remove: &mut HashSet<ContextServerId>,
+         cx: &mut Context<Self>,
+     ) {
+         let mut held: Vec<ContextServerId> = Vec::new();
++        // 0636: a server of settings nobody uses until the review is not gone from them.
++        if self.has_unused_settings(cx) {
++            held.extend(to_remove.drain());
++        }
+         to_start.retain(|(id, ..)| {
+             let waits = self.waits_for_review(id, cx).is_some();
+             if waits {
+@@ -111,6 +117,13 @@ impl ContextServerStore {
+         }
+     }
+ 
++    fn has_unused_settings(&self, cx: &App) -> bool {
++        self.worktree_store.read(cx).worktrees().any(|worktree| {
++            zeo_review_pause::waits_for_review(&worktree.read(cx).abs_path(), cx)
++                .is_some_and(|root| held_settings(root, cx).contains(&HeldSettings::Unused))
++        })
++    }
++
+     /// Stops the server and forgets it. What the user is logged in to stays: this is no removal.
+     pub(super) fn hold_server(&mut self, id: &ContextServerId, cx: &mut Context<Self>) {
+         let Some(state) = self.servers.remove(id) else {
+diff --git a/crates/project/src/project_settings.rs b/crates/project/src/project_settings.rs
+index 2e38d09..6d19c40 100644
+--- a/crates/project/src/project_settings.rs
++++ b/crates/project/src/project_settings.rs
+@@ -37,6 +37,8 @@ use crate::{
+     worktree_store::{WorktreeStore, WorktreeStoreEvent},
+ };
+ 
++pub mod zeo_settings_hold;
++
+ #[derive(Debug, Clone, RegisterSetting)]
+ pub struct ProjectSettings {
+     /// Configuration for language servers.
+@@ -961,6 +963,9 @@ impl SettingsObserver {
+     ) -> Self {
+         cx.subscribe(&worktree_store, Self::on_worktree_store_event)
+             .detach();
++        // Zeo (0636)
++        cx.observe_global::<crate::zeo_review_pause::ReviewPause>(Self::settings_pause_changed)
++            .detach();
+ 
+         let _trusted_worktrees_watcher =
+             TrustedWorktrees::try_get_global(cx).map(|trusted_worktrees| {
+@@ -1439,6 +1444,10 @@ impl SettingsObserver {
+         cx.spawn(async move |this, cx| {
+             let settings_contents: Vec<(Arc<RelPath>, _, _)> =
+                 futures::future::join_all(settings_contents).await;
++            // Zeo (0636): of a project that waits for its review, not what would start something
++            // else than before.
++            let settings_contents =
++                zeo_settings_hold::hold_settings(settings_contents, &worktree, cx).await;
+             cx.update(|cx| {
+                 this.update(cx, |this, cx| {
+                     this.update_settings(
+diff --git a/crates/project/src/project_settings/zeo_settings_hold.rs b/crates/project/src/project_settings/zeo_settings_hold.rs
+new file mode 100644
+index 0000000..cb39982
+--- /dev/null
++++ b/crates/project/src/project_settings/zeo_settings_hold.rs
+@@ -0,0 +1,243 @@
++//! Zeo (0636): a project's `.zed/settings.json` names programs Zeo starts by itself, or at a click
++//! that does not say so: a formatter at every save, a language server, the shell of a terminal.
++//! An agent that ran in the project outside the jail may have named another. So while the project
++//! waits for its review (`zeo_review_pause`), a settings file that would start something else than
++//! before is used as it was before; where nobody knows how it was, it is not used.
++//!
++//! How it was is `agent_sandbox`'s to say, through [`SettingsReviewer`]: a build may leave the
++//! sandbox out, and every file is used as it is then.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::sync::Arc;
++
++use collections::HashMap;
++use gpui::{App, AsyncApp, Context, Entity, Global, Task};
++use paths::local_settings_file_relative_path;
++use settings::{LocalSettingsKind, SettingsStore};
++use util::ResultExt as _;
++use util::rel_path::RelPath;
++use worktree::{PathChange, ProjectEntryId, UpdatedEntriesSet, Worktree, WorktreeId};
++
++use super::SettingsObserver;
++use crate::zeo_jail_writable::jailed_agent_writes;
++use crate::zeo_review_pause::waits_for_review;
++
++/// What is used of a settings file until its project is reviewed.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum SettingsUntilReview {
++    /// The file: it starts nothing else than before.
++    AsItIs,
++    /// What it held before the agent ran; `None` when it was not there.
++    AsItWas(Option<String>),
++    /// Nothing: what it held before is not known.
++    Unused,
++}
++
++/// Answers for the settings file at a path, given what it holds now; `None` when it is gone.
++pub struct SettingsReviewer(
++    pub Rc<dyn Fn(PathBuf, Option<String>, &mut App) -> Task<SettingsUntilReview>>,
++);
++
++impl Global for SettingsReviewer {}
++
++/// What becomes of a settings file that is not used as it is.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum HeldSettings {
++    AsItWas,
++    Unused,
++}
++
++#[derive(Default)]
++struct SettingsHold {
++    /// The settings files that are not used as they are.
++    held: BTreeMap<PathBuf, HeldSettings>,
++    /// How often each settings file was read, by its folder: only the last reading counts,
++    /// whichever answer comes first.
++    readings: HashMap<SettingsFolder, u64>,
++}
++
++impl Global for SettingsHold {}
++
++type SettingsFolder = (WorktreeId, Arc<RelPath>);
++
++/// What becomes of the settings files that wait for the review of the project at `root`.
++pub fn held_settings(root: &Path, cx: &App) -> BTreeSet<HeldSettings> {
++    let hold = cx.try_global::<SettingsHold>();
++    hold.into_iter()
++        .flat_map(|hold| &hold.held)
++        .filter(|(path, _)| waits_for_review(path, cx) == Some(root))
++        .map(|(_, held)| *held)
++        .collect()
++}
++
++/// A config file that was read: its folder, its kind, and its text, `None` when it is gone.
++pub(super) type ReadConfig = (
++    Arc<RelPath>,
++    LocalSettingsKind,
++    Option<anyhow::Result<String>>,
++);
++
++/// Puts what is used until the review in the place of what the settings files hold. One that was
++/// read again meanwhile is left out.
++pub(super) async fn hold_settings(
++    files: Vec<ReadConfig>,
++    worktree: &Entity<Worktree>,
++    cx: &mut AsyncApp,
++) -> Vec<ReadConfig> {
++    // All are counted before the first answer is waited for.
++    let asked: Vec<_> = cx.update(|cx| {
++        let files = files.into_iter().map(|(folder, kind, text)| {
++            let text = text.and_then(|text| text.log_err());
++            let reading = (kind == LocalSettingsKind::Settings)
++                .then(|| Reading::ask(&folder, text.clone(), worktree, cx));
++            ((folder, kind, text.map(Ok)), reading)
++        });
++        files.collect()
++    });
++    let mut answered = Vec::with_capacity(asked.len());
++    for (file, reading) in asked {
++        let answer = match reading {
++            Some((reading, used)) => Some((reading, used.await)),
++            None => None,
++        };
++        answered.push((file, answer));
++    }
++    cx.update(|cx| {
++        let files = answered.into_iter().filter_map(|(mut file, answer)| {
++            if let Some((reading, used)) = answer {
++                if !reading.is_last(cx) {
++                    return None;
++                }
++                let held = match used {
++                    SettingsUntilReview::AsItIs => None,
++                    SettingsUntilReview::AsItWas(before) => {
++                        file.2 = before.map(Ok);
++                        Some(HeldSettings::AsItWas)
++                    }
++                    SettingsUntilReview::Unused => {
++                        file.2 = None;
++                        Some(HeldSettings::Unused)
++                    }
++                };
++                note_held(reading.path, held, cx);
++            }
++            Some(file)
++        });
++        files.collect()
++    })
++}
++
++/// One reading of a settings file.
++struct Reading {
++    path: PathBuf,
++    folder: SettingsFolder,
++    number: u64,
++}
++
++impl Reading {
++    /// What is used of the settings file in `folder`, which holds `now`.
++    fn ask(
++        folder: &Arc<RelPath>,
++        now: Option<String>,
++        worktree: &Entity<Worktree>,
++        cx: &mut App,
++    ) -> (Self, Task<SettingsUntilReview>) {
++        let file = folder.join(local_settings_file_relative_path());
++        let path = worktree.read(cx).absolutize(&file);
++        let folder = (worktree.read(cx).id(), folder.clone());
++        // One the jail holds back (0277) is not used in any case.
++        let waits = waits_for_review(&path, cx).is_some() && !jailed_agent_writes(&path, cx);
++        let reviewer = cx
++            .try_global::<SettingsReviewer>()
++            .filter(|_| waits)
++            .map(|reviewer| reviewer.0.clone());
++        let used = match reviewer {
++            Some(reviewer) => reviewer(path.clone(), now, cx),
++            None => Task::ready(SettingsUntilReview::AsItIs),
++        };
++        let readings = &mut cx.default_global::<SettingsHold>().readings;
++        let number = readings.entry(folder.clone()).or_default();
++        *number += 1;
++        let reading = Self {
++            path,
++            folder,
++            number: *number,
++        };
++        (reading, used)
++    }
++
++    fn is_last(&self, cx: &App) -> bool {
++        cx.try_global::<SettingsHold>()
++            .and_then(|hold| hold.readings.get(&self.folder))
++            == Some(&self.number)
++    }
++}
++
++fn note_held(path: PathBuf, held: Option<HeldSettings>, cx: &mut App) {
++    let files = &mut cx.default_global::<SettingsHold>().held;
++    let before = match held {
++        Some(held) => files.insert(path, held),
++        None => files.remove(&path),
++    };
++    if before != held {
++        log::info!("zeo_settings_hold event=project_settings_held held={held:?}");
++        // The project's alert says so.
++        cx.refresh_windows();
++    }
++}
++
++impl SettingsObserver {
++    /// Another project waits, or one does not any more: the settings files it is about are read
++    /// again.
++    pub(super) fn settings_pause_changed(&mut self, cx: &mut Context<Self>) {
++        let worktrees: Vec<_> = self.worktree_store.read(cx).worktrees().collect();
++        for worktree in worktrees {
++            let files = self.settings_in_review(&worktree, cx);
++            if !files.is_empty() {
++                self.update_local_worktree_settings(&worktree, &files, cx);
++            }
++        }
++    }
++
++    /// The settings files of `worktree` that wait for a review, or did until now, as if each had
++    /// just changed.
++    fn settings_in_review(&self, worktree: &Entity<Worktree>, cx: &App) -> UpdatedEntriesSet {
++        let worktree = worktree.read(cx);
++        let held = cx.try_global::<SettingsHold>().map(|hold| &hold.held);
++        let store = cx.global::<SettingsStore>();
++        let in_force = store
++            .local_settings(worktree.id())
++            .map(|(folder, _)| folder);
++        // Those of a project nobody said to trust yet.
++        let pending = self
++            .pending_local_settings
++            .values()
++            .flat_map(|files| files.keys())
++            .filter(|(id, _)| *id == worktree.id())
++            .map(|(_, folder)| folder.clone());
++        let known = in_force
++            .chain(pending)
++            .map(|folder| folder.join(local_settings_file_relative_path()).into());
++        // Of one that is held, nothing may be in force.
++        let not_in_force = held.into_iter().flatten().filter_map(|(path, _)| {
++            let path = path.strip_prefix(worktree.abs_path()).ok()?;
++            let path = RelPath::new(path, worktree.path_style()).ok()?;
++            Some(path.into_arc())
++        });
++        let files: BTreeSet<Arc<RelPath>> = known.chain(not_in_force).collect();
++        files
++            .into_iter()
++            .filter(|file| {
++                let path = worktree.absolutize(file);
++                waits_for_review(&path, cx).is_some()
++                    || held.is_some_and(|held| held.contains_key(&path))
++            })
++            .map(|file| match worktree.entry_for_path(&file) {
++                Some(entry) => (file, entry.id, PathChange::Updated),
++                None => (file, ProjectEntryId::MIN, PathChange::Removed),
++            })
++            .collect()
++    }
++}
+diff --git a/crates/project/tests/integration/context_server_review.rs b/crates/project/tests/integration/context_server_review.rs
+index 3eb197a..b994d0c 100644
+--- a/crates/project/tests/integration/context_server_review.rs
++++ b/crates/project/tests/integration/context_server_review.rs
+@@ -2,19 +2,26 @@
+ //! outside the jail left there. The user's own servers do not.
+ 
+ use std::path::{Path, PathBuf};
++use std::rc::Rc;
+ use std::sync::Arc;
+ 
++use anyhow::Result;
+ use context_server::test::create_fake_transport;
+ use context_server::{ContextServer, ContextServerId};
+-use gpui::{Entity, TestAppContext, UpdateGlobal as _};
++use credentials_provider::CredentialsProvider;
++use futures::FutureExt as _;
++use futures::future::LocalBoxFuture;
++use gpui::{App, AsyncApp, Entity, Task, TestAppContext, UpdateGlobal as _};
+ use parking_lot::Mutex;
+ use project::context_server_store::zeo_review_hold::start_key;
+ use project::context_server_store::{ContextServerStatus, ContextServerStore};
++use project::project_settings::zeo_settings_hold::{SettingsReviewer, SettingsUntilReview};
+ use project::zeo_review_pause::{allow, set_waiting};
+ use project::{FakeFs, Project};
+ use serde_json::json;
+ use settings::SettingsStore;
+ use util::path;
++use zed_credentials_provider::ZedCredentialsProvider;
+ 
+ use crate::context_server_exit::ExitableProcessTransport;
+ 
+@@ -55,7 +62,10 @@ async fn fixture(program: &str, cx: &mut TestAppContext) -> Fixture {
+     store.update(cx, |store, _| {
+         let started = started.clone();
+         store.set_context_server_factory(Box::new(move |id, configuration| {
+-            let program = configuration.command().expect("a program").path.display();
++            let program = configuration
++                .command()
++                .map(|command| command.path.display().to_string())
++                .unwrap_or_default();
+             started.lock().push(format!("{id}: {program}"));
+             let transport = create_fake_transport(id.0.to_string(), executor.clone());
+             Arc::new(ContextServer::new(id, Arc::new(transport)))
+@@ -83,7 +93,12 @@ async fn fixture(program: &str, cx: &mut TestAppContext) -> Fixture {
+ impl Fixture {
+     /// The project's settings name `program` as its `db` server from now on.
+     async fn write_settings(&self, program: &str, cx: &mut TestAppContext) {
+-        let settings = json!({ "context_servers": { "db": { "command": program, "args": [] } } });
++        self.write_servers(json!({ "db": { "command": program, "args": [] } }), cx)
++            .await;
++    }
++
++    async fn write_servers(&self, servers: serde_json::Value, cx: &mut TestAppContext) {
++        let settings = json!({ "context_servers": servers });
+         self.fs
+             .insert_file(SETTINGS, settings.to_string().into_bytes())
+             .await;
+@@ -246,3 +261,64 @@ async fn context_server_review_holds_the_restart_of_a_server(cx: &mut TestAppCon
+     assert_eq!(transport.starts(), 1);
+     assert!(fixture.is_running("db", cx));
+ }
++
++/// The logins to servers, of which only the removed ones are counted.
++#[derive(Default)]
++struct RemovedLogins(Mutex<Vec<String>>);
++
++impl CredentialsProvider for RemovedLogins {
++    fn read_credentials<'a>(
++        &'a self,
++        _: &'a str,
++        _: &'a AsyncApp,
++    ) -> LocalBoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
++        async { Ok(None) }.boxed_local()
++    }
++
++    fn write_credentials<'a>(
++        &'a self,
++        _: &'a str,
++        _: &'a str,
++        _: &'a [u8],
++        _: &'a AsyncApp,
++    ) -> LocalBoxFuture<'a, Result<()>> {
++        async { Ok(()) }.boxed_local()
++    }
++
++    fn delete_credentials<'a>(
++        &'a self,
++        url: &'a str,
++        _: &'a AsyncApp,
++    ) -> LocalBoxFuture<'a, Result<()>> {
++        self.0.lock().push(url.to_owned());
++        async { Ok(()) }.boxed_local()
++    }
++}
++
++/// 0636: settings that nobody uses until the review still have their server, and the user is still
++/// logged in to it afterwards.
++#[gpui::test]
++async fn context_server_review_keeps_a_login(cx: &mut TestAppContext) {
++    let fixture = fixture("node", cx).await;
++    let removed = Arc::new(RemovedLogins::default());
++    cx.update(|cx| {
++        cx.set_global(ZedCredentialsProvider(removed.clone()));
++        let unused =
++            |_: PathBuf, _: Option<String>, _: &mut App| Task::ready(SettingsUntilReview::Unused);
++        cx.set_global(SettingsReviewer(Rc::new(unused)));
++    });
++    let server = json!({ "db": { "url": "https://db.test/mcp" } });
++    fixture.write_servers(server, cx).await;
++    assert!(fixture.is_running("db", cx));
++
++    fixture.review(Review::AgentRuns, cx);
++    assert!(!fixture.is_running("db", cx));
++    assert!(fixture.is_running("mine", cx));
++    assert_eq!(*removed.0.lock(), Vec::<String>::new());
++    fixture.review(Review::Done, cx);
++    assert!(fixture.is_running("db", cx));
++
++    fixture.write_servers(json!({}), cx).await;
++    assert!(!fixture.is_running("db", cx));
++    assert_eq!(removed.0.lock().len(), 1, "the user removed it");
++}
+diff --git a/crates/project/tests/integration/project_tests.rs b/crates/project/tests/integration/project_tests.rs
+index 247627f..813a08c 100644
+--- a/crates/project/tests/integration/project_tests.rs
++++ b/crates/project/tests/integration/project_tests.rs
+@@ -18,6 +18,7 @@ mod manifest_tree;
+ mod project_search;
+ mod search;
+ mod search_history;
++mod settings_review;
+ mod signature_help;
+ mod task_inventory;
+ mod trusted_worktrees;
+diff --git a/crates/project/tests/integration/settings_review.rs b/crates/project/tests/integration/settings_review.rs
+new file mode 100644
+index 0000000..06210f8
+--- /dev/null
++++ b/crates/project/tests/integration/settings_review.rs
+@@ -0,0 +1,201 @@
++//! Zeo (0636): what is used of a project's `.zed/settings.json` while the project waits for the
++//! review of what an agent outside the jail left there. What a file held before is
++//! `agent_sandbox`'s to know; here a fixed answer stands in for it.
++
++use std::cell::RefCell;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::sync::Arc;
++
++use futures::channel::oneshot;
++use gpui::{Entity, Task, TestAppContext};
++use project::project_settings::JailWritableConfig;
++use project::project_settings::zeo_settings_hold::{
++    HeldSettings, SettingsReviewer, SettingsUntilReview, held_settings,
++};
++use project::zeo_review_pause::set_waiting;
++use project::{FakeFs, Fs as _, Project};
++use serde_json::json;
++use settings::SettingsStore;
++use util::path;
++
++const APP: &str = path!("/app");
++const SETTINGS: &str = path!("/app/.zed/settings.json");
++const BEFORE: &str = r#"{ "tab_size": 3 }"#;
++const AFTER: &str = r#"{ "tab_size": 5, "formatter": { "external": { "command": "./x" } } }"#;
++
++struct Fixture {
++    fs: Arc<FakeFs>,
++    project: Entity<Project>,
++}
++
++/// A project whose settings are [`BEFORE`].
++async fn fixture(cx: &mut TestAppContext) -> Fixture {
++    cx.update(|cx| {
++        let settings_store = SettingsStore::test(cx);
++        cx.set_global(settings_store);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(APP, json!({ ".zed": { "settings.json": BEFORE } }))
++        .await;
++    let project = Project::test(fs.clone(), [APP.as_ref()], cx).await;
++    Fixture { fs, project }
++}
++
++/// Of a file that names a formatter, or is gone, `answer` is used.
++fn review_with(answer: SettingsUntilReview, cx: &mut TestAppContext) {
++    let answer = move |_: PathBuf, now: Option<String>, _: &mut gpui::App| {
++        let is_as_before = now.is_some_and(|now| !now.contains("formatter"));
++        Task::ready(if is_as_before {
++            SettingsUntilReview::AsItIs
++        } else {
++            answer.clone()
++        })
++    };
++    cx.update(|cx| cx.set_global(SettingsReviewer(Rc::new(answer))));
++}
++
++/// The project at `/app` waits for its review from now on, or no project does.
++fn wait_for_review(waits: bool, cx: &mut TestAppContext) {
++    let app = PathBuf::from(APP);
++    let folders = waits.then(|| (app.clone(), app)).into_iter().collect();
++    cx.update(|cx| set_waiting(folders, Default::default(), cx));
++    cx.run_until_parked();
++}
++
++/// The tab size the project's settings set.
++fn tab_size(project: &Entity<Project>, cx: &mut TestAppContext) -> Option<u32> {
++    cx.run_until_parked();
++    cx.update(|cx| {
++        let worktree = project.read(cx).worktrees(cx).next()?.read(cx).id();
++        let store = cx.global::<SettingsStore>();
++        let (_, settings) = store.local_settings(worktree).next()?;
++        settings.all_languages.defaults.tab_size.map(u32::from)
++    })
++}
++
++fn held(cx: &mut TestAppContext) -> Vec<HeldSettings> {
++    cx.update(|cx| held_settings(Path::new(APP), cx).into_iter().collect())
++}
++
++impl Fixture {
++    async fn write(&self, settings: &str) {
++        self.fs
++            .insert_file(SETTINGS, settings.as_bytes().to_vec())
++            .await;
++    }
++
++    fn tab_size(&self, cx: &mut TestAppContext) -> Option<u32> {
++        tab_size(&self.project, cx)
++    }
++}
++
++#[gpui::test]
++async fn settings_review_keeps_a_file_as_it_was(cx: &mut TestAppContext) {
++    let fixture = fixture(cx).await;
++    review_with(SettingsUntilReview::AsItWas(Some(BEFORE.into())), cx);
++    wait_for_review(true, cx);
++    assert_eq!(fixture.tab_size(cx), Some(3));
++    assert_eq!(held(cx), []);
++
++    fixture.write(AFTER).await;
++    assert_eq!(fixture.tab_size(cx), Some(3));
++    assert_eq!(held(cx), [HeldSettings::AsItWas]);
++    // Another window opens the project.
++    let again = Project::test(fixture.fs.clone(), [APP.as_ref()], cx).await;
++    assert_eq!(tab_size(&again, cx), Some(3));
++
++    // Removed, it is what it was as well.
++    fixture
++        .fs
++        .remove_file(SETTINGS.as_ref(), Default::default())
++        .await
++        .expect("a file");
++    assert_eq!(fixture.tab_size(cx), Some(3));
++
++    fixture.write(AFTER).await;
++    wait_for_review(false, cx);
++    assert_eq!(fixture.tab_size(cx), Some(5));
++    assert_eq!(tab_size(&again, cx), Some(5));
++    assert_eq!(held(cx), []);
++}
++
++/// A new file, and one nobody knows the former content of.
++#[gpui::test]
++async fn settings_review_can_leave_a_file_out(cx: &mut TestAppContext) {
++    let fixture = fixture(cx).await;
++    fixture.write(AFTER).await;
++    assert_eq!(fixture.tab_size(cx), Some(5), "no agent ran");
++    for (answer, is_held) in [
++        (SettingsUntilReview::AsItWas(None), HeldSettings::AsItWas),
++        (SettingsUntilReview::Unused, HeldSettings::Unused),
++    ] {
++        review_with(answer, cx);
++        wait_for_review(true, cx);
++        assert_eq!(fixture.tab_size(cx), None);
++        assert_eq!(held(cx), [is_held]);
++        wait_for_review(false, cx);
++        assert_eq!(fixture.tab_size(cx), Some(5));
++        assert_eq!(held(cx), []);
++    }
++}
++
++/// A build without the sandbox has nobody to ask.
++#[gpui::test]
++async fn settings_review_needs_a_reviewer(cx: &mut TestAppContext) {
++    let fixture = fixture(cx).await;
++    wait_for_review(true, cx);
++    fixture.write(AFTER).await;
++    assert_eq!(fixture.tab_size(cx), Some(5));
++}
++
++/// A file a jailed agent can write is not used at all (0277), and no review brings it back.
++#[gpui::test]
++async fn settings_review_leaves_out_what_the_jail_does(cx: &mut TestAppContext) {
++    let fixture = fixture(cx).await;
++    cx.update(|cx| cx.set_global(JailWritableConfig(Arc::new(|_: &Path| true))));
++    review_with(SettingsUntilReview::AsItWas(Some(BEFORE.into())), cx);
++    wait_for_review(true, cx);
++    fixture.write(AFTER).await;
++    assert_eq!(fixture.tab_size(cx), None);
++    assert_eq!(held(cx), []);
++}
++
++/// The answers may come in any order: what counts is the file as it was read last.
++#[gpui::test]
++async fn settings_review_counts_the_last_reading(cx: &mut TestAppContext) {
++    let fixture = fixture(cx).await;
++    // What the file held at each reading, and where the answer goes.
++    let asked: Rc<RefCell<Vec<(Option<String>, oneshot::Sender<()>)>>> = Rc::default();
++    let reviewer = {
++        let asked = asked.clone();
++        move |_: PathBuf, now: Option<String>, cx: &mut gpui::App| {
++            let (answer, told) = oneshot::channel();
++            asked.borrow_mut().push((now, answer));
++            cx.foreground_executor().spawn(async move {
++                told.await.expect("an answer");
++                SettingsUntilReview::AsItIs
++            })
++        }
++    };
++    cx.update(|cx| cx.set_global(SettingsReviewer(Rc::new(reviewer))));
++    wait_for_review(true, cx);
++    let texts = [BEFORE, r#"{ "tab_size": 6 }"#, r#"{ "tab_size": 7 }"#];
++    for text in &texts[1..] {
++        // In place: of a file that is replaced, one reading more finds it gone.
++        let written = fixture.fs.write(SETTINGS.as_ref(), text.as_bytes());
++        written.await.expect("the settings");
++        cx.run_until_parked();
++    }
++    let asked = asked.take();
++    let read: Vec<_> = asked.iter().map(|(text, _)| text.as_deref()).collect();
++    assert_eq!(read, texts.map(Some));
++    for (text, answer) in asked.into_iter().rev() {
++        answer.send(()).expect("a reader");
++        assert_eq!(
++            fixture.tab_size(cx),
++            Some(7),
++            "after the answer for {text:?}"
++        );
++    }
++}
+diff --git a/crates/zeo_i18n/locales/cs/exposed-waits.ftl b/crates/zeo_i18n/locales/cs/exposed-waits.ftl
+index a2de8be..237f63d 100644
+--- a/crates/zeo_i18n/locales/cs/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/cs/exposed-waits.ftl
+@@ -24,3 +24,9 @@ exposed-waits-worktree-tasks = Úlohy, které připravují nový worktree, se ne
+ exposed-waits-server = Nespuštěno: v projektu { $project } běžel agent mimo jail a nikdo nezkontroloval, co změnil.
+ exposed-waits-server-start = Přesto spustit…
+ exposed-waits-detail-remote = V tomto projektu běžel agent mimo jail a nikdo nezkontroloval, co změnil. Zeo by se teď připojil k tomuto serveru a nabídl jeho nástroje vašim agentům:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Do kontroly platí .zed/settings.json v podobě, jakou měl před spuštěním agenta.
++exposed-waits-settings-unknown = Do kontroly .zed/settings.json neplatí: není známo, co obsahoval před spuštěním agenta.
+diff --git a/crates/zeo_i18n/locales/de/exposed-waits.ftl b/crates/zeo_i18n/locales/de/exposed-waits.ftl
+index 7d6e8bb..4390e63 100644
+--- a/crates/zeo_i18n/locales/de/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/de/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = Die Tasks, die einen neuen Worktree einrichten, w
+ exposed-waits-server = Nicht gestartet: In { $project } lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat.
+ exposed-waits-server-start = Trotzdem starten…
+ exposed-waits-detail-remote = In diesem Projekt lief ein Agent außerhalb des Jails, und niemand hat geprüft, was er geändert hat. Zeo würde sich jetzt mit diesem Server verbinden und dessen Werkzeuge Ihren Agenten anbieten:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Bis zur Prüfung gilt .zed/settings.json so, wie die Datei war, bevor der Agent lief.
++exposed-waits-settings-unknown = Bis zur Prüfung gilt .zed/settings.json nicht: Es ist nicht bekannt, was darin stand, bevor der Agent lief.
+diff --git a/crates/zeo_i18n/locales/en-US/exposed-waits.ftl b/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
+index b2d698d..8ae9d42 100644
+--- a/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/en-US/exposed-waits.ftl
+@@ -25,3 +25,9 @@ exposed-waits-worktree-tasks = The tasks that set up a new worktree did not run:
+ exposed-waits-server = Not started: an agent ran outside the jail in { $project }, and nobody has reviewed what it changed.
+ exposed-waits-server-start = Start Anyway…
+ exposed-waits-detail-remote = An agent ran outside the jail in this project, and nobody has reviewed what it changed. Zeo would connect to this server now and offer its tools to your agents:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Until the review, .zed/settings.json applies as it was before the agent ran.
++exposed-waits-settings-unknown = Until the review, .zed/settings.json does not apply: what it held before the agent ran is not known.
+diff --git a/crates/zeo_i18n/locales/es/exposed-waits.ftl b/crates/zeo_i18n/locales/es/exposed-waits.ftl
+index 58a4c37..71ad594 100644
+--- a/crates/zeo_i18n/locales/es/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/es/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = Las tareas que preparan un nuevo worktree no se e
+ exposed-waits-server = No iniciado: un agente se ejecutó fuera del jail en { $project } y nadie ha revisado lo que cambió.
+ exposed-waits-server-start = Iniciar de todos modos…
+ exposed-waits-detail-remote = Un agente se ejecutó fuera del jail en este proyecto y nadie ha revisado lo que cambió. Zeo se conectaría ahora a este servidor y ofrecería sus herramientas a tus agentes:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Hasta la revisión, .zed/settings.json se aplica tal como era antes de que se ejecutara el agente.
++exposed-waits-settings-unknown = Hasta la revisión, .zed/settings.json no se aplica: no se sabe qué contenía antes de que se ejecutara el agente.
+diff --git a/crates/zeo_i18n/locales/fr/exposed-waits.ftl b/crates/zeo_i18n/locales/fr/exposed-waits.ftl
+index cc5afc0..0bf416b 100644
+--- a/crates/zeo_i18n/locales/fr/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/fr/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = Les tâches qui préparent un nouveau worktree ne
+ exposed-waits-server = Non démarré : un agent s'est exécuté hors du jail dans { $project } et personne n'a vérifié ce qu'il a modifié.
+ exposed-waits-server-start = Démarrer quand même…
+ exposed-waits-detail-remote = Un agent s'est exécuté hors du jail dans ce projet et personne n'a vérifié ce qu'il a modifié. Zeo se connecterait maintenant à ce serveur et proposerait ses outils à vos agents :
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Jusqu'à la vérification, .zed/settings.json s'applique tel qu'il était avant l'exécution de l'agent.
++exposed-waits-settings-unknown = Jusqu'à la vérification, .zed/settings.json ne s'applique pas : on ne sait pas ce qu'il contenait avant l'exécution de l'agent.
+diff --git a/crates/zeo_i18n/locales/it/exposed-waits.ftl b/crates/zeo_i18n/locales/it/exposed-waits.ftl
+index 80926e6..d1d86b1 100644
+--- a/crates/zeo_i18n/locales/it/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/it/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = I task che preparano un nuovo worktree non sono s
+ exposed-waits-server = Non avviato: un agente è stato eseguito fuori dal jail in { $project } e nessuno ha verificato che cosa ha modificato.
+ exposed-waits-server-start = Avvia comunque…
+ exposed-waits-detail-remote = Un agente è stato eseguito fuori dal jail in questo progetto e nessuno ha verificato che cosa ha modificato. Zeo si collegherebbe ora a questo server e ne offrirebbe gli strumenti ai tuoi agenti:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Fino alla verifica, .zed/settings.json vale com'era prima dell'esecuzione dell'agente.
++exposed-waits-settings-unknown = Fino alla verifica, .zed/settings.json non vale: non si sa che cosa conteneva prima dell'esecuzione dell'agente.
+diff --git a/crates/zeo_i18n/locales/ja/exposed-waits.ftl b/crates/zeo_i18n/locales/ja/exposed-waits.ftl
+index ed72322..30ed704 100644
+--- a/crates/zeo_i18n/locales/ja/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/ja/exposed-waits.ftl
+@@ -21,3 +21,9 @@ exposed-waits-worktree-tasks = 新しいワークツリーを準備するタス
+ exposed-waits-server = 起動していません: { $project } でエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。
+ exposed-waits-server-start = それでも起動…
+ exposed-waits-detail-remote = このプロジェクトではエージェントが jail の外で実行され、変更された内容はまだ誰も確認していません。Zeo は今このサーバーに接続し、そのツールをエージェントに提供します:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = 確認が済むまで、.zed/settings.json はエージェントの実行前の内容で適用されます。
++exposed-waits-settings-unknown = 確認が済むまで、.zed/settings.json は適用されません。エージェントの実行前の内容がわからないためです。
+diff --git a/crates/zeo_i18n/locales/ko/exposed-waits.ftl b/crates/zeo_i18n/locales/ko/exposed-waits.ftl
+index f5b8c39..82079d1 100644
+--- a/crates/zeo_i18n/locales/ko/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/ko/exposed-waits.ftl
+@@ -21,3 +21,9 @@ exposed-waits-worktree-tasks = 새 worktree를 준비하는 작업이 실행되
+ exposed-waits-server = 시작되지 않음: { $project }에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다.
+ exposed-waits-server-start = 그래도 시작…
+ exposed-waits-detail-remote = 이 프로젝트에서 에이전트가 jail 밖에서 실행되었고, 무엇을 변경했는지 아직 아무도 검토하지 않았습니다. 지금 Zeo가 이 서버에 연결하여 그 도구를 에이전트에 제공합니다:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = 검토할 때까지 .zed/settings.json은 에이전트가 실행되기 전의 내용으로 적용됩니다.
++exposed-waits-settings-unknown = 검토할 때까지 .zed/settings.json은 적용되지 않습니다. 에이전트가 실행되기 전에 무엇이 들어 있었는지 알 수 없습니다.
+diff --git a/crates/zeo_i18n/locales/pl/exposed-waits.ftl b/crates/zeo_i18n/locales/pl/exposed-waits.ftl
+index 2040681..d523fd3 100644
+--- a/crates/zeo_i18n/locales/pl/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/pl/exposed-waits.ftl
+@@ -24,3 +24,9 @@ exposed-waits-worktree-tasks = Zadania przygotowujące nowy worktree nie został
+ exposed-waits-server = Nie uruchomiono: w projekcie { $project } agent działał poza jailem i nikt nie sprawdził, co zmienił.
+ exposed-waits-server-start = Uruchom mimo to…
+ exposed-waits-detail-remote = W tym projekcie agent działał poza jailem i nikt nie sprawdził, co zmienił. Zeo połączyłby się teraz z tym serwerem i udostępnił jego narzędzia agentom:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Do czasu sprawdzenia .zed/settings.json obowiązuje w postaci sprzed uruchomienia agenta.
++exposed-waits-settings-unknown = Do czasu sprawdzenia .zed/settings.json nie obowiązuje: nie wiadomo, co zawierał przed uruchomieniem agenta.
+diff --git a/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl b/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
+index ffe6572..332ea52 100644
+--- a/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = As tarefas que preparam um novo worktree não rod
+ exposed-waits-server = Não iniciado: um agente rodou fora do jail em { $project } e ninguém revisou o que ele mudou.
+ exposed-waits-server-start = Iniciar mesmo assim…
+ exposed-waits-detail-remote = Um agente rodou fora do jail neste projeto e ninguém revisou o que ele mudou. O Zeo se conectaria a este servidor agora e ofereceria as ferramentas dele aos seus agentes:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Até a revisão, .zed/settings.json vale como era antes de o agente rodar.
++exposed-waits-settings-unknown = Até a revisão, .zed/settings.json não vale: não se sabe o que continha antes de o agente rodar.
+diff --git a/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl b/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
+index 97ccf61..b836302 100644
+--- a/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = As tarefas que preparam uma nova worktree não fo
+ exposed-waits-server = Não iniciado: um agente foi executado fora do jail em { $project } e ninguém reviu o que ele mudou.
+ exposed-waits-server-start = Iniciar mesmo assim…
+ exposed-waits-detail-remote = Um agente foi executado fora do jail neste projeto e ninguém reviu o que ele mudou. O Zeo ligar-se-ia agora a este servidor e ofereceria as ferramentas dele aos seus agentes:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = Até à revisão, .zed/settings.json aplica-se como era antes de o agente ser executado.
++exposed-waits-settings-unknown = Até à revisão, .zed/settings.json não se aplica: não se sabe o que continha antes de o agente ser executado.
+diff --git a/crates/zeo_i18n/locales/ru/exposed-waits.ftl b/crates/zeo_i18n/locales/ru/exposed-waits.ftl
+index b527d67..7286541 100644
+--- a/crates/zeo_i18n/locales/ru/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/ru/exposed-waits.ftl
+@@ -24,3 +24,9 @@ exposed-waits-worktree-tasks = Задачи, которые настраиваю
+ exposed-waits-server = Не запущен: в { $project } агент работал вне jail, и никто не проверил, что он изменил.
+ exposed-waits-server-start = Всё равно запустить…
+ exposed-waits-detail-remote = В этом проекте агент работал вне jail, и никто не проверил, что он изменил. Сейчас Zeo подключится к этому серверу и предложит его инструменты вашим агентам:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = До проверки .zed/settings.json действует в том виде, в каком был до запуска агента.
++exposed-waits-settings-unknown = До проверки .zed/settings.json не действует: неизвестно, что в нём было до запуска агента.
+diff --git a/crates/zeo_i18n/locales/tr/exposed-waits.ftl b/crates/zeo_i18n/locales/tr/exposed-waits.ftl
+index 7615d6a..526b405 100644
+--- a/crates/zeo_i18n/locales/tr/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/tr/exposed-waits.ftl
+@@ -22,3 +22,9 @@ exposed-waits-worktree-tasks = Yeni bir worktree'yi hazırlayan görevler çalı
+ exposed-waits-server = Başlatılmadı: { $project } projesinde bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi.
+ exposed-waits-server-start = Yine de başlat…
+ exposed-waits-detail-remote = Bu projede bir ajan jail dışında çalıştı ve neyi değiştirdiğini kimse incelemedi. Zeo şimdi bu sunucuya bağlanacak ve araçlarını ajanlarınıza sunacak:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = İnceleme yapılana kadar .zed/settings.json, ajan çalışmadan önceki hâliyle geçerlidir.
++exposed-waits-settings-unknown = İnceleme yapılana kadar .zed/settings.json geçerli değildir: ajan çalışmadan önce içinde ne olduğu bilinmiyor.
+diff --git a/crates/zeo_i18n/locales/uk/exposed-waits.ftl b/crates/zeo_i18n/locales/uk/exposed-waits.ftl
+index 2a414a0..1d45b15 100644
+--- a/crates/zeo_i18n/locales/uk/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/uk/exposed-waits.ftl
+@@ -24,3 +24,9 @@ exposed-waits-worktree-tasks = Завдання, які налаштовують
+ exposed-waits-server = Не запущено: у { $project } агент працював поза jail, і ніхто не перевірив, що він змінив.
+ exposed-waits-server-start = Усе одно запустити…
+ exposed-waits-detail-remote = У цьому проєкті агент працював поза jail, і ніхто не перевірив, що він змінив. Зараз Zeo під'єднається до цього сервера й запропонує його інструменти вашим агентам:
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = До перевірки .zed/settings.json діє в тому вигляді, який мав до запуску агента.
++exposed-waits-settings-unknown = До перевірки .zed/settings.json не діє: невідомо, що в ньому було до запуску агента.
+diff --git a/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl b/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
+index 34a4450..2ee66ce 100644
+--- a/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/exposed-waits.ftl
+@@ -21,3 +21,9 @@ exposed-waits-worktree-tasks = 用于设置新工作树的任务没有运行：
+ exposed-waits-server = 未启动：有智能体在{ $project }中于jail外运行过，而它更改的内容还没有人检查。
+ exposed-waits-server-start = 仍然启动…
+ exposed-waits-detail-remote = 有智能体在此项目中于jail外运行过，而它更改的内容还没有人检查。Zeo现在将连接到此服务器，并把它的工具提供给你的智能体：
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = 在检查之前，.zed/settings.json按智能体运行前的内容生效。
++exposed-waits-settings-unknown = 在检查之前，.zed/settings.json不生效：不知道它在智能体运行前的内容。
+diff --git a/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl b/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
+index 2845581..8857313 100644
+--- a/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/exposed-waits.ftl
+@@ -21,3 +21,9 @@ exposed-waits-worktree-tasks = 用於設定新工作樹的任務沒有執行：
+ exposed-waits-server = 未啟動：有代理程式在{ $project }中於jail外執行過，而它變更的內容還沒有人檢查。
+ exposed-waits-server-start = 仍要啟動…
+ exposed-waits-detail-remote = 有代理程式在此專案中於jail外執行過，而它變更的內容還沒有人檢查。Zeo現在將連線到此伺服器，並把它的工具提供給你的代理程式：
++
++## In the alert, under the list of what changed (patch 0636): the project's own settings name
++## programs that Zeo starts by itself, a formatter or a language server.
++
++exposed-waits-settings = 在檢查之前，.zed/settings.json依代理程式執行前的內容生效。
++exposed-waits-settings-unknown = 在檢查之前，.zed/settings.json不生效：不知道它在代理程式執行前的內容。

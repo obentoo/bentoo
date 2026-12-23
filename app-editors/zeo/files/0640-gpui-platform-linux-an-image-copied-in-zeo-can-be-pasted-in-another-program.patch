@@ -1,0 +1,411 @@
+From 6c154f22e4f460fb0c3d0c7c41c8581fd80e297f Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:12:32 -0300
+Subject: [PATCH] gpui_platform_linux: an image copied in Zeo can be pasted in
+ another program
+
+GPUI PR #715 by francislavoie, merged on 2026-12-17 as 439fa28a0970. It goes with the GPUI bump that
+brings it: look for `clipboard_image` in GPUI's linux/platform.rs.
+
+On Linux the clipboard only sent text. "Copy Output" on a figure of a notebook worked inside Zeo and
+gave other programs nothing: on Wayland the figure was offered as text that did not exist, on X11 as
+an empty text. Now the image is offered in its own format, before the text when there is one.
+Windows and macOS did this already.
+
+Changed from the PR:
+
+- On Wayland the bytes go through a pipe that comes from the program that pastes, and that pipe
+  blocks. A text fits in it, an image does not, so Zeo's window would stand still until that program
+  had read all of it. The pipe no longer blocks: what does not fit waits for the event loop.
+- On X11 the bytes go in one request, and a server takes 16 MB in one. A larger image would have
+  ended the thread that serves the clipboard, and nothing copied in Zeo would reach another program
+  until it was started again. Now that image is refused, with a line in the log, and the clipboard
+  goes on.
+
+Not covered: an image of more than 16 MB on X11, which would have to be sent in parts. The PR's
+tests on a real display are left out, because this tree does not have the file they are in.
+
+Security review: the whole diff read, tests included. No `unsafe`, no dependency, no network, and no
+process (only the display tests, not taken, start `wl-paste` and `xclip`). What leaves Zeo is what
+the user copied, to the program that asks for it, as text always did.
+
+Tests: the PR's own, which says what an item is offered as, and one for each of the two changes: an
+image of 1 MB read slowly on the thread of the event loop, and a request too large for the server.
+Red: all three, each with its own line undone.
+---
+
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/platform.rs b/gpui/crates/gpui_platform_linux/src/linux/platform.rs
+index 913ec9d..dd85e88 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/platform.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/platform.rs
+@@ -1285,6 +1285,14 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
+     state
+ }
+ 
++#[cfg(any(feature = "x11", feature = "wayland"))]
++pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
++    item.entries().iter().find_map(|entry| match entry {
++        gpui::ClipboardEntry::Image(image) => Some(image),
++        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
++    })
++}
++
+ #[cfg(feature = "wayland")]
+ pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+ 
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs b/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
+index 456fd60..3c6d691 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
+@@ -1568,6 +1568,7 @@ impl WaylandConnection {
+             return;
+         };
+         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
++            let mime_types = Clipboard::mime_types(&item);
+             state.clipboard.set(item);
+             let Some(serial) = state.serial_tracker.selection_serial() else {
+                 log::warn!(
+@@ -1577,8 +1578,8 @@ impl WaylandConnection {
+             };
+             let data_source = data_device_manager
+                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+-            for mime_type in TEXT_MIME_TYPES {
+-                data_source.offer(mime_type.to_string());
++            for mime_type in mime_types {
++                data_source.offer(mime_type);
+             }
+             data_source.offer(state.clipboard.self_mime());
+             data_device.set_selection(Some(&data_source), serial.as_raw());
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs b/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
+index 6c3b4ac..cafc80b 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
+@@ -1,15 +1,16 @@
+ use std::{
+-    fs::File,
+     io::{ErrorKind, Write},
+     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+ };
+ 
+ use calloop::{LoopHandle, PostAction};
+-use filedescriptor::Pipe;
++use filedescriptor::{FileDescriptor, Pipe};
+ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+ 
+-use crate::linux::platform::{PIPE_READ_TIMEOUT, parse_uri_list, read_fd_with_timeout};
++use crate::linux::platform::{
++    PIPE_READ_TIMEOUT, clipboard_image, parse_uri_list, read_fd_with_timeout,
++};
+ use gpui::{
+     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
+ };
+@@ -195,9 +196,30 @@ impl Clipboard {
+         self.self_mime.clone()
+     }
+ 
+-    pub(super) fn send(&self, _mime_type: String, fd: OwnedFd) {
+-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+-            self.send_bytes(fd, text.as_bytes().to_owned());
++    /// The mime types to offer for `item`: its image's, then text.
++    pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
++        let mut types = Vec::new();
++        if let Some(image) = clipboard_image(item) {
++            types.push(image.format.mime_type().to_string());
++        }
++        if item.text().is_some() {
++            types.extend(TEXT_MIME_TYPES.map(str::to_owned));
++        }
++        types
++    }
++
++    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
++        let Some(contents) = self.contents.as_ref() else {
++            return;
++        };
++        if let Some(image) = clipboard_image(contents)
++            && image.format.mime_type() == mime_type
++        {
++            self.send_bytes(fd, image.bytes.clone());
++        } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
++            && let Some(text) = contents.text()
++        {
++            self.send_bytes(fd, text.into_bytes());
+         }
+     }
+ 
+@@ -267,11 +289,20 @@ impl Clipboard {
+     }
+ 
+     pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
++        // Zeo: the pipe comes from the program that pastes, and it blocks. An image is larger than
++        // a pipe holds, so writing it would stop this thread, the one that draws, until that
++        // program has read it.
++        let mut pipe = FileDescriptor::new(fd);
++        if let Err(error) = pipe.set_non_blocking(true) {
++            log::error!("the clipboard was not sent, its pipe would block: {error}");
++            return;
++        }
++
+         let mut written = 0;
+         self.loop_handle
+             .insert_source(
+                 calloop::generic::Generic::new(
+-                    File::from(fd),
++                    pipe,
+                     calloop::Interest::WRITE,
+                     calloop::Mode::Level,
+                 ),
+@@ -299,7 +330,56 @@ impl Clipboard {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use std::os::unix::net::UnixStream;
++    use std::{fs::File, io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
++
++    #[test]
++    fn an_image_is_offered_in_its_own_format_and_text_as_text() {
++        let png = Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]);
++        let image = ClipboardItem::new_image(&png);
++        assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
++        let text = ClipboardItem::new_string("hello".into());
++        assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
++    }
++
++    /// Zeo: the image is larger than a pipe holds, and the program reads a little at a time, on the
++    /// thread of the event loop. A write that waits for it would never end, hence the time limit.
++    #[test]
++    fn a_program_that_reads_slowly_gets_the_whole_image_and_stops_nobody() {
++        let png = Image::from_bytes(ImageFormat::PNG, vec![7; 1024 * 1024]);
++        let item = ClipboardItem {
++            entries: vec![png.clone().into(), "a figure".to_string().into()],
++        };
++        let (pasted, result) = mpsc::channel();
++        std::thread::spawn(move || {
++            let (client, _server) = UnixStream::pair().unwrap();
++            let connection = Connection::from_socket(client).unwrap();
++            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
++            let mut clipboard = Clipboard::new(connection, event_loop.handle());
++            clipboard.set(item);
++            for mime_type in ["image/png", "text/plain", "text/html"] {
++                let (mut reader, writer) = std::io::pipe().unwrap();
++                clipboard.send(mime_type.to_string(), writer.into());
++                let mut bytes = Vec::new();
++                let mut chunk = [0; 4096];
++                loop {
++                    event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
++                    match reader.read(&mut chunk).unwrap() {
++                        0 => break,
++                        len => bytes.extend_from_slice(&chunk[..len]),
++                    }
++                }
++                pasted.send(bytes).unwrap();
++            }
++        });
++        let paste = || {
++            result
++                .recv_timeout(Duration::from_secs(10))
++                .expect("the event loop waits for the program that pastes")
++        };
++        assert!(paste() == png.bytes);
++        assert_eq!(paste(), b"a figure");
++        assert_eq!(paste(), b"");
++    }
+ 
+     #[test]
+     fn empty_image_transfer_falls_back_to_next_offer() {
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs b/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs
+index a817650..5da2343 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/x11/client.rs
+@@ -1851,8 +1851,8 @@ impl X11Client {
+         let state = self.0.borrow_mut();
+         state
+             .clipboard
+-            .set_text(
+-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
++            .set(
++                &item,
+                 clipboard::ClipboardKind::Primary,
+                 clipboard::WaitConfig::None,
+             )
+@@ -1864,8 +1864,8 @@ impl X11Client {
+         let mut state = self.0.borrow_mut();
+         state
+             .clipboard
+-            .set_text(
+-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
++            .set(
++                &item,
+                 clipboard::ClipboardKind::Clipboard,
+                 clipboard::WaitConfig::None,
+             )
+diff --git a/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs b/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
+index 1b2c765..3870080 100644
+--- a/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
++++ b/gpui/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
+@@ -19,7 +19,6 @@
+ // https://freedesktop.org/wiki/ClipboardManager/
+ 
+ use std::{
+-    borrow::Cow,
+     cell::RefCell,
+     collections::hash_map::Entry,
+     sync::{
+@@ -35,6 +34,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+ use x11rb::{
+     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
+     connection::Connection,
++    errors::ConnectionError,
+     protocol::{
+         Event,
+         xproto::{
+@@ -47,7 +47,7 @@ use x11rb::{
+     wrapper::ConnectionExt as _,
+ };
+ 
+-use crate::linux::platform::parse_uri_list;
++use crate::linux::platform::{clipboard_image, parse_uri_list};
+ use gpui::{
+     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
+ };
+@@ -751,18 +751,16 @@ impl Inner {
+             if let Some(data_list) = &*data {
+                 success = match data_list.iter().find(|d| d.format == event.target) {
+                     Some(data) => {
+-                        self.server
+-                            .conn
+-                            .change_property8(
+-                                PropMode::REPLACE,
+-                                event.requestor,
+-                                event.property,
+-                                event.target,
+-                                &data.bytes,
+-                            )
+-                            .map_err(into_unknown)?;
++                        let sent = self.server.conn.change_property8(
++                            PropMode::REPLACE,
++                            event.requestor,
++                            event.property,
++                            event.target,
++                            &data.bytes,
++                        );
++                        let sent = fits_one_request(sent, data.bytes.len())?;
+                         self.server.conn.flush().map_err(into_unknown)?;
+-                        true
++                        sent
+                     }
+                     None => false,
+                 };
+@@ -1006,6 +1004,21 @@ fn read_representations(
+         .ok_or(Error::ContentNotAvailable)
+ }
+ 
++/// Zeo: whether the data went out, in the one request that this clipboard sends it in. A large image
++/// does not fit (the usual server takes 16 MB), and the program that asked is told so like for any
++/// format that is not there. As an error it would end the thread that serves the clipboard, and
++/// nothing could be copied to other programs any more.
++fn fits_one_request<T>(sent: Result<T, ConnectionError>, len: usize) -> Result<bool> {
++    match sent {
++        Ok(_) => Ok(true),
++        Err(ConnectionError::MaximumRequestLengthExceeded) => {
++            log::warn!("{len} bytes are too many for one X11 request, the clipboard was not sent");
++            Ok(false)
++        }
++        Err(error) => Err(into_unknown(error)),
++    }
++}
++
+ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
+     fn handover_finished(clip: &Arc<Inner>, mut handover_state: MutexGuard<ManagerHandoverState>) {
+         log::trace!("Finishing clipboard manager handover.");
+@@ -1153,39 +1166,37 @@ impl Clipboard {
+         Ok(Self { inner: ctx })
+     }
+ 
+-    pub(crate) fn set_text(
+-        &self,
+-        message: Cow<'_, str>,
+-        selection: ClipboardKind,
+-        wait: WaitConfig,
+-    ) -> Result<()> {
+-        let data = vec![ClipboardData {
+-            bytes: message.into_owned().into_bytes(),
+-            format: self.inner.atoms.UTF8_STRING,
+-        }];
+-        self.inner.write(data, selection, wait)
+-    }
+-
+-    #[allow(unused)]
+-    pub(crate) fn set_image(
++    pub(crate) fn set(
+         &self,
+-        image: Image,
++        item: &ClipboardItem,
+         selection: ClipboardKind,
+         wait: WaitConfig,
+     ) -> Result<()> {
+-        let format = self
+-            .inner
+-            .server
+-            .conn
+-            .intern_atom(false, image.format.mime_type().as_bytes())
+-            .map_err(into_unknown)?
+-            .reply()
+-            .map_err(into_unknown)?
+-            .atom;
+-        let data = vec![ClipboardData {
+-            bytes: image.bytes,
+-            format,
+-        }];
++        let mut data = Vec::new();
++        if let ClipboardKind::Clipboard = selection
++            && let Some(image) = clipboard_image(item)
++        {
++            let format = self
++                .inner
++                .server
++                .conn
++                .intern_atom(false, image.format.mime_type().as_bytes())
++                .map_err(into_unknown)?
++                .reply()
++                .map_err(into_unknown)?
++                .atom;
++            data.push(ClipboardData {
++                bytes: image.bytes.clone(),
++                format,
++            });
++        }
++        let text = item.text();
++        if text.is_some() || data.is_empty() {
++            data.push(ClipboardData {
++                bytes: text.unwrap_or_default().into_bytes(),
++                format: self.inner.atoms.UTF8_STRING,
++            });
++        }
+         self.inner.write(data, selection, wait)
+     }
+ 
+@@ -1447,6 +1458,14 @@ impl Error {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn data_too_large_for_one_request_is_refused_and_does_not_end_the_clipboard() {
++        let too_large = ConnectionError::MaximumRequestLengthExceeded;
++        assert!(!fits_one_request(Err::<(), _>(too_large), 20_000_000).unwrap());
++        assert!(fits_one_request(Ok(()), 20).unwrap());
++        assert!(fits_one_request(Err::<(), _>(ConnectionError::UnknownError), 20).is_err());
++    }
++
+     #[test]
+     fn advertised_images_find_known_and_preferred_atoms_past_the_lookup_limit() {
+         let preferred = ImageFormat::from_mime_type("image/jxl").unwrap();
+diff --git a/gpui/release_notes/fixed/linux-clipboard-images.md b/gpui/release_notes/fixed/linux-clipboard-images.md
+new file mode 100644
+index 0000000..a2c9fb7
+--- /dev/null
++++ b/gpui/release_notes/fixed/linux-clipboard-images.md
+@@ -0,0 +1,2 @@
++gpui_platform_linux: Other applications can now paste images copied from GPUI
++on X11 and Wayland. If an item also contains text, both formats are available.

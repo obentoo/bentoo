@@ -1,0 +1,254 @@
+From e4d408851576d4c63de4803bf4f2c5c5a2344731 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:06:29 -0300
+Subject: [PATCH] git: with core.autocrlf on, staging one block keeps the
+ Windows line endings of a file that has them
+
+Git for Windows is installed with `core.autocrlf=true`, and many projects have `text=auto` in their
+`.gitattributes`: git then keeps `\n` for files that have `\r\n` on disk. A file committed with
+`\r\n` before that is left alone by `git add`, because every line of it would change. The text that
+staging one block makes is written by `git hash-object`, which does not look at what the index has
+and converts it. One block staged in such a file still took every line along.
+
+Found while 0585 was written, and separate from it: there the endings are lost in Zed, here in git.
+
+Now git is asked first what the index has for the file. When that is `\r\n` and no attribute demands
+a conversion (`text` without `auto`), the text goes in as it is. A file with a filter (Git LFS), an
+`ident` line or an encoding of its own still goes through git, and is converted as before.
+
+It costs two short git commands, and only for a text that has `\r\n`.
+
+Not covered: `core.safecrlf=true` with `core.autocrlf=true`. Git refuses a text with `\n` there, as
+it did before.
+
+Tests: test_text_for_the_index_has_the_endings_git_add_would_give_it compares the index with what
+`git add` makes of the same text, for three files and eight settings; without the change eight of
+the 24 differ. test_text_for_the_index_still_goes_through_a_filter fails when the attributes are
+not looked at.
+---
+
+diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
+index a86a9fe..5b4c887 100644
+--- a/crates/git/src/repository.rs
++++ b/crates/git/src/repository.rs
+@@ -43,6 +43,7 @@ use uuid::Uuid;
+ pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
+ 
+ mod index_copy;
++mod index_crlf;
+ 
+ pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
+ 
+@@ -1747,14 +1748,13 @@ impl GitRepository for RealGitRepository {
+                 let mode = if is_executable { "100755" } else { "100644" };
+ 
+                 if let Some(content) = content {
++                    let mut hash_object = vec!["hash-object", "-w", "--stdin"];
++                    // Zeo: told the path, git converts the line endings.
++                    if !index_crlf::index_keeps_crlf(&git, &path, &content, &env).await? {
++                        hash_object.extend(["--path", path.as_unix_str()]);
++                    }
+                     let mut child = git
+-                        .build_command(&[
+-                            "hash-object",
+-                            "-w",
+-                            "--stdin",
+-                            "--path",
+-                            path.as_unix_str(),
+-                        ])
++                        .build_command(&hash_object)
+                         .envs(env.iter())
+                         .stdin(Stdio::piped())
+                         .stdout(Stdio::piped())
+diff --git a/crates/git/src/repository/index_crlf.rs b/crates/git/src/repository/index_crlf.rs
+new file mode 100644
+index 0000000..7461eaf
+--- /dev/null
++++ b/crates/git/src/repository/index_crlf.rs
+@@ -0,0 +1,186 @@
++//! Zeo: whether a text for the index keeps its `\r\n`.
++//!
++//! `git add` leaves the endings of a file alone that has `\r\n` in the index, also when
++//! `core.autocrlf` or `text=auto` ask for `\n`: a file committed before they were set would
++//! otherwise change in every line. `git hash-object`, which writes the text that staging one block
++//! makes, does not look at the index and converts all of them.
++
++use super::{GitBinary, RepoPath};
++use anyhow::{Result, ensure};
++use collections::HashMap;
++
++/// True when git holds the file at `path` with `\r\n` and `git add` would leave them, so that
++/// `content` has to go in as it is.
++pub(super) async fn index_keeps_crlf(
++    git: &GitBinary,
++    path: &RepoPath,
++    content: &[u8],
++    env: &HashMap<String, String>,
++) -> Result<bool> {
++    if !content.windows(2).any(|pair| pair == b"\r\n") {
++        return Ok(false);
++    }
++    // `i/<endings in the index> w/<endings on disk> attr/<attributes>`, a tab and the name.
++    let args = ["--literal-pathspecs", "ls-files", "--eol", "-z", "--"];
++    let endings = output_for_path(git, &args, path, env).await?;
++    let mut endings = endings.split_ascii_whitespace();
++    let (in_index, attribute) = (endings.next(), endings.nth(1));
++    // `text` converts whatever the index has, `text=auto` does not.
++    if !matches!(in_index, Some("i/crlf" | "i/mixed")) || attribute == Some("attr/text") {
++        return Ok(false);
++    }
++    // These change more than the endings, and git applies them only together with the conversion.
++    // Any filter counts. `has_filter_or_ident_attribute_in_git` counts one only when it finds its
++    // command in the config, which it reads without `env`, and it does not look for an encoding.
++    let args = [
++        "check-attr",
++        "-z",
++        "filter",
++        "ident",
++        "working-tree-encoding",
++        "--",
++    ];
++    // For each of the three the path, the attribute and its value.
++    let attributes = output_for_path(git, &args, path, env).await?;
++    Ok(attributes
++        .split('\0')
++        .skip(2)
++        .step_by(3)
++        .all(|value| matches!(value, "unspecified" | "unset")))
++}
++
++async fn output_for_path(
++    git: &GitBinary,
++    args: &[&str],
++    path: &RepoPath,
++    env: &HashMap<String, String>,
++) -> Result<String> {
++    let output = git
++        .build_command(args)
++        .envs(env.iter())
++        .arg(path.as_unix_str())
++        .output()
++        .await?;
++    ensure!(
++        output.status.success(),
++        "git {} failed: {}",
++        args.join(" "),
++        String::from_utf8_lossy(&output.stderr)
++    );
++    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
++}
++
++#[cfg(test)]
++mod tests {
++    use crate::repository::{GitRepository as _, RealGitRepository, repo_path};
++    use gpui::TestAppContext;
++    use std::{fs, path::Path, sync::Arc};
++
++    #[allow(clippy::disallowed_methods)]
++    #[track_caller]
++    fn git(directory: &Path, args: &[&str]) {
++        let output = std::process::Command::new("git")
++            .current_dir(directory)
++            .env("GIT_CONFIG_GLOBAL", "")
++            .env("GIT_CONFIG_SYSTEM", "")
++            .args(["-c", "user.name=test", "-c", "user.email=test"])
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(
++            output.status.success(),
++            "git {args:?} failed: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++    }
++
++    /// A repository where `a file.txt` was committed before the attributes and the config were set.
++    fn repository(
++        directory: &Path,
++        committed: &str,
++        attributes: &str,
++        config: &[&str],
++        cx: &TestAppContext,
++    ) -> RealGitRepository {
++        // SAFETY: the same calls `repository::tests` makes; every test here sets the same values.
++        unsafe {
++            std::env::set_var("GIT_CONFIG_GLOBAL", "");
++            std::env::set_var("GIT_CONFIG_SYSTEM", "");
++        }
++        cx.executor().allow_parking();
++        git(directory, &["init", "-q", "-b", "main"]);
++        fs::write(directory.join("a file.txt"), committed).unwrap();
++        git(directory, &["add", "."]);
++        git(directory, &["commit", "-q", "-m", "initial"]);
++        fs::write(directory.join(".gitattributes"), attributes).unwrap();
++        git(directory, &[&["config"][..], config].concat());
++        RealGitRepository::new(
++            &directory.join(".git"),
++            None,
++            Some("git".into()),
++            cx.executor(),
++        )
++        .unwrap()
++    }
++
++    async fn staged(repository: &RealGitRepository, text: &str) -> String {
++        let path = repo_path("a file.txt");
++        repository
++            .set_index_text(path, Some(text.into()), Arc::default(), false)
++            .await
++            .unwrap();
++        in_index(repository).await
++    }
++
++    async fn in_index(repository: &RealGitRepository) -> String {
++        let text = repository.load_index_text(repo_path("a file.txt")).await;
++        String::from_utf8(text.unwrap()).unwrap()
++    }
++
++    #[gpui::test]
++    async fn test_text_for_the_index_has_the_endings_git_add_would_give_it(
++        cx: &mut TestAppContext,
++    ) {
++        let text = "one\r\nTWO\r\n";
++        for committed in ["one\r\ntwo\r\n", "one\ntwo\r\n", "one\ntwo\n"] {
++            for (attributes, autocrlf) in [
++                ("", "false"),
++                ("", "true"),
++                ("", "input"),
++                ("* text=auto\n", "false"),
++                ("* text=auto eol=crlf\n", "false"),
++                ("* text\n", "false"),
++                ("* text eol=crlf\n", "false"),
++                ("* -text\n", "true"),
++            ] {
++                let directory = tempfile::tempdir().unwrap();
++                let config = ["core.autocrlf", autocrlf];
++                let repository = repository(directory.path(), committed, attributes, &config, cx);
++                let staged_text = staged(&repository, text).await;
++
++                git(directory.path(), &["reset", "-q"]);
++                fs::write(directory.path().join("a file.txt"), text).unwrap();
++                git(directory.path(), &["add", "a file.txt"]);
++                assert_eq!(
++                    staged_text,
++                    in_index(&repository).await,
++                    "{committed:?}, {attributes:?}, autocrlf={autocrlf}"
++                );
++            }
++        }
++    }
++
++    #[cfg(unix)]
++    #[gpui::test]
++    async fn test_text_for_the_index_still_goes_through_a_filter(cx: &mut TestAppContext) {
++        let directory = tempfile::tempdir().unwrap();
++        let repository = repository(
++            directory.path(),
++            "one\r\ntwo\r\n",
++            "* filter=upper\n",
++            &["filter.upper.clean", "tr a-z A-Z"],
++            cx,
++        );
++        assert_eq!(staged(&repository, "one\r\n2\r\n").await, "ONE\r\n2\r\n");
++    }
++}

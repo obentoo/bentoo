@@ -1,0 +1,303 @@
+From 2fbf1b718fd3b74d31a1e537f5230e334765e0b3 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:20:18 -0300
+Subject: [PATCH] git, util: a link in place of the index is no longer copied
+ where an agent in a jail can read it
+
+To keep a worktree whose thread is archived, Zeo copies .git/index to a temporary file beside it and
+lets git work on the copy. The copy followed links. An agent in a jail can write .git and not the
+files outside the project, but Zeo runs outside the jail: with a link in place of the index, the
+content of any file the user can read would have stood in .git until git had finished. The commands
+that run just before fail on such an index, so the link had to come in the moment after them.
+
+The index is now opened only when it is a regular file itself, without following a link and without
+waiting on a named pipe, and the copy is made from the file that was opened. Anything else is not
+copied, with a line in the log, and git builds its index from the files, as it does in a repository
+without one. The copy now also has the time of the original, by which git knows which files it has
+to read again.
+
+The copy that the branch diff makes in the temporary directory (patch 0497) opens the index the same
+way. A jail on Linux does not see that directory, but the old check looked at the name first and
+opened it after.
+
+Not covered: .git itself, or a folder above it, being a link; only a file named index could be
+reached that way, and its copy would be beside it. On Windows, where there is no jail, a link is
+refused after it was opened.
+
+Tests: test_a_link_in_place_of_the_index_is_not_copied, which fails without the change,
+test_a_copy_to_change_is_exact_too and, in util, test_only_a_regular_file_is_opened.
+---
+
+diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
+index 5b4c887..d53f698 100644
+--- a/crates/git/src/repository.rs
++++ b/crates/git/src/repository.rs
+@@ -3916,9 +3916,12 @@ impl GitBinary {
+ 
+         // Copy the default index file so that Git doesn't have to rebuild the
+         // whole index from scratch. This might fail if this is an empty repository.
+-        smol::fs::copy(self.git_directory.join("index"), &index_file_path)
++        // Zeo: not through a link (`index_copy::open_index`).
++        let git_directory = self.git_directory.clone();
++        let copy = index_file_path.clone();
++        smol::unblock(move || index_copy::copy_index(&git_directory, &copy))
+             .await
+-            .ok();
++            .warn_on_err();
+ 
+         self.index_file_path = Some(index_file_path.clone());
+         let result = f(self).await;
+diff --git a/crates/git/src/repository/index_copy.rs b/crates/git/src/repository/index_copy.rs
+index 7ec4b53..a60e419 100644
+--- a/crates/git/src/repository/index_copy.rs
++++ b/crates/git/src/repository/index_copy.rs
+@@ -5,12 +5,14 @@
+ //! #52265). Every command therefore runs with `diff.autoRefreshIndex=false`. That setting also
+ //! turns off the comparison that leaves such files out, which `git diff --raw` cannot do without:
+ //! it would name every file a build or a checkout touched as modified.
++//!
++//! `GitBinary::with_temp_index` copies the index too, for commands that change it.
+ 
+ use super::GitBinary;
+ use anyhow::{Context as _, Result, ensure};
+ use std::ffi::OsStr;
+ use std::fs;
+-use std::io;
++use std::io::{self, Read as _};
+ use std::path::{Path, PathBuf};
+ use std::process::Output;
+ use util::ResultExt as _;
+@@ -43,19 +45,13 @@ struct IndexCopy {
+ impl IndexCopy {
+     /// `None` when the repository has no index yet.
+     fn new(git_directory: &Path) -> Result<Option<Self>> {
+-        let source = git_directory.join("index");
+-        // Looked at before it is opened: opening a named pipe waits for whoever writes to it.
+-        let metadata = match fs::metadata(&source) {
+-            Ok(metadata) => metadata,
+-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+-            Err(error) => {
+-                return Err(error).with_context(|| format!("reading {}", source.display()));
+-            }
++        let Some((index, metadata)) = open_index(git_directory)? else {
++            return Ok(None);
+         };
+         ensure!(
+-            metadata.is_file() && metadata.len() <= MAX_INDEX_SIZE,
+-            "{} is not a file of at most {MAX_INDEX_SIZE} bytes",
+-            source.display()
++            metadata.len() <= MAX_INDEX_SIZE,
++            "the index in {} has more than {MAX_INDEX_SIZE} bytes",
++            git_directory.display()
+         );
+ 
+         let directory = std::env::temp_dir().join(format!("zeo-git-index-{}", Uuid::new_v4()));
+@@ -71,8 +67,8 @@ impl IndexCopy {
+         let copy = Self { directory };
+ 
+         let path = copy.path();
+-        copy_with_time(&source, &metadata, &path)
+-            .with_context(|| format!("copying {} to {}", source.display(), path.display()))?;
++        copy_with_time(index, &metadata, &path)
++            .with_context(|| format!("copying the index to {}", path.display()))?;
+         Ok(Some(copy))
+     }
+ 
+@@ -81,12 +77,41 @@ impl IndexCopy {
+     }
+ }
+ 
++/// Copies the index to `path`, where there is nothing yet. A repository without an index has
++/// nothing to copy.
++pub(super) fn copy_index(git_directory: &Path, path: &Path) -> Result<()> {
++    if let Some((index, metadata)) = open_index(git_directory)? {
++        copy_with_time(index, &metadata, path)
++            .with_context(|| format!("copying the index to {}", path.display()))?;
++    }
++    Ok(())
++}
++
++/// `None` when the repository has no index yet. Whoever can write the repository writes this file,
++/// an agent in a jail included. In place of it there could be a link to a file the jail hides, and
++/// Zeo, which runs outside, would copy that to where the agent can read it.
++fn open_index(git_directory: &Path) -> Result<Option<(fs::File, fs::Metadata)>> {
++    let path = git_directory.join("index");
++    let opened = util::regular_file::open(&path).and_then(|file| {
++        let metadata = file.metadata()?;
++        Ok((file, metadata))
++    });
++    match opened {
++        Ok(index) => Ok(Some(index)),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++        Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
++    }
++}
++
+ /// Git reads a file again when it is not older than the index. A copy with a time of its own would
+-/// hide an edit made right after the index was written. When git replaces the index meanwhile, the
+-/// copy is the new one with the older time, and git only reads more than it needs.
+-fn copy_with_time(source: &Path, metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
++/// hide an edit made right after the index was written. Git replaces the index with a new file, so
++/// the open one stays whole, and has the time that goes with it.
++///
++/// The name of the copy is not used again once it is open: an agent could have put a link there.
++fn copy_with_time(index: fs::File, metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
+     let mut file = fs::File::create_new(path)?;
+-    io::copy(&mut fs::File::open(source)?, &mut file)?;
++    io::copy(&mut index.take(metadata.len()), &mut file)?;
++    file.set_permissions(metadata.permissions())?;
+     file.set_modified(metadata.modified()?)
+ }
+ 
+@@ -239,6 +264,68 @@ mod tests {
+         assert!(source.exists());
+     }
+ 
++    #[test]
++    fn test_a_copy_to_change_is_exact_too() {
++        let git_directory = tempfile::tempdir().unwrap();
++        let git_directory = git_directory.path();
++        let copy = git_directory.join("index-1.tmp");
++        copy_index(git_directory, &copy).unwrap();
++        assert!(!copy.exists(), "there is no index yet");
++
++        let index = fs::File::create_new(git_directory.join("index")).unwrap();
++        fs::write(git_directory.join("index"), "an index").unwrap();
++        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
++        index.set_modified(written).unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt as _;
++            let private = fs::Permissions::from_mode(0o600);
++            index.set_permissions(private).unwrap();
++        }
++        copy_index(git_directory, &copy).unwrap();
++        assert_eq!(fs::read(&copy).unwrap(), b"an index");
++        let metadata = fs::metadata(&copy).unwrap();
++        assert_eq!(metadata.modified().unwrap(), written);
++        assert_eq!(
++            metadata.permissions(),
++            index.metadata().unwrap().permissions()
++        );
++        assert!(
++            copy_index(git_directory, &copy).is_err(),
++            "what is there already is not written to"
++        );
++    }
++
++    #[cfg(unix)]
++    #[gpui::test]
++    async fn test_a_link_in_place_of_the_index_is_not_copied(cx: &mut TestAppContext) {
++        let directory = tempfile::tempdir().unwrap();
++        let root = directory.path().join("project");
++        fs::create_dir(&root).unwrap();
++        let repository = repository_with_touched_files(&root, cx);
++        let index = root.join(".git/index");
++        let mut git = repository.git_binary_in_worktree().unwrap();
++        let what_git_gets = async |git: &mut GitBinary| {
++            git.with_temp_index(async |git| {
++                let path = git.index_file_path.as_ref().unwrap();
++                Ok(fs::read(path).ok())
++            })
++            .await
++            .unwrap()
++        };
++        assert!(
++            what_git_gets(&mut git).await == Some(fs::read(&index).unwrap()),
++            "the index is copied when it is a file"
++        );
++
++        let outside = directory.path().join("outside");
++        fs::write(&outside, "hidden from the agent").unwrap();
++        fs::remove_file(&index).unwrap();
++        std::os::unix::fs::symlink(&outside, &index).unwrap();
++        assert_eq!(what_git_gets(&mut git).await, None);
++        assert!(IndexCopy::new(&root.join(".git")).is_err());
++    }
++
+     #[test]
+     fn test_what_is_not_an_index_is_not_copied() {
+         let git_directory = tempfile::tempdir().unwrap();
+diff --git a/crates/util/src/regular_file.rs b/crates/util/src/regular_file.rs
+new file mode 100644
+index 0000000..93eea15
+--- /dev/null
++++ b/crates/util/src/regular_file.rs
+@@ -0,0 +1,64 @@
++//! Zeo: opening a file whose name somebody else can give to something else, as an agent in a jail
++//! can in every folder it writes.
++
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::path::Path;
++
++/// Opens `path` for reading when it is a regular file itself.
++///
++/// A link is refused, because it can name a file that whoever made the link cannot read. A folder,
++/// a device and a named pipe are refused too, without waiting for a writer of the pipe.
++pub fn open(path: &Path) -> io::Result<File> {
++    let mut options = OpenOptions::new();
++    options.read(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt as _;
++        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
++    }
++    let file = options.open(path)?;
++    let is_regular = file.metadata()?.is_file();
++    // Elsewhere a link was followed: what was opened does not tell, but the name does.
++    #[cfg(not(unix))]
++    let is_regular = is_regular && !path.symlink_metadata()?.file_type().is_symlink();
++    if !is_regular {
++        let error = "it is not a regular file";
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
++    }
++    Ok(file)
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use std::io::Read as _;
++    use std::os::unix::fs::symlink;
++
++    #[test]
++    fn test_only_a_regular_file_is_opened() {
++        let folder = tempfile::tempdir().unwrap();
++        let path = |name: &str| folder.path().join(name);
++
++        std::fs::write(path("file"), "content").unwrap();
++        let mut content = String::new();
++        let mut file = open(&path("file")).unwrap();
++        file.read_to_string(&mut content).unwrap();
++        assert_eq!(content, "content");
++
++        symlink(path("file"), path("link")).unwrap();
++        symlink(path("missing"), path("link to nothing")).unwrap();
++        std::fs::create_dir(path("folder")).unwrap();
++        let pipe = path("pipe").into_os_string().into_encoded_bytes();
++        let pipe = std::ffi::CString::new(pipe).unwrap();
++        // SAFETY: `pipe` is a string that ends in NUL and lives longer than the call.
++        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
++        for name in ["link", "link to nothing", "folder", "pipe"] {
++            let error = open(&path(name)).expect_err(name);
++            assert_ne!(error.kind(), io::ErrorKind::NotFound, "{name}");
++        }
++
++        let error = open(&path("missing")).expect_err("nothing is there");
++        assert_eq!(error.kind(), io::ErrorKind::NotFound);
++    }
++}
+diff --git a/crates/util/src/util.rs b/crates/util/src/util.rs
+index bef5ffa..4021237 100644
+--- a/crates/util/src/util.rs
++++ b/crates/util/src/util.rs
+@@ -14,6 +14,8 @@ pub mod oom_score;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod process;
+ #[cfg(not(target_family = "wasm"))]
++pub mod regular_file;
++#[cfg(not(target_family = "wasm"))]
+ pub mod run_to_end;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod shell;

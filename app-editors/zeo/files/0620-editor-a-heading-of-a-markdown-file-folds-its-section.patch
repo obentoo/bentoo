@@ -1,0 +1,299 @@
+From d778e366fd3ab67278c12bee5466e91fd6b32240 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:20:57 -0300
+Subject: [PATCH] editor: a heading of a Markdown file folds its section
+
+Port of Zed #59746 (the folding half of issue #59587), rewritten.
+
+A line offers a fold when the lines under it are indented. The text of a Markdown section starts at
+the margin, so no heading had the arrow in the gutter, and the commands that fold did nothing. A
+heading now folds everything up to the next heading of its level, without the blank lines at the
+end. The commands follow: fold, from anywhere in the section; fold all; fold at a level, where the
+levels are those of the headings.
+
+The section comes from the syntax tree, as in the pull request. A `#` in a block of code, in a quote
+or in a list opens no section. The rest was written again, for three reasons:
+
+- The pull request searched the tree for each row on screen and, for each, went through every block
+  of the section one by one. In a long file without headings that would have slowed down every
+  frame. Here a row that does not start with `#` is out before the tree is touched.
+- It took the rows of the editor for the rows of the file. They differ while deleted lines are shown
+  among the others, and the fold would have ended at the wrong place.
+- It also folded a title underlined with `===` or `---`, up to the next `#` heading, with every
+  underlined title in between. The grammar gives such a title no section of its own, so it still
+  offers no fold.
+
+Not changed: a language server that sends its own folds has the last word, and a nested list folds
+by its indentation.
+
+Security review: the whole diff was read, one method, its two uses and its tests. It reads the text
+and its syntax tree and computes a position. No dependency, file, network, setting or credential is
+touched. Nothing suspicious.
+
+Tests: display_map::markdown_sections::tests, with the cases of the pull request in
+test_heading_folds_the_section_it_opens.
+---
+
+diff --git a/crates/editor/src/display_map.rs b/crates/editor/src/display_map.rs
+index e0f55cb..fb9f26e 100644
+--- a/crates/editor/src/display_map.rs
++++ b/crates/editor/src/display_map.rs
+@@ -75,6 +75,7 @@ mod custom_highlights;
+ mod fold_map;
+ mod inlay_map;
+ mod invisibles;
++mod markdown_sections;
+ mod tab_map;
+ mod wrap_map;
+ 
+@@ -2369,6 +2370,16 @@ impl DisplaySnapshot {
+                     render_toggle: render_toggle.clone(),
+                 }),
+             }
++        } else if let Some(end) = self.markdown_section_fold_end(buffer_row)
++            && !self.is_line_folded(buffer_row)
++        {
++            Some(Crease::Inline {
++                range: start..end,
++                placeholder: self.fold_placeholder.clone(),
++                render_toggle: None,
++                render_trailer: None,
++                metadata: None,
++            })
+         } else if !self.use_lsp_folding_ranges
+             && self.starts_indent(MultiBufferRow(start.row))
+             && !self.is_line_folded(MultiBufferRow(start.row))
+diff --git a/crates/editor/src/display_map/markdown_sections.rs b/crates/editor/src/display_map/markdown_sections.rs
+new file mode 100644
+index 0000000..17724db
+--- /dev/null
++++ b/crates/editor/src/display_map/markdown_sections.rs
+@@ -0,0 +1,216 @@
++//! Zeo: a Markdown heading folds the section it opens.
++//!
++//! In other languages a line offers a fold when the lines under it are indented. The text of
++//! a Markdown section starts at the margin, so its heading offered none.
++
++use std::{iter, ops::Range};
++
++use language::{BufferSnapshot, Point};
++use multi_buffer::{BufferOffset, MultiBufferRow, ToOffset as _, ToPoint as _};
++
++use super::DisplaySnapshot;
++
++impl DisplaySnapshot {
++    /// Where the fold of the heading on `row` ends: after the last line of its section that is
++    /// not blank. `None` when the row is no heading, or when nothing is under it.
++    pub(crate) fn markdown_section_fold_end(&self, row: MultiBufferRow) -> Option<Point> {
++        if self.use_lsp_folding_ranges {
++            return None;
++        }
++        let snapshot = self.buffer_snapshot();
++        if snapshot.as_singleton()?.language()?.name().as_ref() != "Markdown" {
++            return None;
++        }
++
++        // This is asked of every row on screen, and of every row of the file to fold them all.
++        // Its first character rules out nearly every one, before the syntax tree is searched.
++        let (indent, first_character) = (0..)
++            .zip(snapshot.chars_at(Point::new(row.0, 0)))
++            .find(|(_, character)| *character != ' ')?;
++        if first_character != '#' {
++            return None;
++        }
++
++        // The rows of the editor are not the rows of the file while a deleted line is shown
++        // among them, and a deleted heading has no section.
++        let marker = Point::new(row.0, indent)..Point::new(row.0, indent + 1);
++        let marker = marker.start.to_offset(snapshot)..marker.end.to_offset(snapshot);
++        let sections = snapshot.map_excerpt_ranges(marker, |buffer, _, marker| {
++            section_range(buffer, marker.start)
++                .map(|section| (section, ()))
++                .into_iter()
++                .collect()
++        })?;
++        let (section, ()) = sections.into_iter().next()?;
++        Some(section.end.to_point(snapshot))
++    }
++}
++
++/// The section opened by the heading whose first `#` is at `marker`, without the blank lines
++/// at its end.
++fn section_range(buffer: &BufferSnapshot, marker: BufferOffset) -> Option<Range<BufferOffset>> {
++    // The smallest node around one `#` is the marker, or the heading when that is all of it.
++    let node = buffer.syntax_ancestor(marker.0..marker.0 + 1)?;
++    let heading = iter::successors(Some(node), |node| node.parent())
++        .take(2)
++        .find(|node| node.kind() == "atx_heading")?;
++    // A heading inside a quote or a list opens no section.
++    let section = heading
++        .parent()
++        .filter(|parent| parent.kind() == "section")?;
++
++    // A section ends with a line break, so it ends at the start of the line after its last.
++    let section_end = section.end_position();
++    let mut last_row = section_end.row as u32;
++    if section_end.column == 0 {
++        last_row = last_row.saturating_sub(1);
++    }
++    last_row = last_row.min(buffer.max_point().row);
++
++    let heading_row = buffer.offset_to_point(marker.0).row;
++    while last_row > heading_row && buffer.is_line_blank(last_row) {
++        last_row -= 1;
++    }
++    if last_row <= heading_row {
++        return None;
++    }
++    let end = buffer.point_to_offset(Point::new(last_row, buffer.line_len(last_row)));
++    Some(marker..BufferOffset(end))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++
++    use gpui::TestAppContext;
++    use indoc::indoc;
++    use language::{Language, markdown_lang, rust_lang};
++    use pretty_assertions::assert_eq;
++
++    use super::*;
++    use crate::{
++        actions::{Fold, FoldAll, FoldAtLevel, UnfoldAll},
++        editor_tests::init_test,
++        test::editor_test_context::EditorTestContext,
++    };
++
++    async fn open(
++        marked_text: &str,
++        language: Arc<Language>,
++        cx: &mut TestAppContext,
++    ) -> EditorTestContext {
++        init_test(cx, |_| {});
++        let mut cx = EditorTestContext::new(cx).await;
++        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language), cx));
++        cx.set_state(marked_text);
++        cx.run_until_parked();
++        cx
++    }
++
++    /// Every row that folds a section, with the last row its fold hides.
++    fn sections(cx: &mut EditorTestContext) -> Vec<(u32, u32)> {
++        cx.update_editor(|editor, window, cx| {
++            let snapshot = editor.snapshot(window, cx);
++            (0..=snapshot.buffer_snapshot().max_row().0)
++                .filter_map(|row| {
++                    let end = snapshot.markdown_section_fold_end(MultiBufferRow(row))?;
++                    Some((row, end.row))
++                })
++                .collect()
++        })
++    }
++
++    #[gpui::test]
++    async fn test_heading_folds_the_section_it_opens(cx: &mut TestAppContext) {
++        let text = "ˇ# Title\n\nIntro.\n\n## First\n\nOne.\n\n## Second\n\nTwo.\n\n### Third\n\nThree.\n\n";
++        let mut cx = open(text, markdown_lang(), cx).await;
++        assert_eq!(sections(&mut cx), [(0, 14), (4, 6), (8, 14), (12, 14)]);
++
++        cx.update_editor(|editor, window, cx| {
++            let mut snapshot = editor.snapshot(window, cx).display_snapshot;
++            snapshot.use_lsp_folding_ranges = true;
++            assert_eq!(
++                snapshot.markdown_section_fold_end(MultiBufferRow(0)),
++                None,
++                "the folds of a language server take the place of these"
++            );
++        });
++    }
++
++    #[gpui::test]
++    async fn test_only_a_heading_with_something_under_it_folds(cx: &mut TestAppContext) {
++        let text = indoc! {"
++            ˇ# Title
++
++            ## Empty
++
++            ## Next
++
++            ```sh
++            # comment
++            ls
++            ```
++
++            #hashtag
++
++                # indented code
++
++            > # Quoted
++            > text
++
++            - # In a list
++              text
++        "};
++        let mut cx = open(text, markdown_lang(), cx).await;
++        assert_eq!(sections(&mut cx), [(0, 19), (4, 19)]);
++    }
++
++    #[gpui::test]
++    async fn test_line_that_starts_with_a_hash_elsewhere_is_no_heading(cx: &mut TestAppContext) {
++        let text = "ˇ#[derive(Debug)]\nstruct A {\n    b: u32,\n}\n";
++        let mut cx = open(text, rust_lang(), cx).await;
++        assert!(sections(&mut cx).is_empty());
++    }
++
++    #[gpui::test]
++    async fn test_fold_commands_in_markdown(cx: &mut TestAppContext) {
++        let text = "# Title\n\nIntro.\n\n## First\n\nˇOne.\n\n## Second\n\nTwo.\n";
++        let mut cx = open(text, markdown_lang(), cx).await;
++        cx.update_editor(|editor, window, cx| {
++            editor.fold(&Fold, window, cx);
++            assert_eq!(
++                editor.display_text(cx),
++                "# Title\n\nIntro.\n\n## First⋯\n\n## Second\n\nTwo.\n"
++            );
++
++            editor.unfold_all(&UnfoldAll, window, cx);
++            editor.fold_at_level(&FoldAtLevel(2), window, cx);
++            assert_eq!(
++                editor.display_text(cx),
++                "# Title\n\nIntro.\n\n## First\n\nOne.\n\n## Second⋯\n",
++                "the section with the cursor stays open"
++            );
++
++            editor.unfold_all(&UnfoldAll, window, cx);
++            editor.fold_all(&FoldAll, window, cx);
++            assert_eq!(editor.display_text(cx), "# Title⋯\n");
++        });
++    }
++
++    #[gpui::test]
++    async fn test_sections_among_expanded_deletions(cx: &mut TestAppContext) {
++        let text = "ˇ# Title\n\nIntro.\n\n## First\n\nOne.\n";
++        let mut cx = open(text, markdown_lang(), cx).await;
++        cx.set_head_text("# Old\n\nGone.\n\n# Title\n\nIntro.\n\n## First\n\nOne.\n");
++        cx.run_until_parked();
++        cx.update_editor(|editor, window, cx| {
++            editor.expand_all_diff_hunks(&Default::default(), window, cx);
++        });
++        cx.run_until_parked();
++        assert_eq!(
++            cx.update_editor(|editor, _, cx| editor.text(cx)),
++            "# Old\n\nGone.\n\n# Title\n\nIntro.\n\n## First\n\nOne.\n"
++        );
++        assert_eq!(sections(&mut cx), [(4, 10), (8, 10)]);
++    }
++}
+diff --git a/crates/editor/src/fold.rs b/crates/editor/src/fold.rs
+index 6c74aac..883c584 100644
+--- a/crates/editor/src/fold.rs
++++ b/crates/editor/src/fold.rs
+@@ -58,6 +58,7 @@ impl EditorSnapshot {
+         }
+ 
+         is_foldable |= !self.use_lsp_folding_ranges && self.starts_indent(buffer_row);
++        is_foldable = is_foldable || self.markdown_section_fold_end(buffer_row).is_some();
+ 
+         if folded || is_foldable {
+             Some(

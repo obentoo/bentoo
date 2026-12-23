@@ -2345,6 +2345,156 @@ src_prepare() {
 		"${FILESDIR}/0560-repl-a-notebook-starts-the-kernel-it-was-made-for-or-says-that-it-is-missing.patch"
 		# 0561: the catalog follows 0556 in sixteen languages.
 		"${FILESDIR}/0561-zeo-i18n-the-catalog-follows-the-notebook-s-menu-in-sixteen-languages.patch"
+		# 0580 (Zed #68421, #68375): the +/- counts of a file whose name git would write escaped, in the
+		# panel, the total and the sort of 0440. UNGROUPED: upstream files only.
+		"${FILESDIR}/0580-git-a-file-with-an-accent-in-its-name-shows-how-many-lines-changed.patch"
+		# 0581 (Zed #68102): the diff of one file, showing only its changes, follows the file; "No
+		# changes" when none is left. UNGROUPED: upstream files only.
+		"${FILESDIR}/0581-git-ui-an-open-diff-of-a-file-follows-the-file-while-an-agent-edits-it.patch"
+		# 0582 (Zed #67518): the name of the commit message's model is shortened, the commit button is
+		# not. UNGROUPED: upstream files only.
+		"${FILESDIR}/0582-git-ui-language-model-selector-a-long-model-name-no-longer-cuts-off-the-commit-button.patch"
+		# 0583 (Zed #62499): the list's own keys do not act while the commit message has the focus.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0583-git-ui-ctrl-p-opens-the-file-finder-while-a-commit-message-is-being-written.patch"
+		# 0584 (Zed #68351): "Stage and Next" drops the scroll that was still waiting for the diff.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0584-git-ui-stage-and-next-no-longer-jumps-back-to-the-top-while-the-diff-is-loading.patch"
+		# 0585 (Zed #66988, done another way): what is staged has the line endings git already holds for
+		# the file. UNGROUPED: upstream files only.
+		"${FILESDIR}/0585-project-staging-one-block-keeps-the-line-endings-of-the-whole-file.patch"
+		# 0586: the same as 0585 where git itself converts line endings (core.autocrlf, text=auto), as
+		# `git add` does. After 0585. UNGROUPED: upstream files only.
+		"${FILESDIR}/0586-git-with-core-autocrlf-on-staging-one-block-keeps-the-windows-line-endings-of-a-file-that-has-them.patch"
+		# 0587 (Zed #66456, done another way): the base part of a conflict and its ======= line have no
+		# colour. UNGROUPED: upstream files only.
+		"${FILESDIR}/0587-git-ui-the-base-side-of-a-conflict-no-longer-has-the-colour-of-the-incoming-side.patch"
+		# 0588 (Zed issue #64697): word highlights in changed blocks of up to 50 lines, 16 KiB a side at
+		# most. UNGROUPED: upstream files only.
+		"${FILESDIR}/0588-buffer-diff-a-changed-block-of-up-to-50-lines-shows-which-words-changed.patch"
+		# 0589 (Zed issue #66217): both origin/main and the local main are offered as the base of a new
+		# worktree when they are not at the same commit. UNGROUPED: upstream files only.
+		"${FILESDIR}/0589-git-ui-core-sidebar-a-new-worktree-can-start-from-commits-of-main-that-were-not-pushed.patch"
+		# 0590: the copy of the index that git works on (checkpoints, branch diff of 0497) is made without
+		# following links. After 0497. UNGROUPED: upstream files and 0497's.
+		"${FILESDIR}/0590-git-util-a-link-in-place-of-the-index-is-no-longer-copied-where-an-agent-in-a-jail-can-read-it.patch"
+		# 0592 (0.67.0, Zed #66590, changed): with more than one repository the git panel has a section
+		# for each, with its own list and commit message. With one it is as it was. UNGROUPED, on 0440,
+		# 0500, 0501 and 0503.
+		"${FILESDIR}/0592-git-ui-project-a-project-with-several-repositories-has-a-section-for-each-in-the-git-panel.patch"
+		# 0593 (0.67.0): which of those sections are open is kept with the workspace. UNGROUPED, on 0592.
+		"${FILESDIR}/0593-git-ui-the-git-panel-remembers-which-repositories-are-open-in-it.patch"
+		# 0594 (0.67.0): the arrow keys, and Vim's, go through the headers and the lists of 0592 as
+		# through one list. UNGROUPED, on 0592.
+		"${FILESDIR}/0594-git-ui-the-arrow-keys-go-from-one-repository-to-the-next-in-the-git-panel.patch"
+		# 0612 (first half of Zed #65991): a closing quote typed on a dead key, or after an accent, goes
+		# over the one that autoclose wrote. UNGROUPED: upstream files only.
+		"${FILESDIR}/0612-editor-a-closing-quote-typed-on-a-dead-key-or-after-an-accent-is-not-doubled.patch"
+		# 0613 (Zed #13838): a quote or a backtick composed on a dead key surrounds the selection, as one
+		# typed with one key does. On 0612. UNGROUPED: upstream files only.
+		"${FILESDIR}/0613-editor-a-quote-or-a-backtick-typed-on-a-dead-key-surrounds-the-selection.patch"
+		# 0614 (Zed #67786): a link that a program printed (OSC 8) opens with Ctrl+click only, and a file:
+		# link is a path, which opens in Zeo. UNGROUPED: upstream files only.
+		"${FILESDIR}/0614-terminal-a-link-printed-by-a-program-opens-only-with-ctrl-click-and-a-file-link-opens-the-file.patch"
+		# 0615 (Zed #59909, #64742): repl::Run lets Ctrl+Shift+Enter through where the language has no
+		# kernel. The keys of notebooks (0326, 0556) are as they were. UNGROUPED: upstream files only.
+		"${FILESDIR}/0615-repl-ctrl-shift-enter-inserts-a-line-above-where-there-is-no-kernel-to-run-the-code.patch"
+		# 0616 (Zed #57036): Ctrl+P in a side panel, with the VS Code keymap of Linux. UNGROUPED: upstream
+		# files only.
+		"${FILESDIR}/0616-keymap-ctrl-p-in-a-side-panel-opens-the-file-finder-with-the-vs-code-keymap.patch"
+		# 0617 (Zed #66179, changed): the notice of an image that failed to load, for one whose file is
+		# not there. UNGROUPED: upstream files only.
+		"${FILESDIR}/0617-markdown-an-image-whose-file-is-not-found-says-so-and-names-the-path.patch"
+		# 0618 (Zed #65673, and the line after the tag): an HTML tag at the start of a paragraph is hidden
+		# in the preview. UNGROUPED: upstream files only.
+		"${FILESDIR}/0618-markdown-an-html-tag-that-starts-a-paragraph-is-hidden-in-the-preview-as-one-after-text-is.patch"
+		# 0619 (Zed #68354): a link to a heading scrolls it to the top of the preview. UNGROUPED: upstream
+		# files only.
+		"${FILESDIR}/0619-markdown-markdown-preview-a-link-to-a-heading-puts-the-heading-near-the-top-of-the-preview.patch"
+		# 0620 (Zed #59746, rewritten): the sections of a Markdown file fold from their headings.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0620-editor-a-heading-of-a-markdown-file-folds-its-section.patch"
+		# 0621 (Zed #60725, changed: the tabs of files too, not the buttons inside a tab): the press on a
+		# tab of a pane without the focus activates it. UNGROUPED: upstream files, and a test of its own.
+		"${FILESDIR}/0621-workspace-a-click-on-a-tab-of-a-pane-without-the-focus-is-never-lost.patch"
+		# 0622 (Zed #66552): the buttons under the list of projects take a second line when they do not
+		# fit. UNGROUPED: upstream files only.
+		"${FILESDIR}/0622-recent-projects-the-buttons-under-the-list-of-projects-stay-inside-its-window.patch"
+		# 0623 (Zed #60143, completed): square corners on the two tiled sides, in every part of the
+		# window. UNGROUPED: upstream files only.
+		"${FILESDIR}/0623-workspace-sidebar-theme-a-window-tiled-to-a-quarter-of-the-screen-has-no-round-corner.patch"
+		# 0624 (Zed #68005): ssh -L in the command of a new server. UNGROUPED: upstream files only.
+		"${FILESDIR}/0624-remote-a-new-ssh-server-accepts-a-command-with-a-port-forward-l.patch"
+		# 0625 (own): what Terminal::paste leaves out of a pasted text. 0526 does it for the names of
+		# dropped files, by a rule of its own. UNGROUPED: upstream files only.
+		"${FILESDIR}/0625-terminal-a-control-character-hidden-in-pasted-text-is-left-out-instead-of-pressed-as-a-key.patch"
+		# 0626 (Zed #64561): Enter in a comment keeps the tabs and spaces of the line above. UNGROUPED:
+		# upstream files only.
+		"${FILESDIR}/0626-editor-enter-in-a-comment-that-is-indented-with-tabs-no-longer-moves-it-one-tab-to-the-right.patch"
+		# 0627 (Zed #56592): no run button beside a block of code for a task that runs the whole file.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0627-editor-the-run-button-beside-a-code-block-in-a-markdown-file-no-longer-runs-the-file-itself.patch"
+		# 0628 (Zed #64231): a restored tab whose file is gone is left out, unless it holds unsaved text.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0628-editor-the-tab-of-a-file-that-was-deleted-while-zeo-was-closed-does-not-come-back-empty.patch"
+		# 0629 (Zed #65581): the rows of a full terminal stay in line at every place of the scroll bar.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0629-terminal-terminal-view-the-text-of-a-full-terminal-does-not-jump-when-it-is-scrolled.patch"
+		# 0630 (Zed #65046, changed): a selection in rendered Markdown goes by the closest boundary
+		# between two characters. UNGROUPED: upstream files only.
+		"${FILESDIR}/0630-markdown-gpui-text-selected-in-a-chat-starts-and-ends-at-the-boundary-closest-to-the-pointer.patch"
+		# 0631 (Zed #68325): the desktop-entry hint of a notification on Linux. UNGROUPED: upstream files
+		# only.
+		"${FILESDIR}/0631-gpui-platform-linux-a-notification-on-the-linux-desktop-has-the-icon-of-zeo-and-its-own-group.patch"
+		# 0660 (Zeo): a shortcut after an accent typed with a dead key keeps its own key. Completes 0284,
+		# whose lines it replaces. UNGROUPED, after 0284: it touches upstream files and one of its own.
+		"${FILESDIR}/0660-gpui-platform-linux-a-shortcut-right-after-an-accent-typed-with-a-dead-key-is-no-longer-lost.patch"
+		# 0661 (Zeo): Stage All, Unstage All and Restore All of a diff's toolbar grow with their words.
+		# UNGROUPED: Zed's own toolbars, no other patch below it.
+		"${FILESDIR}/0661-git-ui-the-buttons-of-a-diff-s-toolbar-are-as-wide-as-their-words-in-every-language.patch"
+		# 0639 (0.67.0): Run Above and Run Below, as buttons, actions and in a menu of each cell, in
+		# sixteen languages. A run stops at the first error. UNGROUPED, on 0556 and 0558.
+		"${FILESDIR}/0639-repl-a-notebook-runs-the-cells-above-one-or-a-cell-and-those-below-it.patch"
+		# 0640 (GPUI #715): an image on the clipboard is offered to other programs, on Wayland and X11,
+		# without stopping Zeo while one reads it. For 0641. UNGROUPED: upstream files only, on 0522.
+		"${FILESDIR}/0640-gpui-platform-linux-an-image-copied-in-zeo-can-be-pasted-in-another-program.patch"
+		# 0641 (0.67.0): Copy Image and Save Image As… on a figure, in a notebook and in a file's outputs,
+		# in sixteen languages. UNGROUPED, on 0326, 0639 and 0640.
+		"${FILESDIR}/0641-repl-a-figure-of-a-notebook-can-be-copied-as-an-image-or-saved-to-a-file.patch"
+		# 0642 (0.67.0): a printed line wraps where the notebook ends. It was cut there. UNGROUPED.
+		"${FILESDIR}/0642-repl-terminal-a-line-of-an-output-that-is-wider-than-the-notebook-goes-on-in-the-next-row.patch"
+		# 0643 (0.67.0): selection in printed text and errors, with a key context of its own (ReplOutput)
+		# for copying. UNGROUPED, on 0641 and 0642.
+		"${FILESDIR}/0643-repl-the-text-of-an-output-can-be-selected-with-the-mouse-and-copied.patch"
+		# 0644 (0.67.0): the check of the kernel picker no longer follows the highlighted row. UNGROUPED,
+		# on 0560.
+		"${FILESDIR}/0644-repl-zed-the-kernel-picker-checks-the-kernel-in-use-and-says-which-one-a-notebook-is-missing.patch"
+		# 0645 (0.67.0): an environment's name goes to the file without the version of its Python.
+		# UNGROUPED, on 0560.
+		"${FILESDIR}/0645-repl-a-notebook-finds-the-environment-it-was-made-with-after-its-python-was-updated.patch"
+		# 0650 (0.67.0): on Linux and Windows two keys moved the selection of a notebook instead. The
+		# default keymaps unbind them there, and Emacs's binds them again. UNGROUPED, on 0643.
+		"${FILESDIR}/0650-repl-keymap-ctrl-p-in-a-notebook-opens-the-file-finder-and-ctrl-n-a-new-file.patch"
+		# 0651 (0.67.0): the green check stood above the error. UNGROUPED, on 0556 and 0639.
+		"${FILESDIR}/0651-repl-a-cell-of-a-notebook-that-failed-is-marked-with-an-error-and-no-longer-with-a-check.patch"
+		# 0599 (0.67.0, Zed issue #59279): `/home/x/a.rs explain` is text, not a command nobody knows.
+		# UNGROUPED: upstream files only.
+		"${FILESDIR}/0599-agent-ui-a-message-that-starts-with-a-path-is-sent-not-refused-as-an-unknown-command.patch"
+		# 0602 (0.67.0, Zed #68405): archiving the open thread of an SSH project opens its neighbour on
+		# that host. UNGROUPED: upstream files only.
+		"${FILESDIR}/0602-sidebar-archiving-a-thread-of-a-remote-project-goes-on-to-its-neighbour-on-the-same-host.patch"
+		# 0603 (0.67.0, Zed #67300): the helper that asks for an SSH or git password is looked for under
+		# the editor's own name after a package upgrade replaced the file. UNGROUPED: upstream files only.
+		# On 0025.
+		"${FILESDIR}/0603-askpass-util-a-password-prompt-for-ssh-or-git-still-opens-after-zeo-is-upgraded-while-it-runs.patch"
+		# 0606 (Zeo): after an update "workspace: reload" closed Zeo and nothing came back, since Linux
+		# calls the file of the running program "zeo-editor (deleted)". UNGROUPED: an upstream file,
+		# beside 0603, which does it for the password prompt.
+		"${FILESDIR}/0606-gpui-platform-linux-workspace-reload-starts-the-new-zeo-after-an-update-and-not-a-file-that-is-gone.patch"
+		# 0652 (0.67.0): 0195 and 0261 translated whatever a label was given, a folder `trash` too. A twin
+		# of each constructor (`Label::verbatim` …) shows a text as it is, and Zed's crates use it for
+		# what the user, the project or a program in it wrote. UNGROUPED, on 0195, 0261 and 0460.
+		"${FILESDIR}/0652-ui-names-of-files-branches-commits-and-threads-are-never-translated-only-zeo-s-own-words-are.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -2998,6 +3148,43 @@ src_prepare() {
 			# 0564 (0.66.0): the texts of 0563 in the fifteen other languages, and a test that none is
 			# missing. On 0563.
 			"${FILESDIR}/0564-zeo-i18n-the-catalog-follows-the-hooks-view-s-ready-made-hooks-in-fifteen-more-languages.patch"
+			# 0597 (0.67.0, Zed #68427): Shift+Alt+A approves the agent's request while the keyboard is in
+			# the message box (Linux, Windows), and its buttons show the keys that work there. For a sub-
+			# agent's request the keys that approve heed its look-alike warning, and bring a card out of
+			# the view into it before they approve; a key held down counts as one press.
+			"${FILESDIR}/0597-agent-ui-shift-alt-a-approves-the-agent-s-request-from-the-message-box-and-buttons-show-that-key.patch"
+			# 0598 (0.67.0, Zed issue #65026): the row with Allow and Deny also shows while the end of the
+			# waiting card is below the view, not only when the whole card is.
+			"${FILESDIR}/0598-agent-ui-allow-and-deny-can-be-reached-from-anywhere-in-a-card-that-is-taller-than-the-panel.patch"
+			# 0600 (0.67.0, Zed #65594): the header of the queued messages goes on in a second line in a
+			# narrow panel.
+			"${FILESDIR}/0600-agent-ui-the-row-above-the-queued-messages-wraps-in-a-narrow-panel.patch"
+			# 0601 (0.67.0, Zed #68133): pressing a row of the threads list does not put the cursor in its
+			# search field; the header of the pinned threads too, which is Zeo's.
+			"${FILESDIR}/0601-sidebar-the-cursor-no-longer-flashes-in-the-search-field-when-a-thread-is-clicked.patch"
+			# 0604 (0.67.0): after "Reload Agent" the message box has the keyboard, unless the user went
+			# elsewhere.
+			"${FILESDIR}/0604-agent-ui-the-message-box-has-the-keyboard-again-after-the-agent-is-reloaded-from-the-panel-s-menu.patch"
+			# 0605 (0.67.0): "Paused" in the header of the queued messages, in sixteen languages. On 0531
+			# and 0600.
+			"${FILESDIR}/0605-agent-ui-zeo-i18n-the-header-of-the-queued-messages-says-when-they-are-paused.patch"
+			# 0607 (0.67.0): `agent.threads_sidebar.threads_per_project`: all (default), 5, 10 or 20
+			# threads per project in the Threads Sidebar, then "Show More"; its row on AI > General and
+			# the text of the row in sixteen languages. On round 28's sub-threads, 0434 and 0538.
+			"${FILESDIR}/0607-sidebar-settings-a-project-can-list-its-first-threads-only-and-the-rest-with-show-more.patch"
+			# 0608 (0.67.0): the Settings row of 0607 in sixteen languages. On 0607.
+			"${FILESDIR}/0608-zeo-i18n-the-catalog-follows-the-threads-shown-per-project-in-sixteen-languages.patch"
+			# 0610 (0.67.0): a thread archived from History while it is open leaves the archive when a
+			# message is sent in it, when the first words are written in an empty one, and when New Thread
+			# shows it again. On 0070 and 0538.
+			"${FILESDIR}/0610-agent-ui-a-thread-archived-from-history-while-it-is-open-is-listed-again-once-it-is-used.patch"
+			# 0570 (0.67.0, operator 2026-12-23): Escape closes the sub-threads panel (0389), which takes
+			# the focus as it opens and gives it back. Its frame is a function of its own, for the
+			# containers column (0572). On 0389.
+			"${FILESDIR}/0570-agent-ui-the-sub-threads-panel-closes-with-escape-and-gives-the-focus-back.patch"
+			# 0653 (0.67.0): 0652 for the lines of the agent's side: titles, tags, tasks and their output,
+			# commands. On 0652.
+			"${FILESDIR}/0653-agent-ui-sidebar-what-a-thread-a-tag-a-task-or-a-command-is-called-is-never-translated.patch"
 		)
 	fi
 
@@ -3363,6 +3550,8 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0066-epic-panel.patch" )
 		# 0183: the Epico panel in en-US and pt-BR (zeo_i18n, 0177). On 0066.
 		PATCHES+=( "${FILESDIR}/0183-epic-panel-the-epico-panel-speaks-pt-br.patch" )
+		# 0655 (0.67.0): 0652 for the Epic panel (0066). On 0652.
+		PATCHES+=( "${FILESDIR}/0655-epic-panel-a-story-and-its-project-are-shown-as-they-are-named-in-every-language.patch" )
 	fi
 
 	# 0067 (story 044): voice input -- a microphone button and ctrl-alt-v in the
@@ -3400,6 +3589,9 @@ src_prepare() {
 		# 0544 (0.66.0): `claude_accounts.swap` goes to the host's Claude folder, where kyomei applies it
 		# to the active account, and not to each project that follows it. On 0478 and 0454.
 		PATCHES+=( "${FILESDIR}/0544-zeo-kyomei-settings-ui-the-automatic-swap-s-limits-reach-the-active-account.patch" )
+		# 0657 (0.67.0): 0652 for kyomei's accounts, which an alias alone may name (0249, 0253, 0257). On
+		# 0652.
+		PATCHES+=( "${FILESDIR}/0657-settings-ui-agent-ui-an-account-is-shown-by-the-alias-it-was-given-in-every-language.patch" )
 	fi
 
 	# 0050 and 0051 change tests only -- nothing in them reaches the binary -- so
@@ -3456,6 +3648,9 @@ src_prepare() {
 	if use devtools-panel; then
 		PATCHES+=(
 			"${FILESDIR}/0476-agent-ui-the-dev-server-of-a-project-a-jailed-agent-writes-starts-after-a-question.patch"
+			# 0609 (0.67.0): "Devtools threads only" (0063) is a filter, so the limit of 0607 is off while
+			# it is on. On 0063 and 0607.
+			"${FILESDIR}/0609-sidebar-the-devtools-filter-lists-every-devtools-thread-whatever-the-limit-per-project.patch"
 		)
 	fi
 	# 0477: the Claude Code server keeps accepting, and serves only authenticated clients.
@@ -3476,6 +3671,8 @@ src_prepare() {
 			# 0554 (0.66.0): tests only. 0548 asks before Codex starts in a jailed project; the test of
 			# 0479 that starts it says yes in its settings.
 			"${FILESDIR}/0554-agent-sandbox-the-account-tests-let-their-agent-run-outside-the-jail.patch"
+			# 0658 (0.67.0): 0657 for the account block of the jail's page (0218). On 0652.
+			"${FILESDIR}/0658-settings-ui-the-jail-s-page-shows-the-project-s-account-by-its-alias-in-every-language.patch"
 		)
 	fi
 	# 0480: a key moves to the vault beside others, and its file is opened checked.
@@ -3493,6 +3690,21 @@ src_prepare() {
 	# containers as cards, through the docker or podman command line. Its own group, last.
 	if use containers; then
 		PATCHES+=( "${FILESDIR}/0489-containers-panel-a-dock-panel-of-the-project-s-containers.patch" )
+		# 0571 (0.67.0): what is known of a project's containers leaves the panel (0489) for one state per
+		# project, asked only while something draws it: 0572 and 0573 show it in the agent panel too. On
+		# 0489.
+		PATCHES+=( "${FILESDIR}/0571-containers-panel-a-project-s-containers-are-asked-for-once-whatever-shows-them.patch" )
+		# 0572 (0.67.0, operator 2026-12-23): the containers in the place of the sub-threads' column, with
+		# a button that says how many run. On 0389, 0570 and 0571.
+		PATCHES+=( "${FILESDIR}/0572-agent-ui-containers-panel-the-project-s-containers-in-a-column-beside-the-conversation.patch" )
+		# 0573 (0.67.0, operator 2026-12-23): the containers in a card over the conversation, under the
+		# tasks card, with its own setting, agent.containers_card. On 0572.
+		PATCHES+=( "${FILESDIR}/0573-agent-ui-containers-panel-the-project-s-containers-in-a-card-of-their-own-under-the-tasks-card.patch" )
+		# 0574 (0.67.0): the card's settings on AI, under the tasks card's, in sixteen languages. On 0573
+		# and 0445.
+		PATCHES+=( "${FILESDIR}/0574-settings-ui-zeo-i18n-three-rows-for-the-containers-card-under-the-tasks-cards.patch" )
+		# 0656 (0.67.0): 0652 for the Containers panel (0489). On 0652.
+		PATCHES+=( "${FILESDIR}/0656-containers-panel-a-container-its-image-and-its-log-are-shown-as-they-are-written.patch" )
 		# @platform: linux,macos 0548 (0.66.0, operator 2026-12-23): in a project whose jail is on, an
 		# external agent Zeo cannot jail (Codex today) asks before it starts, background starts included;
 		# the yes is per agent and project and can be taken back on the jail page. On 0057, 0158 and 0211.
@@ -3512,6 +3724,54 @@ src_prepare() {
 		# 0553 (0.66.0): the .env masks of 0297 reach a folder named like a pattern (`apps/[tenant]`). On
 		# 0297 and 0551, whose spelling it uses.
 		PATCHES+=( "${FILESDIR}/0553-agent-sandbox-a-env-file-is-hidden-also-where-a-folder-s-name-looks-like-a-pattern.patch" )
+		# 0595 (0.67.0): 0407's warning about a root .git stands in the section of its repository (0592),
+		# and under the header of a closed one. On 0407 and 0592.
+		PATCHES+=( "${FILESDIR}/0595-git-ui-the-warning-about-an-untrusted-root-git-stands-in-the-section-of-its-repository.patch" )
+		# 0646 (0.67.0, operator 2026-12-23): "Also as a local port" under each of 0550's private hosts,
+		# for programs that do not use the jail's proxy: kekkai's --forward-host (3.10.0-r1). On 0550.
+		PATCHES+=( "${FILESDIR}/0646-agent-sandbox-settings-ui-a-private-host-can-be-a-port-of-the-jail-too-for-a-database-client.patch" )
+		# 0647 (0.67.0): two cloud metadata addresses over IPv6 that 0550's list of refused ones did not
+		# have.
+		PATCHES+=( "${FILESDIR}/0647-agent-sandbox-the-metadata-addresses-of-oracle-cloud-and-akamai-are-refused-as-private-hosts-too.patch" )
+		# 0632 (0.67.0, operator 2026-12-23): the files of a project that start a program are recorded
+		# before an agent runs outside the jail, and the alert of 0549 lists those that changed. On 0548
+		# and 0549.
+		PATCHES+=( "${FILESDIR}/0632-agent-sandbox-agent-ui-an-exposed-project-s-alert-lists-what-changed-and-runs-something.patch" )
+		# 0633 (0.67.0, operator 2026-12-23): "Review Changes" in that alert opens the files as diffs
+		# against the record. On 0632.
+		PATCHES+=( "${FILESDIR}/0633-agent-sandbox-agent-ui-review-changes-opens-what-changed-in-an-exposed-project-as-diffs.patch" )
+		# 0634 (0.67.0, operator 2026-12-23): a task, a debug session, a dev container or another command
+		# of an exposed project asks once before it runs, with what changed. `project::zeo_review_pause`
+		# says which folders wait. On 0633.
+		PATCHES+=( "${FILESDIR}/0634-agent-sandbox-workspace-debugger-ui-an-unreviewed-project-asks-before-it-runs-a-task.patch" )
+		# 0635 (0.67.0, operator 2026-12-23): the MCP servers a project's own settings define do not start
+		# before its review, and stop when the agent's run ends. On 0634.
+		PATCHES+=( "${FILESDIR}/0635-project-settings-ui-agent-sandbox-an-exposed-project-s-own-mcp-servers-wait-for-its-review.patch" )
+		# 0636 (0.67.0): a project's settings file that names other programs since the agent ran is used
+		# as it was before, until the review. On 0277 and 0635.
+		PATCHES+=( "${FILESDIR}/0636-project-agent-sandbox-an-exposed-project-s-settings-start-what-they-started-before-the-agent-ran.patch" )
+		# 0637 (0.67.0, operator 2026-12-23): they run a project's build scripts, macros and plugins, so
+		# none starts before the review unless the user says so, once for all. On 0634 and 0636.
+		PATCHES+=( "${FILESDIR}/0637-project-language-tools-an-exposed-project-s-language-servers-and-formatters-wait-for-its-review.patch" )
+		# 0638 (0.67.0): until the review Zeo's git runs no hook or other program of the project, the
+		# native agent none of its .claude hooks, and Zeo starts no shell in its folder. On 0190, 0403,
+		# 0407 and 0637.
+		PATCHES+=( "${FILESDIR}/0638-project-git-ui-agent-agent-sandbox-an-exposed-project-s-hooks-and-envrc-wait-for-its-review.patch" )
+		# 0648 (0.67.0): 0638's notice over the git panel's sections (0592), once for each project that
+		# waits, instead of by the active repository. In the kekkai group: it needs 0638, and 0592, which
+		# is always there.
+		PATCHES+=( "${FILESDIR}/0648-git-ui-workspace-the-notice-that-git-s-hooks-wait-is-said-once-for-a-project-of-several-repositories.patch" )
+		# 0649 (0.67.0, asked for on 2026-12-23): while an agent outside the jail goes on after the
+		# review, its project is compared again at the end of each turn and before Zeo starts something
+		# there. On 0549 and 0632-0638.
+		PATCHES+=( "${FILESDIR}/0649-agent-sandbox-project-what-an-agent-changes-after-the-review-has-the-project-wait-again.patch" )
+		# 0662 (0.67.0): a notebook's kernel, a cell, the search for ipykernel and its install wait for
+		# the review of an exposed project. In the kekkai group: on 0634, 0637, 0638 and 0649, and on the
+		# notebooks' own, which are always there.
+		PATCHES+=( "${FILESDIR}/0662-repl-workspace-an-exposed-project-s-kernels-wait-for-its-review.patch" )
+		# 0654 (0.67.0): 0652 for the jail's pages in Settings and the warning about an unreviewed run
+		# (0549). On 0652.
+		PATCHES+=( "${FILESDIR}/0654-settings-ui-agent-ui-the-folders-projects-and-agents-of-the-jail-s-pages-are-shown-as-named.patch" )
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary

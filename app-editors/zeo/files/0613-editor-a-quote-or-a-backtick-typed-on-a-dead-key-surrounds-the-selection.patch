@@ -1,0 +1,391 @@
+From 5b23b678cde4250046e71fdf159545e666d6024a Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:01:38 -0300
+Subject: [PATCH] editor: a quote or a backtick typed on a dead key surrounds
+ the selection
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zed issue #13838. Select a word and type a backtick: on a US keyboard the word ends up between two
+of them. Where the backtick is a dead key (ABNT2, French, German; also `"` and `'` on US
+International), the word was deleted and a pair of backticks stood in its place.
+
+A dead key types in two steps. The first one replaces the selection with marked text; surrounding
+is off there on purpose, because nobody knows yet whether the key will become a backtick or an `à`.
+The second one replaces the marked text with the character, and by then nothing is selected.
+
+At the first step the editor now remembers which characters would surround the selection. When the
+second step brings one of them, the composition is undone and the character is typed over the
+selection, so the result is that of a plain key: the word is still selected, with its folds and
+marks, several cursors each get their own pair, and it is one step to undo.
+
+Every other character still replaces the selection: an `à`, a word from a Japanese or Chinese input
+method. So does a quote when `use_auto_surround` is off, in a language where that quote does not
+surround, and when something else wrote in the file between the two steps, because then the last
+step to undo is not the composition.
+
+A dead key followed by a letter that takes no accent types both, on Linux: a backtick and then a
+`b` over a selection now give a `b` between backticks, as on a plain keyboard, and no longer a
+single backtick and the `b`.
+
+Tests: composed_surround::tests, seven of them.
+---
+
+diff --git a/crates/editor/src/composed_surround.rs b/crates/editor/src/composed_surround.rs
+new file mode 100644
+index 0000000..3814138
+--- /dev/null
++++ b/crates/editor/src/composed_surround.rs
+@@ -0,0 +1,288 @@
++//! Zeo: a quote typed on a dead key surrounds the selection, as on a key of its own.
++//!
++//! A dead key types in two steps: the first one replaces the selection with marked text, the second
++//! one replaces the marked text with the character. By then no selection is left to surround. So
++//! when the character is one that surrounds, the composition is undone, which brings the selection
++//! back with everything that was attached to it, and the character is typed over it.
++
++use super::*;
++
++impl Editor {
++    /// Remembers, before the first step, the characters that would surround what is selected.
++    pub(super) fn begin_composition_over_selection(&mut self, cx: &mut Context<Self>) {
++        self.composed_over = if self.ime_transaction.is_none() {
++            self.surrounding_openers(cx)
++        } else {
++            Vec::new()
++        };
++        if !self.composed_over.is_empty() {
++            // Undoing the composition must not take back what was typed just before it.
++            self.finalize_last_transaction(cx);
++        }
++    }
++
++    /// Ends the composition with `text` around the selection it started over, when `text`
++    /// surrounds. Returns whether it did.
++    pub(super) fn end_composition_around_selection(
++        &mut self,
++        text: &str,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        if !self.composed_over.iter().any(|opener| opener == text) {
++            return false;
++        }
++        let Some(composition) = self.ime_transaction else {
++            return false;
++        };
++        // Undoing takes back the last transaction, which is another one if somebody else wrote.
++        if self.buffer.read(cx).last_transaction_id(cx) != Some(composition) {
++            return false;
++        }
++        let Some(selections) = self
++            .selection_history
++            .transaction(composition)
++            .map(|transaction| {
++                (
++                    transaction.undo.clone(),
++                    transaction.undo_add_selections_state.clone(),
++                )
++            })
++        else {
++            return false;
++        };
++
++        let marked_range = self.marked_range_from_cursor(cx);
++        cx.emit(EditorEvent::InputHandled {
++            utf16_range_to_replace: marked_range,
++            text: text.into(),
++        });
++        self.with_selection_effects_deferred(window, cx, |this, window, cx| {
++            this.unmark_text(window, cx);
++            this.buffer.update(cx, |buffer, cx| buffer.undo(cx));
++            this.restore_selections(Some(selections), window, cx);
++            this.handle_input(text, window, cx);
++        });
++        true
++    }
++
++    /// The brackets and quotes that surround a selection when typed over what is selected now.
++    fn surrounding_openers(&self, cx: &mut Context<Self>) -> Vec<String> {
++        let mut openers = Vec::new();
++        if !self.use_auto_surround {
++            return openers;
++        }
++        let selections = self
++            .selections
++            .all::<MultiBufferOffset>(&self.display_snapshot(cx));
++        let snapshot = self.buffer.read(cx).read(cx);
++        for selection in &selections {
++            if selection.is_empty()
++                || !snapshot
++                    .language_settings_at(selection.start, cx)
++                    .use_auto_surround
++            {
++                continue;
++            }
++            let Some(scope) = snapshot.language_scope_at(selection.head()) else {
++                continue;
++            };
++            for (pair, enabled) in scope.brackets() {
++                if enabled
++                    && pair.surround
++                    && pair.start.chars().count() == 1
++                    && !openers.contains(&pair.start)
++                {
++                    openers.push(pair.start.clone());
++                }
++            }
++        }
++        openers
++    }
++
++    /// The marked text of the newest cursor, relative to that cursor: what the second step
++    /// replaces, for those who record the input.
++    fn marked_range_from_cursor(&self, cx: &mut Context<Self>) -> Option<Range<isize>> {
++        let cursor = self
++            .selections
++            .newest::<MultiBufferOffsetUtf16>(&self.display_snapshot(cx))
++            .head();
++        let marked_range = self
++            .marked_text_ranges(cx)?
++            .into_iter()
++            .find(|range| range.start <= cursor && cursor <= range.end)?;
++        let from_cursor =
++            |offset: MultiBufferOffsetUtf16| offset.0.0 as isize - cursor.0.0 as isize;
++        Some(from_cursor(marked_range.start)..from_cursor(marked_range.end))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use gpui::TestAppContext;
++    use language::{BracketPairConfig, LanguageConfig};
++    use pretty_assertions::assert_eq;
++
++    use super::*;
++    use crate::{editor_tests::init_test, test::editor_test_context::EditorTestContext};
++
++    /// A language where a backtick and a double quote close themselves and surround a selection.
++    fn language_with_quotes() -> Arc<Language> {
++        let quote = |quote: &str| BracketPair {
++            start: quote.to_string(),
++            end: quote.to_string(),
++            close: true,
++            surround: true,
++            newline: false,
++        };
++        Arc::new(Language::new(
++            LanguageConfig {
++                brackets: BracketPairConfig {
++                    pairs: vec![quote("`"), quote("\"")],
++                    ..Default::default()
++                },
++                ..Default::default()
++            },
++            None,
++        ))
++    }
++
++    async fn editor_with(state: &str, cx: &mut TestAppContext) -> EditorTestContext {
++        let mut cx = EditorTestContext::new(cx).await;
++        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language_with_quotes()), cx));
++        cx.set_state(state);
++        cx
++    }
++
++    /// Types `text` on a dead key that shows `marked` first.
++    fn compose(marked: &str, text: &str, cx: &mut EditorTestContext) {
++        cx.update_editor(|editor, window, cx| {
++            editor.replace_and_mark_text_in_range(None, marked, None, window, cx);
++            editor.replace_text_in_range(None, text, window, cx);
++            assert_eq!(editor.marked_text_ranges(cx), None);
++        });
++    }
++
++    #[gpui::test]
++    async fn test_dead_key_surrounds_the_selection(cx: &mut TestAppContext) {
++        init_test(cx, |_| {});
++        for (marked, text) in [("`", "`"), ("¨", "\"")] {
++            for (before, after) in [
++                ("one «twoˇ» three", "one `«twoˇ»` three"),
++                ("one «ˇtwo» three", "one `«ˇtwo»` three"),
++                ("one «two\nthreeˇ»", "one `«two\nthreeˇ»`"),
++            ] {
++                let mut cx = editor_with(before, cx).await;
++                compose(marked, text, &mut cx);
++                cx.assert_editor_state(&after.replace('`', text));
++            }
++        }
++    }
++
++    #[gpui::test]
++    async fn test_surrounding_with_a_dead_key_is_undone_at_once(cx: &mut TestAppContext) {
++        init_test(cx, |_| {});
++        let mut cx = editor_with("one ˇ three", cx).await;
++        // Everything below would be a single step, if nothing kept the steps apart.
++        cx.update_buffer(|buffer, _| buffer.set_group_interval(Duration::MAX));
++        cx.update_editor(|editor, window, cx| {
++            editor.handle_input("two", window, cx);
++            for _ in 0.."two".len() {
++                editor.select_left(&SelectLeft, window, cx);
++            }
++        });
++        cx.assert_editor_state("one «ˇtwo» three");
++
++        compose("`", "`", &mut cx);
++        cx.assert_editor_state("one `«ˇtwo»` three");
++        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
++        cx.assert_editor_state("one «ˇtwo» three");
++        cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
++        cx.assert_editor_state("one `«ˇtwo»` three");
++    }
++
++    #[gpui::test]
++    async fn test_composed_text_replaces_the_selection(cx: &mut TestAppContext) {
++        init_test(cx, |_| {});
++        let before = "one «twoˇ» three";
++
++        let mut cx = editor_with(before, cx).await;
++        compose("`", "à", &mut cx);
++        cx.assert_editor_state("one àˇ three");
++        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
++        cx.assert_editor_state(before);
++
++        // What an input method shows on the way to a Japanese word.
++        cx.update_editor(|editor, window, cx| {
++            for marked in ["に", "にほ", "にほん"] {
++                let end = marked.chars().count();
++                editor.replace_and_mark_text_in_range(None, marked, Some(end..end), window, cx);
++            }
++            editor.replace_text_in_range(None, "日本", window, cx);
++        });
++        cx.assert_editor_state("one 日本ˇ three");
++        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
++        cx.assert_editor_state(before);
++    }
++
++    #[gpui::test]
++    async fn test_dead_key_with_several_cursors_types_as_a_plain_key(cx: &mut TestAppContext) {
++        init_test(cx, |_| {});
++        let before = "«oneˇ» ˇ «ˇthree»";
++
++        let mut typed = editor_with(before, cx).await;
++        typed.update_editor(|editor, window, cx| editor.handle_input("`", window, cx));
++        typed.assert_editor_state("`«oneˇ»` `ˇ` `«ˇthree»`");
++
++        let mut composed = editor_with(before, cx).await;
++        compose("`", "`", &mut composed);
++        composed.assert_editor_state("`«oneˇ»` `ˇ` `«ˇthree»`");
++    }
++
++    #[gpui::test]
++    async fn test_dead_key_replaces_the_selection_without_auto_surround(cx: &mut TestAppContext) {
++        init_test(cx, |settings| {
++            settings.defaults.use_auto_surround = Some(false)
++        });
++        let mut cx = editor_with("one «twoˇ» three", cx).await;
++        compose("`", "`", &mut cx);
++        cx.assert_editor_state("one `ˇ` three");
++    }
++
++    #[gpui::test]
++    async fn test_dead_key_undoes_nothing_written_by_others(cx: &mut TestAppContext) {
++        init_test(cx, |_| {});
++        let mut cx = editor_with("one «twoˇ» three", cx).await;
++        cx.update_editor(|editor, window, cx| {
++            editor.replace_and_mark_text_in_range(None, "`", None, window, cx);
++        });
++        cx.update_buffer(|buffer, cx| buffer.edit([(0..0, "zero ")], None, cx));
++        cx.update_editor(|editor, window, cx| {
++            editor.replace_text_in_range(None, "`", window, cx);
++        });
++        cx.assert_editor_state("zero one `ˇ` three");
++    }
++
++    #[gpui::test]
++    async fn test_dead_key_surrounds_selections_of_several_files(cx: &mut TestAppContext) {
++        init_test(cx, |_| {});
++        let mut cx = EditorTestContext::new_multibuffer(cx, ["«one two»", "«three four»"]);
++        cx.update_multibuffer(|multibuffer, cx| {
++            for buffer in multibuffer.all_buffers() {
++                buffer.update(cx, |buffer, cx| {
++                    buffer.set_language(Some(language_with_quotes()), cx);
++                });
++            }
++        });
++        let before = "one «twoˇ»\nthree «fourˇ»";
++        let after = "one `«twoˇ»`\nthree `«fourˇ»`";
++        cx.set_selections_state(before);
++
++        compose("`", "`", &mut cx);
++        cx.assert_editor_state(after);
++        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
++        cx.assert_editor_state(before);
++        cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
++        cx.assert_editor_state(after);
++    }
++}
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+index 38234d1..f12fef1 100644
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -70,6 +70,7 @@ mod clipboard;
+ mod code_actions;
+ mod columnar_selection;
+ mod completions;
++mod composed_surround;
+ mod config;
+ mod cursor_animation;
+ mod diagnostics;
+@@ -991,6 +992,8 @@ pub struct Editor {
+     snippet_stack: InvalidationStack<SnippetState>,
+     select_syntax_node_history: SelectSyntaxNodeHistory,
+     ime_transaction: Option<TransactionId>,
++    /// Zeo: what would surround the selection a composition started over (`composed_surround`).
++    composed_over: Vec<String>,
+     pub diagnostics_max_severity: DiagnosticSeverity,
+     active_diagnostics: ActiveDiagnostic,
+     show_inline_diagnostics: bool,
+@@ -2384,6 +2387,7 @@ impl Editor {
+             snippet_stack: InvalidationStack::default(),
+             select_syntax_node_history: SelectSyntaxNodeHistory::default(),
+             ime_transaction: None,
++            composed_over: Vec::new(),
+             active_diagnostics: ActiveDiagnostic::None,
+             show_inline_diagnostics: ProjectSettings::get_global(cx).diagnostics.inline.enabled,
+             inline_diagnostics_update: Task::ready(()),
+diff --git a/crates/editor/src/input.rs b/crates/editor/src/input.rs
+index 67b9cfc..3f34aea 100644
+--- a/crates/editor/src/input.rs
++++ b/crates/editor/src/input.rs
+@@ -2898,6 +2898,7 @@ impl EntityInputHandler for Editor {
+     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+         self.clear_highlights(HighlightKey::InputComposition, cx);
+         self.ime_transaction.take();
++        self.composed_over.clear();
+     }
+ 
+     fn replace_text_in_range(
+@@ -2912,6 +2913,10 @@ impl EntityInputHandler for Editor {
+             return;
+         }
+ 
++        if self.end_composition_around_selection(text, window, cx) {
++            return;
++        }
++
+         self.transact(window, cx, |this, window, cx| {
+             let new_selected_ranges = if let Some(range_utf16) = range_utf16 {
+                 if let Some(marked_ranges) = this.marked_text_ranges(cx) {
+@@ -3000,6 +3005,10 @@ impl EntityInputHandler for Editor {
+             return;
+         }
+ 
++        if range_utf16.is_none() && self.marked_text_ranges(cx).is_none() {
++            self.begin_composition_over_selection(cx);
++        }
++
+         let transaction = self.transact(window, cx, |this, window, cx| {
+             let ranges_to_replace = if let Some(mut marked_ranges) = this.marked_text_ranges(cx) {
+                 let snapshot = this.buffer.read(cx).read(cx);

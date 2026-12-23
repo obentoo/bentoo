@@ -1,0 +1,279 @@
+From e5f4a07e91c28a02d3a550b00f7cf6000898ac70 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:36:20 -0300
+Subject: [PATCH] editor: the tab of a file that was deleted while Zeo was
+ closed does not come back empty
+
+Zed issue #64231. No PR.
+
+When Zeo starts it opens the files of the tabs it had. A project opens a path that does not exist as
+a new file, which is right for a file somebody is about to write, and wrong here: a branch was
+switched, or an agent moved a module, and the tab came back as an empty file. The language servers
+were told about it as well. For rust-analyzer the empty text was then the module, and the project
+was full of errors that `cargo check` did not have. Such tabs stayed for good, and saving one put an
+empty file back.
+
+A saved tab whose file does not exist is now left out, as any tab is that cannot be restored. The
+log names the file, without its folder. It holds for files inside and outside the project, and for a
+project over SSH.
+
+The disk has the last word on whether the file exists, not the project. While a folder is read again,
+the project has none of its files for a moment: a file that another pane had open already counted as
+deleted, and its second tab was lost. When nobody can ask the disk, as a guest in somebody else's
+project, the tab stays.
+
+A tab with unsaved text is restored as before, with the text: it has no other place. A file that is
+deleted while Zeo runs keeps its tab until Zeo is closed, also as before. What is lost is an empty
+tab for a path that never had a file, opened from the command line and not typed in.
+
+Zed's test_reload_restores_project_windows_and_tabs draws the names of its two folders, and put them
+in order after it had made the files. In half of the runs it opened files that did not exist, and
+took their empty tabs for restored ones. The folders are now in order from the start.
+
+Test: test_tab_of_a_file_that_is_gone, inside and outside the project, with unsaved text and
+without, and with an empty file that is there. test_tab_comes_back_while_its_folder_is_read_again.
+---
+
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+index 5d3e10c..d4240e3 100644
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -64,6 +64,8 @@ mod editor_smooth_scroll_tests;
+ #[cfg(test)]
+ mod editor_tests;
+ #[cfg(test)]
++mod restored_tab_tests;
++#[cfg(test)]
+ mod save_outside_project_tests;
+ mod signature_help;
+ #[cfg(any(test, feature = "test-support"))]
+diff --git a/crates/editor/src/items.rs b/crates/editor/src/items.rs
+index 7213dd4..23bf06f 100644
+--- a/crates/editor/src/items.rs
++++ b/crates/editor/src/items.rs
+@@ -1388,6 +1388,8 @@ impl SerializableItem for Editor {
+                             buffer.update(cx, |buffer, cx| {
+                                 restore_serialized_buffer_contents(buffer, contents, mtime, cx);
+                             });
++                        } else {
++                            ensure_file_exists(&buffer, &abs_path, &project, cx).await?;
+                         }
+ 
+                         cx.update(|window, cx| {
+@@ -1418,6 +1420,8 @@ impl SerializableItem for Editor {
+                                 buffer.update(cx, |buffer, cx| {
+                                     restore_serialized_buffer_contents(buffer, contents, mtime, cx);
+                                 });
++                            } else {
++                                ensure_file_exists(&buffer, &abs_path, &project, cx).await?;
+                             }
+ 
+                             cx.update(|window, cx| {
+@@ -2330,6 +2334,34 @@ fn path_for_file<'a>(
+     }
+ }
+ 
++/// Zeo (Zed #64231): a saved tab without unsaved text is not restored when its file is gone. A
++/// project opens a path that does not exist as a new, empty file, and the language servers take
++/// that for what is there.
++///
++/// The disk has the last word, not the buffer: while a folder is read again, the project has none of
++/// its files for a moment. Without an answer from the disk the tab stays.
++async fn ensure_file_exists(
++    buffer: &Entity<Buffer>,
++    abs_path: &Path,
++    project: &Entity<Project>,
++    cx: &mut AsyncWindowContext,
++) -> Result<()> {
++    let missing = buffer.read_with(cx, |buffer, cx| {
++        let file = buffer.file()?;
++        (!file.disk_state().exists()).then(|| file.file_name(cx).to_string())
++    });
++    let Some(name) = missing else {
++        return Ok(());
++    };
++    let on_disk = project.read_with(cx, |project, cx| project.host_path_is_dir(abs_path, cx));
++    if let Some(on_disk) = on_disk
++        && let Ok(None) = on_disk.await
++    {
++        anyhow::bail!("The tab of {name:?} is not restored: the file is gone");
++    }
++    Ok(())
++}
++
+ /// Restores serialized buffer contents by overwriting the buffer with saved text.
+ /// This is somewhat wasteful since we load the whole buffer from disk then overwrite it,
+ /// but keeps implementation simple as we don't need to persist all metadata from loading
+diff --git a/crates/editor/src/restored_tab_tests.rs b/crates/editor/src/restored_tab_tests.rs
+new file mode 100644
+index 0000000..f24b4a7
+--- /dev/null
++++ b/crates/editor/src/restored_tab_tests.rs
+@@ -0,0 +1,132 @@
++// Zeo (Zed #64231): the tabs of files that are gone do not come back as empty files.
++
++use std::path::PathBuf;
++
++use fs::{FakeFs, PathEventKind};
++use gpui::{Entity, Task, TestAppContext, VisualTestContext};
++use project::Project;
++use serde_json::json;
++use util::path;
++use workspace::{
++    ItemId, MultiWorkspace, Workspace, WorkspaceDb, WorkspaceId, item::SerializableItem as _,
++};
++
++use crate::{
++    Editor,
++    editor_tests::init_test,
++    persistence::{EditorDb, SerializedEditor},
++};
++
++/// Every tab is saved in a workspace of its own.
++const ITEM_ID: ItemId = 1;
++
++/// Saves a tab for `file`, as Zeo does when it closes.
++async fn save_tab(
++    file: &str,
++    unsaved_text: Option<&str>,
++    cx: &mut VisualTestContext,
++) -> anyhow::Result<WorkspaceId> {
++    let workspaces = cx.update(|_, cx| WorkspaceDb::global(cx));
++    let editors = cx.update(|_, cx| EditorDb::global(cx));
++    let workspace_id = workspaces.next_id().await?;
++    let tab = SerializedEditor {
++        abs_path: Some(PathBuf::from(file)),
++        contents: unsaved_text.map(str::to_owned),
++        language: None,
++        mtime: None,
++    };
++    editors
++        .save_serialized_editor(ITEM_ID, workspace_id, tab)
++        .await?;
++    Ok(workspace_id)
++}
++
++/// Starts to restore the tab that was saved for `saved`.
++fn restore_tab(
++    saved: WorkspaceId,
++    workspace: &Entity<Workspace>,
++    cx: &mut VisualTestContext,
++) -> Task<anyhow::Result<Entity<Editor>>> {
++    workspace.update_in(cx, |workspace, window, cx| {
++        let project = workspace.project().clone();
++        let handle = workspace.weak_handle();
++        Editor::deserialize(project, handle, saved, ITEM_ID, window, cx)
++    })
++}
++
++#[gpui::test]
++async fn test_tab_of_a_file_that_is_gone(cx: &mut TestAppContext) {
++    init_test(cx, |_| {});
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/project"), json!({ "there.txt": "text" }))
++        .await;
++    fs.insert_tree(path!("/elsewhere"), json!({ "empty.txt": "" }))
++        .await;
++    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
++
++    for (file, unsaved_text, expected) in [
++        (path!("/project/there.txt"), None, Some("text")),
++        (path!("/project/gone.txt"), None, None),
++        (path!("/project/gone.txt"), Some("unsaved"), Some("unsaved")),
++        (path!("/elsewhere/empty.txt"), None, Some("")),
++        (path!("/elsewhere/gone.txt"), None, None),
++        (
++            path!("/elsewhere/gone.txt"),
++            Some("unsaved"),
++            Some("unsaved"),
++        ),
++    ] {
++        let saved = save_tab(file, unsaved_text, cx).await;
++        let saved = saved.expect("the tab is saved");
++        let restored = restore_tab(saved, &workspace, cx).await.ok();
++        let text = restored.map(|editor| editor.read_with(cx, |editor, cx| editor.text(cx)));
++        assert_eq!(text.as_deref(), expected, "{file}, {unsaved_text:?}");
++    }
++}
++
++/// A folder that is read again has none of its files in the project for a moment. The second tab of a
++/// file that is there comes back even then.
++#[gpui::test(iterations = 30)]
++async fn test_tab_comes_back_while_its_folder_is_read_again(cx: &mut TestAppContext) {
++    init_test(cx, |_| {});
++    let fs = FakeFs::new(cx.executor());
++    let folders = json!({ "a.txt": "a", "b.txt": "b", "c": { "c.txt": "" }, "d": { "d.txt": "" } });
++    fs.insert_tree(path!("/project"), folders).await;
++    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
++
++    let mut saved = Vec::new();
++    for file in [
++        path!("/project/a.txt"),
++        path!("/project/a.txt"),
++        path!("/project/b.txt"),
++    ] {
++        saved.push(save_tab(file, None, cx).await.expect("the tab is saved"));
++    }
++    let first = restore_tab(saved[0], &workspace, cx).await;
++    let first = first.expect("the first tab of a.txt");
++    let buffer = first.read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton());
++    let buffer = buffer.expect("one file");
++
++    // The other file is asked for at any point of the reading, and the second tab once the project
++    // has lost the file, if it does.
++    fs.emit_fs_event(path!("/project"), Some(PathEventKind::Rescan));
++    for _ in 0..cx.executor().rng().random_range(0..60) {
++        cx.executor().tick();
++    }
++    let other = restore_tab(saved[2], &workspace, cx);
++    let is_there = |cx: &mut VisualTestContext| {
++        let file = buffer.read_with(cx, |buffer, _| buffer.file().cloned());
++        file.is_some_and(|file| file.disk_state().exists())
++    };
++    while is_there(cx) && cx.executor().tick() {}
++    let second = restore_tab(saved[1], &workspace, cx);
++
++    second.await.expect("the second tab of a.txt");
++    other.await.expect("the tab of b.txt");
++}
+diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
+index 0bafcae..30edac0 100644
+--- a/crates/zed/src/zed.rs
++++ b/crates/zed/src/zed.rs
+@@ -8332,8 +8332,14 @@ mod tests {
+         let app_state = init_test(cx);
+         cx.update(init);
+ 
+-        let first_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
+-        let second_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
++        let mut first_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
++        let mut second_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
++        // Zeo: in order before the files are made, not after. In half of the runs each folder was
++        // opened with the names of the other's files, and a tab of a file that does not exist is
++        // not restored (Zed #64231).
++        if second_dir < first_dir {
++            std::mem::swap(&mut first_dir, &mut second_dir);
++        }
+         app_state
+             .fs
+             .as_fake()
+@@ -8351,11 +8357,8 @@ mod tests {
+                 }),
+             )
+             .await;
+-        let mut first_dir = PathBuf::from(path!("/")).join(first_dir);
+-        let mut second_dir = PathBuf::from(path!("/")).join(second_dir);
+-        if second_dir < first_dir {
+-            std::mem::swap(&mut first_dir, &mut second_dir);
+-        }
++        let first_dir = PathBuf::from(path!("/")).join(first_dir);
++        let second_dir = PathBuf::from(path!("/")).join(second_dir);
+ 
+         let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+         let first_window = open_test_project_window_with_tabs(

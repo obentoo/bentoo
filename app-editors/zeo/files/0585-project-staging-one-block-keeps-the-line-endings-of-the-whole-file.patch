@@ -1,0 +1,554 @@
+From 8b8f28ec6898308e32a0adca0aa746d956b44b4c Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:04:13 -0300
+Subject: [PATCH] project: staging one block keeps the line endings of the
+ whole file
+
+Git can hold a file with Windows line endings (`\r\n`). An open file has `\n` only in Zed, whatever
+it has on disk, and with those it went into the index when one block of it was staged: every line of
+the file was a changed one, in the commit too. Staging the whole file goes another way and is right.
+
+For #60063. Zed PR #66988 writes the index with the endings of the open file. What it wants to reach
+and its test are taken over, the way there is another one:
+
+- The endings of the open file are right only while git holds the same ones. When an agent or a tool
+  had rewritten a `\r\n` file with `\n`, the first block staged would still have taken every line
+  along. Now a line that stays keeps the ending git holds for it, also in a file that mixes them. A
+  line that takes the place of another has that one's ending, and an added one has the ending of the
+  line before it. The open file decides only when git holds nothing yet.
+- A text that reads as the committed one goes back exactly as it was committed. Otherwise a file
+  whose last block was unstaged could stay in the list of staged ones for its endings.
+- It is done where the repository is. In a remote project the text still travels with `\n`, which is
+  what an older version on either side expects.
+
+It costs one more git command for each block staged, to read the two versions git holds. The work on
+the text is done off the main thread.
+
+Not covered: git converts line endings itself when `core.autocrlf` or `text=auto` ask for it, and
+does so here where `git add` would not. The next patch is about that.
+
+Security review: the whole diff was read, two files: one function and a test with the fake file
+system. It starts no program, opens no connection, touches no setting or credential, adds no
+dependency and has no byte outside ASCII. Nothing found.
+
+Tests: test_staging_one_hunk_preserves_crlf (the PR's),
+test_staging_one_hunk_of_a_crlf_file_rewritten_with_lf and, in a remote project,
+test_staging_one_hunk_of_a_remote_file_preserves_crlf fail without the change.
+test_staging_one_hunk_of_an_lf_file_rewritten_with_crlf and the four test_index_text ones, for the
+text alone, fail when the open file decides, as in the PR.
+---
+
+diff --git a/crates/project/src/git_store.rs b/crates/project/src/git_store.rs
+index b6d5965..775bd74 100644
+--- a/crates/project/src/git_store.rs
++++ b/crates/project/src/git_store.rs
+@@ -1,6 +1,7 @@
+ mod conflict_set;
+ pub mod diff_buffer_list;
+ pub mod git_traversal;
++mod index_line_endings;
+ pub mod job_debug_queue;
+ pub mod pending_op;
+ mod scan_limit;
+@@ -3364,15 +3365,15 @@ impl GitStore {
+         let Some((repo, path)) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
+             return;
+         };
+-        let (encoding, has_bom) = self
++        let (encoding, has_bom, line_ending) = self
+             .buffer_store
+             .read(cx)
+             .get(buffer_id)
+             .map(|buffer| {
+                 let buffer = buffer.read(cx);
+-                (buffer.encoding(), buffer.has_bom())
++                (buffer.encoding(), buffer.has_bom(), buffer.line_ending())
+             })
+-            .unwrap_or((encoding_rs::UTF_8, false));
++            .unwrap_or((encoding_rs::UTF_8, false, text::LineEnding::Unix));
+         let recv = repo.update(cx, |repo, cx| {
+             log::debug!("hunks changed for {}", path.as_unix_str());
+             repo.spawn_set_index_text_job(
+@@ -3380,6 +3381,7 @@ impl GitStore {
+                 new_index_text,
+                 encoding,
+                 has_bom,
++                line_ending,
+                 Some(hunk_staging_operation_count),
+                 cx,
+             )
+@@ -3975,7 +3977,7 @@ impl GitStore {
+         let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+         let repo_path = RepoPath::from_proto(&envelope.payload.path)?;
+ 
+-        let (encoding, has_bom) = cx.update(|cx| {
++        let (encoding, has_bom, line_ending) = cx.update(|cx| {
+             repository_handle
+                 .read(cx)
+                 .repo_path_to_project_path(&repo_path, cx)
+@@ -3987,9 +3989,9 @@ impl GitStore {
+                 })
+                 .map(|buffer| {
+                     let buffer = buffer.read(cx);
+-                    (buffer.encoding(), buffer.has_bom())
++                    (buffer.encoding(), buffer.has_bom(), buffer.line_ending())
+                 })
+-                .unwrap_or((encoding_rs::UTF_8, false))
++                .unwrap_or((encoding_rs::UTF_8, false, text::LineEnding::Unix))
+         });
+ 
+         repository_handle
+@@ -3999,6 +4001,7 @@ impl GitStore {
+                     envelope.payload.text,
+                     encoding,
+                     has_bom,
++                    line_ending,
+                     None,
+                     cx,
+                 )
+@@ -9329,6 +9332,7 @@ impl Repository {
+         content: Option<String>,
+         encoding: &'static encoding_rs::Encoding,
+         has_bom: bool,
++        line_ending: text::LineEnding,
+         hunk_staging_operation_count: Option<usize>,
+         cx: &mut Context<Self>,
+     ) -> oneshot::Receiver<anyhow::Result<()>> {
+@@ -9358,8 +9362,15 @@ impl Repository {
+                             Ok(None) => false,
+                             Err(_err) => false,
+                         };
+-                        let content =
+-                            content.map(|content| encode_text(content, encoding, has_bom));
++                        let content = cx
++                            .background_spawn(index_line_endings::restore(
++                                backend.clone(),
++                                path.clone(),
++                                content,
++                                line_ending,
++                            ))
++                            .await
++                            .map(|content| encode_text(content, encoding, has_bom));
+                         backend
+                             .set_index_text(path.clone(), content, environment.clone(), executable)
+                             .await?;
+@@ -12991,6 +13002,7 @@ mod tests {
+                     Some("new\n".into()),
+                     encoding_rs::UTF_8,
+                     false,
++                    text::LineEnding::Unix,
+                     None,
+                     cx,
+                 );
+diff --git a/crates/project/src/git_store/index_line_endings.rs b/crates/project/src/git_store/index_line_endings.rs
+new file mode 100644
+index 0000000..3159bc4
+--- /dev/null
++++ b/crates/project/src/git_store/index_line_endings.rs
+@@ -0,0 +1,204 @@
++//! Zeo: the line endings of a text made for the index.
++//!
++//! A buffer holds `\n` only, so the text that staging a change makes for the index has lost the
++//! endings git holds for the file. Written as it is, it changes every line of a file kept with
++//! `\r\n`. The endings of the open file are right only while git holds the same ones. When another
++//! program rewrote the file, they too change every line, which nobody asked to stage.
++
++use super::decode_git_text;
++use git::repository::{GitRepository, RepoPath};
++use language::line_diff;
++use std::sync::Arc;
++use text::LineEnding;
++use util::ResultExt as _;
++
++/// Gives `text` the endings git holds for the file at `path`, and those of the open file when git
++/// holds none.
++pub(super) async fn restore(
++    repository: Arc<dyn GitRepository>,
++    path: RepoPath,
++    text: Option<String>,
++    open_file: LineEnding,
++) -> Option<String> {
++    let mut text = text?;
++    let path = path.as_unix_str();
++    let revisions = vec![format!(":{path}"), format!("HEAD:{path}")];
++    let mut stored = repository
++        .load_revisions(revisions)
++        .await
++        .log_err()
++        .unwrap_or_default()
++        .into_iter()
++        .map(|bytes| decode_git_text(bytes?).ok());
++    let index = stored.next().flatten();
++    let head = stored.next().flatten();
++    // The text can come from another machine.
++    LineEnding::normalize(&mut text);
++    Some(restore_from(
++        text,
++        index.as_deref(),
++        head.as_deref(),
++        open_file,
++    ))
++}
++
++fn restore_from(
++    text: String,
++    index: Option<&str>,
++    head: Option<&str>,
++    open_file: LineEnding,
++) -> String {
++    // What reads as it was committed goes back to what was committed, or it would stay staged.
++    if let Some(head) = head
++        && normalized(head) == text
++    {
++        return head.to_string();
++    }
++
++    let stored = [index, head].into_iter().flatten().find_map(|stored| {
++        let endings = line_endings(stored);
++        let first = *endings.first()?;
++        Some((stored, endings, first))
++    });
++    let Some((stored, endings, first)) = stored else {
++        return with_ending(text, open_file.as_str());
++    };
++    if endings.iter().all(|ending| *ending == first) {
++        return with_ending(text, first);
++    }
++
++    // The file mixes endings. A line that stays keeps its own, one that takes the place of another
++    // has the other's, and an added one has that of the line before it.
++    let mut stored_rows = Vec::new();
++    let mut next_row = 0;
++    for (old_rows, new_rows) in line_diff(&normalized(stored), &text) {
++        stored_rows.extend((next_row..old_rows.start).map(Some));
++        stored_rows.extend((0..new_rows.len() as u32).map(|ix| {
++            let row = old_rows.start + ix;
++            (row < old_rows.end).then_some(row)
++        }));
++        next_row = old_rows.end;
++    }
++    let stored_rows = stored_rows.into_iter().chain((next_row..).map(Some));
++
++    let mut ending = first;
++    let mut result = String::with_capacity(text.len() + endings.len());
++    for (line, stored_row) in text.split_inclusive('\n').zip(stored_rows) {
++        if let Some(stored) = stored_row.and_then(|row| endings.get(row as usize)) {
++            ending = stored;
++        }
++        match line.strip_suffix('\n') {
++            Some(line) => {
++                result.push_str(line);
++                result.push_str(ending);
++            }
++            None => result.push_str(line),
++        }
++    }
++    result
++}
++
++fn normalized(text: &str) -> String {
++    let mut text = text.to_string();
++    LineEnding::normalize(&mut text);
++    text
++}
++
++fn with_ending(text: String, ending: &str) -> String {
++    if ending == "\n" {
++        text
++    } else {
++        text.replace('\n', ending)
++    }
++}
++
++/// The endings of the lines of `text`, told apart as [`LineEnding::normalize`] does.
++fn line_endings(text: &str) -> Vec<&'static str> {
++    let mut endings = Vec::new();
++    let mut bytes = text.bytes().peekable();
++    while let Some(byte) = bytes.next() {
++        match byte {
++            b'\r' if bytes.next_if_eq(&b'\n').is_some() => endings.push("\r\n"),
++            b'\r' => endings.push("\r"),
++            b'\n' => endings.push("\n"),
++            _ => {}
++        }
++    }
++    endings
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_index_text_has_the_ending_git_holds_not_the_one_on_disk() {
++        for (stored, on_disk, expected) in [
++            ("a\r\nb\r\n", LineEnding::Unix, "a\r\nB\r\nc\r\n"),
++            ("a\nb\n", LineEnding::Windows, "a\nB\nc\n"),
++            ("a\rb\r", LineEnding::Unix, "a\rB\rc\r"),
++        ] {
++            assert_eq!(
++                restore_from("a\nB\nc\n".into(), Some(stored), None, on_disk),
++                expected
++            );
++        }
++    }
++
++    #[test]
++    fn test_index_text_of_a_file_new_to_git_has_the_ending_on_disk() {
++        for stored in [None, Some(""), Some("one line")] {
++            assert_eq!(
++                restore_from("a\nb".into(), stored, None, LineEnding::Windows),
++                "a\r\nb"
++            );
++        }
++        // Emptied in the index, or added there without its content.
++        assert_eq!(
++            restore_from("a\nb".into(), Some(""), Some("a\r\n"), LineEnding::Unix),
++            "a\r\nb"
++        );
++    }
++
++    #[test]
++    fn test_index_text_keeps_each_ending_of_a_file_that_mixes_them() {
++        let stored = "a\r\nb\nc\r\nd\ne";
++        for (text, expected) in [
++            // Replaced lines, one of them by two.
++            ("a\nB\nc\nd\ne", "a\r\nB\nc\r\nd\ne"),
++            ("a\nb\nC\nC2\nd\ne", "a\r\nb\nC\r\nC2\r\nd\ne"),
++            // Added lines: at the start, in the middle and at the end.
++            ("0\na\nb\nc\nd\ne", "0\r\na\r\nb\nc\r\nd\ne"),
++            ("a\nb\nb2\nc\nd\ne", "a\r\nb\nb2\nc\r\nd\ne"),
++            ("a\nb\nc\nd\ne\nf\n", "a\r\nb\nc\r\nd\ne\nf\n"),
++            // Removed lines.
++            ("a\nc\nd\ne", "a\r\nc\r\nd\ne"),
++            ("d\ne", "d\ne"),
++            ("", ""),
++            // Nothing changed.
++            ("a\nb\nc\nd\ne", stored),
++        ] {
++            assert_eq!(
++                restore_from(text.into(), Some(stored), None, LineEnding::Windows),
++                expected,
++                "{text:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_index_text_that_reads_as_committed_is_what_was_committed() {
++        let head = "a\r\nb\nc\r\n";
++        for index in ["a\nb\nc\n", "a\nB\nc\n", "a\r\nc\r\n"] {
++            assert_eq!(
++                restore_from(
++                    "a\nb\nc\n".into(),
++                    Some(index),
++                    Some(head),
++                    LineEnding::Unix
++                ),
++                head
++            );
++        }
++    }
++}
+diff --git a/crates/project/tests/integration/crlf_staging.rs b/crates/project/tests/integration/crlf_staging.rs
+new file mode 100644
+index 0000000..5e7b2ee
+--- /dev/null
++++ b/crates/project/tests/integration/crlf_staging.rs
+@@ -0,0 +1,91 @@
++//! Zeo: staging one change leaves the line endings of the rest of the file alone. The first test is
++//! the one of Zed PR #66988, the others are files whose endings on disk are not the ones git holds.
++
++use super::*;
++use pretty_assertions::assert_eq;
++
++/// Thirty lines `<row>,old`; those of the rows in `changed` read `<row>,new`.
++fn table(changed: &[u32], ending: &str) -> String {
++    (1..=30)
++        .map(|row| {
++            let state = if changed.contains(&row) { "new" } else { "old" };
++            format!("{row},{state}{ending}")
++        })
++        .collect()
++}
++
++/// Stages the change of row 3 in the open file and unstages it. Returns the index after each step.
++async fn stage_and_unstage_row_3(
++    committed: String,
++    on_disk: String,
++    cx: &mut gpui::TestAppContext,
++) -> [String; 2] {
++    init_test(cx);
++    let fs = FakeFs::new(cx.background_executor.clone());
++    fs.insert_tree(
++        path!("/dir"),
++        json!({ ".git": {}, "data.csv": on_disk.clone() }),
++    )
++    .await;
++    fs.set_head_and_index_for_repo(path!("/dir/.git").as_ref(), &[("data.csv", committed)]);
++    let repo = fs
++        .open_repo(path!("/dir/.git").as_ref(), Some("git".as_ref()))
++        .unwrap();
++    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
++    let buffer = project
++        .update(cx, |project, cx| {
++            project.open_local_buffer(path!("/dir/data.csv"), cx)
++        })
++        .await
++        .unwrap();
++    let diff = project
++        .update(cx, |project, cx| {
++            project.open_uncommitted_diff(buffer.clone(), cx)
++        })
++        .await
++        .unwrap();
++    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
++    let row_3 = snapshot.anchor_before(Point::new(2, 0))..snapshot.anchor_before(Point::new(3, 0));
++    let path = repo_path("data.csv");
++
++    project
++        .update(cx, |project, cx| {
++            let unstaged = diff.read(cx).secondary_diff().unwrap();
++            project.stage_hunks(buffer.clone(), unstaged, vec![row_3.clone()], cx)
++        })
++        .unwrap();
++    cx.run_until_parked();
++    let staged = repo.load_index_text(path.clone()).await.unwrap();
++
++    project
++        .update(cx, |project, cx| {
++            project.unstage_uncommitted_hunks(buffer, diff, vec![row_3], cx)
++        })
++        .unwrap();
++    cx.run_until_parked();
++    let unstaged = repo.load_index_text(path).await.unwrap();
++
++    assert_eq!(
++        fs.load(path!("/dir/data.csv").as_ref()).await.unwrap(),
++        on_disk
++    );
++    [staged, unstaged].map(|text| String::from_utf8(text).unwrap())
++}
++
++#[gpui::test]
++async fn test_staging_one_hunk_preserves_crlf(cx: &mut gpui::TestAppContext) {
++    let index = stage_and_unstage_row_3(table(&[], "\r\n"), table(&[3, 27], "\r\n"), cx).await;
++    assert_eq!(index, [table(&[3], "\r\n"), table(&[], "\r\n")]);
++}
++
++#[gpui::test]
++async fn test_staging_one_hunk_of_a_crlf_file_rewritten_with_lf(cx: &mut gpui::TestAppContext) {
++    let index = stage_and_unstage_row_3(table(&[], "\r\n"), table(&[3, 27], "\n"), cx).await;
++    assert_eq!(index, [table(&[3], "\r\n"), table(&[], "\r\n")]);
++}
++
++#[gpui::test]
++async fn test_staging_one_hunk_of_an_lf_file_rewritten_with_crlf(cx: &mut gpui::TestAppContext) {
++    let index = stage_and_unstage_row_3(table(&[], "\n"), table(&[3, 27], "\r\n"), cx).await;
++    assert_eq!(index, [table(&[3], "\n"), table(&[], "\n")]);
++}
+diff --git a/crates/project/tests/integration/project_tests.rs b/crates/project/tests/integration/project_tests.rs
+index 7671095..15c0819 100644
+--- a/crates/project/tests/integration/project_tests.rs
++++ b/crates/project/tests/integration/project_tests.rs
+@@ -5,6 +5,7 @@ mod bookmark_store;
+ mod color_extractor;
+ mod context_server_exit;
+ mod context_server_store;
++mod crlf_staging;
+ mod debugger;
+ mod dynamic_registration;
+ mod git_store;
+diff --git a/crates/remote_server/src/crlf_staging_tests.rs b/crates/remote_server/src/crlf_staging_tests.rs
+new file mode 100644
+index 0000000..f50a0ae
+--- /dev/null
++++ b/crates/remote_server/src/crlf_staging_tests.rs
+@@ -0,0 +1,74 @@
++//! Zeo: staging one change in a remote project leaves the line endings of the rest of the file
++//! alone. The text travels with `\n`; the machine that has the repository puts the endings back.
++
++use crate::remote_editing_tests::init_test;
++use fs::{FakeFs, Fs as _};
++use git::repository::repo_path;
++use gpui::TestAppContext;
++use language::Point;
++use pretty_assertions::assert_eq;
++use serde_json::json;
++use std::path::Path;
++use util::{path, rel_path::rel_path};
++
++#[gpui::test]
++async fn test_staging_one_hunk_of_a_remote_file_preserves_crlf(
++    cx: &mut TestAppContext,
++    server_cx: &mut TestAppContext,
++) {
++    let fs = FakeFs::new(server_cx.executor());
++    fs.insert_tree(
++        path!("/code"),
++        json!({
++            "project": { ".git": {}, "data.csv": "one\r\nTWO\r\nthree\r\nfour\r\nFIVE\r\n" }
++        }),
++    )
++    .await;
++    let dot_git = Path::new(path!("/code/project/.git"));
++    let committed = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n".to_string();
++    fs.set_head_and_index_for_repo(dot_git, &[("data.csv", committed)]);
++
++    let (project, _headless) = init_test(&fs, cx, server_cx).await;
++    let (worktree, _) = project
++        .update(cx, |project, cx| {
++            project.find_or_create_worktree(path!("/code/project"), true, cx)
++        })
++        .await
++        .unwrap();
++    let worktree_id = cx.update(|cx| worktree.read(cx).id());
++    cx.executor().run_until_parked();
++    let buffer = project
++        .update(cx, |project, cx| {
++            project.open_buffer((worktree_id, rel_path("data.csv")), cx)
++        })
++        .await
++        .unwrap();
++    let diff = project
++        .update(cx, |project, cx| {
++            project.open_uncommitted_diff(buffer.clone(), cx)
++        })
++        .await
++        .unwrap();
++
++    let second_line = buffer.read_with(cx, |buffer, _| {
++        buffer.anchor_before(Point::new(1, 0))..buffer.anchor_before(Point::new(2, 0))
++    });
++    project
++        .update(cx, |project, cx| {
++            let unstaged = diff.read(cx).secondary_diff().unwrap();
++            project.stage_hunks(buffer, unstaged, vec![second_line], cx)
++        })
++        .unwrap();
++    cx.executor().run_until_parked();
++
++    let index = fs
++        .open_repo(dot_git, None)
++        .unwrap()
++        .load_index_text(repo_path("data.csv"))
++        .await
++        .unwrap();
++    assert_eq!(
++        String::from_utf8(index).unwrap(),
++        "one\r\nTWO\r\nthree\r\nfour\r\nfive\r\n"
++    );
++}
+diff --git a/crates/remote_server/src/server.rs b/crates/remote_server/src/server.rs
+index 5d197f7..8edbfd8 100644
+--- a/crates/remote_server/src/server.rs
++++ b/crates/remote_server/src/server.rs
+@@ -4,6 +4,8 @@ mod global_skills;
+ mod headless_project;
+ mod tcp;
+ 
++#[cfg(test)]
++mod crlf_staging_tests;
+ #[cfg(test)]
+ mod remote_editing_tests;
+ 

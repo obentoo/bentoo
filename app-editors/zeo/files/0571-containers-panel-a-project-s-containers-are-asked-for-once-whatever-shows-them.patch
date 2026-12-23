@@ -1,0 +1,2415 @@
+From 16c6ebf7f91afb85361643f8d5eb28936dd84423 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 05:12:03 -0300
+Subject: [PATCH] containers_panel: a project's containers are asked for once,
+ whatever shows them
+
+The Containers panel (0489) kept what the engine answered in itself, and asked every 3 s. The agent
+panel is about to show the same containers in two more places (0572 and 0573), and three places that
+each ask would be three times the processes. So the state leaves the panel: `ProjectContainers` is
+one per open project, and it is what a place shows, starts, stops and restarts.
+
+- No place says when it comes and goes. Each says that it is being drawn, and a round is: ask the
+  engine, wait, ask to be drawn again. What nothing draws is not asked for again. So a closed panel
+  and a window the system does not draw cost nothing.
+- That also ends a waste of 0489: an open panel whose project went behind another one in the same
+  window is told nothing by the dock, and kept asking.
+- A place that only shows how many run asks every 10 s, one that lists them every 3 s as before.
+- An answer equal to the last one draws nothing.
+- An engine that says nothing for 15 s was "Docker answered with an error", and under it "Docker did
+  not answer in time". Only the second is true, so it is the headline, with nothing under it.
+
+The rest of what the operator sees and can do in the dock panel is the same; its tests now open and
+close it as its dock button does. The parts of a card (its state, its ports, its buttons) and the
+notice are functions the other places use too.
+
+Tests: `project_containers_tests`, and `does_not_ask_for_a_project_behind_another_one`.
+---
+
+diff --git a/crates/containers_panel/src/containers_panel.rs b/crates/containers_panel/src/containers_panel.rs
+index 457e72e..9d03bc7 100644
+--- a/crates/containers_panel/src/containers_panel.rs
++++ b/crates/containers_panel/src/containers_panel.rs
+@@ -13,7 +13,12 @@ mod log_lines;
+ mod notice;
+ mod open_log;
+ mod panel;
++mod parts;
++mod project_containers;
+ mod state_text;
++mod terminal;
++#[cfg(test)]
++mod test_support;
+ mod view;
+ 
+ pub use panel::{ContainersPanel, ToggleFocus, init};
+diff --git a/crates/containers_panel/src/dock.rs b/crates/containers_panel/src/dock.rs
+index 7d99d70..1f64914 100644
+--- a/crates/containers_panel/src/dock.rs
++++ b/crates/containers_panel/src/dock.rs
+@@ -61,8 +61,9 @@ impl Panel for ContainersPanel {
+         px(380.)
+     }
+ 
+-    fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
+-        (self.has_compose_file || !self.projects().is_empty()).then_some(IconName::Box)
++    fn icon(&self, _window: &Window, cx: &App) -> Option<IconName> {
++        let containers = self.containers.read(cx);
++        (containers.has_compose_file || !containers.projects().is_empty()).then_some(IconName::Box)
+     }
+ 
+     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+@@ -74,21 +75,16 @@ impl Panel for ContainersPanel {
+         ToggleFocus.boxed_clone()
+     }
+ 
+-    /// Off screen, nothing is asked of the engine and no log is read.
++    /// Off screen, no log is read. The list needs no word of it: what is not drawn is not asked.
+     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+         if self.active == active {
+             return;
+         }
+         self.active = active;
+         if active {
+-            self.engine = (self.choose_engine)(cx);
+-            self.start_polling(cx);
+             self.follow_log(cx);
+-        } else {
+-            self.poll = None;
+-            if let Some(log) = &mut self.log {
+-                log.follow = None;
+-            }
++        } else if let Some(log) = &mut self.log {
++            log.follow = None;
+         }
+     }
+ 
+diff --git a/crates/containers_panel/src/engine.rs b/crates/containers_panel/src/engine.rs
+index 3cfa6c7..3d91230 100644
+--- a/crates/containers_panel/src/engine.rs
++++ b/crates/containers_panel/src/engine.rs
+@@ -38,6 +38,8 @@ pub(crate) enum EngineError {
+     Denied {
+         socket: String,
+     },
++    /// It was asked, and said nothing for as long as it is waited for.
++    NoAnswer,
+     /// Anything else, in the engine's own words.
+     Other(String),
+ }
+diff --git a/crates/containers_panel/src/notice.rs b/crates/containers_panel/src/notice.rs
+index 21154b2..3156359 100644
+--- a/crates/containers_panel/src/notice.rs
++++ b/crates/containers_panel/src/notice.rs
+@@ -1,17 +1,19 @@
+-//! What the panel says when there are no cards: why, and the one thing that helps.
++//! What a place says when it has no cards to show: why, and the one thing that helps.
+ 
+-use gpui::{AnyElement, App, Context, IntoElement, ParentElement, Styled, div};
++use gpui::{AnyElement, App, Entity, IntoElement, ParentElement, Styled, WeakEntity, div};
+ use ui::prelude::*;
++use workspace::Workspace;
+ use zeo_i18n::t;
+ 
+ use crate::engine::EngineError;
+-use crate::panel::{ContainersPanel, Listing, MainFile};
++use crate::project_containers::{Listing, MainFile, ProjectContainers};
++use crate::terminal::show_in_terminal;
+ 
+ /// Why there are no cards, and what helps.
+ #[derive(Debug, PartialEq, Eq)]
+ pub(crate) struct Notice {
+     pub title: String,
+-    pub body: String,
++    pub body: Option<String>,
+     pub action: Option<NoticeAction>,
+ }
+ 
+@@ -21,13 +23,13 @@ pub(crate) enum NoticeAction {
+     ComposeUp,
+ }
+ 
+-impl ContainersPanel {
++impl ProjectContainers {
+     pub(crate) fn notice(&self, cx: &App) -> Option<Notice> {
+-        let engine = self.engine.name();
++        let engine = self.engine(cx);
+         if self.is_remote(cx) {
+             return Some(Notice {
+                 title: t!("containers-panel-remote"),
+-                body: t!("containers-panel-remote.detail"),
++                body: Some(t!("containers-panel-remote.detail")),
+                 action: None,
+             });
+         }
+@@ -38,12 +40,12 @@ impl ContainersPanel {
+                 return Some(match &self.main_file {
+                     Some(MainFile { shown, .. }) => Notice {
+                         title: t!("containers-panel-empty"),
+-                        body: t!("containers-panel-empty.found", file = shown.as_str()),
++                        body: Some(t!("containers-panel-empty.found", file = shown.as_str())),
+                         action: Some(NoticeAction::ComposeUp),
+                     },
+                     None => Notice {
+                         title: t!("containers-panel-empty"),
+-                        body: t!("containers-panel-empty.detail"),
++                        body: Some(t!("containers-panel-empty.detail")),
+                         action: None,
+                     },
+                 });
+@@ -51,21 +53,22 @@ impl ContainersPanel {
+             Listing::Failed(error) => error,
+         };
+         let title = match error {
+-            EngineError::Other(_) => t!("containers-panel-failed", engine = engine),
+-            _ => self.error_text(error),
++            EngineError::Other(_) => t!("containers-panel-failed", engine = engine.name()),
++            _ => self.error_text(error, cx),
+         };
+         let body = match error {
+-            EngineError::NotInstalled => {
+-                t!(
+-                    "containers-panel-not-installed.detail",
+-                    command = self.engine.program()
+-                )
+-            }
+-            EngineError::NotRunning => t!("containers-panel-not-running.detail"),
+-            EngineError::Denied { socket } => {
+-                t!("containers-panel-denied.detail", socket = socket.as_str())
+-            }
+-            EngineError::Other(reason) => reason.clone(),
++            EngineError::NotInstalled => Some(t!(
++                "containers-panel-not-installed.detail",
++                command = engine.program()
++            )),
++            EngineError::NotRunning => Some(t!("containers-panel-not-running.detail")),
++            EngineError::Denied { socket } => Some(t!(
++                "containers-panel-denied.detail",
++                socket = socket.as_str()
++            )),
++            // The title says all there is to say.
++            EngineError::NoAnswer => None,
++            EngineError::Other(reason) => Some(reason.clone()),
+         };
+         Some(Notice {
+             title,
+@@ -73,47 +76,58 @@ impl ContainersPanel {
+             action: Some(NoticeAction::TryAgain),
+         })
+     }
++}
+ 
+-    pub(crate) fn render_notice(&self, notice: Notice, cx: &mut Context<Self>) -> AnyElement {
+-        v_flex()
+-            .size_full()
+-            .items_center()
+-            .justify_center()
+-            .gap_1()
+-            .px_6()
+-            .child(
+-                Icon::new(IconName::Box)
+-                    .size(IconSize::Medium)
+-                    .color(Color::Muted),
++pub(crate) fn render_notice(
++    notice: Notice,
++    containers: &Entity<ProjectContainers>,
++    workspace: &WeakEntity<Workspace>,
++    cx: &App,
++) -> AnyElement {
++    v_flex()
++        .size_full()
++        .items_center()
++        .justify_center()
++        .gap_1()
++        .px_6()
++        .child(
++            Icon::new(IconName::Box)
++                .size(IconSize::Medium)
++                .color(Color::Muted),
++        )
++        .child(Label::new(notice.title).size(LabelSize::Small))
++        .children(notice.body.map(|body| {
++            div()
++                .text_center()
++                .child(Label::new(body).size(LabelSize::XSmall).color(Color::Muted))
++        }))
++        .children(notice.action.map(|action| {
++            let label = match action {
++                NoticeAction::TryAgain => t!("containers-panel-try-again"),
++                NoticeAction::ComposeUp => {
++                    t!(
++                        "containers-panel-compose-up",
++                        command = containers.read(cx).engine(cx).program()
++                    )
++                }
++            };
++            let containers = containers.clone();
++            let workspace = workspace.clone();
++            div().pt_1().child(
++                Button::new("containers-panel-notice-action", label)
++                    .label_size(LabelSize::Small)
++                    .style(ButtonStyle::Outlined)
++                    .on_click(move |_, window, cx| match action {
++                        NoticeAction::TryAgain => {
++                            containers.update(cx, |containers, cx| containers.ask_again(cx))
++                        }
++                        NoticeAction::ComposeUp => {
++                            if let Some(task) = containers.read(cx).compose_up(cx) {
++                                show_in_terminal(task, &workspace, window, cx);
++                            }
++                        }
++                    }),
+             )
+-            .child(Label::new(notice.title).size(LabelSize::Small))
+-            .child(
+-                div().text_center().child(
+-                    Label::new(notice.body)
+-                        .size(LabelSize::XSmall)
+-                        .color(Color::Muted),
+-                ),
+-            )
+-            .children(notice.action.map(|action| {
+-                let label = match action {
+-                    NoticeAction::TryAgain => t!("containers-panel-try-again"),
+-                    NoticeAction::ComposeUp => {
+-                        t!(
+-                            "containers-panel-compose-up",
+-                            command = self.engine.program()
+-                        )
+-                    }
+-                };
+-                div().pt_1().child(
+-                    Button::new("containers-panel-notice-action", label)
+-                        .label_size(LabelSize::Small)
+-                        .style(ButtonStyle::Outlined)
+-                        .on_click(cx.listener(move |this, _, window, cx| match action {
+-                            NoticeAction::TryAgain => this.start_polling(cx),
+-                            NoticeAction::ComposeUp => this.compose_up(window, cx),
+-                        })),
+-                )
+-            }))
+-            .into_any_element()
+-    }
++        }))
++        .into_any_element()
+ }
+diff --git a/crates/containers_panel/src/open_log.rs b/crates/containers_panel/src/open_log.rs
+index 5d667d9..617fc16 100644
+--- a/crates/containers_panel/src/open_log.rs
++++ b/crates/containers_panel/src/open_log.rs
+@@ -5,13 +5,13 @@ use std::time::Duration;
+ 
+ use futures::StreamExt as _;
+ use gpui::{Context, Task, UniformListScrollHandle, Window};
+-use task::{RevealTarget, SpawnInTerminal, TaskId};
+ use time::{OffsetDateTime, UtcOffset};
+-use zeo_i18n::t;
+ 
+ use crate::container::Container;
+ use crate::log_lines::LogLines;
+-use crate::panel::{ContainersPanel, REFRESH_EVERY};
++use crate::panel::ContainersPanel;
++use crate::project_containers::Shown;
++use crate::terminal::show_in_terminal;
+ 
+ /// The pause between two readings of a log, so a container that writes without end costs a few
+ /// frames a second and the engine waits.
+@@ -61,10 +61,31 @@ impl ContainersPanel {
+         cx.notify();
+     }
+ 
++    /// The open log's container as the engine now tells it, or the one that took its place.
++    pub(crate) fn keep_log_on_its_service(&mut self, cx: &mut Context<Self>) {
++        let Some(log) = &mut self.log else { return };
++        let containers = self.containers.read(cx);
++        let same = containers.all().find(|one| one.id == log.container.id);
++        if let Some(same) = same.cloned() {
++            log.container = same;
++            return;
++        }
++        let new = containers
++            .all()
++            .find(|one| one.is_same_service(&log.container));
++        if let Some(new) = new.cloned() {
++            // Replaced by `docker compose up`: go on with the new one's log.
++            log.container = new;
++            if self.active {
++                self.follow_log(cx);
++            }
++        }
++    }
++
+     /// Reads the open log until it is closed. A log ends when its container stops, so this waits
+     /// for the container to run again and goes on from the last line read.
+     pub(crate) fn follow_log(&mut self, cx: &mut Context<Self>) {
+-        let engine = self.engine.clone();
++        let engine = self.containers.read(cx).engine(cx);
+         let Some(log) = &mut self.log else { return };
+         let id = log.container.id.clone();
+         log.follow = Some(cx.spawn(async move |this, cx| {
+@@ -87,7 +108,9 @@ impl ContainersPanel {
+                     cx.background_executor().timer(LOG_PAUSE).await;
+                 }
+                 loop {
+-                    cx.background_executor().timer(REFRESH_EVERY).await;
++                    cx.background_executor()
++                        .timer(Shown::List.asked_every())
++                        .await;
+                     match this.read_with(cx, |this, _| {
+                         this.log.as_ref().is_some_and(|log| log.container.is_up())
+                     }) {
+@@ -117,16 +140,9 @@ impl ContainersPanel {
+         cx.notify();
+     }
+ 
+-    /// The same log in a terminal tab of the editor area: colours, search and the whole width.
+     pub(crate) fn open_log_in_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+         let Some(log) = &self.log else { return };
+-        let label = t!("containers-panel-logs", container = log.container.title());
+-        let id = &log.container.id;
+-        let task = SpawnInTerminal {
+-            id: TaskId(format!("containers-logs-{id}")),
+-            reveal_target: RevealTarget::Center,
+-            ..self.terminal_task(label, &format!("logs --follow --tail=1000 {id}"))
+-        };
+-        self.spawn_in_terminal(task, window, cx);
++        let task = self.containers.read(cx).log_tab(&log.container, cx);
++        show_in_terminal(task, &self.workspace, window, cx);
+     }
+ }
+diff --git a/crates/containers_panel/src/panel.rs b/crates/containers_panel/src/panel.rs
+index 3d6e92f..d856e0e 100644
+--- a/crates/containers_panel/src/panel.rs
++++ b/crates/containers_panel/src/panel.rs
+@@ -1,34 +1,21 @@
+-//! The panel's state: what the engine last answered, what is being done, the log being followed.
+-//! `view.rs` draws it.
+-
+-use std::path::PathBuf;
+-use std::rc::Rc;
+-use std::sync::Arc;
+-use std::time::Duration;
++//! The dock panel: its place, and the log open at its bottom. What it lists is
++//! `project_containers.rs`'s, shared with the other places; `view.rs` draws it.
+ 
+ use anyhow::Result;
+-use collections::HashMap;
+ use db::kvp::KeyValueStore;
+ use gpui::{
+-    App, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, FutureExt as _,
+-    PromptLevel, Subscription, Task, WeakEntity, Window, actions,
++    App, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Subscription, Task,
++    WeakEntity, actions,
+ };
+-use project::Project;
+-use task::{SpawnInTerminal, TaskId};
+-use ui::SharedString;
+ use util::ResultExt as _;
+ use workspace::{
+     Workspace,
+     dock::{DockPosition, Panel},
+ };
+-use zeo_i18n::t;
+ 
+-use crate::container::{
+-    ComposeProject, Container, is_compose_file, main_compose_file, projects_under,
+-};
+ use crate::dock::parse_dock_position;
+-use crate::engine::{Action, CommandLine, ContainerEngine, EngineError};
+ use crate::open_log::OpenLog;
++use crate::project_containers::ProjectContainers;
+ 
+ actions!(
+     containers_panel,
+@@ -38,10 +25,6 @@ actions!(
+     ]
+ );
+ 
+-/// How often the engine is asked while the panel is on screen. It is never asked otherwise.
+-pub(crate) const REFRESH_EVERY: Duration = Duration::from_secs(3);
+-/// An engine that hangs is reported instead of leaving an old list on screen.
+-const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+ /// Registers `ToggleFocus` on every workspace created from now on.
+ pub fn init(cx: &mut App) {
+     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+@@ -52,44 +35,15 @@ pub fn init(cx: &mut App) {
+     .detach();
+ }
+ 
+-/// Which engine to talk to, read again each time the panel comes on screen.
+-pub(crate) type ChooseEngine = Rc<dyn Fn(&App) -> Arc<dyn ContainerEngine>>;
+-
+-pub(crate) enum Listing {
+-    Loading,
+-    Ready(Vec<ComposeProject>),
+-    Failed(EngineError),
+-}
+-
+-/// The compose file `docker compose up` would be run for.
+-#[derive(Clone, Debug, PartialEq, Eq)]
+-pub(crate) struct MainFile {
+-    pub folder: PathBuf,
+-    /// Relative to the project, as the panel shows it.
+-    pub shown: String,
+-}
+-
+ pub struct ContainersPanel {
+     pub(crate) workspace: WeakEntity<Workspace>,
+-    project: Entity<Project>,
++    pub(crate) containers: Entity<ProjectContainers>,
+     pub(crate) focus_handle: FocusHandle,
+     pub(crate) position: DockPosition,
+-    pub(crate) choose_engine: ChooseEngine,
+-    pub(crate) engine: Arc<dyn ContainerEngine>,
+-    pub(crate) listing: Listing,
+-    /// Any compose file, whatever its name: the dock button is there for these projects.
+-    pub(crate) has_compose_file: bool,
+-    pub(crate) main_file: Option<MainFile>,
+-    /// What was asked of each container and has not been answered, by id.
+-    pub(crate) pending: HashMap<String, Action>,
+-    /// What the engine refused, by id, until the next click on that container.
+-    pub(crate) refusals: HashMap<String, SharedString>,
+     pub(crate) log: Option<OpenLog>,
+     pub(crate) active: bool,
+-    pub(crate) poll: Option<Task<()>>,
+-    find_files: Task<()>,
+     pub(crate) save_position: Task<()>,
+-    _subscriptions: Vec<Subscription>,
++    _containers_observation: Subscription,
+ }
+ 
+ impl ContainersPanel {
+@@ -110,380 +64,33 @@ impl ContainersPanel {
+                 .and_then(parse_dock_position)
+                 .unwrap_or(DockPosition::Right);
+             workspace.update_in(cx, |workspace, _window, cx| {
+-                let project = workspace.project().clone();
++                let containers = ProjectContainers::for_project(workspace.project(), cx);
+                 let workspace = cx.weak_entity();
+-                let choose_engine: ChooseEngine = Rc::new(|cx| {
+-                    Arc::new(if dev_container::use_podman(cx) {
+-                        CommandLine::Podman
+-                    } else {
+-                        CommandLine::Docker
+-                    })
+-                });
+-                cx.new(|cx| Self::new(workspace, project, position, choose_engine, cx))
++                cx.new(|cx| Self::new(workspace, containers, position, cx))
+             })
+         })
+     }
+ 
+     pub(crate) fn new(
+         workspace: WeakEntity<Workspace>,
+-        project: Entity<Project>,
++        containers: Entity<ProjectContainers>,
+         position: DockPosition,
+-        choose_engine: ChooseEngine,
+         cx: &mut Context<Self>,
+     ) -> Self {
+-        let subscription = cx.subscribe(&project, Self::handle_project_event);
+-        let mut this = Self {
++        let observation = cx.observe(&containers, |this, _, cx| {
++            this.keep_log_on_its_service(cx);
++            cx.notify();
++        });
++        Self {
+             workspace,
+-            project,
++            containers,
+             focus_handle: cx.focus_handle(),
+             position,
+-            engine: choose_engine(cx),
+-            choose_engine,
+-            listing: Listing::Loading,
+-            has_compose_file: false,
+-            main_file: None,
+-            pending: HashMap::default(),
+-            refusals: HashMap::default(),
+             log: None,
+             active: false,
+-            poll: None,
+-            find_files: Task::ready(()),
+             save_position: Task::ready(()),
+-            _subscriptions: vec![subscription],
+-        };
+-        this.look_for_compose_files(cx);
+-        this
+-    }
+-
+-    pub(crate) fn is_remote(&self, cx: &App) -> bool {
+-        !self.project.read(cx).is_local()
+-    }
+-
+-    fn handle_project_event(
+-        &mut self,
+-        _: Entity<Project>,
+-        event: &project::Event,
+-        cx: &mut Context<Self>,
+-    ) {
+-        match event {
+-            project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
+-                self.look_for_compose_files(cx);
+-                if self.active {
+-                    self.start_polling(cx);
+-                }
+-            }
+-            project::Event::WorktreeUpdatedEntries(_, changes)
+-                if changes
+-                    .iter()
+-                    .any(|(path, _, _)| path.file_name().is_some_and(is_compose_file)) =>
+-            {
+-                self.look_for_compose_files(cx);
+-            }
+-            _ => {}
+-        }
+-    }
+-
+-    fn look_for_compose_files(&mut self, cx: &mut Context<Self>) {
+-        if self.is_remote(cx) {
+-            return;
+-        }
+-        let snapshots: Vec<_> = self
+-            .project
+-            .read(cx)
+-            .visible_worktrees(cx)
+-            .map(|worktree| worktree.read(cx).snapshot())
+-            .collect();
+-        self.find_files = cx.spawn(async move |this, cx| {
+-            let (found, main_file) = cx
+-                .background_spawn(async move {
+-                    let mut found = false;
+-                    let mut main_file = None;
+-                    for snapshot in &snapshots {
+-                        let files: Vec<_> = snapshot
+-                            .files(false, 0)
+-                            .map(|entry| entry.path.as_std_path())
+-                            .filter(|path| {
+-                                path.file_name()
+-                                    .and_then(|name| name.to_str())
+-                                    .is_some_and(is_compose_file)
+-                            })
+-                            .collect();
+-                        found |= !files.is_empty();
+-                        if main_file.is_none()
+-                            && let Some(path) = main_compose_file(files)
+-                        {
+-                            let folder = path.parent().unwrap_or(path);
+-                            main_file = Some(MainFile {
+-                                folder: snapshot.abs_path().join(folder),
+-                                shown: path.to_string_lossy().into_owned(),
+-                            });
+-                        }
+-                    }
+-                    (found, main_file)
+-                })
+-                .await;
+-            this.update(cx, |this, cx| {
+-                this.has_compose_file = found;
+-                this.main_file = main_file;
+-                cx.notify();
+-            })
+-            .ok();
+-        });
+-    }
+-
+-    /// Asks the engine now, and then again every [`REFRESH_EVERY`]. Replaces the round under way.
+-    pub(crate) fn start_polling(&mut self, cx: &mut Context<Self>) {
+-        if self.is_remote(cx) {
+-            return;
+-        }
+-        let folders: Vec<PathBuf> = self
+-            .project
+-            .read(cx)
+-            .visible_worktrees(cx)
+-            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+-            .collect();
+-        let fs = self.project.read(cx).fs().clone();
+-        self.poll = Some(cx.spawn(async move |this, cx| {
+-            // Compose may have been started through a link to the folder, or from the folder it
+-            // points to: both spellings count.
+-            let mut roots = Vec::new();
+-            for folder in folders {
+-                if let Ok(real) = fs.canonicalize(&folder).await
+-                    && real != folder
+-                {
+-                    roots.push(real);
+-                }
+-                roots.push(folder);
+-            }
+-            loop {
+-                let Ok(engine) = this.read_with(cx, |this, _| this.engine.clone()) else {
+-                    return;
+-                };
+-                let answer = cx
+-                    .background_spawn(engine.list())
+-                    .with_timeout(ANSWER_WITHIN, cx.background_executor())
+-                    .await
+-                    .unwrap_or_else(|_| {
+-                        Err(EngineError::Other(t!(
+-                            "containers-panel-no-answer",
+-                            engine = engine.name()
+-                        )))
+-                    })
+-                    .map(|containers| projects_under(containers, &roots));
+-                if this
+-                    .update(cx, |this, cx| this.take_listing(answer, cx))
+-                    .is_err()
+-                {
+-                    return;
+-                }
+-                cx.background_executor().timer(REFRESH_EVERY).await;
+-            }
+-        }));
+-    }
+-
+-    fn take_listing(
+-        &mut self,
+-        answer: Result<Vec<ComposeProject>, EngineError>,
+-        cx: &mut Context<Self>,
+-    ) {
+-        match answer {
+-            Ok(projects) => {
+-                if let Some(log) = &mut self.log {
+-                    let known = || projects.iter().flat_map(|project| &project.containers);
+-                    if let Some(same) = known().find(|one| one.id == log.container.id) {
+-                        log.container = same.clone();
+-                    } else if let Some(new) =
+-                        known().find(|one| one.is_same_service(&log.container))
+-                    {
+-                        // Replaced by `docker compose up`: go on with the new one's log.
+-                        log.container = new.clone();
+-                        self.follow_log(cx);
+-                    }
+-                }
+-                let known = |id: &String| {
+-                    projects
+-                        .iter()
+-                        .flat_map(|project| &project.containers)
+-                        .any(|one| one.id == *id)
+-                };
+-                self.refusals.retain(|id, _| known(id));
+-                self.listing = Listing::Ready(projects);
+-            }
+-            Err(error) => {
+-                let changed = !matches!(&self.listing, Listing::Failed(known) if *known == error);
+-                if changed {
+-                    log::warn!(
+-                        "containers_panel event=list_failed engine={} error={error:?}",
+-                        self.engine.program()
+-                    );
+-                }
+-                self.listing = Listing::Failed(error);
+-            }
+-        }
+-        cx.notify();
+-    }
+-
+-    pub(crate) fn projects(&self) -> &[ComposeProject] {
+-        match &self.listing {
+-            Listing::Ready(projects) => projects,
+-            _ => &[],
+-        }
+-    }
+-
+-    /// Runs what the operator clicked, then asks the engine again.
+-    pub(crate) fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+-        let targets = self.targets(&action);
+-        if targets.is_empty() || targets.iter().any(|id| self.pending.contains_key(id)) {
+-            return;
+-        }
+-        for id in &targets {
+-            self.refusals.remove(id);
+-            self.pending.insert(id.clone(), action.clone());
+-        }
+-        cx.notify();
+-        let engine = self.engine.clone();
+-        let started = std::time::Instant::now();
+-        cx.spawn(async move |this, cx| {
+-            let answer = cx.background_spawn(engine.run(action.clone())).await;
+-            log::info!(
+-                "containers_panel event=action engine={} action={action:?} ok={} duration_ms={}",
+-                engine.program(),
+-                answer.is_ok(),
+-                started.elapsed().as_millis()
+-            );
+-            this.update(cx, |this, cx| {
+-                for id in &targets {
+-                    this.pending.remove(id);
+-                }
+-                if let Err(error) = answer {
+-                    log::warn!("containers_panel event=action_failed error={error:?}");
+-                    let reason: SharedString = this.error_text(&error).into();
+-                    // A whole project's refusal is said once, on its first container.
+-                    if let Some(first) = targets.first() {
+-                        this.refusals.insert(first.clone(), reason);
+-                    }
+-                }
+-                if this.active {
+-                    this.start_polling(cx);
+-                }
+-                cx.notify();
+-            })
+-            .ok();
+-        })
+-        // Not kept: closing the panel must not leave a stop half asked for.
+-        .detach();
+-    }
+-
+-    fn targets(&self, action: &Action) -> Vec<String> {
+-        match action {
+-            Action::Start(id) | Action::Stop(id) | Action::Restart(id) => vec![id.clone()],
+-            Action::StartAll(name) | Action::StopAll(name) => self
+-                .projects()
+-                .iter()
+-                .filter(|project| project.name == *name)
+-                .flat_map(|project| &project.containers)
+-                .filter(|one| !one.one_off && one.is_up() == matches!(action, Action::StopAll(_)))
+-                .map(|one| one.id.clone())
+-                .collect(),
+-        }
+-    }
+-
+-    /// The one action that asks first: it takes the whole project down in one click.
+-    pub(crate) fn confirm_stop_all(
+-        &mut self,
+-        project: String,
+-        window: &mut Window,
+-        cx: &mut Context<Self>,
+-    ) {
+-        let count = self.targets(&Action::StopAll(project.clone())).len();
+-        if count == 0 {
+-            return;
++            _containers_observation: observation,
+         }
+-        let answer = window.prompt(
+-            PromptLevel::Warning,
+-            &t!(
+-                "containers-panel-confirm-stop-all",
+-                project = project.as_str()
+-            ),
+-            Some(&t!(
+-                "containers-panel-confirm-stop-all.detail",
+-                count = count
+-            )),
+-            &[
+-                t!("containers-panel-stop-all").as_str(),
+-                t!("containers-panel-cancel").as_str(),
+-            ],
+-            cx,
+-        );
+-        cx.spawn(async move |this, cx| {
+-            if answer.await == Ok(0) {
+-                this.update(cx, |this, cx| this.run(Action::StopAll(project), cx))
+-                    .ok();
+-            }
+-        })
+-        .detach();
+-    }
+-
+-    pub(crate) fn error_text(&self, error: &EngineError) -> String {
+-        match error {
+-            EngineError::NotInstalled => {
+-                t!(
+-                    "containers-panel-not-installed",
+-                    engine = self.engine.name()
+-                )
+-            }
+-            EngineError::NotRunning => {
+-                t!("containers-panel-not-running", engine = self.engine.name())
+-            }
+-            EngineError::Denied { .. } => {
+-                t!("containers-panel-denied", engine = self.engine.name())
+-            }
+-            EngineError::Other(reason) => reason.clone(),
+-        }
+-    }
+-
+-    /// `docker compose up` where the operator can watch it. The file is not named: a shell reads
+-    /// this line, a project chooses its file names, and Compose finds this one by itself.
+-    pub(crate) fn compose_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+-        let Some(file) = self.main_file.clone() else {
+-            return;
+-        };
+-        let task = SpawnInTerminal {
+-            id: TaskId(format!("containers-up-{}", file.folder.display())),
+-            cwd: Some(file.folder),
+-            ..self.terminal_task(
+-                format!("{} compose up", self.engine.program()),
+-                "compose up --detach",
+-            )
+-        };
+-        self.spawn_in_terminal(task, window, cx);
+-    }
+-
+-    /// `arguments` go to a shell as they are, so they may hold fixed words and the engine's own
+-    /// hexadecimal ids, never a name out of a project or a label. Given as one line, because the
+-    /// terminal's summary shows the command without its separate arguments.
+-    pub(crate) fn terminal_task(&self, label: String, arguments: &str) -> SpawnInTerminal {
+-        SpawnInTerminal {
+-            full_label: label.clone(),
+-            label,
+-            command: Some(format!("{} {arguments}", self.engine.program())),
+-            show_summary: true,
+-            show_command: true,
+-            ..SpawnInTerminal::default()
+-        }
+-    }
+-
+-    pub(crate) fn spawn_in_terminal(
+-        &self,
+-        task: SpawnInTerminal,
+-        window: &mut Window,
+-        cx: &mut Context<Self>,
+-    ) {
+-        self.workspace
+-            .update(cx, |workspace, cx| {
+-                workspace.spawn_in_terminal(task, window, cx).detach();
+-            })
+-            .log_err();
+     }
+ }
+ 
+diff --git a/crates/containers_panel/src/panel_tests.rs b/crates/containers_panel/src/panel_tests.rs
+index 1ca314d..d120d06 100644
+--- a/crates/containers_panel/src/panel_tests.rs
++++ b/crates/containers_panel/src/panel_tests.rs
+@@ -1,82 +1,26 @@
+ use std::path::Path;
+-use std::sync::Mutex;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::rc::Rc;
++use std::sync::Arc;
+ 
+ use fs::{FakeFs, Fs as _};
+-use futures::{
+-    FutureExt as _, StreamExt as _,
+-    future::BoxFuture,
+-    stream::{self, BoxStream},
+-};
+-use gpui::{TestAppContext, VisualTestContext};
++use gpui::{Entity, TestAppContext, VisualTestContext, Window, WindowHandle};
++use project::Project;
+ use serde_json::{Value, json};
+-use time::OffsetDateTime;
+-use workspace::{AppState, MultiWorkspace, dock::PanelHandle as _};
++use workspace::{AppState, MultiWorkspace, Workspace, dock::PanelHandle as _};
+ 
+ use super::*;
+-use crate::container::parse_inspect;
++use crate::container::Container;
++use crate::engine::{Action, EngineError};
+ use crate::notice::{Notice, NoticeAction};
+-
+-/// Stands in for Docker: answers `list` with `containers` or `error`, and records every action.
+-#[derive(Default)]
+-struct FakeEngine {
+-    containers: Mutex<Vec<Container>>,
+-    error: Mutex<Option<EngineError>>,
+-    refusal: Mutex<Option<EngineError>>,
+-    actions: Mutex<Vec<Action>>,
+-    log: Mutex<Vec<String>>,
+-    lists: AtomicUsize,
+-    follows: Mutex<Vec<(String, bool)>>,
+-}
+-
+-impl ContainerEngine for FakeEngine {
+-    fn name(&self) -> &'static str {
+-        "Docker"
+-    }
+-
+-    fn program(&self) -> &'static str {
+-        "docker"
+-    }
+-
+-    fn list(&self) -> BoxFuture<'static, Result<Vec<Container>, EngineError>> {
+-        self.lists.fetch_add(1, Ordering::SeqCst);
+-        let answer = match self.error.lock().unwrap().clone() {
+-            Some(error) => Err(error),
+-            None => Ok(self.containers.lock().unwrap().clone()),
+-        };
+-        async move { answer }.boxed()
+-    }
+-
+-    fn run(&self, action: Action) -> BoxFuture<'static, Result<(), EngineError>> {
+-        self.actions.lock().unwrap().push(action);
+-        let answer = self.refusal.lock().unwrap().clone().map_or(Ok(()), Err);
+-        async move { answer }.boxed()
+-    }
+-
+-    fn follow_logs(&self, id: String, since: Option<OffsetDateTime>) -> BoxStream<'static, String> {
+-        self.follows.lock().unwrap().push((id, since.is_some()));
+-        stream::iter(self.log.lock().unwrap().clone()).boxed()
+-    }
+-}
+-
+-fn container(id: &str, service: &str, status: &str, folder: &str) -> Container {
+-    let entry: Value = json!([{
+-        "Id": id,
+-        "State": { "Status": status },
+-        "Config": { "Image": "x", "Labels": {
+-            "com.docker.compose.project": "shop",
+-            "com.docker.compose.service": service,
+-            "com.docker.compose.project.working_dir": folder,
+-        } }
+-    }]);
+-    parse_inspect(entry.to_string().as_bytes())
+-        .expect("an array")
+-        .remove(0)
+-}
++use crate::project_containers::Shown;
++use crate::test_support::{FakeEngine, container};
+ 
+ struct Rig {
+     engine: Arc<FakeEngine>,
+     fs: Arc<FakeFs>,
++    window: WindowHandle<MultiWorkspace>,
++    workspace: Entity<Workspace>,
++    containers: Entity<ProjectContainers>,
+     panel: Entity<ContainersPanel>,
+     cx: VisualTestContext,
+ }
+@@ -98,14 +42,14 @@ async fn rig(cx: &mut TestAppContext, tree: Value) -> Rig {
+         .expect("the window holds a workspace");
+     let mut cx = VisualTestContext::from_window(window.into(), cx);
+     let engine = Arc::new(FakeEngine::default());
+-    let choose: ChooseEngine = Rc::new({
++    let containers = cx.new(|cx| {
+         let engine = engine.clone();
+-        move |_| engine.clone()
++        ProjectContainers::new(project, Rc::new(move |_| engine.clone()), cx)
+     });
+     let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+         let weak = cx.weak_entity();
+-        let panel =
+-            cx.new(|cx| ContainersPanel::new(weak, project, DockPosition::Right, choose, cx));
++        let containers = containers.clone();
++        let panel = cx.new(|cx| ContainersPanel::new(weak, containers, DockPosition::Right, cx));
+         workspace.add_panel(panel.clone(), window, cx);
+         panel
+     });
+@@ -113,6 +57,9 @@ async fn rig(cx: &mut TestAppContext, tree: Value) -> Rig {
+     Rig {
+         engine,
+         fs,
++        window,
++        workspace,
++        containers,
+         panel,
+         cx,
+     }
+@@ -123,15 +70,22 @@ impl Rig {
+         *self.engine.containers.lock().unwrap() = containers;
+     }
+ 
+-    fn show(&mut self, active: bool) {
+-        self.panel.update_in(&mut self.cx, |panel, window, cx| {
+-            panel.set_active(active, window, cx)
+-        });
++    /// Opens or closes the panel, as its dock button does.
++    fn show(&mut self, shown: bool) {
++        self.workspace
++            .update_in(&mut self.cx, |workspace, window, cx| {
++                if shown {
++                    workspace.open_panel::<ContainersPanel>(window, cx);
++                } else {
++                    workspace.close_panel::<ContainersPanel>(window, cx);
++                }
++            });
+         self.cx.run_until_parked();
+     }
+ 
+     fn wait(&mut self) {
+-        self.cx.executor().advance_clock(REFRESH_EVERY * 2);
++        let two_rounds = Shown::List.asked_every() * 2;
++        self.cx.executor().advance_clock(two_rounds);
+         self.cx.run_until_parked();
+     }
+ 
+@@ -144,14 +98,18 @@ impl Rig {
+         result
+     }
+ 
++    fn update_containers<R>(
++        &mut self,
++        change: impl FnOnce(&mut ProjectContainers, &mut Window, &mut Context<ProjectContainers>) -> R,
++    ) -> R {
++        let result = self.containers.update_in(&mut self.cx, change);
++        self.cx.run_until_parked();
++        result
++    }
++
+     fn services(&mut self) -> Vec<String> {
+-        self.panel.read_with(&self.cx, |panel, _| {
+-            panel
+-                .projects()
+-                .iter()
+-                .flat_map(|project| &project.containers)
+-                .map(|one| one.service.clone())
+-                .collect()
++        self.containers.read_with(&self.cx, |containers, _| {
++            containers.all().map(|one| one.service.clone()).collect()
+         })
+     }
+ 
+@@ -160,11 +118,12 @@ impl Rig {
+     }
+ 
+     fn lists(&self) -> usize {
+-        self.engine.lists.load(Ordering::SeqCst)
++        self.engine.lists()
+     }
+ 
+     fn notice(&mut self) -> Option<Notice> {
+-        self.panel.read_with(&self.cx, |panel, cx| panel.notice(cx))
++        self.containers
++            .read_with(&self.cx, |containers, cx| containers.notice(cx))
+     }
+ 
+     fn icon(&mut self) -> Option<ui::IconName> {
+@@ -222,6 +181,32 @@ async fn asks_the_engine_only_while_on_screen(cx: &mut TestAppContext) {
+     assert_eq!(rig.lists(), seen, "closed, no longer asked");
+ }
+ 
++/// Nothing tells the panel that another project took over its window: it is only not drawn.
++#[gpui::test]
++async fn does_not_ask_for_a_project_behind_another_one(cx: &mut TestAppContext) {
++    let mut rig = rig(cx, json!({ "compose.yaml": "" })).await;
++    rig.show(true);
++    let other = Project::test(rig.fs.clone(), [Path::new("/work")], &mut rig.cx).await;
++    rig.window
++        .update(&mut rig.cx, |multi, window, cx| {
++            multi.test_add_workspace(other, window, cx);
++        })
++        .expect("the window is open");
++    rig.cx.run_until_parked();
++    let seen = rig.lists();
++    rig.wait();
++    assert_eq!(rig.lists(), seen);
++
++    let workspace = rig.workspace.clone();
++    rig.window
++        .update(&mut rig.cx, |multi, window, cx| {
++            multi.activate(workspace, None, window, cx);
++        })
++        .expect("the window is open");
++    rig.cx.run_until_parked();
++    assert!(rig.lists() > seen, "back on screen");
++}
++
+ #[gpui::test]
+ async fn the_dock_button_is_there_for_projects_with_containers(cx: &mut TestAppContext) {
+     let mut rig = rig(cx, json!({ "src": { "main.rs": "" } })).await;
+@@ -239,14 +224,14 @@ async fn one_click_acts_once_and_then_asks_again(cx: &mut TestAppContext) {
+     rig.answer(vec![container("a1", "web", "running", "/work/shop")]);
+     rig.show(true);
+     let before = rig.lists();
+-    rig.update(|panel, _, cx| {
+-        panel.run(Action::Stop("a1".into()), cx);
+-        assert!(panel.pending.contains_key("a1"));
+-        panel.run(Action::Restart("a1".into()), cx);
++    rig.update_containers(|containers, _, cx| {
++        containers.run(Action::Stop("a1".into()), cx);
++        assert!(containers.pending.contains_key("a1"));
++        containers.run(Action::Restart("a1".into()), cx);
+     });
+     assert_eq!(rig.actions(), [Action::Stop("a1".into())]);
+     assert!(rig.lists() > before);
+-    rig.update(|panel, _, _| assert!(panel.pending.is_empty()));
++    rig.update_containers(|containers, _, _| assert!(containers.pending.is_empty()));
+ }
+ 
+ #[gpui::test]
+@@ -256,14 +241,17 @@ async fn a_refusal_stays_on_the_card_until_the_next_click(cx: &mut TestAppContex
+     rig.show(true);
+     *rig.engine.refusal.lock().unwrap() =
+         Some(EngineError::Other("port is already allocated".into()));
+-    rig.update(|panel, _, cx| panel.run(Action::Start("a1".into()), cx));
++    rig.update_containers(|containers, _, cx| containers.run(Action::Start("a1".into()), cx));
+     rig.wait();
+-    rig.update(|panel, _, _| {
+-        assert_eq!(panel.refusals["a1"].as_ref(), "port is already allocated")
++    rig.update_containers(|containers, _, _| {
++        assert_eq!(
++            containers.refusals["a1"].as_ref(),
++            "port is already allocated"
++        )
+     });
+     *rig.engine.refusal.lock().unwrap() = None;
+-    rig.update(|panel, _, cx| panel.run(Action::Start("a1".into()), cx));
+-    rig.update(|panel, _, _| assert!(panel.refusals.is_empty()));
++    rig.update_containers(|containers, _, cx| containers.run(Action::Start("a1".into()), cx));
++    rig.update_containers(|containers, _, _| assert!(containers.refusals.is_empty()));
+ }
+ 
+ #[gpui::test]
+@@ -274,17 +262,21 @@ async fn only_stopping_everything_asks_first(cx: &mut TestAppContext) {
+         container("b2", "db", "exited", "/work/shop"),
+     ]);
+     rig.show(true);
+-    rig.update(|panel, window, cx| panel.confirm_stop_all("shop".into(), window, cx));
++    rig.update_containers(|containers, window, cx| {
++        containers.confirm_stop_all("shop".into(), window, cx)
++    });
+     assert!(rig.cx.has_pending_prompt());
+     assert!(rig.actions().is_empty(), "nothing before the answer");
+     rig.cx.simulate_prompt_answer("Cancel");
+     rig.cx.run_until_parked();
+     assert!(rig.actions().is_empty(), "cancelled");
+-    rig.update(|panel, window, cx| panel.confirm_stop_all("shop".into(), window, cx));
++    rig.update_containers(|containers, window, cx| {
++        containers.confirm_stop_all("shop".into(), window, cx)
++    });
+     rig.cx.simulate_prompt_answer("Stop All");
+     rig.cx.run_until_parked();
+     assert_eq!(rig.actions(), [Action::StopAll("shop".into())]);
+-    rig.update(|panel, _, cx| panel.run(Action::StartAll("shop".into()), cx));
++    rig.update_containers(|containers, _, cx| containers.run(Action::StartAll("shop".into()), cx));
+     assert!(!rig.cx.has_pending_prompt());
+     assert_eq!(rig.actions().len(), 2);
+ }
+@@ -295,25 +287,34 @@ async fn says_why_there_is_nothing_to_list(cx: &mut TestAppContext) {
+     rig.show(true);
+     let notice = rig.notice().expect("no containers");
+     assert_eq!(notice.action, Some(NoticeAction::ComposeUp));
+-    assert!(notice.body.contains("docker/compose.yaml"), "{notice:?}");
+-    for (error, title) in [
+-        (EngineError::NotRunning, "Docker is not running"),
+-        (EngineError::NotInstalled, "Docker is not installed"),
++    let body = notice.body.expect("what helps");
++    assert!(body.contains("docker/compose.yaml"), "{body}");
++    for (error, title, has_more_to_say) in [
++        (EngineError::NotRunning, "Docker is not running", true),
++        (EngineError::NotInstalled, "Docker is not installed", true),
+         (
+             EngineError::Denied {
+                 socket: "/run/d.sock".into(),
+             },
+             "Docker did not let Zeo in",
++            true,
++        ),
++        (
++            EngineError::NoAnswer,
++            "Docker did not answer in time",
++            false,
+         ),
+         (
+             EngineError::Other("boom".into()),
+             "Docker answered with an error",
++            true,
+         ),
+     ] {
+         *rig.engine.error.lock().unwrap() = Some(error);
+         rig.wait();
+         let notice = rig.notice().expect("an error");
+         assert_eq!(notice.title, title);
++        assert_eq!(notice.body.is_some(), has_more_to_say, "{title}");
+         assert_eq!(notice.action, Some(NoticeAction::TryAgain));
+     }
+     *rig.engine.error.lock().unwrap() = None;
+@@ -366,12 +367,21 @@ async fn follows_a_log_across_a_restart_and_a_new_container(cx: &mut TestAppCont
+ #[gpui::test]
+ async fn a_shell_reads_only_fixed_words(cx: &mut TestAppContext) {
+     let mut rig = rig(cx, json!({ "$(touch pwned)": { "compose.yaml": "" } })).await;
+-    rig.update(|panel, _, _| {
+-        let folder = &panel.main_file.as_ref().expect("found").folder;
+-        assert_eq!(folder, Path::new("/work/shop/$(touch pwned)"));
+-        let task = panel.terminal_task("label $(x)".into(), "compose up --detach");
++    rig.update_containers(|containers, _, cx| {
++        let task = containers.compose_up(cx).expect("a file was found");
++        assert_eq!(
++            task.cwd.as_deref(),
++            Some(Path::new("/work/shop/$(touch pwned)"))
++        );
+         assert_eq!(task.command.as_deref(), Some("docker compose up --detach"));
+         assert!(task.args.is_empty());
++        let named = container("a1", "$(touch pwned)", "running", "/work/shop");
++        let task = containers.log_tab(&named, cx);
++        assert_eq!(
++            task.command.as_deref(),
++            Some("docker logs --follow --tail=1000 a1")
++        );
++        assert!(task.args.is_empty());
+     });
+ }
+ 
+@@ -383,10 +393,12 @@ async fn a_reason_the_container_keeps_is_said_once(cx: &mut TestAppContext) {
+     rig.answer(vec![db.clone(), web.clone()]);
+     rig.show(true);
+     *rig.engine.refusal.lock().unwrap() = Some(EngineError::Other("port in use".into()));
+-    rig.update(|panel, _, cx| panel.run(Action::StartAll("shop".into()), cx));
+-    rig.update(|panel, _, _| assert_eq!(panel.refusal(&db).as_deref(), Some("port in use")));
++    rig.update_containers(|containers, _, cx| containers.run(Action::StartAll("shop".into()), cx));
++    rig.update_containers(|containers, _, _| {
++        assert_eq!(containers.refusal(&db).as_deref(), Some("port in use"))
++    });
+     web.start_error = Some("port in use".into());
+     rig.answer(vec![db.clone(), web]);
+     rig.wait();
+-    rig.update(|panel, _, _| assert_eq!(panel.refusal(&db), None));
++    rig.update_containers(|containers, _, _| assert_eq!(containers.refusal(&db), None));
+ }
+diff --git a/crates/containers_panel/src/parts.rs b/crates/containers_panel/src/parts.rs
+new file mode 100644
+index 0000000..11e5482
+--- /dev/null
++++ b/crates/containers_panel/src/parts.rs
+@@ -0,0 +1,98 @@
++//! What every place that shows a container draws the same way.
++
++use gpui::{App, ElementId, Entity};
++use time::OffsetDateTime;
++use ui::{Tooltip, prelude::*};
++use zeo_i18n::t;
++
++use crate::container::Container;
++use crate::engine::Action;
++use crate::project_containers::ProjectContainers;
++use crate::state_text::{pending_text, state_color, state_text};
++
++pub(crate) fn icon_button(id: impl Into<ElementId>, icon: IconName, tooltip: String) -> IconButton {
++    IconButton::new(id, icon)
++        .icon_size(IconSize::Small)
++        .icon_color(Color::Muted)
++        .aria_label(tooltip.clone())
++        .tooltip(Tooltip::text(tooltip))
++}
++
++/// What is being done to a container, or its state.
++pub(crate) fn state_label(one: &Container, containers: &ProjectContainers) -> Label {
++    let pending = containers.pending.get(&one.id);
++    let color = if pending.is_none() && state_color(one) == Color::Warning {
++        Color::Warning
++    } else {
++        Color::Muted
++    };
++    Label::new(match pending {
++        Some(action) => pending_text(action),
++        None => state_text(one, OffsetDateTime::now_utc()),
++    })
++    .size(LabelSize::XSmall)
++    .color(color)
++}
++
++/// The published ports: a click opens the browser.
++pub(crate) fn port_buttons(one: &Container) -> impl Iterator<Item = Button> {
++    one.ports.iter().map(|port| {
++        let url = port.url();
++        Button::new(
++            SharedString::from(format!(
++                "container-port-{}-{}-{}",
++                one.id, port.host, port.number
++            )),
++            format!(":{}", port.number),
++        )
++        .label_size(LabelSize::XSmall)
++        .color(Color::Accent)
++        .tooltip(Tooltip::text(t!(
++            "containers-panel-open-port",
++            url = url.as_str()
++        )))
++        .on_click(move |_, _, cx| cx.open_url(&url))
++    })
++}
++
++/// Restart and stop for a container that is up, start for one that is not.
++pub(crate) fn action_buttons(
++    one: &Container,
++    containers: &Entity<ProjectContainers>,
++    cx: &App,
++) -> Vec<IconButton> {
++    let busy = containers.read(cx).pending.contains_key(&one.id);
++    let button = |name: &str, icon, text, action: Action| {
++        let containers = containers.clone();
++        let id = SharedString::from(format!("container-{name}-{}", one.id));
++        icon_button(id, icon, text)
++            .disabled(busy)
++            .on_click(move |_, _, cx| {
++                containers.update(cx, |containers, cx| containers.run(action.clone(), cx))
++            })
++    };
++    let id = one.id.clone();
++    if one.is_up() {
++        vec![
++            button(
++                "restart",
++                IconName::RotateCw,
++                t!("containers-panel-restart"),
++                Action::Restart(id.clone()),
++            ),
++            button(
++                "stop",
++                IconName::Stop,
++                t!("containers-panel-stop"),
++                Action::Stop(id),
++            ),
++        ]
++    } else {
++        vec![button(
++            "start",
++            IconName::PlayOutlined,
++            t!("containers-panel-start"),
++            Action::Start(id),
++        )]
++    }
++}
+diff --git a/crates/containers_panel/src/project_containers.rs b/crates/containers_panel/src/project_containers.rs
+new file mode 100644
+index 0000000..7ca746d
+--- /dev/null
++++ b/crates/containers_panel/src/project_containers.rs
+@@ -0,0 +1,434 @@
++//! What is known of an open project's containers, kept once for every place that shows them.
++//!
++//! No place says when it comes and goes. Each says that it is being drawn
++//! ([`ProjectContainers::on_screen`]), and a round is: ask the engine, wait, ask to be drawn again.
++//! What nothing draws is not asked for again. So a closed panel, a project behind another one in
++//! its window and a window the system does not draw cost nothing, and two places cost what one does.
++
++use std::path::PathBuf;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::time::Duration;
++
++use collections::HashMap;
++use gpui::{
++    App, AppContext as _, Context, Entity, EntityId, FutureExt as _, Global, PromptLevel,
++    Subscription, Task, WeakEntity, Window,
++};
++use project::Project;
++use ui::SharedString;
++use zeo_i18n::t;
++
++use crate::container::{
++    ComposeProject, Container, is_compose_file, main_compose_file, projects_under,
++};
++use crate::engine::{Action, CommandLine, ContainerEngine, EngineError};
++
++/// An engine that hangs is reported instead of leaving an old list on screen.
++const ANSWER_WITHIN: Duration = Duration::from_secs(15);
++
++/// What a place shows, and so how often the engine is asked while it is on screen.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) enum Shown {
++    /// How many run: it stays on screen all day.
++    Count,
++    /// Each container and its state.
++    List,
++}
++
++impl Shown {
++    pub fn asked_every(self) -> Duration {
++        match self {
++            Shown::Count => Duration::from_secs(10),
++            Shown::List => Duration::from_secs(3),
++        }
++    }
++}
++
++/// Which engine to talk to, read again each time it is talked to.
++pub(crate) type ChooseEngine = Rc<dyn Fn(&App) -> Arc<dyn ContainerEngine>>;
++
++#[derive(Debug, PartialEq)]
++pub(crate) enum Listing {
++    Loading,
++    Ready(Vec<ComposeProject>),
++    Failed(EngineError),
++}
++
++/// The compose file `docker compose up` would be run for.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct MainFile {
++    pub folder: PathBuf,
++    /// Relative to the project, as it is shown.
++    pub shown: String,
++}
++
++/// One question to the engine, and the wait after its answer.
++struct Round {
++    shown: Shown,
++    _task: Task<()>,
++}
++
++pub struct ProjectContainers {
++    project: Entity<Project>,
++    pub(crate) choose_engine: ChooseEngine,
++    pub(crate) listing: Listing,
++    /// Any compose file, whatever its name.
++    pub(crate) has_compose_file: bool,
++    pub(crate) main_file: Option<MainFile>,
++    /// What was asked of each container and has not been answered, by id.
++    pub(crate) pending: HashMap<String, Action>,
++    /// What the engine refused, by id, until the next click on that container.
++    pub(crate) refusals: HashMap<String, SharedString>,
++    round: Option<Round>,
++    find_files: Task<()>,
++    _project_events: Subscription,
++}
++
++#[derive(Default)]
++struct KnownProjects(HashMap<EntityId, WeakEntity<ProjectContainers>>);
++
++impl Global for KnownProjects {}
++
++impl ProjectContainers {
++    /// The one state of `project`'s containers. It lives as long as a place that shows it.
++    pub fn for_project(project: &Entity<Project>, cx: &mut App) -> Entity<Self> {
++        let id = project.entity_id();
++        let known = &cx.default_global::<KnownProjects>().0;
++        if let Some(containers) = known.get(&id).and_then(WeakEntity::upgrade) {
++            return containers;
++        }
++        let choose_engine: ChooseEngine = Rc::new(|cx| {
++            Arc::new(if dev_container::use_podman(cx) {
++                CommandLine::Podman
++            } else {
++                CommandLine::Docker
++            })
++        });
++        let containers = cx.new(|cx| Self::new(project.clone(), choose_engine, cx));
++        let known = &mut cx.default_global::<KnownProjects>().0;
++        known.retain(|_, containers| containers.upgrade().is_some());
++        known.insert(id, containers.downgrade());
++        containers
++    }
++
++    pub(crate) fn new(
++        project: Entity<Project>,
++        choose_engine: ChooseEngine,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let project_events = cx.subscribe(&project, Self::handle_project_event);
++        let mut this = Self {
++            project,
++            choose_engine,
++            listing: Listing::Loading,
++            has_compose_file: false,
++            main_file: None,
++            pending: HashMap::default(),
++            refusals: HashMap::default(),
++            round: None,
++            find_files: Task::ready(()),
++            _project_events: project_events,
++        };
++        this.look_for_compose_files(cx);
++        this
++    }
++
++    pub(crate) fn engine(&self, cx: &App) -> Arc<dyn ContainerEngine> {
++        (self.choose_engine)(cx)
++    }
++
++    pub(crate) fn is_remote(&self, cx: &App) -> bool {
++        !self.project.read(cx).is_local()
++    }
++
++    pub(crate) fn projects(&self) -> &[ComposeProject] {
++        match &self.listing {
++            Listing::Ready(projects) => projects,
++            _ => &[],
++        }
++    }
++
++    pub(crate) fn all(&self) -> impl Iterator<Item = &Container> {
++        self.projects()
++            .iter()
++            .flat_map(|project| &project.containers)
++    }
++
++    fn handle_project_event(
++        &mut self,
++        _: Entity<Project>,
++        event: &project::Event,
++        cx: &mut Context<Self>,
++    ) {
++        match event {
++            project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
++                self.look_for_compose_files(cx);
++                self.ask_again(cx);
++            }
++            project::Event::WorktreeUpdatedEntries(_, changes)
++                if changes
++                    .iter()
++                    .any(|(path, _, _)| path.file_name().is_some_and(is_compose_file)) =>
++            {
++                self.look_for_compose_files(cx);
++            }
++            _ => {}
++        }
++    }
++
++    fn look_for_compose_files(&mut self, cx: &mut Context<Self>) {
++        if self.is_remote(cx) {
++            return;
++        }
++        let snapshots: Vec<_> = self
++            .project
++            .read(cx)
++            .visible_worktrees(cx)
++            .map(|worktree| worktree.read(cx).snapshot())
++            .collect();
++        self.find_files = cx.spawn(async move |this, cx| {
++            let (found, main_file) = cx
++                .background_spawn(async move {
++                    let mut found = false;
++                    let mut main_file = None;
++                    for snapshot in &snapshots {
++                        let files: Vec<_> = snapshot
++                            .files(false, 0)
++                            .map(|entry| entry.path.as_std_path())
++                            .filter(|path| {
++                                path.file_name()
++                                    .and_then(|name| name.to_str())
++                                    .is_some_and(is_compose_file)
++                            })
++                            .collect();
++                        found |= !files.is_empty();
++                        if main_file.is_none()
++                            && let Some(path) = main_compose_file(files)
++                        {
++                            let folder = path.parent().unwrap_or(path);
++                            main_file = Some(MainFile {
++                                folder: snapshot.abs_path().join(folder),
++                                shown: path.to_string_lossy().into_owned(),
++                            });
++                        }
++                    }
++                    (found, main_file)
++                })
++                .await;
++            this.update(cx, |this, cx| {
++                this.has_compose_file = found;
++                this.main_file = main_file;
++                cx.notify();
++            })
++            .ok();
++        });
++    }
++
++    /// Said by whatever shows the containers, each time it is drawn.
++    pub(crate) fn on_screen(&mut self, shown: Shown, cx: &mut Context<Self>) {
++        // A list that opens does not wait for the slower round of a count.
++        if self.round.as_ref().is_none_or(|round| round.shown < shown) {
++            self.ask(shown, cx);
++        }
++    }
++
++    /// Asks before the round under way is over: something happened since it asked. With no round
++    /// nothing is on screen, and the next place that is drawn asks.
++    pub(crate) fn ask_again(&mut self, cx: &mut Context<Self>) {
++        if let Some(round) = &self.round {
++            self.ask(round.shown, cx);
++        }
++    }
++
++    fn ask(&mut self, shown: Shown, cx: &mut Context<Self>) {
++        if self.is_remote(cx) {
++            return;
++        }
++        let project = self.project.read(cx);
++        let folders: Vec<PathBuf> = project
++            .visible_worktrees(cx)
++            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
++            .collect();
++        let fs = project.fs().clone();
++        let engine = self.engine(cx);
++        let task = cx.spawn(async move |this, cx| {
++            // Compose may have been started through a link to the folder, or from the folder it
++            // points to: both spellings count.
++            let mut roots = Vec::new();
++            for folder in folders {
++                if let Ok(real) = fs.canonicalize(&folder).await
++                    && real != folder
++                {
++                    roots.push(real);
++                }
++                roots.push(folder);
++            }
++            let answer = cx
++                .background_spawn(engine.list())
++                .with_timeout(ANSWER_WITHIN, cx.background_executor())
++                .await
++                .unwrap_or(Err(EngineError::NoAnswer))
++                .map(|containers| projects_under(containers, &roots));
++            let known = this.update(cx, |this, cx| this.take_listing(answer, cx));
++            if known.is_err() {
++                return;
++            }
++            cx.background_executor().timer(shown.asked_every()).await;
++            // Whatever still shows the containers is drawn again, and that asks again.
++            this.update(cx, |this, cx| {
++                this.round = None;
++                cx.notify();
++            })
++            .ok();
++        });
++        self.round = Some(Round { shown, _task: task });
++    }
++
++    fn take_listing(
++        &mut self,
++        answer: Result<Vec<ComposeProject>, EngineError>,
++        cx: &mut Context<Self>,
++    ) {
++        let listing = match answer {
++            Ok(projects) => Listing::Ready(projects),
++            Err(error) => Listing::Failed(error),
++        };
++        if self.listing == listing {
++            return;
++        }
++        if let Listing::Failed(error) = &listing {
++            log::warn!(
++                "containers_panel event=list_failed engine={} error={error:?}",
++                self.engine(cx).program()
++            );
++        }
++        self.listing = listing;
++        if let Listing::Ready(projects) = &self.listing {
++            self.refusals.retain(|id, _| {
++                projects
++                    .iter()
++                    .flat_map(|project| &project.containers)
++                    .any(|one| one.id == *id)
++            });
++        }
++        cx.notify();
++    }
++
++    /// Runs what the operator clicked, then asks the engine again.
++    pub(crate) fn run(&mut self, action: Action, cx: &mut Context<Self>) {
++        let targets = self.targets(&action);
++        if targets.is_empty() || targets.iter().any(|id| self.pending.contains_key(id)) {
++            return;
++        }
++        for id in &targets {
++            self.refusals.remove(id);
++            self.pending.insert(id.clone(), action.clone());
++        }
++        cx.notify();
++        let engine = self.engine(cx);
++        let started = std::time::Instant::now();
++        cx.spawn(async move |this, cx| {
++            let answer = cx.background_spawn(engine.run(action.clone())).await;
++            log::info!(
++                "containers_panel event=action engine={} action={action:?} ok={} duration_ms={}",
++                engine.program(),
++                answer.is_ok(),
++                started.elapsed().as_millis()
++            );
++            this.update(cx, |this, cx| {
++                for id in &targets {
++                    this.pending.remove(id);
++                }
++                if let Err(error) = answer {
++                    log::warn!("containers_panel event=action_failed error={error:?}");
++                    let reason: SharedString = this.error_text(&error, cx).into();
++                    // A whole project's refusal is said once, on its first container.
++                    if let Some(first) = targets.first() {
++                        this.refusals.insert(first.clone(), reason);
++                    }
++                }
++                this.ask_again(cx);
++                cx.notify();
++            })
++            .ok();
++        })
++        // Not kept: closing the panel must not leave a stop half asked for.
++        .detach();
++    }
++
++    fn targets(&self, action: &Action) -> Vec<String> {
++        match action {
++            Action::Start(id) | Action::Stop(id) | Action::Restart(id) => vec![id.clone()],
++            Action::StartAll(name) | Action::StopAll(name) => self
++                .projects()
++                .iter()
++                .filter(|project| project.name == *name)
++                .flat_map(|project| &project.containers)
++                .filter(|one| !one.one_off && one.is_up() == matches!(action, Action::StopAll(_)))
++                .map(|one| one.id.clone())
++                .collect(),
++        }
++    }
++
++    /// The one action that asks first: it takes the whole project down in one click.
++    pub(crate) fn confirm_stop_all(
++        &mut self,
++        project: String,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let count = self.targets(&Action::StopAll(project.clone())).len();
++        if count == 0 {
++            return;
++        }
++        let answer = window.prompt(
++            PromptLevel::Warning,
++            &t!(
++                "containers-panel-confirm-stop-all",
++                project = project.as_str()
++            ),
++            Some(&t!(
++                "containers-panel-confirm-stop-all.detail",
++                count = count
++            )),
++            &[
++                t!("containers-panel-stop-all").as_str(),
++                t!("containers-panel-cancel").as_str(),
++            ],
++            cx,
++        );
++        cx.spawn(async move |this, cx| {
++            if answer.await == Ok(0) {
++                this.update(cx, |this, cx| this.run(Action::StopAll(project), cx))
++                    .ok();
++            }
++        })
++        .detach();
++    }
++
++    pub(crate) fn error_text(&self, error: &EngineError, cx: &App) -> String {
++        let engine = self.engine(cx).name();
++        match error {
++            EngineError::NotInstalled => t!("containers-panel-not-installed", engine = engine),
++            EngineError::NotRunning => t!("containers-panel-not-running", engine = engine),
++            EngineError::Denied { .. } => t!("containers-panel-denied", engine = engine),
++            EngineError::NoAnswer => t!("containers-panel-no-answer", engine = engine),
++            EngineError::Other(reason) => reason.clone(),
++        }
++    }
++
++    /// What the engine refused, unless a card already says it: the engine keeps the reason on the
++    /// container that could not start, and starting a whole project refuses for all of them.
++    pub(crate) fn refusal(&self, one: &Container) -> Option<String> {
++        let reason = self.refusals.get(&one.id)?;
++        let said = self
++            .all()
++            .any(|other| !other.is_up() && other.start_error.as_deref() == Some(reason.as_ref()));
++        (!said).then(|| reason.to_string())
++    }
++}
++
++#[cfg(test)]
++#[path = "project_containers_tests.rs"]
++mod project_containers_tests;
+diff --git a/crates/containers_panel/src/project_containers_tests.rs b/crates/containers_panel/src/project_containers_tests.rs
+new file mode 100644
+index 0000000..9193756
+--- /dev/null
++++ b/crates/containers_panel/src/project_containers_tests.rs
+@@ -0,0 +1,170 @@
++use std::path::Path;
++
++use fs::FakeFs;
++use gpui::{IntoElement, Render, TestAppContext, WindowHandle};
++use serde_json::json;
++use settings::SettingsStore;
++
++use super::*;
++use crate::test_support::{FakeEngine, container};
++
++/// Somewhere on screen that shows the containers, or nothing.
++struct Place {
++    containers: Entity<ProjectContainers>,
++    shown: Option<Shown>,
++    _containers_observation: Subscription,
++}
++
++impl Render for Place {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        if let Some(shown) = self.shown {
++            self.containers
++                .update(cx, |containers, cx| containers.on_screen(shown, cx));
++        }
++        gpui::Empty
++    }
++}
++
++struct Rig {
++    engine: Arc<FakeEngine>,
++    project: Entity<Project>,
++    containers: Entity<ProjectContainers>,
++}
++
++async fn rig(cx: &mut TestAppContext) -> Rig {
++    cx.update(|cx| {
++        let settings = SettingsStore::test(cx);
++        cx.set_global(settings);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree("/work/shop", json!({ "compose.yaml": "" }))
++        .await;
++    let project = Project::test(fs, [Path::new("/work/shop")], cx).await;
++    let engine = Arc::new(FakeEngine::default());
++    let containers = cx.new(|cx| {
++        let engine = engine.clone();
++        ProjectContainers::new(project.clone(), Rc::new(move |_| engine.clone()), cx)
++    });
++    cx.run_until_parked();
++    Rig {
++        engine,
++        project,
++        containers,
++    }
++}
++
++impl Rig {
++    /// Each place in a window of its own.
++    fn place(&self, shown: Option<Shown>, cx: &mut TestAppContext) -> WindowHandle<Place> {
++        let containers = self.containers.clone();
++        let window = cx.add_window(|_, cx| Place {
++            shown,
++            _containers_observation: cx.observe(&containers, |_, _, cx| cx.notify()),
++            containers,
++        });
++        cx.run_until_parked();
++        window
++    }
++
++    fn after(&self, seconds: u64, cx: &mut TestAppContext) -> usize {
++        cx.executor().advance_clock(Duration::from_secs(seconds));
++        cx.run_until_parked();
++        self.engine.lists()
++    }
++}
++
++fn show(place: &WindowHandle<Place>, shown: Option<Shown>, cx: &mut TestAppContext) {
++    place
++        .update(cx, |place, _, cx| {
++            place.shown = shown;
++            cx.notify();
++        })
++        .expect("the window is open");
++    cx.run_until_parked();
++}
++
++#[gpui::test]
++async fn two_places_ask_once(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    rig.place(Some(Shown::List), cx);
++    rig.place(Some(Shown::List), cx);
++    rig.place(Some(Shown::Count), cx);
++    assert_eq!(rig.engine.lists(), 1);
++    assert_eq!(rig.after(3, cx), 2);
++    assert_eq!(rig.after(3, cx), 3);
++}
++
++#[gpui::test]
++async fn what_nothing_draws_is_not_asked_for(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    let place = rig.place(None, cx);
++    assert_eq!(rig.after(60, cx), 0);
++    show(&place, Some(Shown::List), cx);
++    assert_eq!(rig.after(3, cx), 2);
++    show(&place, None, cx);
++    assert_eq!(rig.after(60, cx), 2);
++}
++
++#[gpui::test]
++async fn a_count_is_asked_for_less_often_than_a_list(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    let place = rig.place(Some(Shown::Count), cx);
++    assert_eq!(rig.engine.lists(), 1);
++    assert_eq!(rig.after(9, cx), 1);
++    assert_eq!(rig.after(1, cx), 2);
++
++    show(&place, Some(Shown::List), cx);
++    assert_eq!(rig.engine.lists(), 3, "a list that opens is up to date");
++    assert_eq!(rig.after(3, cx), 4);
++    show(&place, Some(Shown::Count), cx);
++    assert_eq!(rig.after(3, cx), 5, "the end of the list's last round");
++    assert_eq!(rig.after(9, cx), 5);
++}
++
++#[gpui::test]
++async fn an_engine_that_hangs_is_reported(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    rig.engine.hang();
++    rig.place(Some(Shown::List), cx);
++    rig.after(14, cx);
++    rig.containers.read_with(cx, |containers, _| {
++        assert_eq!(containers.listing, Listing::Loading)
++    });
++    rig.after(1, cx);
++    rig.containers.read_with(cx, |containers, _| {
++        assert_eq!(containers.listing, Listing::Failed(EngineError::NoAnswer))
++    });
++}
++
++#[gpui::test]
++async fn an_answer_that_says_the_same_draws_nothing(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    *rig.engine.containers.lock().unwrap() = vec![container("a1", "web", "running", "/work/shop")];
++    rig.place(Some(Shown::List), cx);
++    let changes = Rc::new(std::cell::Cell::new(0));
++    let _observation = cx.update(|cx| {
++        let changes = changes.clone();
++        cx.observe(&rig.containers, move |_, _| changes.set(changes.get() + 1))
++    });
++    rig.after(3, cx);
++    assert_eq!(changes.get(), 1, "the end of a round, not its answer");
++    rig.engine.containers.lock().unwrap().clear();
++    rig.after(3, cx);
++    assert_eq!(changes.get(), 3, "the end of a round, and its answer");
++}
++
++#[gpui::test]
++async fn a_project_has_one_state(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    let other = Project::test(FakeFs::new(cx.executor()), [], cx).await;
++    let known = cx.update(|cx| {
++        let first = ProjectContainers::for_project(&rig.project, cx);
++        assert_eq!(first, ProjectContainers::for_project(&rig.project, cx));
++        assert_ne!(first, ProjectContainers::for_project(&other, cx));
++        first.downgrade()
++    });
++    assert!(
++        known.upgrade().is_none(),
++        "it goes with the last place that shows it"
++    );
++}
+diff --git a/crates/containers_panel/src/terminal.rs b/crates/containers_panel/src/terminal.rs
+new file mode 100644
+index 0000000..fa46d52
+--- /dev/null
++++ b/crates/containers_panel/src/terminal.rs
+@@ -0,0 +1,67 @@
++//! What runs in a terminal the operator can watch: `docker compose up`, and a log read at length.
++
++use gpui::{App, WeakEntity, Window};
++use task::{RevealTarget, SpawnInTerminal, TaskId};
++use util::ResultExt as _;
++use workspace::Workspace;
++use zeo_i18n::t;
++
++use crate::container::Container;
++use crate::project_containers::ProjectContainers;
++
++impl ProjectContainers {
++    /// `arguments` go to a shell as they are, so they may hold fixed words and the engine's own
++    /// hexadecimal ids, never a name out of a project or a label. Given as one line, because the
++    /// terminal's summary shows the command without its separate arguments.
++    pub(crate) fn terminal_task(
++        &self,
++        label: String,
++        arguments: &str,
++        cx: &App,
++    ) -> SpawnInTerminal {
++        SpawnInTerminal {
++            full_label: label.clone(),
++            label,
++            command: Some(format!("{} {arguments}", self.engine(cx).program())),
++            show_summary: true,
++            show_command: true,
++            ..SpawnInTerminal::default()
++        }
++    }
++
++    /// `docker compose up`, when Compose would find the file by itself. The file is not named: a
++    /// shell reads this line, and a project chooses its file names.
++    pub(crate) fn compose_up(&self, cx: &App) -> Option<SpawnInTerminal> {
++        let file = self.main_file.clone()?;
++        let label = format!("{} compose up", self.engine(cx).program());
++        Some(SpawnInTerminal {
++            id: TaskId(format!("containers-up-{}", file.folder.display())),
++            cwd: Some(file.folder),
++            ..self.terminal_task(label, "compose up --detach", cx)
++        })
++    }
++
++    /// The log in a tab of the editor area: colours, search and the whole width.
++    pub(crate) fn log_tab(&self, one: &Container, cx: &App) -> SpawnInTerminal {
++        let label = t!("containers-panel-logs", container = one.title());
++        let id = &one.id;
++        SpawnInTerminal {
++            id: TaskId(format!("containers-logs-{id}")),
++            reveal_target: RevealTarget::Center,
++            ..self.terminal_task(label, &format!("logs --follow --tail=1000 {id}"), cx)
++        }
++    }
++}
++
++pub(crate) fn show_in_terminal(
++    task: SpawnInTerminal,
++    workspace: &WeakEntity<Workspace>,
++    window: &mut Window,
++    cx: &mut App,
++) {
++    workspace
++        .update(cx, |workspace, cx| {
++            workspace.spawn_in_terminal(task, window, cx).detach();
++        })
++        .log_err();
++}
+diff --git a/crates/containers_panel/src/test_support.rs b/crates/containers_panel/src/test_support.rs
+new file mode 100644
+index 0000000..795bb6c
+--- /dev/null
++++ b/crates/containers_panel/src/test_support.rs
+@@ -0,0 +1,90 @@
++//! Docker's stand-in for tests: it answers what it is told to, and records what it is asked.
++
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++
++use futures::{
++    FutureExt as _, StreamExt as _,
++    future::{self, BoxFuture},
++    stream::{self, BoxStream},
++};
++use serde_json::{Value, json};
++use time::OffsetDateTime;
++
++use crate::container::{Container, parse_inspect};
++use crate::engine::{Action, ContainerEngine, EngineError};
++
++#[derive(Default)]
++pub struct FakeEngine {
++    pub(crate) containers: Mutex<Vec<Container>>,
++    /// What `list` answers instead of the containers.
++    pub(crate) error: Mutex<Option<EngineError>>,
++    /// What `run` answers instead of success.
++    pub(crate) refusal: Mutex<Option<EngineError>>,
++    pub(crate) actions: Mutex<Vec<Action>>,
++    pub(crate) log: Mutex<Vec<String>>,
++    pub(crate) follows: Mutex<Vec<(String, bool)>>,
++    lists: AtomicUsize,
++    hangs: AtomicBool,
++}
++
++impl FakeEngine {
++    /// How many times it was asked for the containers.
++    pub fn lists(&self) -> usize {
++        self.lists.load(Ordering::SeqCst)
++    }
++
++    /// Never answers `list` again.
++    pub(crate) fn hang(&self) {
++        self.hangs.store(true, Ordering::SeqCst);
++    }
++}
++
++impl ContainerEngine for FakeEngine {
++    fn name(&self) -> &'static str {
++        "Docker"
++    }
++
++    fn program(&self) -> &'static str {
++        "docker"
++    }
++
++    fn list(&self) -> BoxFuture<'static, Result<Vec<Container>, EngineError>> {
++        self.lists.fetch_add(1, Ordering::SeqCst);
++        if self.hangs.load(Ordering::SeqCst) {
++            return future::pending().boxed();
++        }
++        let answer = match self.error.lock().unwrap().clone() {
++            Some(error) => Err(error),
++            None => Ok(self.containers.lock().unwrap().clone()),
++        };
++        async move { answer }.boxed()
++    }
++
++    fn run(&self, action: Action) -> BoxFuture<'static, Result<(), EngineError>> {
++        self.actions.lock().unwrap().push(action);
++        let answer = self.refusal.lock().unwrap().clone().map_or(Ok(()), Err);
++        async move { answer }.boxed()
++    }
++
++    fn follow_logs(&self, id: String, since: Option<OffsetDateTime>) -> BoxStream<'static, String> {
++        self.follows.lock().unwrap().push((id, since.is_some()));
++        stream::iter(self.log.lock().unwrap().clone()).boxed()
++    }
++}
++
++/// A container of the Compose project "shop", which was started from `folder`.
++pub(crate) fn container(id: &str, service: &str, status: &str, folder: &str) -> Container {
++    let entry: Value = json!([{
++        "Id": id,
++        "State": { "Status": status },
++        "Config": { "Image": "x", "Labels": {
++            "com.docker.compose.project": "shop",
++            "com.docker.compose.service": service,
++            "com.docker.compose.project.working_dir": folder,
++        } }
++    }]);
++    parse_inspect(entry.to_string().as_bytes())
++        .expect("an array")
++        .remove(0)
++}
+diff --git a/crates/containers_panel/src/view.rs b/crates/containers_panel/src/view.rs
+index 3e7c3e9..4b9a26b 100644
+--- a/crates/containers_panel/src/view.rs
++++ b/crates/containers_panel/src/view.rs
+@@ -7,27 +7,32 @@ use gpui::{
+     AnyElement, App, Context, IntoElement, ParentElement, Render, Styled, Window, div, rems,
+     uniform_list,
+ };
+-use time::OffsetDateTime;
+-use ui::{Chip, Indicator, Tooltip, prelude::*};
++use ui::{Chip, Indicator, prelude::*};
+ use workspace::dock::PanelEvent;
+ use zeo_i18n::t;
+ 
+ use crate::container::{ComposeProject, Container};
+ use crate::engine::Action;
++use crate::notice::render_notice;
+ use crate::panel::ContainersPanel;
+-use crate::state_text::{pending_text, problem, state_color, state_text};
++use crate::parts::{action_buttons, icon_button, port_buttons, state_label};
++use crate::project_containers::Shown;
++use crate::state_text::{problem, state_color};
+ 
+ impl Render for ContainersPanel {
+     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        self.containers
++            .update(cx, |containers, cx| containers.on_screen(Shown::List, cx));
+         let body = v_flex()
+             .key_context("ContainersPanel")
+             .track_focus(&self.focus_handle)
+             .size_full()
+             .bg(cx.theme().colors().panel_background);
+-        if let Some(notice) = self.notice(cx) {
+-            return body.child(self.render_notice(notice, cx));
++        let containers = self.containers.read(cx);
++        if let Some(notice) = containers.notice(cx) {
++            return body.child(render_notice(notice, &self.containers, &self.workspace, cx));
+         }
+-        let sections: Vec<AnyElement> = self
++        let sections: Vec<AnyElement> = containers
+             .projects()
+             .iter()
+             .enumerate()
+@@ -50,17 +55,18 @@ impl ContainersPanel {
+         &self,
+         index: usize,
+         project: &ComposeProject,
+-        cx: &mut Context<Self>,
++        cx: &Context<Self>,
+     ) -> AnyElement {
+         let running = project.running();
+         let total = project.containers.len();
++        let pending = &self.containers.read(cx).pending;
+         let busy = project
+             .containers
+             .iter()
+-            .any(|one| self.pending.contains_key(&one.id));
++            .any(|one| pending.contains_key(&one.id));
+         let id = |name: &str| SharedString::from(format!("containers-{name}-{index}"));
+-        let start = project.name.clone();
+-        let stop = project.name.clone();
++        let start = (self.containers.clone(), project.name.clone());
++        let stop = (self.containers.clone(), project.name.clone());
+         let header = h_flex()
+             .flex_none()
+             .h_8()
+@@ -100,9 +106,12 @@ impl ContainersPanel {
+                                 t!("containers-panel-start-all"),
+                             )
+                             .disabled(busy)
+-                            .on_click(cx.listener(
+-                                move |this, _, _, cx| this.run(Action::StartAll(start.clone()), cx),
+-                            )),
++                            .on_click(move |_, _, cx| {
++                                let (containers, name) = &start;
++                                containers.update(cx, |containers, cx| {
++                                    containers.run(Action::StartAll(name.clone()), cx)
++                                })
++                            }),
+                         )
+                     })
+                     .when(running > 0, |this| {
+@@ -113,11 +122,12 @@ impl ContainersPanel {
+                                 t!("containers-panel-stop-all"),
+                             )
+                             .disabled(busy)
+-                            .on_click(cx.listener(
+-                                move |this, _, window, cx| {
+-                                    this.confirm_stop_all(stop.clone(), window, cx)
+-                                },
+-                            )),
++                            .on_click(move |_, window, cx| {
++                                let (containers, name) = &stop;
++                                containers.update(cx, |containers, cx| {
++                                    containers.confirm_stop_all(name.clone(), window, cx)
++                                })
++                            }),
+                         )
+                     })
+                     .when(index == 0, |this| {
+@@ -139,32 +149,23 @@ impl ContainersPanel {
+             .into_any_element()
+     }
+ 
+-    fn render_card(&self, one: &Container, cx: &mut Context<Self>) -> AnyElement {
+-        let pending = self.pending.get(&one.id);
+-        let color = state_color(one);
++    fn render_card(&self, one: &Container, cx: &Context<Self>) -> AnyElement {
++        let containers = self.containers.read(cx);
+         let watched = self
+             .log
+             .as_ref()
+             .is_some_and(|log| log.container.id == one.id);
+         let colors = cx.theme().colors();
+-        let ports = one.ports.iter().map(|port| {
+-            let url = port.url();
+-            Button::new(
+-                SharedString::from(format!(
+-                    "container-port-{}-{}-{}",
+-                    one.id, port.host, port.number
+-                )),
+-                format!(":{}", port.number),
+-            )
+-            .label_size(LabelSize::XSmall)
+-            .color(Color::Accent)
+-            .tooltip(Tooltip::text(t!(
+-                "containers-panel-open-port",
+-                url = url.as_str()
+-            )))
+-            .on_click(move |_, _, cx| cx.open_url(&url))
++        let warnings = problem(one).into_iter().chain(containers.refusal(one));
++        let logs = icon_button(
++            SharedString::from(format!("container-logs-{}", one.id)),
++            IconName::Terminal,
++            t!("containers-panel-follow-logs"),
++        )
++        .on_click({
++            let container = one.clone();
++            cx.listener(move |this, _, _, cx| this.toggle_log(container.clone(), cx))
+         });
+-        let warnings = problem(one).into_iter().chain(self.refusal(one));
+         v_flex()
+             .mx_2()
+             .mt_2()
+@@ -182,27 +183,14 @@ impl ContainersPanel {
+             .child(
+                 h_flex()
+                     .gap_2()
+-                    .child(Indicator::dot().color(color))
++                    .child(Indicator::dot().color(state_color(one)))
+                     .child(
+                         div()
+                             .flex_1()
+                             .min_w_0()
+                             .child(Label::new(one.title()).size(LabelSize::Small).truncate()),
+                     )
+-                    .child(
+-                        Label::new(match pending {
+-                            Some(action) => pending_text(action),
+-                            None => state_text(one, OffsetDateTime::now_utc()),
+-                        })
+-                        .size(LabelSize::XSmall)
+-                        .color(
+-                            if color == Color::Warning && pending.is_none() {
+-                                Color::Warning
+-                            } else {
+-                                Color::Muted
+-                            },
+-                        ),
+-                    ),
++                    .child(state_label(one, containers)),
+             )
+             .child(
+                 h_flex()
+@@ -215,8 +203,14 @@ impl ContainersPanel {
+                                 .truncate(),
+                         ),
+                     )
+-                    .children(ports)
+-                    .child(self.render_actions(one, pending.is_some(), cx)),
++                    .children(port_buttons(one))
++                    .child(
++                        h_flex()
++                            .flex_none()
++                            .gap_0p5()
++                            .child(logs)
++                            .children(action_buttons(one, &self.containers, cx)),
++                    ),
+             )
+             .children(warnings.map(|warning| {
+                 Label::new(warning)
+@@ -226,70 +220,7 @@ impl ContainersPanel {
+             .into_any_element()
+     }
+ 
+-    /// What the engine refused, unless a card already says it: the engine keeps the reason on the
+-    /// container that could not start, and starting a whole project refuses for all of them.
+-    pub(crate) fn refusal(&self, one: &Container) -> Option<String> {
+-        let reason = self.refusals.get(&one.id)?;
+-        let said = self
+-            .projects()
+-            .iter()
+-            .flat_map(|project| &project.containers)
+-            .any(|other| !other.is_up() && other.start_error.as_deref() == Some(reason.as_ref()));
+-        (!said).then(|| reason.to_string())
+-    }
+-
+-    fn render_actions(&self, one: &Container, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+-        let id = |name: &str| SharedString::from(format!("container-{name}-{}", one.id));
+-        let act = |name: &str, icon, text, action: Action, cx: &mut Context<Self>| {
+-            icon_button(id(name), icon, text)
+-                .disabled(busy)
+-                .on_click(cx.listener(move |this, _, _, cx| this.run(action.clone(), cx)))
+-        };
+-        let container = one.clone();
+-        let target = one.id.clone();
+-        h_flex()
+-            .flex_none()
+-            .gap_0p5()
+-            .child(
+-                icon_button(
+-                    id("logs"),
+-                    IconName::Terminal,
+-                    t!("containers-panel-follow-logs"),
+-                )
+-                .on_click(
+-                    cx.listener(move |this, _, _, cx| this.toggle_log(container.clone(), cx)),
+-                ),
+-            )
+-            .map(|this| {
+-                if one.is_up() {
+-                    this.child(act(
+-                        "restart",
+-                        IconName::RotateCw,
+-                        t!("containers-panel-restart"),
+-                        Action::Restart(target.clone()),
+-                        cx,
+-                    ))
+-                    .child(act(
+-                        "stop",
+-                        IconName::Stop,
+-                        t!("containers-panel-stop"),
+-                        Action::Stop(target),
+-                        cx,
+-                    ))
+-                } else {
+-                    this.child(act(
+-                        "start",
+-                        IconName::PlayOutlined,
+-                        t!("containers-panel-start"),
+-                        Action::Start(target),
+-                        cx,
+-                    ))
+-                }
+-            })
+-            .into_any_element()
+-    }
+-
+-    fn render_log(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
++    fn render_log(&self, cx: &Context<Self>) -> Option<AnyElement> {
+         let log = self.log.as_ref()?;
+         let colors = cx.theme().colors();
+         let rows = uniform_list(
+@@ -389,11 +320,3 @@ impl ContainersPanel {
+             .collect()
+     }
+ }
+-
+-fn icon_button(id: impl Into<gpui::ElementId>, icon: IconName, tooltip: String) -> IconButton {
+-    IconButton::new(id, icon)
+-        .icon_size(IconSize::Small)
+-        .icon_color(Color::Muted)
+-        .aria_label(tooltip.clone())
+-        .tooltip(Tooltip::text(tooltip))
+-}
