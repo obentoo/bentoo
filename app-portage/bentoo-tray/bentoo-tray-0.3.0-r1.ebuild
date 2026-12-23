@@ -34,9 +34,10 @@ IUSE="systemd ${L10N_LOCALES[*]/#/l10n_}"
 # when the portal is missing or fails (internal/desktop/portal/portal.go).
 RDEPEND="x11-misc/xdg-utils"
 # go.mod declares go 1.27.0 with toolchain go1.27.4, but the Go that builds
-# this package decides the standard library it links: 1.27.3 carries
-# GO-2026-6859 (net/http), fixed in 1.27.4.
-BDEPEND=">=dev-lang/go-1.27.4"
+# this package decides the standard library it links: 1.27.4 carries six known
+# vulnerabilities the tray reaches (GO-2026-7038, -7049, -7051 and -7052 among
+# them), fixed in 1.27.5.
+BDEPEND=">=dev-lang/go-1.27.5"
 # msgfmt compiles the catalogs of the enabled languages.
 BDEPEND+="
 	l10n_es? ( sys-devel/gettext )
