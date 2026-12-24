@@ -26,7 +26,7 @@ inherit kernel-install toolchain-funcs unpacker verify-sig
 # for patch: keep CACHY_REL, PATCHSET, BORE_COMMIT, BIGK_COMMIT, BIGK_DIR,
 # INTEL_PATCHES and INTEL_PATCHES_REBASED (and the files/ they name)
 # identical to sys-kernel/bentoo-kernel-${PV}.
-CACHY_REL=2
+CACHY_REL=3
 MY_P=cachyos-${PV}-${CACHY_REL}
 PATCHSET=linux-gentoo-patches-7.3.8
 BORE_COMMIT=fa940361a8192a92a08a0b5199deb06b26955265

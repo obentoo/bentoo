@@ -33,7 +33,7 @@ inherit kernel-build llvm-r2 rust toolchain-funcs verify-sig
 # not exist yet when CachyOS ships the series), every INTEL_PATCHES entry,
 # the ".autoupdate/packages.toml" pattern, and sys-kernel/bentoo-kernel-bin,
 # which has to be rebuilt from this ebuild (scripts/build-bentoo-kernel-bin.sh).
-CACHY_REL=2
+CACHY_REL=3
 MY_P=cachyos-${PV}-${CACHY_REL}
 # ::gentoo has no gentoo-kernel-7.4 yet, so neither a patchset nor a Fedora
 # config for the series: these are gentoo-kernel-7.3.10's. All eight patches
