@@ -271,9 +271,6 @@ PATCHES+=(
 	"${WORKDIR}/${MY_PATCHES}"/kekkai-claude-dir-dest.patch
 )
 
-# The rename, last: binary and package kekkai, the trusted store and data
-# directory under the new name with the ai-jail ones still read, KEKKAI_QUIET
-# before AI_JAIL_QUIET, the kekkai-chromium launcher.
 # kekkai's own, for macOS (Zeo platforms P2): off Linux, --help omits the
 # options that build refuses or ignores. A no-op on Linux; kept so the series
 # is one list. Before the rename.
@@ -283,11 +280,14 @@ PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-macos-capabilities.patch )
 # on each other's .ai-jail placeholder. Before the rename.
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-concurrent-launch.patch )
 
-# kekkai's own (-r1): --forward-host LISTEN=HOST:PORT, one port of one host of
+# kekkai's own: --forward-host LISTEN=HOST:PORT, one port of one host of
 # the network on the jail's loopback, for programs that do not use the egress
 # proxy (a database client). Before the rename.
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-forward-host.patch )
 
+# The rename, last: binary and package kekkai, the trusted store and data
+# directory under the new name with the ai-jail ones still read, KEKKAI_QUIET
+# before AI_JAIL_QUIET, the kekkai-chromium launcher.
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-rename.patch )
 
 src_prepare() {
