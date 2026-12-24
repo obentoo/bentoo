@@ -225,7 +225,9 @@ knowing:
   with the package. **Treat 5 as the floor, not as a backlog.**
 - **md5-cache entries with no ebuild** -- went 548 of 916 to 0. This one's
   floor IS 0, and it climbs on its own: every bump leaves the previous entry
-  behind unless `egencache` is re-run for that package.
+  behind unless `egencache` is re-run for that package. Since 2026-12-24 the
+  pre-commit hook refuses such a commit, and one whose ebuild has no entry of
+  its own (`scripts/check-md5-cache.sh`; add `--fix` to regenerate and stage).
 
 A third section reports the opposite of the orphan one and is **not** litter:
 **`${FILESDIR}` references matching no file**, on the `[missing]` line. Those
@@ -256,7 +258,7 @@ apart from the passes, because it IS lost coverage.
 - **`md5-cache` for the checkout needs `egencache
   --repositories-configuration`.** `PORTAGE_CONFIGROOT` and
   `PORTAGE_REPOSITORIES` are ignored, and it will try to delete the cache under
-  `/var/db/repos/bentoo`.
+  `/var/db/repos/bentoo`. `scripts/check-md5-cache.sh --fix` passes it.
 - **One git worktree per concurrent session.** `bentoo overlay add` with no
   paths is `git add .`, so anything sitting in the tree when it runs gets
   committed and pushed — including another session's work in progress. Explicit

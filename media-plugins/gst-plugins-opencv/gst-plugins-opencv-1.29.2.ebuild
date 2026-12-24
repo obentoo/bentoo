@@ -2,37 +2,38 @@
 # Distributed under the terms of the GNU General Public License v2
 
 EAPI=8
+
 GST_ORG_MODULE=gst-plugins-bad
 inherit gstreamer-meson
 
 DESCRIPTION="OpenCV elements for GStreamer"
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 KEYWORDS="~amd64"
 
-RDEPEND=">=media-libs/opencv-4.1.2-r3:=[contrib,contribdnn,${MULTILIB_USEDEP}]"
+# BENTOO-DIVERGENCE: RDEPEND - <media-libs/opencv-5. This release looks for
+# opencv4.pc at most; upstream added opencv5 to the 1.28 line after 1.29.2 came
+# out. Drop the bound on the first 1.29.x whose gst-libs/gst/opencv/meson.build
+# has it.
+# BENTOO-DIVERGENCE: DEPEND - same bound, through DEPEND="${RDEPEND}".
+RDEPEND="
+	>=media-libs/opencv-4.1.2-r3:=[contrib,contribdnn,${MULTILIB_USEDEP}]
+	<media-libs/opencv-5:=[contrib,contribdnn,${MULTILIB_USEDEP}]
+"
 DEPEND="${RDEPEND}"
 
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
-# BENTOO-DIVERGENCE: PATCHES - ::gentoo solves the same problem in src_install,
-# copying gst-libs/gst/opencv out of a full gst-plugins-bad build by hand. This
-# patches the meson tree instead so only the opencv plugin and its helper are
-# built at all. Rebased per series: the subdir lists in gst-libs/gst/ and
-# meson.build move between 1.28 and 1.29, so one shared patch cannot apply to
-# both -- see the header of 1.29.2's copy.
-PATCHES=(
-	"${FILESDIR}"/gst-plugins-bad-1.29.2-use-system-libs-opencv.patch
-)
-
-multilib_src_configure() {
-	local emesonargs=(
-		# We need to disable here to avoid colliding w/ gst-plugins-bad
-		# on translations, because we currently do a "full" install in
-		# multilib_src_install in this package. See bug #907480.
-		-Dnls=disabled
-	)
-
-	gstreamer_multilib_src_configure
-}
-
 multilib_src_install() {
-	DESTDIR="${D}" eninja install
+	gstreamer_multilib_src_install
+
+	# Handhold install of libgstopencv.so outside of gst-plugins-bad
+	for file in gst-libs/gst/opencv/* ; do
+		if [[ -f ${file} ]] && ! [[ -d ${file} ]] && ! [[ -h ${file} ]]; then
+			# libgstopencv-1.0.so.0.2413.0 -> libgstopencv-1.0.so.0 -> libgstopencv-1.0.so
+			dolib.so "${file}"
+			file_name="${file##*\/}"
+			dosym "${file_name}" "${EPREFIX}/usr/$(get_libdir)/${file_name%.*.*}"
+			dosym "${file_name%.*.*}" "${EPREFIX}/usr/$(get_libdir)/${file_name%.*.*.*}"
+		fi
+	done
+	insinto /usr/include/gstreamer-${SLOT}/gst/opencv/
+	doins "${S}"/gst-libs/gst/opencv/*.h
 }
