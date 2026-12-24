@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Refuse a commit carrying autoupdate damage or a broken profile composition.
+# Refuse a commit carrying autoupdate damage, an md5-cache out of step with its
+# ebuilds or a broken profile composition.
 #
-# Thin on purpose: the checks live in scripts/check-autoupdate-damage.sh and
-# scripts/check-profile-matrix.sh, which are versioned and reviewable. This
-# file is not — .git/hooks is per-clone — so it must hold no logic worth
-# reading.
+# Thin on purpose: the checks live in scripts/check-autoupdate-damage.sh,
+# scripts/check-md5-cache.sh and scripts/check-profile-matrix.sh, which are
+# versioned and reviewable. This file is not — .git/hooks is per-clone — so it
+# must hold no logic worth reading.
 #
 # Install in a fresh clone with:
 #   ln -sf ../../scripts/pre-commit-hook.sh .git/hooks/pre-commit
@@ -20,6 +21,16 @@ worst=0
 rc=0
 "$top/scripts/check-autoupdate-damage.sh" --staged || rc=$?
 if ((rc > worst)); then worst=$rc; fi
+
+# The hook is the one of the main checkout, the checks are the committing
+# worktree's: a branch cut before this check existed does not have it.
+if [ -x "$top/scripts/check-md5-cache.sh" ]; then
+	rc=0
+	"$top/scripts/check-md5-cache.sh" --staged || rc=$?
+	if ((rc > worst)); then worst=$rc; fi
+else
+	printf 'pre-commit: SKIP md5-cache: this branch has no scripts/check-md5-cache.sh\n' >&2
+fi
 
 # The profile matrix only when a path it judges is staged: every other commit
 # stays as fast as before. A failing git must block, never read as "nothing
