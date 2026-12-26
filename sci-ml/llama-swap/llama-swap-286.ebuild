@@ -21,7 +21,7 @@ SRC_URI="https://github.com/mostlygeek/${PN}/archive/refs/tags/v${PV}.tar.gz -> 
 # and hosted by the overlay, so the Go build carries a checksum and needs no
 # network. Upstream publishes no vendor/ directory. A release that leaves the
 # module set alone keeps VENDOR_P on the release the tarball was generated from:
-# `go mod vendor` at 285 gives the tree of 279, byte for byte. Otherwise a bump
+# `go mod vendor` at 286 gives the tree of 279, byte for byte. Otherwise a bump
 # must publish a new tarball first.
 VENDOR_P="${PN}-279"
 SRC_URI+=" https://distfiles.obentoo.org/${VENDOR_P}-vendor.tar.xz"
