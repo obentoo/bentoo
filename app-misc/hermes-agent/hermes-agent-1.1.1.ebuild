@@ -14,7 +14,7 @@ inherit distutils-r1 optfeature
 # Git tags were dated (vYYYY.M.D) until 0.23; since then they carry the same
 # SemVer as pyproject, which is PV. MY_TAG stays so a return to dated tags
 # needs no rewrite: bump it with PV.
-MY_TAG="1.0.8"
+MY_TAG="1.1.1"
 
 DESCRIPTION="Self-improving AI agent CLI by Nous Research"
 HOMEPAGE="
