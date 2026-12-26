@@ -24,9 +24,9 @@ inherit kernel-install toolchain-funcs unpacker verify-sig
 # The sources below only feed modules_prepare, which out-of-tree modules
 # build against, so they must be the tree the binary was built from, patch
 # for patch: keep CACHY_REL, PATCHSET, BORE_COMMIT, BIGK_COMMIT, BIGK_DIR,
-# INTEL_PATCHES and INTEL_PATCHES_REBASED (and the files/ they name)
-# identical to sys-kernel/bentoo-kernel-${PV}.
-CACHY_REL=3
+# INTEL_PATCHES, INTEL_PATCHES_REBASED (and the files/ they name) and
+# bentoo's own patches in files/ identical to sys-kernel/bentoo-kernel-${PV}.
+CACHY_REL=5
 MY_P=cachyos-${PV}-${CACHY_REL}
 PATCHSET=linux-gentoo-patches-7.3.8
 BORE_COMMIT=fa940361a8192a92a08a0b5199deb06b26955265
@@ -131,6 +131,10 @@ src_prepare() {
 			eapply "${DISTDIR}/bentoo-kernel-${BIGK_COMMIT:0:8}-${p}"
 		fi
 	done
+
+	# bentoo's own patch: the NVMe quirk of 1cc1:622a. Drop it once the CachyOS
+	# tree lists that ID: grep drivers/nvme/host/pci.c on every respin.
+	eapply "${FILESDIR}"/7.4-nvme-pci-align-small-PRP-lists-on-ADATA-LEGEND-960.patch
 
 	default
 }

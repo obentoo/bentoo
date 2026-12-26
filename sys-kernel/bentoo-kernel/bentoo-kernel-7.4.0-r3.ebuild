@@ -23,6 +23,7 @@ inherit kernel-build llvm-r2 rust toolchain-funcs verify-sig
 #     CachyOS's own default is plain EEVDF.
 #  4. Intel Xe/i915 fixes for Arrow Lake and Meteor Lake, carried by
 #     big-comm/big-kernel while they are under review upstream.
+#  5. bentoo's own fixes, from files/ (NVMe quirk for the ADATA LEGEND 960).
 #
 # A CachyOS respin of the same kernel (cachyos-${PV}-N) is a revbump here,
 # not a PV change: virtual/dist-kernel matches dist kernels by PV, so PV
@@ -33,7 +34,7 @@ inherit kernel-build llvm-r2 rust toolchain-funcs verify-sig
 # not exist yet when CachyOS ships the series), every INTEL_PATCHES entry,
 # the ".autoupdate/packages.toml" pattern, and sys-kernel/bentoo-kernel-bin,
 # which has to be rebuilt from this ebuild (scripts/build-bentoo-kernel-bin.sh).
-CACHY_REL=3
+CACHY_REL=5
 MY_P=cachyos-${PV}-${CACHY_REL}
 # ::gentoo has no gentoo-kernel-7.4 yet, so neither a patchset nor a Fedora
 # config for the series: these are gentoo-kernel-7.3.10's. All eight patches
@@ -255,6 +256,10 @@ src_prepare() {
 			eapply "${DISTDIR}/${PN}-${BIGK_COMMIT:0:8}-${p}"
 		fi
 	done
+
+	# bentoo's own patch: the NVMe quirk of 1cc1:622a. Drop it once the CachyOS
+	# tree lists that ID: grep drivers/nvme/host/pci.c on every respin.
+	eapply "${FILESDIR}"/7.4-nvme-pci-align-small-PRP-lists-on-ADATA-LEGEND-960.patch
 
 	default
 
