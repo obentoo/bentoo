@@ -272,11 +272,17 @@ RUST_MIN_VER="1.88.0"
 inherit cargo systemd
 
 DESCRIPTION="Full-featured implementation of NTP with NTS support"
-HOMEPAGE="https://github.com/pendulum-project/ntpd-rs"
+HOMEPAGE="https://github.com/trifectatechfoundation/statime"
+# Upstream renamed the project, and pendulum-project/ntpd-rs redirects there.
+# GitHub names the directory inside an archive after the repository, so the same
+# tag is another file now. It has its own name: a cached copy of the old one
+# would fail the Manifest.
 SRC_URI="
-	https://github.com/pendulum-project/${PN}/archive/v${PV}.tar.gz -> ${P}.tar.gz
+	https://github.com/trifectatechfoundation/statime/archive/refs/tags/v${PV}.tar.gz
+		-> statime-${PV}.tar.gz
 	${CARGO_CRATE_URIS}
 "
+S="${WORKDIR}/statime-${PV}"
 
 # Dual-licensed: the user may pick either license for ntpd-rs itself.
 LICENSE="|| ( Apache-2.0 MIT )"

@@ -30,14 +30,15 @@ RESTRICT="!test? ( test ) test"
 # BENTOO-DIVERGENCE: DEPEND - ::gentoo pins the SDK in lockstep (~pkg-${PV});
 # bentoo ships snapshots that bump on independent dates, so an exact pin can
 # never be satisfied. Floors on the companion snapshots keep the coupling the
-# pins exist to enforce. Raise them on every bump of any of the five.
+# pins exist to enforce. The build refuses headers older than its own base
+# version, so those two floors follow PV; raise the SPIR-V ones by hand.
 RDEPEND=">=dev-util/spirv-tools-1.4.357.0_p20260917[${MULTILIB_USEDEP}]"
 DEPEND="${RDEPEND}
 	${PYTHON_DEPS}
 	>=dev-util/glslang-1.4.357.0_p20260911:=[${MULTILIB_USEDEP}]
 	>=dev-util/spirv-headers-1.4.363.0_p20261125
-	>=dev-util/vulkan-headers-1.4.371_p20261210
-	>=dev-util/vulkan-utility-libraries-1.4.371_p20261210:=[${MULTILIB_USEDEP}]
+	>=dev-util/vulkan-headers-$(ver_cut 1-3)
+	>=dev-util/vulkan-utility-libraries-$(ver_cut 1-3):=[${MULTILIB_USEDEP}]
 	wayland? ( dev-libs/wayland:=[${MULTILIB_USEDEP}] )
 	X? (
 		x11-libs/libX11:=[${MULTILIB_USEDEP}]

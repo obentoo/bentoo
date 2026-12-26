@@ -36,7 +36,8 @@ RESTRICT="!test? ( test )"
 # BENTOO-DIVERGENCE: DEPEND - ::gentoo pins the SDK in lockstep (~pkg-${PV});
 # bentoo ships snapshots that bump on independent dates, so an exact pin can
 # never be satisfied. Floors on the companion snapshots keep the coupling the
-# pins exist to enforce. Raise them on every glslang/vulkan-headers/loader bump.
+# pins exist to enforce. The build refuses headers older than its own base
+# version, so that floor follows PV; raise the glslang and loader ones by hand.
 #
 # The gtest atom below is ::gentoo's, RESTORED 2026-09-06. It was deleted as a
 # side effect of the pin rewrite above, not as a decision: the tests that need
@@ -54,7 +55,7 @@ RDEPEND="
 	)
 "
 DEPEND="${RDEPEND}
-	>=dev-util/vulkan-headers-1.4.369
+	>=dev-util/vulkan-headers-$(ver_cut 1-3)
 	X? ( x11-libs/libXrandr[${MULTILIB_USEDEP}] )
 	test? ( >=media-libs/vulkan-loader-1.4.369[${MULTILIB_USEDEP},wayland?,X?] )
 "

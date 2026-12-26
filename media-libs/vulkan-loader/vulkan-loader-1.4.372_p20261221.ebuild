@@ -29,10 +29,10 @@ IUSE="layers wayland X"
 
 # BENTOO-DIVERGENCE: DEPEND - ::gentoo pins the SDK in lockstep (~pkg-${PV});
 # bentoo ships snapshots that bump on independent dates, so an exact pin can
-# never be satisfied. A floor on the companion snapshot keeps the coupling the
-# pin exists to enforce. Raise it on every vulkan-headers bump.
+# never be satisfied. The build refuses headers older than its own base version,
+# so the floor follows PV: no bump has to raise it.
 DEPEND="
-	>=dev-util/vulkan-headers-1.4.369
+	>=dev-util/vulkan-headers-$(ver_cut 1-3)
 	wayland? ( dev-libs/wayland:=[${MULTILIB_USEDEP}] )
 	X? (
 		x11-base/xorg-proto

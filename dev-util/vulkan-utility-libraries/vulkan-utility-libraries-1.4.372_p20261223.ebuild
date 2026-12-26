@@ -29,9 +29,9 @@ RESTRICT="!test? ( test )"
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: DEPEND - ::gentoo pins the SDK in lockstep (~pkg-${PV});
 # bentoo ships snapshots that bump on independent dates, so an exact pin can
-# never be satisfied. A floor on the companion snapshot keeps the coupling the
-# pin exists to enforce. Raise it on every vulkan-headers bump.
-DEPEND=">=dev-util/vulkan-headers-1.4.371_p20261210
+# never be satisfied. The build refuses headers older than its own base version,
+# so the floor follows PV: no bump has to raise it.
+DEPEND=">=dev-util/vulkan-headers-$(ver_cut 1-3)
 	test? (
 		dev-cpp/gtest
 		>=dev-cpp/magic_enum-0.9.7
