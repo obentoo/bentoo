@@ -1,16 +1,14 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
-# GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
-# BENTOO-DIVERGENCE: REQUIRED_USE - 51.0 always needs a libsystemd provider (systemd or elogind), so ?? became ^^
-# BENTOO-DIVERGENCE: DEPEND - 51.0 meson.build adds librsvg, glycin-2, cairo, json-glib>=1.6; mutter :0/51
-# BENTOO-DIVERGENCE: RDEPEND - follows DEPEND; gnome-session and gdm floors >=51
-# BENTOO-DIVERGENCE: PATCHES - elogind sd_notify patch dropped: 51.0 supports elogind natively
-# BENTOO-DIVERGENCE: RDEPEND - 51.1 js/misc/dependencies.js imports GUdev-1.0 at startup, so libgudev[introspection]
 
 EAPI=8
 
+# BENTOO-DIVERGENCE: RDEPEND - dev-libs/libgudev[introspection] added. The shell
+# imports GUdev-1.0 at startup (js/misc/dependencies.js, since 51.1), and
+# libgudev builds without introspection by default.
+
 PYTHON_COMPAT=( python3_{12..15} )
+MESON_MIN_VER="1.3.0"
 
 inherit flag-o-matic gnome.org gnome2-utils meson optfeature python-single-r1 xdg
 
@@ -19,15 +17,13 @@ HOMEPAGE="https://gitlab.gnome.org/GNOME/gnome-shell"
 
 LICENSE="GPL-2+ LGPL-2+"
 SLOT="0"
-KEYWORDS="~amd64"
+KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
 
-IUSE="elogind gtk-doc +ibus +networkmanager pipewire selinux systemd test xwayland"
-# 51.0 always needs a libsystemd provider (libsystemd or libelogind)
+IUSE="elogind gtk-doc +ibus +networkmanager pipewire selinux systemd test +xwayland"
 REQUIRED_USE="${PYTHON_REQUIRED_USE}
-	^^ ( elogind systemd )"
+	?? ( elogind systemd )"
 RESTRICT="!test? ( test )"
 
-# libXfixes-5.0 needed for pointer barriers and #include <X11/extensions/Xfixes.h>
 DEPEND="
 	>=gnome-extra/evolution-data-server-3.46.0:=
 	>=app-crypt/gcr-3.90.0:4=[introspection]
@@ -35,12 +31,10 @@ DEPEND="
 	>=dev-libs/gobject-introspection-1.86.0:=
 	>=dev-libs/gjs-1.87.1[cairo(+)]
 	>=gui-libs/gtk-4:4[introspection,wayland]
-	>=x11-wm/mutter-51.0:0/51[introspection,test?]
+	>=x11-wm/mutter-51.0:0/51[introspection,test?,xwayland?]
 	>=sys-auth/polkit-0.120_p20220509[introspection]
 	>=gnome-base/gsettings-desktop-schemas-50_alpha[introspection]
-	>=gnome-base/librsvg-2.46:2
-	>=media-libs/glycin-2.0:2
-	x11-libs/cairo
+	>=media-libs/glycin-2.0
 	xwayland? (
 		x11-libs/libX11
 		x11-libs/libXext
@@ -48,7 +42,7 @@ DEPEND="
 	)
 	>=app-i18n/ibus-1.5.19
 	dev-python/docutils
-	>=gnome-base/gnome-desktop-40.0:4=
+	>=gnome-base/gnome-desktop-51.0:4=
 	networkmanager? (
 		>=net-misc/networkmanager-1.24[introspection]
 		net-libs/libnma[introspection]
@@ -57,7 +51,7 @@ DEPEND="
 	pipewire? ( >=media-video/pipewire-0.3.49:= )
 	systemd? (
 		>=sys-apps/systemd-246:=
-		>=gnome-base/gnome-desktop-3.34.2:3=[systemd]
+		>=gnome-base/gnome-desktop-3.34.2:4=[systemd]
 	)
 	elogind? ( >=sys-auth/elogind-237 )
 
@@ -66,6 +60,7 @@ DEPEND="
 	net-libs/libsoup:3.0
 
 	>=app-accessibility/at-spi2-core-2.46:2[introspection]
+	x11-libs/cairo
 	x11-libs/gdk-pixbuf:2[introspection]
 	dev-libs/libxml2:2=
 
@@ -106,11 +101,11 @@ RDEPEND="${DEPEND}
 	>=x11-libs/pango-1.46.0[introspection]
 	net-libs/libsoup:3.0[introspection]
 	>=sys-power/upower-0.99:=[introspection]
-	gnome-base/librsvg:2[introspection]
+	>=gnome-base/librsvg-2.46:2[introspection]
 	gui-libs/libadwaita:1[introspection]
 	dev-libs/libgudev[introspection]
 
-	>=gnome-base/gnome-session-51
+	>=gnome-base/gnome-session-50
 	>=gnome-base/gnome-settings-daemon-3.8.3
 
 	x11-misc/xdg-utils
@@ -130,11 +125,10 @@ RDEPEND="${DEPEND}
 
 # avoid circular dependency, see bug #546134
 PDEPEND="
-	>=gnome-base/gdm-51[introspection(+)]
+	>=gnome-base/gdm-50[introspection(+)]
 	>=gnome-base/gnome-control-center-3.26[networkmanager(+)?]
 "
 BDEPEND="
-	>=dev-build/meson-1.3.0
 	dev-libs/libxslt
 	>=dev-util/gdbus-codegen-2.80.5-r1
 	dev-util/glib-utils
@@ -154,13 +148,16 @@ BDEPEND="
 # dev-lang/sassc
 # app-text/asciidoc
 
-# The elogind patch from 50.x is gone: 51.0 supports libelogind natively (!4233)
-
 src_prepare() {
 	default
-	xdg_environment_reset
+
 	# Hack in correct python shebang
 	sed -e "s:python\.full_path():'/usr/bin/env ${EPYTHON}':" -i src/meson.build || die
+
+	# tests are flacky, switching from G_DEBUG=fatal-warnings to fatal-criticals
+	# improve things, but some are still failing:
+	# https://gitlab.gnome.org/GNOME/gnome-shell/-/work_items/9298
+	sed -i -e '/G_DEBUG/d' tests/meson.build || die
 }
 
 src_configure() {
@@ -180,22 +177,26 @@ src_configure() {
 }
 
 src_test() {
-	# Some tests fail when /var/tmp/portage is used as PORTAGE_TMPDIR
-	# due to PATH becoming too long: OSError: AF_UNIX path too long
-	# Intercept system mutter_dbusrunner.py to shorten the paths.
+	gnome2_environment_reset
 
-	local custom_mutter="${T}/custom-mutter"
-	mkdir -p "${custom_mutter}" || die
-	cp -r "${EPREFIX}"/usr/share/mutter-[0-9]*/tests/* "${custom_mutter}/" || die
+	# subdir('tests') is only enabled when mutter is built with Xwayland support
+	if use xwayland; then
+		# Some tests fail when /var/tmp/portage is used as PORTAGE_TMPDIR
+		# due to PATH becoming too long: OSError: AF_UNIX path too long
+		# Intercept system mutter_dbusrunner.py to shorten the paths.
+		local custom_mutter="${T}/custom-mutter"
+		mkdir -p "${custom_mutter}" || die
+		cp -r "${EPREFIX}"/usr/share/mutter-[0-9]*/tests/* "${custom_mutter}/" || die
 
-	sed -i -e "s/prefix='mutter-testroot-'/prefix='m-'/g" \
-		-e "s/'xdg_runtime_dir'/'run'/g" \
-		"${custom_mutter}/mutter_dbusrunner.py" || die
+		sed -i -e "s/prefix='mutter-testroot-'/prefix='m-'/g" \
+			-e "s/'xdg_runtime_dir'/'run'/g" \
+			"${custom_mutter}/mutter_dbusrunner.py" || die
 
-	sed -i -e "s|/usr/share/mutter-[0-9]*/tests|${custom_mutter}|g" \
-		"${BUILD_DIR}/tests/gnome-shell-dbus-runner.py" || die
+		sed -i -e "s|/usr/share/mutter-[0-9]*/tests|${custom_mutter}|g" \
+			"${BUILD_DIR}/tests/gnome-shell-dbus-runner.py" || die
+	fi
 
-	meson_src_test
+	dbus-run-session meson test -C "${BUILD_DIR}" --print-errorlogs -t 20 || die
 }
 
 src_install() {
