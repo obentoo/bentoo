@@ -22,18 +22,23 @@ EAPI=8
 #    lodash and is-ci are listed although upstream marks them dev-only,
 #    because the sources import them at runtime (the bundle inlines them).
 #    Regenerate on every bump:
-#      v() { yq -o=json ".importers[\"$1\"]" pnpm-lock.yaml | jq -r --arg n "$2" \
+#      # (the lock is two YAML documents since 1.40.3; the first is pnpm's own)
+#      v() { yq -o=json "select(.importers[\"$1\"]) | .importers[\"$1\"]" \
+#            pnpm-lock.yaml | jq -r --arg n "$2" \
 #            '((.dependencies // {}) + (.devDependencies // {}))[$n].version' \
 #            | sed 's/(.*//'; }
 #      # runtime: every "dependencies" entry of packages/pyright-internal
 #      # except @core-js/pure, plus lodash and is-ci; build-only: @types/node,
-#      # @types/{command-line-args,diff,fs-extra,tmp,lodash} (pyright-internal)
+#      # @types/{command-line-args,fs-extra,tmp,lodash} (pyright-internal)
 #      # and @types/is-ci (packages/pyright). Pin each one with v(), write
 #      # them into a bare package.json, then:
 #      npm install --ignore-scripts --no-audit --no-fund --before=<YYYY-MM-DD>
 #      tar --sort=name --mtime='<YYYY-MM-DD> 00:00:00Z' --owner=0 --group=0 \
 #          --numeric-owner --format=gnu -cf - node_modules \
 #          | xz -T1 -9e > ${PN}-node_modules-${PVR}.tar.xz
+#    Exception: smol-toml is 1.9.1, not the locked 1.7.0, which loops forever
+#    on an unfinished pyproject.toml ("a=[1 #", CVE-2026-85730). Drop the
+#    exception once upstream locks >=1.9.0.
 #    Redo the LICENSE survey below from node_modules/.package-lock.json.
 NODE_MODULES="${PN}-node_modules-${PVR}.tar.xz"
 
@@ -57,9 +62,9 @@ SRC_URI="
 # MIT: basedpyright/pyright and most of node_modules. Apache-2.0 (and MIT):
 # typeshed. Vendored: BSD (@jupyterlab/nbformat, @lumino/*, diff, smol-toml,
 # source-map), BSD-2 (@yarnpkg/fslib, @yarnpkg/libzip), ISC (anymatch,
-# glob-parent, graceful-fs, pyright-to-gitlab-ci, ts-command-line-args),
-# 0BSD (tslib); string-format is WTFPL OR MIT, covered by MIT.
-LICENSE="MIT Apache-2.0 BSD BSD-2 ISC 0BSD"
+# glob-parent, pyright-to-gitlab-ci, ts-command-line-args),
+# BlueOak-1.0.0 (graceful-fs), 0BSD (tslib); string-format is WTFPL OR MIT, covered by MIT.
+LICENSE="MIT Apache-2.0 BSD BSD-2 BlueOak-1.0.0 ISC 0BSD"
 SLOT="0"
 # Pure JavaScript: no install scripts, no native addons, compiled by tsc.
 KEYWORDS="~amd64"
