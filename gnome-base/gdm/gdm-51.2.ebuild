@@ -3,11 +3,11 @@
 
 EAPI=8
 
-# GNOME 51 mirror ahead of ::gentoo; drop each tag below when ::gentoo reaches this version
-# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
-# BENTOO-DIVERGENCE: RDEPEND - display-manager-init carries the OpenRC script that starts gdm
+# BENTOO-DIVERGENCE: RDEPEND - gui-libs/display-manager-init added. It carries
+# the OpenRC script that starts gdm, and in ::gentoo only xorg-server and sddm
+# pull it in, so a Wayland-only OpenRC system got a gdm nothing could start.
 
-inherit desktop gnome.org gnome2-utils meson pam readme.gentoo-r1 systemd xdg
+inherit desktop gnome.org gnome2-utils greadme meson pam systemd xdg
 
 DESCRIPTION="GNOME Display Manager for managing graphical display servers and user logins"
 HOMEPAGE="https://gitlab.gnome.org/GNOME/gdm"
@@ -23,7 +23,7 @@ LICENSE="
 
 SLOT="0"
 
-KEYWORDS="~amd64"
+KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
 
 IUSE="audit debug branding elogind fprint plymouth selinux systemd test video_cards_nvidia +X"
 
@@ -68,7 +68,7 @@ COMMON_DEPEND="
 RDEPEND="${COMMON_DEPEND}
 	acct-group/gdm
 	acct-user/gdm
-	>=gnome-base/gnome-shell-51
+	>=gnome-base/gnome-shell-50
 	gui-libs/display-manager-init
 
 	fprint? ( sys-auth/fprintd[pam] )
@@ -86,6 +86,7 @@ RDEPEND="${COMMON_DEPEND}
 # https://github.com/elogind/elogind/issues/323
 RDEPEND+="elogind? ( acct-user/gdm-greeter )"
 DEPEND="${COMMON_DEPEND}
+	x11-base/xorg-proto
 "
 BDEPEND="
 	dev-util/gdbus-codegen
@@ -95,22 +96,6 @@ BDEPEND="
 	>=sys-devel/gettext-0.19.8
 	virtual/pkgconfig
 	test? ( >=dev-libs/check-0.9.4 )
-"
-
-DOC_CONTENTS="
-	To start GDM at boot with systemd, run:\n
-	# systemctl enable gdm.service\n
-	\n
-	To start GDM at boot with OpenRC, set DISPLAYMANAGER=\"gdm\"\n
-	in /etc/conf.d/display-manager and enable the display-manager service:\n
-	# rc-update add display-manager\n
-	\n
-	For passwordless login to unlock your keyring, you need to install
-	sys-auth/pambase with USE=gnome-keyring and set an empty password
-	on your keyring. Use app-crypt/seahorse for that.\n
-	\n
-	You may need to install app-crypt/coolkey and sys-auth/pam_pkcs11
-	for smartcard support
 "
 
 src_prepare() {
@@ -137,7 +122,6 @@ src_configure() {
 		$(meson_feature audit libaudit)
 		-Dlogind-provider=$(usex systemd systemd elogind)
 		-Dpam-mod-dir=$(getpam_mod_dir)
-		-Dpam-services-dir=/etc/pam.d
 		$(meson_feature plymouth)
 		-Drun-dir=/run/gdm
 		$(meson_feature selinux)
@@ -178,27 +162,34 @@ src_install() {
 
 	use branding && newicon "${WORKDIR}/tango-gentoo-v1.1/scalable/gentoo.svg" gentoo-gdm.svg
 
-	readme.gentoo_create_doc
+	greadme_stdin <<-'EOF'
+		To start GDM at boot with systemd, run:
+		# systemctl enable gdm.service
+
+		To start GDM at boot with OpenRC, set DISPLAYMANAGER="gdm"
+		in /etc/conf.d/display-manager and enable the display-manager service:
+		# rc-update add display-manager
+
+		For passwordless login to unlock your keyring, you need to install
+		sys-auth/pambase with USE=gnome-keyring and set an empty password
+		on your keyring. Use app-crypt/seahorse for that.
+
+		You may need to install app-crypt/coolkey and sys-auth/pam_pkcs11
+		for smartcard support.
+	EOF
+}
+
+pkg_preinst() {
+	xdg_pkg_preinst
+	greadme_pkg_preinst
 }
 
 pkg_postinst() {
 	xdg_pkg_postinst
 	gnome2_schemas_update
 
-	local d ret
-
-	# bug #669146; gdm may crash if /var/lib/gdm subdirs are not owned by gdm:gdm
-	ret=0
-	ebegin "Fixing ${EROOT}/var/lib/gdm ownership"
-	chown --no-dereference gdm:gdm "${EROOT}/var/lib/gdm" || ret=1
-	for d in "${EROOT}/var/lib/gdm/"{.cache,.color,.config,.dbus,.local}; do
-		[[ ! -e "${d}" ]] || chown --no-dereference -R gdm:gdm "${d}" || ret=1
-	done
-	eend ${ret}
-
 	systemd_reenable gdm.service
-	readme.gentoo_print_elog
-
+	greadme_pkg_postinst
 }
 
 pkg_postrm() {
