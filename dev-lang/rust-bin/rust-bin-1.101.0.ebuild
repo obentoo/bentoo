@@ -3,11 +3,11 @@
 
 # BENTOO-DIVERGENCE: SRC_URI - the Gentoo-built tarballs (sparc, mips, and
 # musl on riscv/ppc64) are commented out below: projg2/rust-bootstrap has no
-# 1.100.0 release yet (newest is 1.99.0), which is the case the upstream
+# 1.101.0 release yet (newest is 1.100.0), which is the case the upstream
 # "easy commenting out" comment exists for.
 # BENTOO-DIVERGENCE: KEYWORDS - ~mips and ~sparc are dropped because those two
 # arches have no other source of a binary toolchain. Restore both, and the
-# block, once the 1.100.0 bootstrap release appears.
+# block, once the 1.101.0 bootstrap release appears.
 
 EAPI=8
 
@@ -30,14 +30,14 @@ elif [[ ${PV} == *beta* ]]; then
 else
 	# curl -Ls static.rust-lang.org/dist/channel-rust-${PV}.toml | grep "xz_url.*rust-src"
 	SRC_URI="$(rust_all_arch_uris "rust-${PV}")
-		rust-src? ( ${RUST_TOOLCHAIN_BASEURL%/}/2026-11-12/rust-src-${PV}.tar.xz )
+		rust-src? ( ${RUST_TOOLCHAIN_BASEURL%/}/2026-12-24/rust-src-${PV}.tar.xz )
 		rustc-dev? ( $(rust_all_arch_uris "rustc-dev-${PV}") )
 		rust_sysroots_aarch64_unknown_none? (
 			$(rust_arch_uri aarch64-unknown-none "rust-std-${PV}")
 			$(rust_arch_uri aarch64-unknown-none-softfloat "rust-std-${PV}")
 		)
 	"
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~ppc ~ppc64 ~riscv ~s390 ~x86"
+	KEYWORDS="~amd64"
 fi
 
 GENTOO_BIN_BASEURI="https://github.com/projg2/rust-bootstrap/releases/download/${PVR}" # omit trailing slash
@@ -257,7 +257,7 @@ rust_native_abi_install() {
 		echo rust-src >> ./components || die
 		components+=( "rust-src" )
 	fi
-	# Not in ::gentoo: its 1.99.0 fetches and unpacks the rustc-dev archive but
+	# Not in ::gentoo: its 1.100.0 fetches and unpacks the rustc-dev archive but
 	# never hands it to install.sh, so USE=rustc-dev installs nothing. Combine it
 	# the way rust-src is combined above.
 	if use rustc-dev; then
