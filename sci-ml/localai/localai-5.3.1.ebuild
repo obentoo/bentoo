@@ -10,9 +10,13 @@ inherit go-env go-module
 # have three different triggers -- pinning them all to ${PV} would mean
 # republishing 45 MB of unchanged node_modules on every LocalAI release.
 #
-# 1. ${P}-vendor.tar.xz -- REGENERATE ON EVERY BUMP (go.mod moves with the
-#    release). pkg/grpc/proto is generated rather than shipped, and
-#    backend/go/* import it, so `go mod vendor` FAILS until protoc has run:
+# 1. ${PN}-${VENDOR_PV}-vendor.tar.xz -- REGENERATE WHEN go.mod OR go.sum
+#    CHANGES (5.3.1 left both alone and builds on 5.3.0's tree). Two unchanged
+#    files are not quite proof: importing one more package of a module already
+#    required adds a directory to vendor/. The build is the proof, because
+#    -mod=vendor fails on a package the tree lacks.
+#    pkg/grpc/proto is generated rather than shipped, and backend/go/* import it,
+#    so `go mod vendor` FAILS until protoc has run:
 #
 #      tar xzf LocalAI-v${PV}-source.tar.gz -C src && cd src
 #      mkdir -p pkg/grpc/proto
@@ -73,6 +77,8 @@ inherit go-env go-module
 # Upstream pins protoc-gen-go-grpc by commit SHA
 # (1958fcbe2ca8bd93af633f11e97d44e567e945af); that SHA is release v1.4.0.
 PGGG_PV="1.4.0"
+# The release whose go.mod and go.sum the vendored tree was generated from.
+VENDOR_PV="5.3.0"
 # Bump only when core/http/react-ui/package-lock.json actually changes.
 NODE_MODULES_PV="5.2.0"
 
@@ -82,7 +88,7 @@ DESCRIPTION="Self-hosted OpenAI-compatible inference API with a model gallery"
 HOMEPAGE="https://localai.io/ https://github.com/mudler/LocalAI"
 SRC_URI="
 	https://github.com/mudler/LocalAI/releases/download/v${PV}/${MY_P}-source.tar.gz
-	https://distfiles.obentoo.org/${P}-vendor.tar.xz
+	https://distfiles.obentoo.org/${PN}-${VENDOR_PV}-vendor.tar.xz
 	https://distfiles.obentoo.org/${PN}-react-ui-node_modules-${NODE_MODULES_PV}.tar.xz
 	https://distfiles.obentoo.org/protoc-gen-go-grpc-${PGGG_PV}-vendor.tar.xz
 "
