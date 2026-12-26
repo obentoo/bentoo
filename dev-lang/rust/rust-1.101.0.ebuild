@@ -6,6 +6,7 @@ EAPI=8
 # Bump notes: https://wiki.gentoo.org/wiki/Project:Rust/Rust_bump
 
 LLVM_COMPAT=( 23 )
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
 PYTHON_COMPAT=( python3_{12..15} )
 
 # Patches are kept in rust-patches.git, see its README.rst for the versioning
@@ -17,16 +18,7 @@ PYTHON_COMPAT=( python3_{12..15} )
 # Uncomment this line when the ebuild needs a patchset update but no revbump.
 RUST_PATCH_VER=1.98.1
 
-# BENTOO-DIVERGENCE: RUST_MAX_VER - stage0 is pinned to the previous series
-# (1.99.x), the only one upstream tested 1.100.0 with (src/stage0 says
-# compiler_version=1.99.0). A 1.100 stage0 no longer fires
-# unused_crate_dependencies on compiler/rustc, so its
-# `#![expect(unused_crate_dependencies)]` is unfulfilled and deny-warnings
-# kills stage1-rustc; cargo 1.100's new `unused_dependencies` lint hits
-# library/ the same way. Upstream dropped both in daa2432490 (#163483, the
-# 1.100 beta stage0 bump), which is not in this release. ::gentoo's
-# ${PV%%_*} allows a same-version stage0 and breaks here.
-RUST_MAX_VER="$(ver_cut 1).$(($(ver_cut 2) - 1)).9999"
+RUST_MAX_VER=${PV%%_*}
 RUST_PV=${PV%%_p*}
 RUST_P=${PN}-${RUST_PV}
 [[ -z ${RUST_PATCH_VER} ]] && RUST_PATCH_VER=${PV}
@@ -70,7 +62,7 @@ else
 	"
 	S="${WORKDIR}/${MY_P}-src"
 
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~mips ~ppc ~ppc64 ~riscv ~sparc ~x86"
+	KEYWORDS="~amd64"
 fi
 
 DESCRIPTION="Systems programming language originally developed by Mozilla"
@@ -519,11 +511,6 @@ src_configure() {
 	use clippy && tools+=',"clippy"'
 	use rustfmt && tools+=',"rustfmt"'
 	use rust-analyzer && tools+=',"rust-analyzer","rust-analyzer-proc-macro-srv"'
-	# BENTOO-DIVERGENCE: tools - bootstrap 1.100 matches the rust-src component
-	# as "rust-src" (src/bootstrap/src/core/build_steps/install.rs, Src step;
-	# 1.99 matched "src"). The old key is silently ignored: USE=rust-src then
-	# installs no library source, and the kernel's rust_is_available.sh, which
-	# needs lib/rustlib/src/rust/library/core, turns CONFIG_RUST off.
 	use rust-src && tools+=',"rust-src"'
 
 	if [[ ${PV} == *9999* ]]; then
@@ -666,10 +653,7 @@ src_configure() {
 		$(if use lto && tc-is-clang && ! tc-ld-is-mold; then
 			echo "bootstrap-override-lld = true"
 		fi)
-		# only deny warnings if doc+wasm are NOT requested, documenting stage0 wasm std fails without it
-		# https://github.com/rust-lang/rust/issues/74976
-		# https://github.com/rust-lang/rust/issues/76526
-		deny-warnings = $(usex rust_sysroots_wasm $(usex doc false true) true)
+		deny-warnings = false
 		backtrace-on-ice = true
 		jemalloc = false
 		# See https://github.com/rust-lang/rust/issues/121124
@@ -692,8 +676,8 @@ src_configure() {
 		arch_cflags="$(get_abi_CFLAGS ${v##*.})"
 
 		# BENTOO-DIVERGENCE: CFLAGS - the user's flags are spelled out here because
-		# the generic CFLAGS/CXXFLAGS are unset at the end of src_configure; see the
-		# note there.
+		# the generic CFLAGS/CXXFLAGS are emptied at the end of src_configure; see
+		# the note there.
 		export CFLAGS_${rust_target//-/_}="${CFLAGS} ${arch_cflags}"
 		export CXXFLAGS_${rust_target//-/_}="${CXXFLAGS} ${arch_cflags}"
 
@@ -750,11 +734,11 @@ src_configure() {
 
 		case "${bm_tc}" in
 			host) # host toolchain if suitable (native arm64 gcc or tc-is-clang)
-				baremetal_ar="$(tc-getAR)"
-				baremetal_cc="$(tc-getCC)"
-				baremetal_cxx="$(tc-getCXX)"
-				baremetal_linker="$(tc-getCC)"
-				baremetal_ranlib="$(tc-getRANLIB)"
+				baremetal_ar="${host_ar}"
+				baremetal_cc="${host_cc}"
+				baremetal_cxx="${host_cxx}"
+				baremetal_linker="${host_linker}"
+				baremetal_ranlib="${host_ranlib}"
 				;;
 			clang) # host toolchain is GCC but we have a valid Clang for baremetal
 				baremetal_ar="llvm-ar"
@@ -887,7 +871,7 @@ src_configure() {
 	done
 	fi # I_KNOW_WHAT_I_AM_DOING_CROSS
 
-	# BENTOO-DIVERGENCE: CFLAGS - cc-rs >=1.3 (1.4.3 in 1.100.0's library/
+	# BENTOO-DIVERGENCE: CFLAGS - cc-rs >=1.3 (1.4.3 in 1.100.x's and 1.101.0's
 	# Cargo.lock, 1.2.0 in 1.99.x) no longer picks the most specific of
 	# CFLAGS_<target>, TARGET_CFLAGS and CFLAGS: it concatenates all three. The
 	# per-target values exported above (filtered for wasm32 and aarch64-none)
