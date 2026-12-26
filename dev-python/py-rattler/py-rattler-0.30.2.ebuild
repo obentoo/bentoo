@@ -680,3 +680,13 @@ src_unpack() {
 	pypi_src_unpack
 	cargo_src_unpack
 }
+
+src_prepare() {
+	# curve25519-dalek 5.1.0 does not compile for a CPU with AVX512-IFMA while its
+	# lookup tables are off, as they are here. Upstream has fixed it since: drop the
+	# patch with the first later release of the crate.
+	eapply -d "${ECARGO_VENDOR}"/curve25519-dalek-5.1.0 -- \
+		"${FILESDIR}"/curve25519-dalek-5.1.0-avx512-no-tables.patch
+
+	distutils-r1_src_prepare
+}
