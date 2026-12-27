@@ -11,10 +11,10 @@ SRC_URI="https://github.com/google/draco/archive/refs/tags/${PV}.tar.gz -> ${P}.
 
 LICENSE="Apache-2.0"
 # Subslot tracks the SONAME.  cmake/draco_build_definitions.cmake sets
-# LT_CURRENT=9 / LT_AGE=0, so DRACO_SOVERSION_MAJOR is 9 and the library
-# installs as libdraco.so.9.  Re-read that file on every version bump: the
-# soname moves independently of ${PV}.
-SLOT="0/9"
+# LT_CURRENT=11 / LT_AGE=0, so DRACO_SOVERSION_MAJOR is 11 and the library
+# installs as libdraco.so.11.  The soname moves independently of ${PV};
+# src_install dies when the two differ.
+SLOT="0/11"
 KEYWORDS="~amd64"
 
 # The release tarball carries third_party/{googletest,eigen,filesystem,tinygltf}
@@ -44,6 +44,14 @@ src_configure() {
 	)
 
 	cmake_src_configure
+}
+
+src_install() {
+	cmake_src_install
+
+	local soname="libdraco.so.${SLOT#*/}"
+	[[ -e ${ED}/usr/$(get_libdir)/${soname} ]] ||
+		die "${soname} not installed: SLOT does not match the library soname"
 }
 
 # DO NOT remove libdraco.a from the image, however unused a static archive on
