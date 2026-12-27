@@ -281,6 +281,12 @@ PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-macos-capabilities.patch )
 # proxy (a database client). Before the rename.
 PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-forward-host.patch )
 
+# kekkai's own (-r1): --secret-if-set KEY=HOST, --secret for a key the command
+# can do without. A launcher in front of the jail that asks which secrets to
+# release (app-crypt/azukari 0.4, and Zeo through it) starts the command with the
+# ones it was given. Before the rename.
+PATCHES+=( "${WORKDIR}/${MY_PATCHES}"/kekkai-secret-if-set.patch )
+
 # The rename, last: binary and package kekkai, the trusted store and data
 # directory under the new name with the ai-jail ones still read, KEKKAI_QUIET
 # before AI_JAIL_QUIET, the kekkai-chromium launcher.
