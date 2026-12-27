@@ -86,7 +86,7 @@ CDEPEND="
 	media-libs/openal
 	media-libs/opus
 	media-libs/rnnoise:=
-	media-libs/tinyasr:=
+	<media-libs/tinyasr-0.1.0_p20261211:=
 	media-libs/tinylid:=
 	>=media-libs/tg_owt-0_pre20261209:=[screencast=,X=]
 	>=media-video/ffmpeg-8.1.2:=[opus,vpx,x264]
