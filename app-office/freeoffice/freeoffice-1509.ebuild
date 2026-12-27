@@ -17,7 +17,9 @@ SRC_URI="
 "
 S="${WORKDIR}/${P}"
 
-LICENSE="SoftMaker"
+# The archive carries no licence text of its own, and the vendor publishes none
+# at a stable address. SoftMaker-Office is the paid suite's agreement.
+LICENSE="all-rights-reserved"
 SLOT="0"
 KEYWORDS="~amd64"
 IUSE="pax-kernel"
