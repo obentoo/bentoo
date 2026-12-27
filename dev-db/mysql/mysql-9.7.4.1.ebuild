@@ -6,15 +6,15 @@ EAPI=8
 # BENTOO-DIVERGENCE: SLOT - ::gentoo carries no 9.7 slot (the current MySQL LTS,
 # Fedora 45's default). This is ::gentoo's mysql-8.4.11 ebuild with:
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only, per the list below.
-# BENTOO-DIVERGENCE: PATCHES - the 9.7.4 set described below, in place of
+# BENTOO-DIVERGENCE: PATCHES - the 9.7.4.1 set described below, in place of
 # ::gentoo's 8.4 bundled-abseil patch.
 # - KEYWORDS reduced to ~amd64 (bentoo is amd64-only);
-# - patchset 0001 and 0006 rebased onto 9.7.4 in files/ (9.x moved the
+# - patchset 0001 and 0006 rebased onto 9.7.4.1 in files/ (9.x moved the
 #   native, OpenID Connect and WebAuthn client auth plugins in
 #   libmysql/CMakeLists.txt; 9.7.4 extended the perfschema exclusion list);
 # - files/${P}-openssl-4.patch: ssl.cmake only parsed OpenSSL 3's version
 #   layout, so configure died against OpenSSL 4;
-# - the bundled-abseil patch dropped: 9.7.4 bundles abseil-cpp-20250814.1,
+# - the bundled-abseil patch dropped: 9.7.4.1 bundles abseil-cpp-20250814.1,
 #   which already has the fix;
 # - a blocker on dev-db/mysql:8.4 (same files, like 8.4 blocks 8.0);
 # - pkg_postinst warnings for the 8.4 -> 9.7 move.
@@ -295,8 +295,11 @@ src_configure() {
 		-DWITH_AUTHENTICATION_CLIENT_PLUGINS=OFF
 		-DWITH_ICU=$(usex server system none)
 		-DWITH_JEMALLOC=$(usex jemalloc)
-		-WITH_KERBEROS=none
-		-WITH_LDAP=none
+		# BENTOO-DIVERGENCE: OPTIONS - ::gentoo passes -WITH_KERBEROS and -WITH_LDAP,
+		# without the D, which CMake 4.4 rejects as unknown warning categories.
+		# WITH_LDAP has no "none"; the option for the plugin is the one below.
+		-DWITH_KERBEROS=none
+		-DWITH_AUTHENTICATION_LDAP=OFF
 		-DWITH_LZ4=system
 		-DWITH_NUMA=$(usex numa)
 		-DWITH_PROTOBUF=$(usex server bundled none) # Cannot handle protobuf >23 bug #912797
