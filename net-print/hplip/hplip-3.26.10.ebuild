@@ -3,12 +3,15 @@
 
 EAPI=8
 
-# Mirrored from ::gentoo only to add python3_15: no code change is needed
-# for it. Drop this copy once ::gentoo lists python3_15.
-# BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: RDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
+# Ahead of ::gentoo (3.26.6): 3.26.10 fixes CVE-2026-123978 to CVE-2026-123984.
+# net-print/hplip-plugin pins this exact version: bump both together.
+# Drop both once ::gentoo ships 3.26.10 or newer with python3_15.
+# BENTOO-DIVERGENCE: IUSE - python3_15 added to PYTHON_COMPAT.
+# BENTOO-DIVERGENCE: REQUIRED_USE - python3_15 added to PYTHON_COMPAT.
+# BENTOO-DIVERGENCE: DEPEND - python3_15 added to PYTHON_COMPAT.
+# BENTOO-DIVERGENCE: RDEPEND - python3_15 added to PYTHON_COMPAT.
+# BENTOO-DIVERGENCE: PATCHES - ::gentoo has no patchset for 3.26.10; three of
+# its 3.26.6 patches are rebased in files/.
 PYTHON_COMPAT=( python3_{12..15} )
 PYTHON_REQ_USE="threads(+),xml(+)"
 
@@ -16,8 +19,11 @@ inherit autotools flag-o-matic linux-info python-single-r1 readme.gentoo-r1 udev
 
 DESCRIPTION="HP Linux Imaging and Printing - Print, scan, fax drivers and service tools"
 HOMEPAGE="https://developers.hp.com/hp-linux-imaging-and-printing"
+# Newest patchset ::gentoo publishes. Its patches that 3.26.10 made obsolete or
+# that no longer apply are dropped in src_prepare, the rebased ones are in files/.
+PATCHSET="${PN}-3.26.6-patches-2"
 SRC_URI="https://downloads.sourceforge.net/project/${PN}/${PN}/${PV}/${P}.tar.gz
-	https://dev.gentoo.org/~billie/distfiles/${PN}-3.26.6-patches-2.tar.xz"
+	https://dev.gentoo.org/~billie/distfiles/${PATCHSET}.tar.xz"
 
 LICENSE="GPL-2"
 SLOT="0"
@@ -82,6 +88,9 @@ REQUIRED_USE="
 
 PATCHES=(
 	"${WORKDIR}/patches"
+	"${FILESDIR}"/${PN}-3.26.10-missing-includes.patch
+	"${FILESDIR}"/${PN}-3.26.10-python-includes.patch
+	"${FILESDIR}"/${PN}-3.26.10-no-pcardext.patch
 )
 
 CONFIG_CHECK="~PARPORT ~PPDEV"
@@ -114,6 +123,9 @@ pkg_setup() {
 }
 
 src_prepare() {
+	# 014, 015, 022: rebased in files/. 021, 025: fixed upstream in 3.26.10.
+	rm "${WORKDIR}"/patches/{014,015,021,022,025}_*.patch || die
+
 	default
 
 	python_fix_shebang .
