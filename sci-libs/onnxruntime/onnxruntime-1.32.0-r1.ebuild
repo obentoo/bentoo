@@ -7,7 +7,8 @@ PYTHON_COMPAT=( python3_{12..15} )
 
 inherit cmake edo flag-o-matic python-r1
 
-EIGEN_COMMIT="1d8b82b0740839c0de7f1242a3585e3390ff5f33"
+# The "eigen;" line of cmake/deps.txt at tag v${PV} (here the Eigen 5.0.1 tag).
+EIGEN_COMMIT="bc3b39870ecb690a623a3f49149a358b95c5781d"
 
 DESCRIPTION="Cross-platform, high performance ML inferencing and training accelerator"
 HOMEPAGE="
@@ -17,7 +18,7 @@ HOMEPAGE="
 SRC_URI="
 	https://github.com/microsoft/onnxruntime/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz
 	https://github.com/eigen-mirror/eigen/archive/${EIGEN_COMMIT}.tar.gz ->
-		eigen-3.4.0_p20250216.tar.gz
+		eigen-mirror-${EIGEN_COMMIT}.tar.gz
 "
 
 LICENSE="MIT"
@@ -124,6 +125,15 @@ python_check_deps() {
 	python_has_version ">=sci-ml/onnx-1.23.2-r1[${PYTHON_USEDEP}]"
 }
 
+src_prepare() {
+	cmake_src_prepare
+
+	# What cmake/external/eigen.cmake would apply through PATCH_COMMAND.
+	cd "${WORKDIR}/eigen-${EIGEN_COMMIT}" || die
+	eapply "${S}"/cmake/patches/eigen/s390x-build-werror.patch
+	eapply "${S}"/cmake/patches/eigen/sse2-pcmp-lt-int64-sign.patch
+}
+
 src_configure() {
 	# Python is used at build time unconditionally
 	python_setup
@@ -134,18 +144,14 @@ src_configure() {
 		-Donnxruntime_BUILD_UNIT_TESTS=$(usex test)
 		-Donnxruntime_ENABLE_PYTHON=$(usex python)
 
-		# Use the vendored Eigen at a specific 3.4-branch commit (2025-02-15),
-		# fetched from the github eigen-mirror that upstream's own
-		# `cmake/deps.txt` points at: gitlab.com now serves a Cloudflare 403 to
-		# portage's wget, and the renamed archive is not on the gentoo mirrors.
-		# ::gentoo's dev-cpp/eigen-3.4.0-r3 (Aug 2021) lacks 3+ years of fixes
-		# onnxruntime depends on; eigen-3.4.9999 (live) would work but a live
-		# ebuild as a build dependency is fragile. Eigen 5.0.1 (released 2026)
-		# is a major API break onnxruntime's CMakeLists does not support yet.
+		# Use the Eigen that upstream pins in cmake/deps.txt, from the same
+		# github eigen-mirror: 5.0.1 plus the patches src_prepare applies.
+		# ::gentoo's dev-cpp/eigen-5.0.1 does not carry those patches.
 		# Pointing FETCHCONTENT_SOURCE_DIR_EIGEN3 at the pre-fetched, hash-
-		# pinned distfile is also what keeps CMake FetchContent off the network
-		# during the build. Drop the vendoring once ::gentoo carries a tagged
-		# 3.4.x release post-2025-02, or once upstream supports Eigen 5.x.
+		# pinned distfile also keeps CMake FetchContent off the network. It
+		# bypasses upstream's pin and PATCH_COMMAND, so a stale EIGEN_COMMIT
+		# does not fail: re-read cmake/deps.txt and cmake/external/eigen.cmake
+		# on every bump.
 		-DFETCHCONTENT_SOURCE_DIR_EIGEN3="${WORKDIR}/eigen-${EIGEN_COMMIT}"
 
 		# This makes it possible for `find_path` to find the `onnx-ml.proto` file
