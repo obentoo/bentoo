@@ -44,6 +44,10 @@ BDEPEND="
 "
 
 src_prepare() {
+	# Fixes released only in 1.24.0, which sci-libs/onnxruntime does not accept
+	# yet. Not in PATCHES: both src_prepare calls below would apply it.
+	eapply "${FILESDIR}"/${P}-GHSA-{45c2-8qgc-cgpc,vp4x-w727-9g9v,2hf9-3p9h-w7ch}.patch
+
 	# 1.23 builds libonnx with hidden visibility and exports only the ONNX_API
 	# surface. That surface is too small for a shared libonnx: upstream's only
 	# consumers link a static onnx, and sci-libs/onnxruntime fails at link time
