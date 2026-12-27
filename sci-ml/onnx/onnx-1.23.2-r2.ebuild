@@ -79,6 +79,10 @@ python_compile() {
 	# while the shared libonnx comes from the plain cmake build above.
 	local DISTUTILS_ARGS=(
 		"${mycmakeargs[@]/-DBUILD_SHARED_LIBS=ON/-DBUILD_SHARED_LIBS=OFF}"
+		# USE=disableStaticReg is for libonnx, whose user registers the schemas
+		# itself. The extension registers nothing on its own: without this,
+		# onnx.checker knows no operator and shape inference returns nothing.
+		-DONNX_DISABLE_STATIC_REGISTRATION=OFF
 		-Dnanobind_DIR="$(python_get_sitedir)/nanobind/cmake"
 	)
 	# scikit-build-core's build-dir is in-tree (pyproject.toml); never let one
