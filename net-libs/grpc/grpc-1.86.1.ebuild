@@ -4,8 +4,8 @@
 EAPI=8
 
 CMAKE_IN_SOURCE_BUILD=1
-# Based on ::gentoo's 1.85.1 ebuild, bumped ahead of ::gentoo to 1.85.3; python3_15
-# added. No other change. Drop this copy once ::gentoo ships >=1.85.3 with python3_15.
+# Based on ::gentoo's 1.85.1 ebuild, bumped ahead of ::gentoo to 1.86.1; python3_15
+# added. Drop this copy once ::gentoo ships >=1.86.1 with python3_15.
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror,
 # so it follows the overlay baseline (amd64, x86-64-v3).
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT.
@@ -17,9 +17,12 @@ MY_PV="${PV//_pre/-pre}"
 DESCRIPTION="Modern open source high performance RPC framework"
 HOMEPAGE="https://grpc.io"
 
+# Copied by hand from third_party/ at tag v${PV} (submodule commits; for the two
+# version numbers, the archives CMakeLists.txt downloads). Only grpc-proto is
+# used without USE=test. third_party/envoy-api.patch touches Bazel files only.
 CEL_SPEC_COMMIT="0.25.1"
 GRPC_PROTO_COMMIT="dd549fc4ed04b60b0fdd3866b82ef0a7c87c6e4f"
-ENVOY_API_COMMIT="6ef568cf4a67362849911d1d2a546fd9f35db2ff"
+ENVOY_API_COMMIT="005c18a923f166a793a1c227171398dab883cc5d"
 GOOGLEAPIS_COMMIT="2193a2bfcecb92b92aad7a4d81baa428cafd7dfd"
 XDS_COMMIT="ee656c7534f5d7dc23d44dd611689568f72017a6"
 PROTOC_GEN_VALIDATE_COMMIT="1.2.1"
