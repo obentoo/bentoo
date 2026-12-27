@@ -27,24 +27,26 @@ HOMEPAGE="
 #   - The filenames must match what the cmake modules look for, which is why
 #     every entry carries an explicit `->` rename. A renamed-wrong distfile is
 #     not an error, it is a silent fallback to the network.
-#   - .zip stays .zip. Upstream ships kissfft, websocketpp, piper-phonemize and
-#     espeak-ng as .zip and its modules name them that way; converting to
-#     .tar.gz would miss the fallback. This is what BDEPEND=app-arch/unzip is
-#     for — CMake extracts them at configure time.
+#   - .zip stays .zip. Upstream takes kissfft and websocketpp as .zip and its
+#     modules name them that way; converting to .tar.gz would miss the
+#     fallback. This is what BDEPEND=app-arch/unzip is for — CMake extracts
+#     them at configure time.
 #
-#     pkgcheck reports TarballAvailable on those four, suggesting the .tar.gz
+#     pkgcheck reports TarballAvailable on those two, suggesting the .tar.gz
 #     equivalents. DO NOT act on it: it is a false positive here, and acting on
 #     it silently restores the network fetch this whole block exists to remove.
-#     Verified against the 1.13.5 sources — cmake/websocketpp.cmake,
-#     cmake/piper-phonemize.cmake and cmake/espeak-ng-for-piper.cmake each build
-#     a `possible_file_locations` list containing the literal .zip filename
-#     under ${CMAKE_SOURCE_DIR} and fall through to `_URL` (the network) when no
-#     entry EXISTS. The name is matched verbatim; a .tar.gz sitting beside it
-#     does not satisfy the check. kissfft has no module of its own — it is
-#     pulled by cmake/kaldi-native-fbank.cmake through the same mechanism.
+#     Verified against the 2.0.4 sources — cmake/kissfft.cmake and
+#     cmake/websocketpp.cmake each build a `possible_file_locations` list
+#     containing the literal .zip filename under ${CMAKE_SOURCE_DIR} and fall
+#     through to `_URL` (the network) when no entry EXISTS. The name is matched
+#     verbatim; a .tar.gz sitting beside it does not satisfy the check.
 #   - Sub-dependencies resolve through the same global ${CMAKE_SOURCE_DIR}
-#     fallback (kissfft is pulled by kaldi-native-fbank, kaldifst by
-#     kaldi-decoder), so one staging directory covers the whole tree.
+#     fallback (eigen is pulled by kaldi-decoder and kaldi-hmm-gmm), so one
+#     staging directory covers the whole tree.
+#
+# The list below is the set cmake/*.cmake names at v2.0.4. 2.0.x added
+# utf8proc, kaldi-hmm-gmm and kaldi_native_io, and dropped cargs, espeak-ng
+# and piper-phonemize. On a bump, diff cmake/*.cmake between the two tags.
 #
 # Every entry is pinned by tag or by full commit SHA. Do not relax one to a
 # branch: FetchContent would then resolve to whatever HEAD happens to be.
@@ -52,36 +54,34 @@ SRC_URI="
 	https://github.com/k2-fsa/sherpa-onnx/archive/refs/tags/v${PV}.tar.gz
 		-> ${P}.gh.tar.gz
 	https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz
-	https://github.com/likle/cargs/archive/refs/tags/v1.0.3.tar.gz
-		-> cargs-1.0.3.tar.gz
 	https://github.com/csukuangfj/hclust-cpp/archive/refs/tags/2026-02-25.tar.gz
 		-> hclust-cpp-2026-02-25.tar.gz
 	https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
 		-> json-3.12.0.tar.gz
-	https://github.com/k2-fsa/kaldi-decoder/archive/refs/tags/v0.3.0.tar.gz
-		-> kaldi-decoder-0.3.0.tar.gz
-	https://github.com/csukuangfj/kaldi-native-fbank/archive/refs/tags/v1.22.3.tar.gz
-		-> kaldi-native-fbank-1.22.3.tar.gz
-	https://github.com/csukuangfj/openfst/archive/refs/tags/v1.8.5-2026-07-09.tar.gz
-		-> openfst-1.8.5-2026-07-09.tar.gz
+	https://github.com/JuliaStrings/utf8proc/archive/refs/tags/v2.12.0.tar.gz
+		-> utf8proc-2.12.0.tar.gz
+	https://github.com/k2-fsa/kaldi-decoder/archive/refs/tags/v0.6.5.tar.gz
+		-> kaldi-decoder-0.6.5.tar.gz
+	https://github.com/csukuangfj/kaldi-hmm-gmm/archive/refs/tags/v1.4.0.tar.gz
+		-> kaldi-hmm-gmm-1.4.0.tar.gz
+	https://github.com/csukuangfj/kaldi-native-fbank/archive/refs/tags/v1.23.3.tar.gz
+		-> kaldi-native-fbank-1.23.3.tar.gz
+	https://github.com/csukuangfj/kaldi_native_io/archive/refs/tags/v1.23.2.tar.gz
+		-> kaldi_native_io-1.23.2.tar.gz
+	https://github.com/csukuangfj/openfst/archive/refs/tags/v1.8.5-2026-11-21.tar.gz
+		-> openfst-1.8.5-2026-11-21.tar.gz
 	https://github.com/pkufool/simple-sentencepiece/archive/refs/tags/v0.7.tar.gz
 		-> simple-sentencepiece-0.7.tar.gz
 	https://github.com/mborgerding/kissfft/archive/febd4caeed32e33ad8b2e0bb5ea77542c40f18ec.zip
 		-> kissfft-febd4caeed32e33ad8b2e0bb5ea77542c40f18ec.zip
-	https://github.com/k2-fsa/kaldifst/archive/refs/tags/v1.8.0.tar.gz
-		-> kaldifst-1.8.0.tar.gz
+	https://github.com/k2-fsa/kaldifst/archive/refs/tags/v1.9.2.tar.gz
+		-> kaldifst-1.9.2.tar.gz
 	portaudio? (
 		https://files.portaudio.com/archives/pa_stable_v190700_20210406.tgz
 	)
 	python? (
 		https://github.com/pybind/pybind11/archive/refs/tags/v3.0.0.tar.gz
 			-> pybind11-3.0.0.tar.gz
-	)
-	tts? (
-		https://github.com/csukuangfj/espeak-ng/archive/ed530aa113046142eb5115cf2fc9157854d0ffe1.zip
-			-> espeak-ng-ed530aa113046142eb5115cf2fc9157854d0ffe1.zip
-		https://github.com/csukuangfj/piper-phonemize/archive/f3ff95afc03640bc1399e113e83361192a2fafb4.zip
-			-> piper-phonemize-f3ff95afc03640bc1399e113e83361192a2fafb4.zip
 	)
 	websocket? (
 		https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-24-0.tar.gz
@@ -98,7 +98,7 @@ SLOT="0"
 # Upstream does publish aarch64 and armv7l wheels, which is real evidence and
 # would normally be enough under this overlay's arm64 policy. But the ebuild's
 # own build path has never been exercised on arm64: it compiles a large C++
-# tree plus eleven vendored dependencies, and it links against
+# tree plus a dozen vendored dependencies, and it links against
 # sci-libs/onnxruntime, which is itself ~amd64 here. Keywording ~arm64 would
 # assert an arm64 build nobody has run, against a dependency that has no arm64
 # keyword to satisfy it.
@@ -136,8 +136,8 @@ RDEPEND="
 "
 DEPEND="${RDEPEND}"
 # app-arch/unzip is required at build time: CMake extracts the .zip-archived
-# vendored deps (kissfft, websocketpp, piper-phonemize, espeak-ng) during
-# configure. See the SRC_URI comment for why they stay .zip.
+# vendored deps (kissfft, websocketpp) during configure. See the SRC_URI
+# comment for why they stay .zip.
 BDEPEND="
 	app-arch/unzip
 	python? (
@@ -215,7 +215,7 @@ src_configure() {
 
 	local mycmakeargs=(
 		# Self-contained install under /opt keeps the ~23 CLI tools and the
-		# vendored helper libraries (cargs etc.) out of /usr/{bin,lib}.
+		# vendored helper libraries out of /usr/{bin,lib}.
 		-DCMAKE_INSTALL_PREFIX="${EPREFIX}/opt/sherpa-onnx"
 		-DBUILD_SHARED_LIBS=ON
 		# This is what makes the package link bentoo's sci-libs/onnxruntime
