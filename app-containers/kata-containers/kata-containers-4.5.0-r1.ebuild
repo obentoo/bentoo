@@ -3,7 +3,7 @@
 
 EAPI=8
 
-# Workspace rust-version is 1.95; rust-toolchain.toml pins 1.96 for upstream CI.
+# Workspace rust-version is 1.95; rust-toolchain.toml pins 1.98 for upstream CI.
 RUST_MIN_VER="1.95.0"
 
 inherit cargo linux-info toolchain-funcs
@@ -21,11 +21,11 @@ SRC_URI="
 
 LICENSE="Apache-2.0"
 # Dependent crate licenses, surveyed with `cargo tree --format {l}` over
-# runtime-rs, kata-ctl and kata-agent[seccomp,init-data] for 4.2.0. Only the
+# runtime-rs, kata-ctl and kata-agent[seccomp,init-data] for 4.5.0. Only the
 # licenses that are not an "OR" alternative to one already listed are named.
 # Redo the survey on every bump: the version moves, this list does not.
 LICENSE+="
-	Apache-2.0 BSD CDLA-Permissive-2.0 ISC MIT MIT-0 MPL-2.0 Unicode-3.0 ZLIB
+	Apache-2.0 BSD ISC MIT MIT-0 MPL-2.0 Unicode-3.0 ZLIB
 "
 SLOT="0"
 KEYWORDS="~amd64"
@@ -47,7 +47,7 @@ DEPEND="
 RDEPEND="
 	${DEPEND}
 	app-emulation/virtiofsd
-	~sys-kernel/kata-guest-kernel-6.18.62_p211
+	~sys-kernel/kata-guest-kernel-6.18.62_p216
 	|| (
 		app-containers/containerd
 		app-containers/cri-o

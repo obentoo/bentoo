@@ -9,7 +9,7 @@ inherit toolchain-funcs
 # version comes from versions.yaml (assets.kernel.version) and the suffix from
 # tools/packaging/kernel/kata_config_version, which Kata raises whenever the
 # config fragments change on the same kernel. Bump all three together.
-KATA_PV="4.4.0"
+KATA_PV="4.5.0"
 KV="${PV%_p*}"
 KATA_CONFIG_VERSION="${PV##*_p}"
 
