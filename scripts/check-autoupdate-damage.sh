@@ -9,10 +9,10 @@
 # and the failure surfaces days later somewhere else entirely.
 #
 # CLASS 1 -- a deleted `enabled = false`.
-#   Some records are pinned OFF on purpose. dev-libs/icu-compat and
-#   media-libs/libjxl-compat exist only to carry an old ABI for
-#   www-client/orion-bin, and both derive SLOT from the version. Bumping one
-#   does not update it, it ERASES the slot orion-bin depends on. On 2026-08-12
+#   Some records are pinned OFF on purpose. The case that started this check:
+#   dev-libs/icu-compat and media-libs/libjxl-compat (removed 2026-12-27)
+#   carried an old ABI for www-client/orion-bin and derived SLOT from the
+#   version. Bumping one did not update it, it ERASED the slot. On 2026-08-12
 #   (b165e5745) the applier deleted both lines; the symptom arrived 12 days
 #   later as `there are no ebuilds to satisfy "dev-libs/icu-compat:77"`.
 #   8dd837928 restored them and wrote the check down; the applier did it again
