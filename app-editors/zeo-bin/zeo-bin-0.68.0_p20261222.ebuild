@@ -50,9 +50,13 @@ KEYWORDS="-* ~amd64"
 # kyomei: the prebuilt binary always carries the Claude Accounts (kyomei) page (0219) and,
 # since 0.38.0, delivers an account to every project, jailed or not (0223), so the flag only
 # installs the program and needs no other flag.
-# azukari: since 0.46.0 the binary starts an MCP server whose env holds secret:// references
+# azukari: since 0.46.0 the binary starts an MCP server whose env holds references to secrets
 # through azukari (0270) and, on Linux, finds keys left in plain text on the Secrets page (0271);
 # the flag only installs the program (operator, 2026-12-04).
+# azukari >= 0.4.0 since 0.68.0: it keeps the secrets itself and resolves [azukari:VARIABLE:ID],
+# the only reference Zeo writes (0675), as app-editors/zeo requires.
+# kekkai >= 3.10.2-r1 since 0.68.0: --secret-if-set starts a jail without a secret the user did
+# not release (0677), as app-editors/zeo requires.
 # kyomei >= 0.7.0 since 0.50.0: the AI Accounts page adds a setup token through
 # `kyomei add --setup-token` (0292), as app-editors/zeo requires.
 # kyomei >= 0.9.0 since 0.61.0: kyomei holds which account each project uses, the active
@@ -102,9 +106,9 @@ RDEPEND="
 		media-fonts/noto
 		media-fonts/ubuntu-font-family
 	)
-	kekkai? ( >=sys-apps/kekkai-3.10.0 )
+	kekkai? ( >=sys-apps/kekkai-3.10.2-r1 )
 	kyomei? ( >=app-crypt/kyomei-0.10.1 )
-	azukari? ( app-crypt/azukari )
+	azukari? ( >=app-crypt/azukari-0.4.0 )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.45.0 )
 	voice? ( app-accessibility/whisper-models[base] )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
@@ -165,6 +169,21 @@ pkg_postinst() {
 			break
 		fi
 	done
+
+	# 0.68.0 works with azukari 0.4, which reads neither secret:// nor a keyring (0675-0678).
+	if use azukari; then
+		for v in ${REPLACING_VERSIONS}; do
+			if ver_test "${v}" -lt 0.68.0; then
+				elog ""
+				elog "Secrets are azukari's now, in encrypted KeePass files instead of the system"
+				elog "keyring, and secret:// references no longer work. Settings -> Secrets lists"
+				elog "the files that still have one; for each, run"
+				elog "    azukari import --apply FILE"
+				elog "which finds the old value and writes the new reference."
+				break
+			fi
+		done
+	fi
 
 	elog "Zeo (binary) installed. Launch with: zeo"
 
