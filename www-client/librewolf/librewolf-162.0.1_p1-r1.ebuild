@@ -1151,6 +1151,13 @@ src_configure() {
 	fi
 
 	./mach configure || die
+
+	# USE=pgo: after the profiling run, mach configures the final build again
+	# with MOZ_PROFILE_USE=1, but only when it finds no valid config.status.
+	# With the one written above, the profile was collected and never used.
+	if use pgo ; then
+		rm "${BUILD_DIR}"/config.status || die
+	fi
 }
 
 src_compile() {
