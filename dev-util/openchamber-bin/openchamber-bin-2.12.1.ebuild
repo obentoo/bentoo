@@ -34,6 +34,7 @@ RDEPEND="
 	>=dev-libs/nss-3.26
 	>=media-libs/alsa-lib-1.0.17
 	>=media-libs/mesa-17.1.0[gbm(+)]
+	net-print/cups
 	>=sys-apps/dbus-1.9.14
 	>=x11-libs/cairo-1.6.0
 	>=x11-libs/gtk+-3.9.10:3[wayland?]
@@ -49,6 +50,7 @@ RDEPEND="
 	x11-libs/libnotify
 	>=x11-libs/pango-1.14.0
 	>=x11-misc/xdg-utils-1.0.2
+	virtual/libudev
 	wayland? ( dev-libs/wayland )
 "
 
