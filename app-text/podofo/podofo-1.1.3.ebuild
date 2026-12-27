@@ -5,15 +5,15 @@ EAPI=8
 
 inherit cmake
 
-# extern/resources submodule as pinned by the 1.1.2 tag
-RESOURCES_COMMIT="f3e6e289db3cb7fe0a1a21e65430f221fe598882"
+# extern/resources submodule as pinned by the ${PV} tag
+RESOURCES_COMMIT="0100d837838b321e1ba28657cae1153207717099"
 
 DESCRIPTION="PoDoFo is a C++ library to work with the PDF file format"
 HOMEPAGE="https://github.com/podofo/podofo"
 SRC_URI="https://github.com/podofo/podofo/archive/refs/tags/${PV}.tar.gz -> ${P}.tar.gz
 	test? (
 		https://github.com/podofo/podofo-resources/archive/${RESOURCES_COMMIT}.tar.gz
-			-> ${P}-test-resources.tar.gz
+			-> ${PN}-resources-${RESOURCES_COMMIT}.tar.gz
 	)
 "
 

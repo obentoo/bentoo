@@ -7,14 +7,13 @@ DISTUTILS_USE_PEP517=setuptools
 PYTHON_COMPAT=( python3_{12..15} )
 # The sdist carries a PEP 740 attestation from this repo's ci.yml; the tools
 # run as root, so a re-uploaded sdist must not be pinned on trust alone.
-PYPI_VERIFY_REPO=https://github.com/superm1/amd-debug-tools
+PYPI_VERIFY_REPO=https://github.com/ROCm/amd-debug-tools
 
 inherit distutils-r1 optfeature pypi shell-completion
 
 DESCRIPTION="Debug tools for AMD Zen systems: s2idle, BIOS, P-State and TTM"
 HOMEPAGE="
-	https://git.kernel.org/pub/scm/linux/kernel/git/superm1/amd-debug-tools.git
-	https://github.com/superm1/amd-debug-tools
+	https://github.com/ROCm/amd-debug-tools
 	https://pypi.org/project/amd-debug-tools/
 "
 
