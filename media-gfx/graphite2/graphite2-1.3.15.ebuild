@@ -1,25 +1,23 @@
-# Copyright 1999-2025 Gentoo Authors
+# Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 
 EAPI=8
 
-COMMIT=80c52493ef42e6fe605a69dcddd2a691cd8a1380
 GENTOO_DEPEND_ON_PERL="no"
-# Carried for python3_15 and for one security fix ::gentoo's r5 lacks. Drop this
-# copy once ::gentoo lists python3_15 and ships the slotat fix (a backport, or a
-# snapshot from 2026-06-01 or later).
+# ::gentoo is still on 1.3.14_p20210810, without python3_15 and without the fix
+# for the out-of-bounds write from crafted fonts that 1.3.15 contains. Drop this
+# copy once ::gentoo has 1.3.15 with python3_15.
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
-# BENTOO-DIVERGENCE: PATCHES - slotat-underflow: out-of-bounds write from crafted fonts.
+# BENTOO-DIVERGENCE: PATCHES - the ones merged upstream in 1.3.15 are gone.
 # BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: ahead of ::gentoo, no longer a mirror.
 PYTHON_COMPAT=( python3_{11..15} )
 inherit flag-o-matic perl-module python-any-r1 cmake-multilib
 
 DESCRIPTION="Library providing rendering capabilities for complex non-Roman writing systems"
 HOMEPAGE="https://scripts.sil.org/cms/scripts/page.php?site_id=projects&item_id=graphite_home"
-SRC_URI="https://github.com/silnrsi/graphite/archive/${COMMIT}.tar.gz -> ${P}.tar.gz"
-S="${WORKDIR}/graphite-${COMMIT}"
+SRC_URI="https://github.com/silnrsi/graphite/releases/download/${PV}/${P}.tgz"
 
-LICENSE="LGPL-2.1"
+LICENSE="|| ( LGPL-2.1+ MPL-2.0 GPL-2+ MIT )"
 SLOT="0"
 KEYWORDS="~amd64"
 IUSE="perl test ${GENTOO_PERL_USESTRING}"
@@ -51,14 +49,9 @@ BDEPEND="
 PATCHES=(
 	"${FILESDIR}/${PN}-1.3.5-includes-libs-perl.patch"
 	"${FILESDIR}/${PN}-1.3.14-fix-cmake-files-libdir.patch"
-	"${FILESDIR}/${PN}-1.3.14-no-libtool-file.patch"
 	"${FILESDIR}/${PN}-1.3.14-fix-nodefaultlibs-deux.patch"
 	"${FILESDIR}/${PN}-1.3.14-fix-nodefaultlibs.patch"
 	"${FILESDIR}/${PN}-1.3.5-fix-gcc-linking.patch"
-	"${FILESDIR}/${PN}-1.3.14-gcc15.patch"
-	"${FILESDIR}/${P}-cmake-minreqver-3.16.patch" # bug 951367, PR#92 + PR#97 pending
-	"${FILESDIR}/${P}-cmake-findpython3.patch" # TODO: upstream
-	"${FILESDIR}/${P}-slotat-underflow.patch"
 )
 
 pkg_setup() {
@@ -132,6 +125,8 @@ src_test() {
 
 src_install() {
 	cmake-multilib_src_install
+	# Upstream only skips the libtool file for static builds.
+	find "${ED}" -name '*.la' -delete || die
 	if use perl; then
 		cd contrib/perl || die
 		perl-module_src_install
