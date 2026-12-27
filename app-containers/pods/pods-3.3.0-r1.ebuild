@@ -1,0 +1,411 @@
+# Copyright 2026 Gentoo Authors
+# Distributed under the terms of the GNU General Public License v2
+
+EAPI=8
+
+CRATES="
+	adler2@2.0.1
+	aes@0.8.4
+	aho-corasick@1.1.5
+	android_system_properties@0.1.6
+	anyhow@1.0.104
+	arrayvec@0.7.8
+	ashpd@0.13.13
+	astral-tokio-tar@0.7.0
+	async-broadcast@0.7.2
+	async-recursion@1.2.0
+	async-stream-impl@0.3.6
+	async-stream@0.3.6
+	async-trait@0.1.92
+	atomic-waker@1.1.2
+	autocfg@1.5.1
+	base64@0.22.1
+	bitflags@2.13.2
+	block-buffer@0.10.4
+	block-padding@0.3.3
+	block@0.1.6
+	bollard-stubs@1.53.1-rc.29.3.1
+	bollard@0.21.1
+	bumpalo@3.20.3
+	byteorder@1.5.0
+	bytes@1.12.1
+	cairo-rs@0.22.9
+	cairo-sys-rs@0.22.9
+	cbc@0.1.2
+	cc@1.7.0
+	cfg-expr@0.20.10
+	cfg-if@1.0.5
+	chrono@0.4.45
+	cipher@0.4.4
+	containers-api@0.9.0
+	core-foundation-sys@0.8.7
+	core-foundation@0.10.1
+	cpufeatures@0.2.17
+	crc32fast@1.5.2
+	crypto-common@0.1.7
+	deranged@0.5.8
+	digest@0.10.7
+	displaydoc@0.2.7
+	endi@1.1.1
+	enumflags2@0.7.12
+	enumflags2_derive@0.7.12
+	equivalent@1.0.2
+	errno@0.3.14
+	event-listener-strategy@0.5.4
+	event-listener@5.4.2
+	fastrand@2.5.0
+	field-offset@0.3.6
+	filetime@0.2.29
+	find-msvc-tools@0.1.14
+	flate2@1.1.10
+	fnv@1.0.7
+	form_urlencoded@1.2.2
+	futures-channel@0.3.34
+	futures-core@0.3.34
+	futures-executor@0.3.34
+	futures-io@0.3.34
+	futures-lite@2.6.1
+	futures-macro@0.3.34
+	futures-sink@0.3.34
+	futures-task@0.3.34
+	futures-util@0.3.34
+	futures@0.3.34
+	futures_codec@0.5.0
+	gdk-pixbuf-sys@0.22.9
+	gdk-pixbuf@0.22.0
+	gdk4-sys@0.11.5
+	gdk4-wayland-sys@0.11.5
+	gdk4-wayland@0.11.5
+	gdk4-x11-sys@0.11.5
+	gdk4-x11@0.11.5
+	gdk4@0.11.5
+	generic-array@0.14.7
+	getrandom@0.2.17
+	getrandom@0.3.4
+	getrandom@0.4.3
+	gettext-rs@0.7.0
+	gettext-sys@0.21.4
+	gio-sys@0.22.9
+	gio@0.22.10
+	glib-macros@0.22.9
+	glib-sys@0.22.9
+	glib@0.22.10
+	gobject-sys@0.22.9
+	graphene-rs@0.22.8
+	graphene-sys@0.22.9
+	gsk4-sys@0.11.5
+	gsk4@0.11.5
+	gtk4-macros@0.11.5
+	gtk4-sys@0.11.5
+	gtk4@0.11.5
+	hashbrown@0.17.1
+	heck@0.5.0
+	hex@0.4.3
+	hkdf@0.12.4
+	hmac@0.12.1
+	home@0.5.12
+	hostname@0.4.2
+	http-body-util@0.1.5
+	http-body@0.4.6
+	http-body@1.1.0
+	http@0.2.12
+	http@1.5.0
+	httparse@1.10.1
+	httpdate@1.0.3
+	hyper-named-pipe@0.1.1
+	hyper-rustls@0.27.10
+	hyper-util@0.1.21
+	hyper@0.14.32
+	hyper@1.12.0
+	hyperlocal@0.8.0
+	hyperlocal@0.9.1
+	iana-time-zone-haiku@0.1.2
+	iana-time-zone@0.1.65
+	icu_collections@2.3.0
+	icu_locale_core@2.3.0
+	icu_normalizer@2.3.0
+	icu_normalizer_data@2.3.0
+	icu_properties@2.3.0
+	icu_properties_data@2.3.0
+	icu_provider@2.3.1
+	idna@1.1.0
+	idna_adapter@1.2.2
+	indexmap@2.14.2
+	inout@0.1.4
+	io-lifetimes@2.0.4
+	itoa@1.0.18
+	js-sys@0.3.106
+	lazy_static@1.5.1
+	libadwaita-sys@0.9.2
+	libadwaita@0.9.2
+	libc@0.2.190
+	libm@0.2.16
+	linux-raw-sys@0.12.1
+	litemap@0.8.3
+	locale_config@0.3.0
+	log@0.4.34
+	malloc_buf@0.0.6
+	md-5@0.10.6
+	memchr@2.8.3
+	memoffset@0.9.1
+	mime@0.3.17
+	miniz_oxide@0.9.1
+	mio@1.2.4
+	multi_log@0.1.2
+	names@0.14.0
+	num-bigint-dig@0.9.1
+	num-bigint@0.4.8
+	num-complex@0.4.6
+	num-conv@0.2.2
+	num-integer@0.1.47
+	num-iter@0.1.46
+	num-rational@0.4.2
+	num-traits@0.2.19
+	num@0.4.3
+	num_threads@0.1.7
+	objc-foundation@0.1.1
+	objc@0.2.7
+	objc_id@0.1.1
+	once_cell@1.21.4
+	oo7@0.6.0
+	openssh@0.11.6
+	openssl-probe@0.2.1
+	ordered-stream@0.2.0
+	pango-sys@0.22.9
+	pango@0.22.9
+	paris@1.5.15
+	parking@2.2.1
+	paste@1.0.15
+	pastey@0.2.3
+	pbkdf2@0.12.2
+	percent-encoding@2.3.2
+	pin-project-internal@1.1.13
+	pin-project-lite@0.2.17
+	pin-project@1.1.13
+	pkg-config@0.3.34
+	podman-api-stubs@0.9.0
+	podman-api@0.11.0
+	portable-atomic@1.15.0
+	potential_utf@0.1.6
+	powerfmt@0.2.1
+	ppv-lite86@0.2.21
+	proc-macro-crate@3.5.0
+	proc-macro2@1.0.107
+	quote@1.0.47
+	r-efi@5.3.0
+	r-efi@6.0.0
+	rand@0.8.8
+	rand@0.9.5
+	rand_chacha@0.3.1
+	rand_chacha@0.9.0
+	rand_core@0.6.4
+	rand_core@0.9.5
+	regex-automata@0.4.18
+	regex-syntax@0.8.11
+	regex@1.13.1
+	ring@0.17.14
+	rustc-hash@2.1.3
+	rustc_version@0.4.1
+	rustix@1.1.5
+	rustls-native-certs@0.8.4
+	rustls-pki-types@1.15.1
+	rustls-webpki@0.103.15
+	rustls@0.23.45
+	rustversion@1.0.23
+	ryu@1.0.23
+	schannel@0.1.29
+	security-framework-sys@2.17.0
+	security-framework@3.7.0
+	semver@1.0.28
+	serde@1.0.229
+	serde_bytes@0.11.19
+	serde_core@1.0.229
+	serde_derive@1.0.229
+	serde_json@1.0.151
+	serde_repr@0.1.21
+	serde_spanned@1.1.2
+	serde_urlencoded@0.7.1
+	sha2@0.10.9
+	shell-escape@0.1.5
+	shlex@2.0.1
+	signal-hook-registry@1.4.8
+	simd-adler32@0.3.10
+	simplelog@0.12.2
+	slab@0.4.12
+	smallvec@1.16.3
+	smart-default@0.7.1
+	socket2@0.5.10
+	socket2@0.6.5
+	sourceview5-sys@0.11.2
+	sourceview5@0.11.2
+	stable_deref_trait@1.2.1
+	subtle@2.6.1
+	syn@2.0.119
+	syn@3.0.7
+	synstructure@0.14.0
+	syslog@7.0.0
+	system-deps@7.0.8
+	system-deps@9.0.0
+	tar@0.4.46
+	target-lexicon@0.13.5
+	temp-dir@0.1.16
+	tempfile@3.27.0
+	termcolor@1.4.1
+	thiserror-impl@1.0.69
+	thiserror-impl@2.0.21
+	thiserror@1.0.69
+	thiserror@2.0.21
+	time-core@0.1.9
+	time-macros@0.2.32
+	time@0.3.55
+	tinystr@0.8.4
+	tokio-macros@2.7.2
+	tokio-rustls@0.26.6
+	tokio-stream@0.1.19
+	tokio-util@0.7.20
+	tokio@1.53.2
+	toml@1.1.8+spec-1.1.0
+	toml_datetime@1.1.2+spec-1.1.0
+	toml_edit@0.25.17+spec-1.1.0
+	toml_parser@1.1.5+spec-1.1.0
+	toml_writer@1.1.3+spec-1.1.0
+	tower-service@0.3.3
+	tracing-attributes@0.1.31
+	tracing-core@0.1.36
+	tracing@0.1.44
+	try-lock@0.2.5
+	typenum@1.20.1
+	uds_windows@1.2.1
+	unicode-ident@1.0.26
+	untrusted@0.9.0
+	url@2.5.8
+	utf8_iter@1.0.4
+	uuid@1.28.0
+	version-compare@0.2.1
+	version_check@0.9.5
+	vte4-sys@0.10.0
+	vte4@0.10.0
+	vte@0.15.0
+	want@0.3.2
+	wasi@0.11.1+wasi-snapshot-preview1
+	wasip2@1.0.4+wasi-0.2.12
+	wasm-bindgen-macro-support@0.2.129
+	wasm-bindgen-macro@0.2.129
+	wasm-bindgen-shared@0.2.129
+	wasm-bindgen@0.2.129
+	winapi-i686-pc-windows-gnu@0.4.0
+	winapi-util@0.1.11
+	winapi-x86_64-pc-windows-gnu@0.4.0
+	winapi@0.3.9
+	windows-core@0.62.2
+	windows-implement@0.60.2
+	windows-interface@0.59.3
+	windows-link@0.2.1
+	windows-result@0.4.1
+	windows-strings@0.5.1
+	windows-sys@0.52.0
+	windows-sys@0.61.2
+	windows-targets@0.52.6
+	windows_aarch64_gnullvm@0.52.6
+	windows_aarch64_msvc@0.52.6
+	windows_i686_gnu@0.52.6
+	windows_i686_gnullvm@0.52.6
+	windows_i686_msvc@0.52.6
+	windows_x86_64_gnu@0.52.6
+	windows_x86_64_gnullvm@0.52.6
+	windows_x86_64_msvc@0.52.6
+	winnow@1.0.4
+	wit-bindgen@0.57.1
+	writeable@0.6.4
+	x11-dl@2.21.0
+	xattr@1.6.1
+	yoke-derive@0.8.4
+	yoke@0.8.3
+	zbus@5.19.0
+	zbus_macros@5.19.0
+	zbus_names@4.3.4
+	zcheapstr@1.1.0
+	zerocopy-derive@0.8.62
+	zerocopy@0.8.62
+	zerofrom-derive@0.1.8
+	zerofrom@0.1.8
+	zeroize@1.9.1
+	zeroize_derive@1.5.0
+	zerotrie@0.2.5
+	zerovec-derive@0.11.6
+	zerovec@0.11.8
+	zlib-rs@0.6.8
+	zmij@1.0.23
+	zvariant@5.15.0
+	zvariant_derive@5.15.0
+	zvariant_utils@4.2.0
+"
+
+# oo7 and the gtk4 crates
+RUST_MIN_VER="1.92.0"
+
+inherit cargo gnome2-utils meson xdg
+
+DESCRIPTION="Keep track of your podman containers"
+HOMEPAGE="https://github.com/marhkb/pods"
+SRC_URI="
+	https://github.com/marhkb/pods/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz
+	${CARGO_CRATE_URIS}
+"
+
+LICENSE="GPL-3+"
+# Dependent crate licenses
+LICENSE+="
+	Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD ISC MIT MPL-2.0
+	Unicode-3.0 ZLIB
+"
+SLOT="0"
+KEYWORDS="~amd64"
+
+# The gtk and libadwaita floors are the crate features gnome_50 and v1_9.
+RDEPEND="
+	>=dev-libs/glib-2.88:2
+	>=gui-libs/gtk-4.22:4[X,wayland]
+	gui-libs/gtksourceview:5
+	>=gui-libs/libadwaita-1.9:1
+	>=gui-libs/vte-0.70.0:2.91-gtk4
+	media-libs/graphene
+	x11-libs/cairo[glib]
+	>=x11-libs/pango-1.52
+"
+# blueprint-compiler reads the Gtk and Adw typelibs.
+DEPEND="
+	${RDEPEND}
+	gui-libs/gtk:4[introspection]
+	gui-libs/libadwaita:1[introspection]
+"
+BDEPEND="
+	app-alternatives/ninja
+	dev-libs/appstream-glib
+	dev-util/blueprint-compiler
+	dev-util/glib-utils
+	sys-devel/gettext
+	virtual/pkgconfig
+"
+
+# Rust
+QA_FLAGS_IGNORED="usr/bin/${PN}"
+
+PATCHES=(
+	"${FILESDIR}"/${P}-disable-clippy-test.patch
+)
+
+src_configure() {
+	meson_src_configure
+	ln -s "${CARGO_HOME}" "${BUILD_DIR}/cargo-home" || die
+}
+
+pkg_postinst() {
+	xdg_pkg_postinst
+	gnome2_schemas_update
+}
+
+pkg_postrm() {
+	xdg_pkg_postrm
+	gnome2_schemas_update
+}

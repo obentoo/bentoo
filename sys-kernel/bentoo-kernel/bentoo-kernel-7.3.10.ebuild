@@ -60,7 +60,7 @@ INTEL_PATCHES=(
 # When big-kernel has no directory for this series yet, a patch that no
 # longer applies comes rebased from files/$(ver_cut 1-2)-<name>, in the same
 # position, and is listed here. Empty since BIGK_DIR=linux-big73: its 0002
-# carries the same hunks as files/7.3-0002-... (kept for 7.3.5 and older).
+# carries the same hunks as the rebased copy used up to 7.3.5.
 INTEL_PATCHES_REBASED=()
 
 DESCRIPTION="Linux kernel built from CachyOS sources with Gentoo and bentoo patches"
