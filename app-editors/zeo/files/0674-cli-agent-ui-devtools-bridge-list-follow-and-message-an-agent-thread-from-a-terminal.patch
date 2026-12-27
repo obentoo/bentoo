@@ -1,0 +1,1472 @@
+From e3949e19f9269ffbc078e43f69ece45ad98416c9 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Thu, 24 Dec 2026 16:43:52 -0300
+Subject: [PATCH] cli, agent_ui, devtools_bridge: list, follow and message an
+ agent thread from a terminal
+
+Zed discussion #66551 asks for a way to reach the threads that are open in the editor from a script or
+another terminal. Zeo already has the socket for it, the one of the browser extension (0052, 0058):
+
+    zeo --threads [--json]            the open threads: id, state, project, title
+    zeo --thread 1a2b                 the last reply, to its end if the agent is still at it
+    zeo --thread 1a2b --send "..."    sends, and prints the reply; `-` reads the message from stdin
+
+The reply goes to stdout and all the rest to stderr, so a script gets the reply alone. A message sent
+while the agent works is queued by Zeo as any other, and the command waits for its own turn.
+
+The `hello` has a new kind of client, `terminal`. Zeo asks about it once, in its window, as it does about
+an extension.
+
+Security review: any program of this user could speak on the socket and call itself an extension; that was
+so before. What is new is a command that makes it easy, so Zeo gives this client less: it lists, follows
+and sends, by a list of what is allowed. It never answers a permission request, which is refused in Zeo and
+not in the command, so an agent that runs it cannot approve itself. A jailed agent does not see the socket
+(real_ai_jail_hides_the_devtools_bridge_socket). An agent without a jail that was allowed to run commands
+can message another thread; the question Zeo asks says that any program can. Thread titles and replies are
+stripped of control characters before they reach the terminal.
+
+Deliberately not done: creating a thread, stopping a turn, approving, attachments, threads that are not
+open in a window, and Windows, where the bridge does not listen.
+
+Tests: browser_channel::terminal (3) and agent_threads (6, against a socket that speaks as Zeo does).
+---
+
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index d95e958..1243f25 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -37,6 +37,7 @@ pub mod devtools_browser;
+ pub mod devtools_delivery;
+ pub mod devtools_projects;
+ pub mod devtools_run;
++mod devtools_terminal;
+ pub mod devtools_threads;
+ mod diagnostics;
+ pub mod draft_prompt_store;
+diff --git a/crates/agent_ui/src/browser_channel.rs b/crates/agent_ui/src/browser_channel.rs
+index 6ae24bc..a282a45 100644
+--- a/crates/agent_ui/src/browser_channel.rs
++++ b/crates/agent_ui/src/browser_channel.rs
+@@ -50,9 +50,9 @@ use workspace::{AppState, MultiWorkspace, MultiWorkspaceEvent, Workspace};
+ use crate::agent_panel::AgentPanelEvent;
+ use crate::agent_session_router::{OpenAgentSessionOptions, open_agent_session};
+ use crate::browser_wire::{
+-    Attachment, Browser, ChannelError, ClientInfo, ClientMsg, Entry, EntryRole, EntryTool,
+-    ExtensionClient, ImageAttachment, ImageMime, MAX_SERVER_LINE_BYTES, PROTOCOL_VERSION,
+-    Permission, PermissionOption, PermissionOptionKind, SendRequest, SentImages, ServerMsg, Status,
++    Attachment, ChannelError, ClientInfo, ClientMsg, Entry, EntryRole, EntryTool, ExtensionClient,
++    ImageAttachment, ImageMime, MAX_SERVER_LINE_BYTES, PROTOCOL_VERSION, Permission,
++    PermissionOption, PermissionOptionKind, SendRequest, SentImages, ServerMsg, Status,
+     SubagentInfo, SubagentState, SubscribeTarget, ThreadInfo, ThreadState, ToolStatus, V2,
+ };
+ use crate::conversation_view::{
+@@ -61,6 +61,7 @@ use crate::conversation_view::{
+ };
+ use crate::devtools_delivery::{most_recent_window, workspaces_by_recency};
+ use crate::devtools_projects::{DevtoolsProjects, loggable_root, normalized};
++use crate::devtools_terminal::{TERMINAL, approval_question, terminal_may};
+ use crate::devtools_threads::DevtoolsThreadError;
+ use crate::thread_metadata_store::ThreadId;
+ use crate::{AgentPanel, DEFAULT_THREAD_TITLE};
+@@ -373,21 +374,31 @@ struct BrowserApprovalPrompt;
+ /// Who a session is, as the native host injected it into the `hello`.
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+ struct Identity {
+-    browser: Browser,
++    /// The browser's code, or [`TERMINAL`].
++    browser: &'static str,
+     extension_id: String,
+ }
+ 
+ impl Identity {
+     fn of(client: &ExtensionClient) -> Self {
+         Self {
+-            browser: client.browser,
++            browser: client.browser.code(),
+             extension_id: client.extension_id.clone(),
+         }
+     }
+ 
++    /// The `zeo` command. Every terminal of this user is the same one: what a process says about
++    /// itself could not tell them apart.
++    fn terminal() -> Self {
++        Self {
++            browser: TERMINAL,
++            extension_id: "zeo".to_string(),
++        }
++    }
++
+     /// The form kept in the store.
+     fn key(&self) -> String {
+-        format!("{}:{}", self.browser.code(), self.extension_id)
++        format!("{}:{}", self.browser, self.extension_id)
+     }
+ }
+ 
+@@ -398,7 +409,7 @@ impl fmt::Display for Identity {
+         write!(
+             formatter,
+             "browser={} extension={:?}",
+-            self.browser.code(),
++            self.browser,
+             loggable_extension_id(&self.extension_id)
+         )
+     }
+@@ -518,7 +529,18 @@ pub fn handle_session_message(
+             id,
+             client: ClientInfo::Extension(client),
+             ..
+-        } => handle_hello(&session.id, id, &client, cx),
++        } => handle_hello(
++            &session.id,
++            id,
++            Identity::of(&client),
++            &client.extension_version,
++            cx,
++        ),
++        ClientMsg::Hello {
++            id,
++            client: ClientInfo::Terminal { version },
++            ..
++        } => handle_hello(&session.id, id, Identity::terminal(), &version, cx),
+         // Admitted by the connected projects with no approval prompt (story 055, Assumption A1).
+         ClientMsg::Hello {
+             id,
+@@ -579,7 +601,16 @@ pub fn handle_session_message(
+                 let outcome = reply_error(&session.id, id, error, cx);
+                 log_session_msg(&session.id, kind, outcome, started);
+             }
+-            Policy::Approved => handle_approved(session, msg, app_state, cx),
++            Policy::Terminal if !terminal_may(&msg) => {
++                let kind = msg.kind();
++                let id = msg.request_id().map(str::to_owned);
++                let error = ChannelError::BadRequest {
++                    detail: "a terminal session lists threads, follows one and sends to it",
++                };
++                let outcome = reply_error(&session.id, id, error, cx);
++                log_session_msg(&session.id, kind, outcome, started);
++            }
++            Policy::Approved | Policy::Terminal => handle_approved(session, msg, app_state, cx),
+             Policy::NotApproved => {
+                 let kind = msg.kind();
+                 let id = msg.request_id().map(str::to_owned);
+@@ -598,6 +629,8 @@ enum Policy {
+     DevServer,
+     /// An extension the operator allowed (045).
+     Approved,
++    /// The `zeo` command the operator allowed: what [`terminal_may`] lists.
++    Terminal,
+     /// An extension not approved yet, or a session that has not said `hello`: no `hello` is no
+     /// kind, so it is gated like an extension.
+     NotApproved,
+@@ -614,7 +647,10 @@ fn policy_of(id: &SessionId, cx: &mut App) -> Policy {
+             client: Some("dev_server"),
+             ..
+         }) => Policy::DevServer,
+-        Some(state) if state.approval.is_approved() => Policy::Approved,
++        Some(state) if state.approval.is_approved() => match state.client {
++            Some(TERMINAL) => Policy::Terminal,
++            _ => Policy::Approved,
++        },
+         _ => Policy::NotApproved,
+     }
+ }
+@@ -784,7 +820,13 @@ pub fn revoke_browser_access(cx: &mut App) {
+ // ---------------------------------------------------------------------------------------------
+ // Approval
+ 
+-fn handle_hello(id: &SessionId, hello_id: Option<String>, client: &ExtensionClient, cx: &mut App) {
++fn handle_hello(
++    id: &SessionId,
++    hello_id: Option<String>,
++    identity: Identity,
++    version: &str,
++    cx: &mut App,
++) {
+     let channel = global(cx);
+     let Some(state) = channel.sessions.get_mut(id) else {
+         return;
+@@ -804,9 +846,8 @@ fn handle_hello(id: &SessionId, hello_id: Option<String>, client: &ExtensionClie
+         Approval::AwaitingHello => {}
+     }
+ 
+-    let identity = Identity::of(client);
+     state.identity = Some(identity.clone());
+-    state.reads_raw_input = reads_raw_input(&client.extension_version);
++    state.reads_raw_input = reads_raw_input(version);
+     state.hello_id = hello_id;
+     if channel.denied.contains(&identity) {
+         refuse(id, ChannelError::ApprovalDenied, "denied_this_run", cx);
+@@ -905,11 +946,15 @@ fn show_prompt(
+     identity: &Identity,
+     cx: &mut App,
+ ) {
+-    let message = format!(
+-        "A browser extension ({}, {}) wants to read and drive your agent threads.",
+-        identity.browser.code(),
+-        loggable_extension_id(&identity.extension_id)
+-    );
++    let message = if identity.browser == TERMINAL {
++        approval_question()
++    } else {
++        format!(
++            "A browser extension ({}, {}) wants to read and drive your agent threads.",
++            identity.browser,
++            loggable_extension_id(&identity.extension_id)
++        )
++    };
+     let allow = id.clone();
+     let deny = id.clone();
+     let closed = id.clone();
+@@ -3543,6 +3588,9 @@ mod status;
+ #[cfg(test)]
+ #[path = "browser_channel_tests/stream.rs"]
+ mod stream;
++#[cfg(test)]
++#[path = "browser_channel_tests/terminal.rs"]
++mod terminal;
+ 
+ #[cfg(test)]
+ #[path = "browser_channel_tests/browser_wire_subagents.rs"]
+diff --git a/crates/agent_ui/src/browser_channel_tests/terminal.rs b/crates/agent_ui/src/browser_channel_tests/terminal.rs
+new file mode 100644
+index 0000000..15429b8
+--- /dev/null
++++ b/crates/agent_ui/src/browser_channel_tests/terminal.rs
+@@ -0,0 +1,131 @@
++// 0674 (Zed discussion #66551): the `zeo` command in a terminal. It is approved like an extension,
++// lists, follows and sends, and never answers what an agent asks.
++
++use std::collections::HashMap;
++
++use acp_thread::{AgentThreadEntry, PermissionOptions, StubAgentConnection, ToolCallStatus};
++use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
++use gpui::TestAppContext;
++use serde_json::{Value, json};
++
++use super::test_support::*;
++use super::{ApprovalAnswer, answer_approval};
++
++fn terminal_hello() -> Value {
++    json!({ "v": 2, "kind": "hello", "client": { "kind": "terminal", "version": "0.68.0" } })
++}
++
++#[gpui::test]
++async fn terminal_is_asked_about_once_and_apart_from_the_extensions(cx: &mut TestAppContext) {
++    init(cx);
++    let fs = shared_fs(cx).await;
++    let win = window(&fs, "/p/app", Some(StubAgentConnection::new()), cx).await;
++    let app = win.app_state();
++    // An allowed extension allows no terminal.
++    approve(&open_session(1), &app, cx);
++
++    let probe = open_session(2);
++    probe.handle(terminal_hello(), &app, cx);
++    assert_eq!(kinds(&probe.drain(cx)), ["approval_pending"]);
++    probe.handle(request("list_threads", "l0", json!({})), &app, cx);
++    assert_eq!(kinds(&probe.drain(cx)), ["error:not_approved"]);
++
++    cx.update(|cx| answer_approval(probe.id.clone(), ApprovalAnswer::Allow, cx));
++    assert_eq!(kinds(&probe.drain(cx)), ["welcome"]);
++
++    let again = open_session(3);
++    again.handle(terminal_hello(), &app, cx);
++    assert_eq!(kinds(&again.drain(cx)), ["welcome"], "remembered");
++    again.handle(request("list_threads", "l1", json!({})), &app, cx);
++    let threads = again.drain(cx);
++    assert_eq!(threads[0]["items"].as_array().map(Vec::len), Some(1));
++}
++
++/// Hostile: an agent that reaches the command must not be able to approve its own request, nor do
++/// anything else a sidebar may.
++#[gpui::test]
++async fn terminal_sends_and_cannot_approve(cx: &mut TestAppContext) {
++    init(cx);
++    let fs = shared_fs(cx).await;
++    let connection = StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
++        acp_v2::ToolCallId::new("1"),
++        PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
++            "allow-1",
++            "Allow",
++            acp_v2::PermissionOptionKind::AllowOnce,
++        )]),
++    )]));
++    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
++        acp_v1::ToolCall::new(acp_v1::ToolCallId::new("1"), "Run tests")
++            .kind(acp_v1::ToolKind::Execute),
++    )]);
++    let win = window(&fs, "/p/app", Some(connection), cx).await;
++    let app = win.app_state();
++    let probe = open_session(1);
++    probe.handle(terminal_hello(), &app, cx);
++    cx.update(|cx| answer_approval(probe.id.clone(), ApprovalAnswer::Allow, cx));
++    probe.handle(
++        request("subscribe", "s", json!({ "target": { "follow": true } })),
++        &app,
++        cx,
++    );
++    probe.handle(
++        request(
++            "send",
++            "m",
++            json!({ "text": "run the tests", "attachments": [] }),
++        ),
++        &app,
++        cx,
++    );
++    let got = probe.drain(cx);
++    assert!(kinds(&got).contains(&"sent".to_string()), "{got:?}");
++
++    let call = |win: &Win| {
++        win.thread().read_with(&win.cx, |thread, _| {
++            thread.entries().iter().find_map(|entry| match entry {
++                AgentThreadEntry::ToolCall(call) => Some((call.status(), call.authorization_id())),
++                _ => None,
++            })
++        })
++    };
++    let (_, authorization) = call(&win).expect("a tool call");
++    let request_id = serde_json::to_value(authorization.expect("pending")).expect("serializes");
++    for (kind, extra) in [
++        (
++            "authorize",
++            json!({ "request_id": request_id, "option_id": "allow-1" }),
++        ),
++        ("cancel", json!({})),
++        ("open_in_zeo", json!({})),
++        ("create_thread", json!({})),
++    ] {
++        probe.handle(request(kind, "x", extra), &app, cx);
++        assert_eq!(kinds(&probe.drain(cx)), ["error:bad_request"], "{kind}");
++        assert!(
++            matches!(
++                call(&win).expect("a tool call").0,
++                ToolCallStatus::WaitingForConfirmation
++            ),
++            "{kind} left the request waiting"
++        );
++    }
++}
++
++#[test]
++fn terminal_hello_carries_its_version_and_nothing_else() {
++    let parse = |client: Value| {
++        serde_json::from_value::<super::ClientMsg>(
++            json!({ "v": 2, "kind": "hello", "client": client }),
++        )
++        .is_ok()
++    };
++    assert!(parse(json!({ "kind": "terminal", "version": "1" })));
++    assert!(!parse(json!({ "kind": "terminal" })));
++    assert!(!parse(
++        json!({ "kind": "terminal", "version": "1", "root": "/p" })
++    ));
++    assert!(!parse(
++        json!({ "kind": "panel", "root": "/p", "version": "1" })
++    ));
++}
+diff --git a/crates/agent_ui/src/browser_wire.rs b/crates/agent_ui/src/browser_wire.rs
+index 3f29208..9ccf05c 100644
+--- a/crates/agent_ui/src/browser_wire.rs
++++ b/crates/agent_ui/src/browser_wire.rs
+@@ -340,6 +340,11 @@ pub enum ClientInfo {
+         #[serde(skip_serializing_if = "Option::is_none")]
+         panel_version: Option<String>,
+     },
++    /// The `zeo` command in a terminal (Zed discussion #66551). It is approved like an extension
++    /// and may do less: list the open threads, follow one and send to it.
++    Terminal {
++        version: String,
++    },
+ }
+ 
+ impl ClientInfo {
+@@ -349,6 +354,7 @@ impl ClientInfo {
+             Self::Extension(_) => "extension",
+             Self::DevServer { .. } => "dev_server",
+             Self::Panel { .. } => "panel",
++            Self::Terminal { .. } => "terminal",
+         }
+     }
+ }
+@@ -377,6 +383,7 @@ enum ClientKind {
+     Extension,
+     DevServer,
+     Panel,
++    Terminal,
+ }
+ 
+ /// Every field any client kind carries; `try_from` refuses a field that belongs to another kind.
+@@ -399,6 +406,8 @@ struct WireClientInfo {
+     panel_url: Option<String>,
+     #[serde(default, deserialize_with = "present")]
+     panel_version: Option<String>,
++    #[serde(default, deserialize_with = "present")]
++    version: Option<String>,
+ }
+ 
+ impl TryFrom<WireClientInfo> for ClientInfo {
+@@ -414,6 +423,7 @@ impl TryFrom<WireClientInfo> for ClientInfo {
+             app_url,
+             panel_url,
+             panel_version,
++            version,
+         } = wire;
+         let fields = (
+             browser,
+@@ -424,7 +434,16 @@ impl TryFrom<WireClientInfo> for ClientInfo {
+             panel_url,
+             panel_version,
+         );
++        if version.is_some() && !matches!(kind, Some(ClientKind::Terminal)) {
++            return Err("only a terminal client carries version");
++        }
+         match kind.unwrap_or(ClientKind::Extension) {
++            ClientKind::Terminal => match (fields, version) {
++                ((None, None, None, None, None, None, None), Some(version)) => {
++                    Ok(Self::Terminal { version })
++                }
++                _ => Err("a terminal client carries version only"),
++            },
+             ClientKind::Extension => match fields {
+                 (
+                     Some(browser),
+diff --git a/crates/agent_ui/src/devtools_terminal.rs b/crates/agent_ui/src/devtools_terminal.rs
+new file mode 100644
+index 0000000..5315cd2
+--- /dev/null
++++ b/crates/agent_ui/src/devtools_terminal.rs
+@@ -0,0 +1,24 @@
++//! The `zeo` command as a client of the devtools bridge (Zed discussion #66551; `cli`'s
++//! `agent_threads`): who it is, what it may do, and what the user is asked about it.
++//! `browser_channel` holds it to this.
++
++use zeo_i18n::t;
++
++use crate::browser_wire::ClientMsg;
++
++/// The client's name, where an extension has its browser's code; no browser's code is this.
++pub(crate) const TERMINAL: &str = "terminal";
++
++/// Reading and sending, and never an answer to what an agent asks: a program in a terminal may be
++/// an agent's own, and it must not be able to approve itself. Listed, not excluded, so that a new
++/// kind of message is refused until somebody decides otherwise.
++pub(crate) fn terminal_may(msg: &ClientMsg) -> bool {
++    matches!(
++        msg,
++        ClientMsg::ListThreads { .. } | ClientMsg::Subscribe { .. } | ClientMsg::Send(_)
++    )
++}
++
++pub(crate) fn approval_question() -> String {
++    t!("devtools-terminal-approval")
++}
+diff --git a/crates/cli/Cargo.toml b/crates/cli/Cargo.toml
+index 77affee..f0e7b3a 100644
+--- a/crates/cli/Cargo.toml
++++ b/crates/cli/Cargo.toml
+@@ -37,6 +37,7 @@ cli = [
+     "dep:rayon",
+     "dep:release_channel",
+     "dep:sandbox",
++    "dep:serde_json",
+     "dep:tempfile",
+     "dep:util",
+     "dep:walkdir",
+@@ -58,6 +59,7 @@ parking_lot = { workspace = true, optional = true }
+ paths = { workspace = true, optional = true }
+ release_channel = { workspace = true, optional = true }
+ serde = { workspace = true, features = ["derive"] }
++serde_json = { workspace = true, optional = true }
+ util = { workspace = true, optional = true }
+ tempfile = { workspace = true, optional = true }
+ rayon = { workspace = true, optional = true }
+diff --git a/crates/cli/src/agent_threads.rs b/crates/cli/src/agent_threads.rs
+new file mode 100644
+index 0000000..a0643f1
+--- /dev/null
++++ b/crates/cli/src/agent_threads.rs
+@@ -0,0 +1,469 @@
++//! `zeo --threads`, `zeo --thread <ID>` and `--send`: the agent threads open in Zeo, from a terminal
++//! (Zed discussion #66551).
++//!
++//! It is one more client of the devtools bridge's socket, whose messages are
++//! `agent_ui::browser_wire`'s. They are read here as plain JSON: this small binary does not link the
++//! editor for them. Zeo asks once whether the terminal may do this, and it is Zeo, not this file,
++//! that refuses an answer to what an agent asks. A jailed agent does not see the socket at all.
++//!
++//! The reply goes to stdout and all the rest (tools, waiting for an approval) to stderr, so that
++//! `answer=$(zeo --thread 1a2b --send "...")` holds the reply alone. What an agent wrote is stripped
++//! of control characters first: a terminal obeys them.
++
++use std::collections::HashSet;
++use std::ffi::OsStr;
++use std::io::{self, BufRead, BufReader, Read, Write};
++use std::os::unix::net::UnixStream;
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context as _, Result, anyhow, bail};
++use serde_json::{Value, json};
++
++#[cfg(target_os = "macos")]
++const RUNTIME_DIR_VAR: &str = "TMPDIR";
++#[cfg(not(target_os = "macos"))]
++const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
++const PROTOCOL: u64 = 2;
++/// Zeo's own limit for a line; a longer one is not Zeo's.
++const MAX_LINE_BYTES: u64 = 1_000_001;
++/// The part of a thread's id the list shows.
++const SHOWN_ID: usize = 8;
++
++/// What the arguments ask for.
++#[derive(Debug, PartialEq)]
++pub enum Request {
++    List {
++        json: bool,
++    },
++    Follow {
++        thread: String,
++        send: Option<String>,
++    },
++}
++
++pub fn run(request: Request) -> Result<()> {
++    let socket = socket_path(
++        std::env::var_os("ZEO_DEVTOOLS_SOCKET").as_deref(),
++        std::env::var_os(RUNTIME_DIR_VAR).as_deref(),
++    )?;
++    let request = match request {
++        Request::Follow {
++            thread,
++            send: Some(text),
++        } if text == "-" => {
++            let mut text = String::new();
++            io::stdin()
++                .read_to_string(&mut text)
++                .context("reading the message from stdin")?;
++            Request::Follow {
++                thread,
++                send: Some(text),
++            }
++        }
++        request => request,
++    };
++    let result = Session::open(&socket, io::stderr())
++        .and_then(|session| session.run(request, &mut io::stdout().lock()));
++    match result {
++        // `zeo --threads | head`: whoever read this has read enough.
++        Err(error)
++            if error
++                .downcast_ref::<io::Error>()
++                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
++        {
++            Ok(())
++        }
++        result => result,
++    }
++}
++
++/// Where Zeo listens, by the rule of `devtools_bridge::listener`; the variable is `zeo-devtools`'s.
++fn socket_path(chosen: Option<&OsStr>, runtime_dir: Option<&OsStr>) -> Result<PathBuf> {
++    if let Some(chosen) = chosen.filter(|chosen| !chosen.is_empty()) {
++        return Ok(PathBuf::from(chosen));
++    }
++    let runtime_dir = runtime_dir
++        .map(Path::new)
++        .filter(|dir| dir.is_absolute())
++        .with_context(|| format!("{RUNTIME_DIR_VAR} does not name a directory"))?;
++    Ok(runtime_dir.join("zeo/devtools.sock"))
++}
++
++struct Session<E> {
++    reader: BufReader<UnixStream>,
++    writer: UnixStream,
++    /// What is for the person and not part of the answer.
++    notes: E,
++}
++
++impl<E: Write> Session<E> {
++    fn open(socket: &Path, notes: E) -> Result<Self> {
++        let stream = UnixStream::connect(socket).with_context(|| {
++            format!(
++                "no Zeo listens on {}: start it, and see that `devtools_bridge` is on in its settings",
++                socket.display()
++            )
++        })?;
++        let mut session = Self {
++            reader: BufReader::new(stream.try_clone().context("opening the connection twice")?),
++            writer: stream,
++            notes,
++        };
++        let version = env!("CARGO_PKG_VERSION");
++        session.write(json!({
++            "v": PROTOCOL, "kind": "hello", "id": "hello",
++            "client": { "kind": "terminal", "version": version },
++        }))?;
++        loop {
++            let message = session.read()?;
++            match kind(&message) {
++                "welcome" => return Ok(session),
++                "approval_pending" => session.note(
++                    "Zeo asks in its window whether the terminal may use your agent threads.",
++                )?,
++                _ => {}
++            }
++        }
++    }
++
++    fn run(mut self, request: Request, out: &mut impl Write) -> Result<()> {
++        self.write(json!({ "v": PROTOCOL, "kind": "list_threads", "id": "list" }))?;
++        let threads = self.answer("threads")?;
++        let threads = threads["items"].as_array().cloned().unwrap_or_default();
++        match request {
++            Request::List { json } => list(&threads, json, out),
++            Request::Follow { thread, send } => {
++                let id = find(&threads, &thread)?;
++                self.follow(id, send, out)
++            }
++        }
++    }
++
++    fn follow(&mut self, id: &str, send: Option<String>, out: &mut impl Write) -> Result<()> {
++        self.write(json!({
++            "v": PROTOCOL, "kind": "subscribe", "id": "subscribe", "target": { "thread_id": id },
++        }))?;
++        let snapshot = self.answer("snapshot")?;
++        let mut turn = Turn::new(&snapshot, send.as_deref());
++        if let Some(note) = turn.catch_up(&snapshot, out)? {
++            self.note(&note)?;
++        }
++        if let Some(text) = &send {
++            self.write(json!({
++                "v": PROTOCOL, "kind": "send", "id": "send", "text": text, "attachments": [],
++            }))?;
++        }
++        while !turn.ended {
++            let message = self.read()?;
++            if let Some(note) = turn.take(&message, out)? {
++                self.note(&note)?;
++            }
++        }
++        turn.finish(out)
++    }
++
++    /// The next message of `wanted`; the others are not about what was asked.
++    fn answer(&mut self, wanted: &str) -> Result<Value> {
++        loop {
++            let message = self.read()?;
++            if kind(&message) == wanted {
++                return Ok(message);
++            }
++        }
++    }
++
++    fn write(&mut self, message: Value) -> Result<()> {
++        writeln!(self.writer, "{message}").context("writing to Zeo")
++    }
++
++    /// An error Zeo answers ends the command, with Zeo's words.
++    fn read(&mut self) -> Result<Value> {
++        let mut line = String::new();
++        (&mut self.reader)
++            .take(MAX_LINE_BYTES)
++            .read_line(&mut line)
++            .context("reading from Zeo")?;
++        if !line.ends_with('\n') {
++            bail!("Zeo closed the connection");
++        }
++        let message: Value = serde_json::from_str(&line).context("Zeo's answer is not JSON")?;
++        match kind(&message) {
++            "error" => bail!("{}", plain(text(&message["message"]))),
++            "thread_closed" => bail!("the thread was closed in Zeo"),
++            _ => Ok(message),
++        }
++    }
++
++    fn note(&mut self, note: &str) -> Result<()> {
++        writeln!(self.notes, "{note}").context("writing to stderr")
++    }
++}
++
++fn kind(message: &Value) -> &str {
++    text(&message["kind"])
++}
++
++fn text(value: &Value) -> &str {
++    value.as_str().unwrap_or_default()
++}
++
++/// `text` without what a terminal would obey instead of showing.
++fn plain(text: &str) -> String {
++    text.chars()
++        .filter(|char| !char.is_control() || matches!(char, '\n' | '\t'))
++        .collect()
++}
++
++fn one_line(text: &str) -> String {
++    plain(text).split_whitespace().collect::<Vec<_>>().join(" ")
++}
++
++fn list(threads: &[Value], as_json: bool, out: &mut impl Write) -> Result<()> {
++    for thread in threads {
++        if as_json {
++            writeln!(out, "{thread}")?;
++            continue;
++        }
++        let id: String = text(&thread["thread_id"]).chars().take(SHOWN_ID).collect();
++        writeln!(
++            out,
++            "{}  {:<19}  {}  {}",
++            plain(&id),
++            text(&thread["status"]),
++            one_line(text(&thread["project"])),
++            one_line(text(&thread["title"])),
++        )?;
++    }
++    Ok(())
++}
++
++/// The one thread whose id starts with `wanted`.
++fn find<'a>(threads: &'a [Value], wanted: &str) -> Result<&'a str> {
++    let mut found = threads
++        .iter()
++        .map(|thread| text(&thread["thread_id"]))
++        .filter(|id| !wanted.is_empty() && id.starts_with(wanted));
++    match (found.next(), found.next()) {
++        (Some(id), None) => Ok(id),
++        (Some(_), Some(_)) => Err(anyhow!("more than one thread's id starts with {wanted}")),
++        _ => Err(anyhow!(
++            "no thread open in Zeo has an id that starts with {wanted}: see `zeo --threads`"
++        )),
++    }
++}
++
++/// One turn as it is printed: from a user's message to the end of its reply.
++struct Turn {
++    /// The message sent, until it is in the thread. Zeo queues one sent while the agent works, so
++    /// others can come before it.
++    awaited: Option<String>,
++    /// The index of the message this is the reply to.
++    asked: Option<u64>,
++    /// The agent was seen to work on it: an idle thread before that has not started yet.
++    started: bool,
++    working: bool,
++    ended: bool,
++    failure: Option<String>,
++    /// The text being printed: its entry, and what of it is out.
++    entry: Option<(u64, String)>,
++    /// Entries said on stderr already: each is updated many times.
++    noted: HashSet<u64>,
++    /// How many entries the thread had: a message sent now comes after them.
++    before: u64,
++}
++
++impl Turn {
++    fn new(snapshot: &Value, sent: Option<&str>) -> Self {
++        let entries = snapshot["entries"].as_array().map_or(0, Vec::len) as u64;
++        Self {
++            awaited: sent.map(letters),
++            asked: None,
++            started: false,
++            working: is_working(&snapshot["status"]),
++            ended: false,
++            failure: None,
++            entry: None,
++            noted: HashSet::new(),
++            before: snapshot["earlier"].as_u64().unwrap_or_default() + entries,
++        }
++    }
++
++    /// With no message to send, the turn is the thread's last one: what there is of it is printed,
++    /// and it is over when the agent is not working.
++    fn catch_up(&mut self, snapshot: &Value, out: &mut impl Write) -> Result<Option<String>> {
++        if self.awaited.is_none() {
++            let earlier = snapshot["earlier"].as_u64().unwrap_or_default();
++            let entries = snapshot["entries"]
++                .as_array()
++                .map_or(&[][..], Vec::as_slice);
++            let last = entries
++                .iter()
++                .rposition(|entry| text(&entry["role"]) == "user");
++            self.asked = Some(earlier + last.unwrap_or_default() as u64);
++            for (index, entry) in entries.iter().enumerate() {
++                self.entry(earlier + index as u64, entry, out)?;
++            }
++            self.started = self.working;
++            self.ended = !self.working;
++        }
++        let waits = text(&snapshot["status"]["state"]) == "awaiting_permission";
++        Ok(waits.then(|| "The agent waits for your answer in Zeo.".to_string()))
++    }
++
++    /// Prints what `message` adds to the reply, and returns what the person should know beside it.
++    fn take(&mut self, message: &Value, out: &mut impl Write) -> Result<Option<String>> {
++        match kind(message) {
++            "sent" if message["queued"] == true => {
++                return Ok(Some(
++                    "The agent is working: Zeo sends the message after this turn.".to_string(),
++                ));
++            }
++            "entry_added" | "entry_updated" => {
++                let index = message["index"].as_u64().unwrap_or_default();
++                return self.entry(index, &message["entry"], out);
++            }
++            "status" => {
++                self.status(&message["status"]);
++            }
++            "permission_requested" => {
++                return Ok(Some(format!(
++                    "The agent waits for your answer in Zeo: {}",
++                    one_line(text(&message["permission"]["title"]))
++                )));
++            }
++            _ => {}
++        }
++        Ok(None)
++    }
++
++    fn status(&mut self, status: &Value) {
++        self.working = is_working(status);
++        if self.asked.is_none() {
++            return;
++        }
++        if self.working {
++            self.started = true;
++        } else if self.started && text(&status["state"]) != "unconfirmed" {
++            self.ended = true;
++            if text(&status["state"]) == "error" {
++                self.failure = Some(plain(text(&status["message"])));
++            }
++        }
++    }
++
++    fn entry(&mut self, index: u64, entry: &Value, out: &mut impl Write) -> Result<Option<String>> {
++        let role = text(&entry["role"]);
++        let Some(asked) = self.asked else {
++            if role == "user"
++                && index >= self.before
++                && self
++                    .awaited
++                    .as_ref()
++                    .is_none_or(|awaited| *awaited == letters(body(entry, "## User")))
++            {
++                self.asked = Some(index);
++                self.started = self.working;
++            }
++            return Ok(None);
++        };
++        if index <= asked {
++            return Ok(None);
++        }
++        match role {
++            // The next message: this one's reply is over.
++            "user" => self.ended = true,
++            "assistant" => {
++                self.started = true;
++                let reply = without_thinking(body(entry, "## Assistant"));
++                self.print(index, plain(reply.trim()), out)?;
++            }
++            "tool" => {
++                self.started = true;
++                let done = matches!(text(&entry["tool"]["status"]), "completed" | "failed");
++                if done && self.noted.insert(index) {
++                    return Ok(Some(format!(
++                        "· {}",
++                        one_line(text(&entry["tool"]["title"]))
++                    )));
++                }
++            }
++            "question" if self.noted.insert(index) => {
++                return Ok(Some("The agent asks something in Zeo.".to_string()));
++            }
++            _ => {}
++        }
++        Ok(None)
++    }
++
++    /// Prints what `text` has more than what is already out. A text the agent rewrote is printed
++    /// again, whole: a pipe cannot take back what it was given.
++    fn print(&mut self, index: u64, text: String, out: &mut impl Write) -> Result<()> {
++        if self.entry.as_ref().is_some_and(|(last, _)| index < *last) || text.is_empty() {
++            return Ok(());
++        }
++        let printed = match &self.entry {
++            Some((last, printed)) if *last == index => Some(printed.as_str()),
++            _ => None,
++        };
++        match printed.and_then(|printed| text.strip_prefix(printed)) {
++            Some(rest) => out.write_all(rest.as_bytes())?,
++            None => {
++                if self.entry.is_some() {
++                    out.write_all(b"\n\n")?;
++                }
++                out.write_all(text.as_bytes())?;
++            }
++        }
++        out.flush()?;
++        self.entry = Some((index, text));
++        Ok(())
++    }
++
++    fn finish(self, out: &mut impl Write) -> Result<()> {
++        if self.entry.is_some() {
++            writeln!(out)?;
++        }
++        match self.failure {
++            Some(failure) => Err(anyhow!("the agent stopped with an error: {failure}")),
++            None => Ok(()),
++        }
++    }
++}
++
++fn is_working(status: &Value) -> bool {
++    matches!(text(&status["state"]), "working" | "awaiting_permission")
++}
++
++/// An entry's text without the heading Zeo's Markdown gives it.
++fn body<'a>(entry: &'a Value, heading: &str) -> &'a str {
++    let markdown = text(&entry["markdown"]).trim_start();
++    markdown.strip_prefix(heading).unwrap_or(markdown)
++}
++
++/// `text` without the agent's thoughts, a half-written one included.
++fn without_thinking(text: &str) -> String {
++    const START: &str = "<thinking>\n";
++    const END: &str = "\n</thinking>";
++    let mut kept = String::new();
++    let mut rest = text;
++    while let Some(start) = rest.find(START) {
++        kept.push_str(rest[..start].trim_end());
++        let thought = &rest[start + START.len()..];
++        rest = match thought.find(END) {
++            Some(end) => &thought[end + END.len()..],
++            None => "",
++        };
++    }
++    kept.push_str(rest);
++    kept
++}
++
++/// The letters and digits of a message: how it is recognised in the thread, whose Markdown may
++/// lay it out in another way.
++fn letters(text: &str) -> String {
++    text.chars().filter(|char| char.is_alphanumeric()).collect()
++}
++
++#[cfg(test)]
++#[path = "agent_threads_tests.rs"]
++mod tests;
+diff --git a/crates/cli/src/agent_threads_tests.rs b/crates/cli/src/agent_threads_tests.rs
+new file mode 100644
+index 0000000..f5ecb3f
+--- /dev/null
++++ b/crates/cli/src/agent_threads_tests.rs
+@@ -0,0 +1,271 @@
++// The command against a socket that speaks as Zeo does: `agent_ui`'s own tests hold Zeo to the same
++// messages.
++
++use std::os::unix::net::UnixListener;
++use std::thread::{self, JoinHandle};
++
++use super::*;
++
++const ID: &str = "1a2b3c4d-0000-0000-0000-000000000000";
++
++fn threads() -> Value {
++    json!({ "v": 2, "kind": "threads", "id": "list", "items": [
++        { "thread_id": ID, "title": "Fix \u{1b}[31mthe\nbuild", "project": "app",
++          "agent": "claude", "status": "idle", "followed": true },
++        { "thread_id": "1affffff-0000-0000-0000-000000000000", "title": "Other", "project": "web",
++          "agent": "claude", "status": "working", "followed": false },
++    ] })
++}
++
++fn snapshot(state: &str, entries: Value) -> Value {
++    json!({ "v": 2, "kind": "snapshot", "id": "subscribe", "thread": null, "earlier": 3,
++        "entries": entries, "status": { "state": state, "message": null }, "permissions": [] })
++}
++
++fn user(text: &str) -> Value {
++    json!({ "role": "user", "markdown": format!("## User\n\n{text}\n\n"), "truncated": false })
++}
++
++fn assistant(text: &str) -> Value {
++    json!({ "role": "assistant", "markdown": format!("## Assistant\n\n{text}\n\n"),
++        "truncated": false })
++}
++
++fn entry(kind: &str, index: u64, entry: Value) -> Value {
++    json!({ "v": 2, "kind": kind, "index": index, "entry": entry })
++}
++
++fn status(state: &str) -> Value {
++    json!({ "v": 2, "kind": "status", "status": { "state": state, "message": "it broke" } })
++}
++
++/// Answers each request of `script` with its messages, and returns the requests it got.
++fn zeo(script: Vec<(&'static str, Vec<Value>)>) -> (tempfile::TempDir, JoinHandle<Vec<Value>>) {
++    let dir = tempfile::tempdir().unwrap();
++    let listener = UnixListener::bind(dir.path().join("zeo.sock")).unwrap();
++    let server = thread::spawn(move || {
++        let (stream, _) = listener.accept().unwrap();
++        let mut writer = stream.try_clone().unwrap();
++        let mut lines = BufReader::new(stream).lines();
++        let mut got = Vec::new();
++        for (wanted, answers) in script {
++            let request: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
++            assert_eq!(kind(&request), wanted);
++            got.push(request);
++            for answer in answers {
++                writeln!(writer, "{answer}").unwrap();
++            }
++        }
++        got
++    });
++    (dir, server)
++}
++
++struct Outcome {
++    out: String,
++    notes: String,
++    result: Result<()>,
++    requests: Vec<Value>,
++}
++
++fn command(request: Request, mut script: Vec<(&'static str, Vec<Value>)>) -> Outcome {
++    script.insert(0, ("list_threads", vec![threads()]));
++    script.insert(
++        0,
++        (
++            "hello",
++            vec![
++                json!({ "v": 2, "kind": "approval_pending" }),
++                json!({ "v": 2, "kind": "welcome", "protocol": 2, "zeo_version": "0" }),
++            ],
++        ),
++    );
++    let (dir, server) = zeo(script);
++    let (mut out, mut notes) = (Vec::new(), Vec::new());
++    let result = Session::open(&dir.path().join("zeo.sock"), &mut notes)
++        .and_then(|session| session.run(request, &mut out));
++    Outcome {
++        out: String::from_utf8(out).unwrap(),
++        notes: String::from_utf8(notes).unwrap(),
++        result,
++        requests: server.join().unwrap(),
++    }
++}
++
++fn follow(thread: &str, send: Option<&str>) -> Request {
++    Request::Follow {
++        thread: thread.to_string(),
++        send: send.map(str::to_string),
++    }
++}
++
++#[test]
++fn threads_are_listed_without_what_a_terminal_would_obey() {
++    let outcome = command(Request::List { json: false }, vec![]);
++    outcome.result.unwrap();
++    assert_eq!(
++        outcome.out,
++        "1a2b3c4d  idle                 app  Fix [31mthe build\n\
++         1affffff  working              web  Other\n"
++    );
++    assert!(outcome.notes.contains("Zeo asks"), "{}", outcome.notes);
++    assert_eq!(outcome.requests[0]["client"]["kind"], "terminal");
++
++    let outcome = command(Request::List { json: true }, vec![]);
++    let first: Value = serde_json::from_str(outcome.out.lines().next().unwrap()).unwrap();
++    assert_eq!(first["thread_id"], ID);
++}
++
++#[test]
++fn a_message_is_sent_and_its_reply_printed_as_it_comes() {
++    let outcome = command(
++        follow("1a2b", Some("run *the* tests")),
++        vec![
++            (
++                "subscribe",
++                vec![snapshot("idle", json!([user("before"), assistant("old")]))],
++            ),
++            (
++                "send",
++                vec![
++                    json!({ "v": 2, "kind": "sent", "id": "send", "queued": false, "images": "none" }),
++                    // The thread was idle before it began.
++                    status("idle"),
++                    entry("entry_added", 5, user("run \\*the\\* tests")),
++                    status("working"),
++                    entry("entry_added", 6, assistant("<thinking>\nhm\n</thinking>")),
++                    entry(
++                        "entry_updated",
++                        6,
++                        assistant("<thinking>\nhm\n</thinking>\n\nRunning\u{1b}]0;x\u{7}"),
++                    ),
++                    entry(
++                        "entry_updated",
++                        6,
++                        assistant("<thinking>\nhm\n</thinking>\n\nRunning\u{1b}]0;x\u{7} them."),
++                    ),
++                    entry(
++                        "entry_added",
++                        7,
++                        json!({ "role": "tool", "markdown": "secret output", "truncated": false,
++                            "tool": { "title": "cargo test", "status": "completed" } }),
++                    ),
++                    json!({ "v": 2, "kind": "permission_requested",
++                        "permission": { "title": "rm -r target" } }),
++                    entry("entry_added", 8, assistant("All green.")),
++                    status("idle"),
++                ],
++            ),
++        ],
++    );
++    outcome.result.unwrap();
++    assert_eq!(outcome.out, "Running]0;x them.\n\nAll green.\n");
++    assert!(outcome.notes.contains("· cargo test"), "{}", outcome.notes);
++    assert!(outcome.notes.contains("rm -r target"), "{}", outcome.notes);
++    assert_eq!(outcome.requests[2]["target"]["thread_id"], ID);
++    assert_eq!(outcome.requests[3]["text"], "run *the* tests");
++}
++
++/// Hostile: the agent is still at an earlier message, and that turn's end is not this one's.
++#[test]
++fn a_queued_message_waits_for_its_own_turn() {
++    let outcome = command(
++        follow("1a2b", Some("second")),
++        vec![
++            (
++                "subscribe",
++                vec![snapshot("working", json!([user("second")]))],
++            ),
++            (
++                "send",
++                vec![
++                    json!({ "v": 2, "kind": "sent", "id": "send", "queued": true, "images": "none" }),
++                    // The same words, sent before.
++                    entry("entry_updated", 3, user("second")),
++                    entry("entry_added", 4, assistant("to the first")),
++                    status("idle"),
++                    entry("entry_added", 5, user("somebody else's")),
++                    status("working"),
++                    entry("entry_added", 6, assistant("to somebody else")),
++                    status("idle"),
++                    entry("entry_added", 7, user("second")),
++                    status("working"),
++                    entry("entry_added", 8, assistant("to the second")),
++                    status("idle"),
++                ],
++            ),
++        ],
++    );
++    outcome.result.unwrap();
++    assert_eq!(outcome.out, "to the second\n");
++}
++
++#[test]
++fn a_thread_is_followed_to_the_end_of_its_turn() {
++    let entries = json!([user("a"), assistant("old"), user("b"), assistant("so f")]);
++    let idle = command(
++        follow("1a2b", None),
++        vec![("subscribe", vec![snapshot("idle", entries.clone())])],
++    );
++    idle.result.unwrap();
++    assert_eq!(idle.out, "so f\n");
++
++    let working = command(
++        follow("1a2b", None),
++        vec![(
++            "subscribe",
++            vec![
++                snapshot("working", entries),
++                entry("entry_updated", 6, assistant("so far")),
++                status("error"),
++            ],
++        )],
++    );
++    assert_eq!(working.out, "so far\n");
++    let error = working.result.unwrap_err().to_string();
++    assert!(error.contains("it broke"), "{error}");
++}
++
++#[test]
++fn what_cannot_be_done_is_said() {
++    for (thread, words) in [
++        ("1a", "more than one"),
++        ("ff", "no thread"),
++        ("", "no thread"),
++    ] {
++        let error = command(follow(thread, None), vec![]).result.unwrap_err();
++        assert!(error.to_string().contains(words), "{thread}: {error}");
++    }
++    let refused = command(
++        follow("1a2b", None),
++        vec![(
++            "subscribe",
++            vec![
++                json!({ "v": 2, "kind": "error", "id": "subscribe", "error": "ai_disabled",
++                "message": "AI features are disabled in Zeo", "fatal": false }),
++            ],
++        )],
++    );
++    let error = refused.result.unwrap_err().to_string();
++    assert_eq!(error, "AI features are disabled in Zeo");
++
++    let closed = command(
++        follow("1a2b", None),
++        vec![("subscribe", vec![snapshot("working", json!([user("a")]))])],
++    );
++    let error = closed.result.unwrap_err().to_string();
++    assert_eq!(error, "Zeo closed the connection");
++}
++
++#[test]
++fn the_socket_is_where_zeo_binds_it() {
++    let path = |chosen: Option<&str>, dir: Option<&str>| {
++        socket_path(chosen.map(OsStr::new), dir.map(OsStr::new)).ok()
++    };
++    let bound = Some(PathBuf::from("/run/user/1/zeo/devtools.sock"));
++    assert_eq!(path(None, Some("/run/user/1")), bound);
++    assert_eq!(path(Some(""), Some("/run/user/1")), bound);
++    assert_eq!(path(Some("/x"), None), Some(PathBuf::from("/x")));
++    assert_eq!(path(None, None), None);
++    assert_eq!(path(None, Some("run")), None);
++}
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index d690fc6..bdf0684 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -7,6 +7,8 @@
+     allow(dead_code)
+ )]
+ 
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++mod agent_threads;
+ mod completions;
+ 
+ use crate::completions::Shell;
+@@ -144,6 +146,24 @@ struct Args {
+     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
+     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
+     diff: Vec<String>,
++    /// List the agent threads open in Zeo: the start of the id, the state, the project, the title.
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[arg(long, conflicts_with_all = ["thread", "paths_with_position"])]
++    threads: bool,
++    /// With `--threads`, print one JSON object per thread.
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[arg(long, requires = "threads")]
++    json: bool,
++    /// Print the last reply of an agent thread open in Zeo, and wait for its end if the agent is
++    /// still working. ID is the start of the thread's id.
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[arg(long, value_name = "ID", conflicts_with = "paths_with_position")]
++    thread: Option<String>,
++    /// With `--thread`, send this message first and print the reply to it; `-` reads it from stdin.
++    /// What the agent asks permission for is still answered in Zeo.
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[arg(long, value_name = "MESSAGE", requires = "thread")]
++    send: Option<String>,
+     /// Generate shell completions for Zed
+     #[arg(long, value_names = ["SHELL"])]
+     completions: Option<Shell>,
+@@ -480,6 +500,16 @@ fn run() -> Result<()> {
+         return Ok(());
+     }
+ 
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    if args.threads {
++        return agent_threads::run(agent_threads::Request::List { json: args.json });
++    } else if let Some(thread) = args.thread {
++        return agent_threads::run(agent_threads::Request::Follow {
++            thread,
++            send: args.send,
++        });
++    }
++
+     // Set custom data directory before any path operations
+     let user_data_dir = args.user_data_dir.clone();
+     if let Some(dir) = &user_data_dir {
+diff --git a/crates/devtools_bridge/src/channel.rs b/crates/devtools_bridge/src/channel.rs
+index 9149714..5313cfa 100644
+--- a/crates/devtools_bridge/src/channel.rs
++++ b/crates/devtools_bridge/src/channel.rs
+@@ -490,7 +490,7 @@ impl<'de> serde::de::Visitor<'de> for KindProbeVisitor {
+ /// session's first line that fails is refused like any malformed first line.
+ fn check_client(client: &ClientInfo) -> Result<(), ChannelError> {
+     match client {
+-        ClientInfo::Extension(_) => Ok(()),
++        ClientInfo::Extension(_) | ClientInfo::Terminal { .. } => Ok(()),
+         ClientInfo::DevServer {
+             root,
+             app_url,
+diff --git a/crates/devtools_bridge/src/listener.rs b/crates/devtools_bridge/src/listener.rs
+index 3cae63e..af1b042 100644
+--- a/crates/devtools_bridge/src/listener.rs
++++ b/crates/devtools_bridge/src/listener.rs
+@@ -995,7 +995,7 @@ enum Peer {
+         extension: String,
+     },
+     /// A dev server or a panel page; `agent_ui::browser_channel`, which answers those sessions,
+-    /// logs their root.
++    /// logs their root. Or the `zeo` command in a terminal, which is known by its kind alone.
+     Devtools { client: &'static str },
+ }
+ 
+@@ -1014,7 +1014,9 @@ impl Peer {
+                     &extension.extension_id,
+                 ),
+             },
+-            ClientInfo::DevServer { .. } | ClientInfo::Panel { .. } => Self::Devtools {
++            ClientInfo::DevServer { .. }
++            | ClientInfo::Panel { .. }
++            | ClientInfo::Terminal { .. } => Self::Devtools {
+                 client: client.kind(),
+             },
+         };
+diff --git a/crates/zeo_i18n/locales/cs/devtools.ftl b/crates/zeo_i18n/locales/cs/devtools.ftl
+index 31aaac4..62742fb 100644
+--- a/crates/zeo_i18n/locales/cs/devtools.ftl
++++ b/crates/zeo_i18n/locales/cs/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Spustit mimo jail
+ devtools-not-announced = Vývojový server se k Zeo nepřipojil — je v jeho konfiguraci @lucascouts/zeo-devtools?
+ devtools-nothing-to-stop = Zeo pro tento projekt nespustil žádný vývojový server
+ devtools-server-no-local-project = Pro spuštění vývojového serveru je třeba otevřít místní projekt
++devtools-terminal-approval = Příkaz zeo v terminálu chce číst vaše thready agenta a posílat jim zprávy. Po povolení to může dělat každý program, který spustíte. Nemůže schválit, o co agent žádá.
+diff --git a/crates/zeo_i18n/locales/de/devtools.ftl b/crates/zeo_i18n/locales/de/devtools.ftl
+index eacbc54..7d1a9ad 100644
+--- a/crates/zeo_i18n/locales/de/devtools.ftl
++++ b/crates/zeo_i18n/locales/de/devtools.ftl
+@@ -18,3 +18,4 @@ devtools-jail-start-confirm = Außerhalb des Jails starten
+ devtools-not-announced = Der Dev-Server hat sich nicht mit Zeo verbunden – steht @lucascouts/zeo-devtools in seiner Konfiguration?
+ devtools-nothing-to-stop = Kein von Zeo gestarteter Dev-Server für dieses Projekt
+ devtools-server-no-local-project = Öffnen Sie ein lokales Projekt, um seinen Dev-Server zu starten
++devtools-terminal-approval = Der Befehl zeo in einem Terminal möchte Ihre Agent-Threads lesen und Nachrichten an sie senden. Einmal erlaubt, kann das jedes Programm, das Sie ausführen. Er kann nicht genehmigen, was ein Agent anfragt.
+diff --git a/crates/zeo_i18n/locales/en-US/devtools.ftl b/crates/zeo_i18n/locales/en-US/devtools.ftl
+index d2e1653..6f16235 100644
+--- a/crates/zeo_i18n/locales/en-US/devtools.ftl
++++ b/crates/zeo_i18n/locales/en-US/devtools.ftl
+@@ -17,3 +17,5 @@ devtools-jail-start-confirm = Start Outside the Jail
+ devtools-not-announced = The dev server did not connect to Zeo — is @lucascouts/zeo-devtools in its config?
+ devtools-nothing-to-stop = No dev server started by Zeo for this project
+ devtools-server-no-local-project = Open a local project to start its dev server
++# Asked once, when the zeo command first reaches for the threads (devtools_terminal.rs; 0674).
++devtools-terminal-approval = The zeo command, in a terminal, wants to read your agent threads and send messages to them. Once allowed, any program you run can do it. It cannot approve what an agent asks.
+diff --git a/crates/zeo_i18n/locales/es/devtools.ftl b/crates/zeo_i18n/locales/es/devtools.ftl
+index 80c5eb1..dd86afa 100644
+--- a/crates/zeo_i18n/locales/es/devtools.ftl
++++ b/crates/zeo_i18n/locales/es/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Iniciar fuera del jail
+ devtools-not-announced = El servidor de desarrollo no se ha conectado a Zeo. ¿Está @lucascouts/zeo-devtools en su configuración?
+ devtools-nothing-to-stop = Zeo no ha iniciado ningún servidor de desarrollo para este proyecto
+ devtools-server-no-local-project = Abre un proyecto local para iniciar su servidor de desarrollo
++devtools-terminal-approval = El comando zeo, en un terminal, quiere leer tus threads del agente y enviarles mensajes. Una vez permitido, cualquier programa que ejecutes puede hacerlo. No puede aprobar lo que pide un agente.
+diff --git a/crates/zeo_i18n/locales/fr/devtools.ftl b/crates/zeo_i18n/locales/fr/devtools.ftl
+index 6bf23a1..e01d9c1 100644
+--- a/crates/zeo_i18n/locales/fr/devtools.ftl
++++ b/crates/zeo_i18n/locales/fr/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Démarrer hors du jail
+ devtools-not-announced = Le serveur de développement ne s'est pas connecté à Zeo — @lucascouts/zeo-devtools figure-t-il dans sa configuration ?
+ devtools-nothing-to-stop = Aucun serveur de développement démarré par Zeo pour ce projet
+ devtools-server-no-local-project = Ouvrez un projet local pour démarrer son serveur de développement
++devtools-terminal-approval = La commande zeo, dans un terminal, veut lire vos threads d'agent et leur envoyer des messages. Une fois autorisée, tout programme que vous lancez peut le faire. Elle ne peut pas approuver ce qu'un agent demande.
+diff --git a/crates/zeo_i18n/locales/it/devtools.ftl b/crates/zeo_i18n/locales/it/devtools.ftl
+index 10aabba..b53efba 100644
+--- a/crates/zeo_i18n/locales/it/devtools.ftl
++++ b/crates/zeo_i18n/locales/it/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Avvia fuori dal jail
+ devtools-not-announced = Il dev server non si è connesso a Zeo — @lucascouts/zeo-devtools è nella sua configurazione?
+ devtools-nothing-to-stop = Nessun dev server avviato da Zeo per questo progetto
+ devtools-server-no-local-project = Apri un progetto locale per avviarne il dev server
++devtools-terminal-approval = Il comando zeo, in un terminale, vuole leggere i tuoi thread dell'agente e inviare loro messaggi. Una volta consentito, qualsiasi programma che esegui può farlo. Non può approvare ciò che un agente chiede.
+diff --git a/crates/zeo_i18n/locales/ja/devtools.ftl b/crates/zeo_i18n/locales/ja/devtools.ftl
+index 66e9223..0563392 100644
+--- a/crates/zeo_i18n/locales/ja/devtools.ftl
++++ b/crates/zeo_i18n/locales/ja/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = jail の外で起動
+ devtools-not-announced = dev サーバーが Zeo に接続しませんでした — 設定に @lucascouts/zeo-devtools が含まれていますか?
+ devtools-nothing-to-stop = このプロジェクトで Zeo が起動した dev サーバーはありません
+ devtools-server-no-local-project = dev サーバーを起動するにはローカルプロジェクトを開いてください
++devtools-terminal-approval = ターミナルの zeo コマンドが、エージェントの thread を読み取り、メッセージを送ろうとしています。許可すると、あなたが実行するどのプログラムにも同じことができます。エージェントの要求を承認することはできません。
+diff --git a/crates/zeo_i18n/locales/ko/devtools.ftl b/crates/zeo_i18n/locales/ko/devtools.ftl
+index dd672e4..a839eac 100644
+--- a/crates/zeo_i18n/locales/ko/devtools.ftl
++++ b/crates/zeo_i18n/locales/ko/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = jail 밖에서 시작
+ devtools-not-announced = 개발 서버가 Zeo에 연결되지 않았습니다 — 서버 구성에 @lucascouts/zeo-devtools가 있나요?
+ devtools-nothing-to-stop = 이 프로젝트에 대해 Zeo가 시작한 개발 서버가 없습니다
+ devtools-server-no-local-project = 개발 서버를 시작하려면 로컬 프로젝트를 여세요
++devtools-terminal-approval = 터미널의 zeo 명령이 에이전트 thread를 읽고 메시지를 보내려고 합니다. 한 번 허용하면 사용자가 실행하는 모든 프로그램이 그렇게 할 수 있습니다. 에이전트가 요청한 것을 승인할 수는 없습니다.
+diff --git a/crates/zeo_i18n/locales/pl/devtools.ftl b/crates/zeo_i18n/locales/pl/devtools.ftl
+index d72349b..2ec2f98 100644
+--- a/crates/zeo_i18n/locales/pl/devtools.ftl
++++ b/crates/zeo_i18n/locales/pl/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Uruchom poza jail
+ devtools-not-announced = Serwer deweloperski nie połączył się z Zeo — czy @lucascouts/zeo-devtools jest w jego konfiguracji?
+ devtools-nothing-to-stop = Zeo nie uruchomił serwera deweloperskiego dla tego projektu
+ devtools-server-no-local-project = Aby uruchomić serwer deweloperski, należy otworzyć lokalny projekt
++devtools-terminal-approval = Polecenie zeo w terminalu chce czytać Twoje wątki agenta i wysyłać do nich wiadomości. Po zezwoleniu może to robić każdy uruchomiony przez Ciebie program. Nie może zatwierdzać tego, o co prosi agent.
+diff --git a/crates/zeo_i18n/locales/pt-BR/devtools.ftl b/crates/zeo_i18n/locales/pt-BR/devtools.ftl
+index e4d7420..131d04e 100644
+--- a/crates/zeo_i18n/locales/pt-BR/devtools.ftl
++++ b/crates/zeo_i18n/locales/pt-BR/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Iniciar Fora do Jail
+ devtools-not-announced = O dev server não se conectou ao Zeo — o @lucascouts/zeo-devtools está na configuração dele?
+ devtools-nothing-to-stop = Nenhum dev server iniciado pelo Zeo neste projeto
+ devtools-server-no-local-project = Abra um projeto local para iniciar o dev server dele
++devtools-terminal-approval = O comando zeo, em um terminal, quer ler suas threads do agente e enviar mensagens a elas. Depois de permitir, qualquer programa que você executar pode fazer isso. Ele não pode aprovar o que um agente pede.
+diff --git a/crates/zeo_i18n/locales/pt-PT/devtools.ftl b/crates/zeo_i18n/locales/pt-PT/devtools.ftl
+index c9e61f1..f88802d 100644
+--- a/crates/zeo_i18n/locales/pt-PT/devtools.ftl
++++ b/crates/zeo_i18n/locales/pt-PT/devtools.ftl
+@@ -18,3 +18,4 @@ devtools-jail-start-confirm = Iniciar Fora do Jail
+ devtools-not-announced = O dev server não se ligou ao Zeo — o @lucascouts/zeo-devtools está na configuração dele?
+ devtools-nothing-to-stop = Nenhum dev server iniciado pelo Zeo neste projeto
+ devtools-server-no-local-project = Abra um projeto local para iniciar o dev server dele
++devtools-terminal-approval = O comando zeo, num terminal, quer ler os seus threads do agente e enviar-lhes mensagens. Depois de permitir, qualquer programa que execute pode fazê-lo. Não pode aprovar o que um agente pede.
+diff --git a/crates/zeo_i18n/locales/ru/devtools.ftl b/crates/zeo_i18n/locales/ru/devtools.ftl
+index 7dacdaa..86b5d2d 100644
+--- a/crates/zeo_i18n/locales/ru/devtools.ftl
++++ b/crates/zeo_i18n/locales/ru/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Запустить вне jail
+ devtools-not-announced = Dev-сервер не подключился к Zeo — есть ли @lucascouts/zeo-devtools в его конфигурации?
+ devtools-nothing-to-stop = Нет dev-сервера, запущенного Zeo для этого проекта
+ devtools-server-no-local-project = Откройте локальный проект, чтобы запустить его dev-сервер
++devtools-terminal-approval = Команда zeo в терминале хочет читать ваши thread агента и отправлять в них сообщения. После разрешения это сможет делать любая запущенная вами программа. Одобрять запросы агента она не может.
+diff --git a/crates/zeo_i18n/locales/tr/devtools.ftl b/crates/zeo_i18n/locales/tr/devtools.ftl
+index c5111cb..52728c1 100644
+--- a/crates/zeo_i18n/locales/tr/devtools.ftl
++++ b/crates/zeo_i18n/locales/tr/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Jail Dışında Başlat
+ devtools-not-announced = Geliştirme sunucusu Zeo'ya bağlanmadı — yapılandırmasında @lucascouts/zeo-devtools var mı?
+ devtools-nothing-to-stop = Bu proje için Zeo'nun başlattığı bir geliştirme sunucusu yok
+ devtools-server-no-local-project = Geliştirme sunucusunu başlatmak için yerel bir proje açın
++devtools-terminal-approval = Bir terminaldeki zeo komutu, agent thread'lerinizi okumak ve onlara mesaj göndermek istiyor. İzin verildikten sonra çalıştırdığınız her program bunu yapabilir. Bir agent'ın istediğini onaylayamaz.
+diff --git a/crates/zeo_i18n/locales/uk/devtools.ftl b/crates/zeo_i18n/locales/uk/devtools.ftl
+index 9b4af91..75f432c 100644
+--- a/crates/zeo_i18n/locales/uk/devtools.ftl
++++ b/crates/zeo_i18n/locales/uk/devtools.ftl
+@@ -17,3 +17,4 @@ devtools-jail-start-confirm = Запустити поза jail
+ devtools-not-announced = Dev-сервер не підключився до Zeo — чи є @lucascouts/zeo-devtools у його конфігурації?
+ devtools-nothing-to-stop = Немає dev-сервера, запущеного Zeo для цього проєкту
+ devtools-server-no-local-project = Відкрийте локальний проєкт, щоб запустити його dev-сервер
++devtools-terminal-approval = Команда zeo в терміналі хоче читати ваші thread агента й надсилати в них повідомлення. Після дозволу це зможе робити будь-яка запущена вами програма. Схвалювати запити агента вона не може.
+diff --git a/crates/zeo_i18n/locales/zh-CN/devtools.ftl b/crates/zeo_i18n/locales/zh-CN/devtools.ftl
+index bb26e48..bca7ca5 100644
+--- a/crates/zeo_i18n/locales/zh-CN/devtools.ftl
++++ b/crates/zeo_i18n/locales/zh-CN/devtools.ftl
+@@ -16,3 +16,4 @@ devtools-jail-start-confirm = 在 jail 外启动
+ devtools-not-announced = 开发服务器未连接到Zeo——其配置中是否包含@lucascouts/zeo-devtools？
+ devtools-nothing-to-stop = Zeo没有为此项目启动开发服务器
+ devtools-server-no-local-project = 请打开一个本地项目以启动其开发服务器
++devtools-terminal-approval = 终端中的 zeo 命令想要读取您的智能体thread并向其发送消息。允许后，您运行的任何程序都可以这样做。它不能批准智能体的请求。
+diff --git a/crates/zeo_i18n/locales/zh-TW/devtools.ftl b/crates/zeo_i18n/locales/zh-TW/devtools.ftl
+index bb19a97..a8ef833 100644
+--- a/crates/zeo_i18n/locales/zh-TW/devtools.ftl
++++ b/crates/zeo_i18n/locales/zh-TW/devtools.ftl
+@@ -16,3 +16,4 @@ devtools-jail-start-confirm = 在 jail 外啟動
+ devtools-not-announced = 開發伺服器未連線至Zeo——其設定中是否包含@lucascouts/zeo-devtools？
+ devtools-nothing-to-stop = Zeo沒有為此專案啟動開發伺服器
+ devtools-server-no-local-project = 請開啟一個本機專案以啟動其開發伺服器
++devtools-terminal-approval = 終端機中的 zeo 命令想要讀取您的 agent thread 並向其傳送訊息。允許後，您執行的任何程式都可以這樣做。它不能核准 agent 的請求。

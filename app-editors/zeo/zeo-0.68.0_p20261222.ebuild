@@ -1873,6 +1873,11 @@ DEPEND="
 # claude-agent-acp-plus >= 0.45.0 since 0.64.0 (operator, 2026-12-19): the first release with
 # session/rewind, which takes an edited message's own thread back (0450). Above the table's
 # 0.41.0 on purpose: with an older one Zeo works, and an edited message opens a sub-thread.
+# azukari >= 0.4.0 since 0.68.0: it keeps the secrets itself and resolves [azukari:VARIABLE:ID],
+# the only reference Zeo writes (0675). Its ebuild blocks an older Zeo, which wrote secret://.
+# kekkai >= 3.10.2-r1 since 0.68.0: --secret-if-set starts a jail without a secret the user did
+# not release (0677). Above the table's 3.10.0 on purpose: with an older one Zeo works, and
+# releasing some of the secrets and not others starts nothing.
 # pdf? pulls a PDF reader for the PDFs Zeo hands to the desktop (Zed #45819: no viewer
 # inside the editor, operator 2026-12-10). Off by default; kde -> okular, gnome -> papers,
 # neither -> mupdf.
@@ -1885,9 +1890,9 @@ RDEPEND="
 	!app-editors/zed
 	!app-editors/zed-bin
 	!app-editors/zeo-bin
-	kekkai? ( >=sys-apps/kekkai-3.10.0 )
+	kekkai? ( >=sys-apps/kekkai-3.10.2-r1 )
 	kyomei? ( >=app-crypt/kyomei-0.10.1 )
-	azukari? ( app-crypt/azukari )
+	azukari? ( >=app-crypt/azukari-0.4.0 )
 	browser-extension? ( >=www-plugins/zeo-browser-0.3.0 )
 	claude-agent-acp-plus? ( >=dev-util/claude-agent-acp-plus-0.45.0 )
 	claude-agent-acp-tui? ( >=dev-util/claude-agent-acp-tui-0.17.9 )
@@ -2218,6 +2223,9 @@ src_prepare() {
 		"${FILESDIR}/0443-zeo-i18n-the-catalog-follows-0440-in-sixteen-languages.patch"
 		# 0459: closing a notebook's tab ends its kernel. Upstream code, ungrouped. On 0401, 0411.
 		"${FILESDIR}/0459-repl-a-closed-notebook-s-kernel-ends-with-its-tab.patch"
+		# 0670 (0.68.0): the five ports of a kernel are bound together before the first is let go of, so the
+		# system cannot give one twice. Zed's own code, ungrouped. On 0411 and 0459.
+		"${FILESDIR}/0670-repl-remote-server-a-kernel-never-gets-the-same-port-twice.patch"
 		# 0457: a text field of the Settings window, cleared right after Enter saved it, stays clear.
 		# Zed's own field, so UNGROUPED.
 		"${FILESDIR}/0457-settings-ui-a-text-field-cleared-after-it-was-saved-stays-clear.patch"
@@ -2396,6 +2404,10 @@ src_prepare() {
 		# 0614 (Zed #67786): a link that a program printed (OSC 8) opens with Ctrl+click only, and a file:
 		# link is a path, which opens in Zeo. UNGROUPED: upstream files only.
 		"${FILESDIR}/0614-terminal-a-link-printed-by-a-program-opens-only-with-ctrl-click-and-a-file-link-opens-the-file.patch"
+		# 0666 (0.68.0, operator 2026-12-23): only addresses of the web and the like reach the system's
+		# programs from a link in a text; a file of the project opens in Zeo. UNGROUPED, on 0614; 0441 and
+		# 0485 (plus) meet it.
+		"${FILESDIR}/0666-workspace-a-link-never-hands-a-file-to-a-program-of-the-system.patch"
 		# 0615 (Zed #59909, #64742): repl::Run lets Ctrl+Shift+Enter through where the language has no
 		# kernel. The keys of notebooks (0326, 0556) are as they were. UNGROUPED: upstream files only.
 		"${FILESDIR}/0615-repl-ctrl-shift-enter-inserts-a-line-above-where-there-is-no-kernel-to-run-the-code.patch"
@@ -2495,6 +2507,13 @@ src_prepare() {
 		# of each constructor (`Label::verbatim` …) shows a text as it is, and Zed's crates use it for
 		# what the user, the project or a program in it wrote. UNGROUPED, on 0195, 0261 and 0460.
 		"${FILESDIR}/0652-ui-names-of-files-branches-commits-and-threads-are-never-translated-only-zeo-s-own-words-are.patch"
+		# 0668 (0.68.0, operator 2026-12-23): texts drawn without a constructor that translates, and texts
+		# of several lines, are said in the interface's language. UNGROUPED, on 0195, 0261 and 0652.
+		"${FILESDIR}/0668-zeo-i18n-git-ui-agent-ui-and-others-texts-the-catalog-never-saw-are-said-in-the-interface-s-language.patch"
+		# 0669 (0.68.0, operator 2026-12-23): the texts that stayed in English in every language because the
+		# extraction did not see them. In the ungrouped part, so every USE selection has them; later
+		# patches write after it. On 0195 and 0443.
+		"${FILESDIR}/0669-zeo-i18n-546-more-texts-in-the-sixteen-languages-and-195-that-nobody-shows-any-more-are-gone.patch"
 	)
 
 	if use claude-agent-acp-plus; then
@@ -3185,6 +3204,19 @@ src_prepare() {
 			# 0653 (0.67.0): 0652 for the lines of the agent's side: titles, tags, tasks and their output,
 			# commands. On 0652.
 			"${FILESDIR}/0653-agent-ui-sidebar-what-a-thread-a-tag-a-task-or-a-command-is-called-is-never-translated.patch"
+			# 0672 (0.68.0, Zed #65983, operator 2026-12-24): project_panel.double_click_opens_default_app,
+			# off by default; a file the editor refuses as binary goes to the system's app on a double
+			# click, and a program never does. On 0445.
+			"${FILESDIR}/0672-project-panel-worktree-settings-ui-a-double-click-opens-a-binary-file-in-the-system-s-app.patch"
+			# 0673 (0.68.0, Zed #68452, operator 2026-12-24): agent.prompt_suggestions, off by default; the
+			# prompt the agent predicts is the empty composer's placeholder, and Tab puts it in. Needs
+			# Plus after 0.45.1 to show anything. On 0385.
+			"${FILESDIR}/0673-acp-thread-agent-servers-agent-ui-the-prompt-the-agent-suggests-in-the-empty-composer.patch"
+			# 0675 (0.68.0, operator 2026-12-24): azukari 0.4 keeps the secrets, not the system keyring. Its
+			# client, its questions in a window of Zeo's, and Zeo's own question before a secret is pasted
+			# into a message. In this group because the crates are used by the azukari and the kekkai
+			# groups, each without the other. Needs app-crypt/azukari 0.4.0.
+			"${FILESDIR}/0675-zeo-azukari-secret-questions-agent-ui-zeo-asks-azukari-s-questions-and-asks-before-a-secret-is-pasted.patch"
 		)
 	fi
 
@@ -3591,7 +3623,14 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0544-zeo-kyomei-settings-ui-the-automatic-swap-s-limits-reach-the-active-account.patch" )
 		# 0657 (0.67.0): 0652 for kyomei's accounts, which an alias alone may name (0249, 0253, 0257). On
 		# 0652.
-		PATCHES+=( "${FILESDIR}/0657-settings-ui-agent-ui-an-account-is-shown-by-the-alias-it-was-given-in-every-language.patch" )
+		PATCHES+=(
+			"${FILESDIR}/0657-settings-ui-agent-ui-an-account-is-shown-by-the-alias-it-was-given-in-every-language.patch"
+		)
+		# 0671 (0.68.0, operator 2026-12-23): "valid" and the other states of a login were kyomei's own
+		# words, in English in every language. On 0657.
+		PATCHES+=(
+			"${FILESDIR}/0671-zeo-kyomei-settings-ui-an-account-s-login-state-is-said-in-the-interface-s-language.patch"
+		)
 	fi
 
 	# 0050 and 0051 change tests only -- nothing in them reaches the binary -- so
@@ -3604,9 +3643,9 @@ src_prepare() {
 		)
 	fi
 
-	# azukari (operator, 2026-12-04): secret:// references in an MCP server's env are resolved
-	# by azukari at start (0270); with kekkai's vault, the Secrets page also finds keys left in
-	# plain text and moves them (0271).
+	# azukari (operator, 2026-12-04): references in an MCP server's env are resolved by azukari
+	# at start (0270; [azukari:VARIABLE:ID] since 0676). With kekkai, the Secrets page also finds
+	# keys left in plain text and moves them (0271, in the last group).
 	if use azukari; then
 		PATCHES+=(
 			"${FILESDIR}/0270-project-an-mcp-server-whose-env-holds-secret-references-is-started-through-azukari.patch"
@@ -3616,19 +3655,10 @@ src_prepare() {
 			"${FILESDIR}/0311-project-0270-s-azukari-reasons-come-from-zeoservererror.patch"
 			# 0488: an external agent's own copy of such a server is started through azukari too.
 			"${FILESDIR}/0488-agent-servers-project-an-external-agent-starts-an-mcp-server-with-secret-references-through-azukari.patch"
-		)
-	fi
-	if use azukari && use kekkai; then
-		PATCHES+=(
-			"${FILESDIR}/0271-settings-ui-the-secrets-page-finds-keys-left-in-plain-text-and-moves-them-to-the-vault.patch"
-			# 0299 (0.50.0): a key saved in plain text in an MCP server's env goes to the vault at once.
-			# -r1: it sat outside the array in -r0 and was never applied (a bare string, run as a
-			# command that fails), so USE azukari built 0.50.0 without it.
-			"${FILESDIR}/0299-settings-ui-a-key-saved-in-plain-text-in-an-mcp-server-s-env-goes-to-the-vault-at-once.patch"
-			# 0302 (0.51.0): 0299's interception also runs once at start.
-			"${FILESDIR}/0302-settings-ui-a-key-already-in-plain-text-when-zeo-starts-goes-to-the-vault-too.patch"
-			# 0304 (0.51.0): the interception also covers the key fields of an extension server's settings.
-			"${FILESDIR}/0304-settings-ui-a-key-left-in-plain-text-in-an-extension-server-s-settings-goes-to-the-vault-too.patch"
+			# 0676 (0.68.0): 0270's references are `[azukari:VARIABLE:id]`; an entry with `secret://` does
+			# not start and says why; one question for a project's servers. On 0270, 0307, 0311, 0488,
+			# 0649 and 0675.
+			"${FILESDIR}/0676-project-context-server-agent-servers-an-mcp-server-s-references-are-those-of-azukari-0-4.patch"
 		)
 	fi
 
@@ -3651,6 +3681,10 @@ src_prepare() {
 			# 0609 (0.67.0): "Devtools threads only" (0063) is a filter, so the limit of 0607 is off while
 			# it is on. On 0063 and 0607.
 			"${FILESDIR}/0609-sidebar-the-devtools-filter-lists-every-devtools-thread-whatever-the-limit-per-project.patch"
+			# 0674 (0.68.0, Zed #66551, operator 2026-12-24): zeo --threads, --thread and --send, over the
+			# bridge's socket; the new kind of client never approves anything. On 0052, 0058 and 0063,
+			# whose list of clients it joins, so in this group.
+			"${FILESDIR}/0674-cli-agent-ui-devtools-bridge-list-follow-and-message-an-agent-thread-from-a-terminal.patch"
 		)
 	fi
 	# 0477: the Claude Code server keeps accepting, and serves only authenticated clients.
@@ -3675,16 +3709,6 @@ src_prepare() {
 			"${FILESDIR}/0658-settings-ui-the-jail-s-page-shows-the-project-s-account-by-its-alias-in-every-language.patch"
 		)
 	fi
-	# 0480: a key moves to the vault beside others, and its file is opened checked.
-	if use azukari && use kekkai; then
-		PATCHES+=(
-			"${FILESDIR}/0480-settings-ui-secret-vault-a-key-moves-to-the-vault-beside-others-and-files-are-opened-checked.patch"
-			# 0567: the look for plain keys (0299, 0302) asks for the file system only when there is one
-			# to move: tests of other crates that start the settings pages have none, and all of Vim's
-			# failed. On 0480.
-			"${FILESDIR}/0567-settings-ui-with-no-key-to-move-to-the-vault-starting-the-settings-pages-needs-no-file-system.patch"
-		)
-	fi
 
 	# 0489 (operator, 2026-12-21): the Containers panel -- the open project's Docker Compose
 	# containers as cards, through the docker or podman command line. Its own group, last.
@@ -3705,7 +3729,22 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0574-settings-ui-zeo-i18n-three-rows-for-the-containers-card-under-the-tasks-cards.patch" )
 		# 0656 (0.67.0): 0652 for the Containers panel (0489). On 0652.
 		PATCHES+=( "${FILESDIR}/0656-containers-panel-a-container-its-image-and-its-log-are-shown-as-they-are-written.patch" )
-		# @platform: linux,macos 0548 (0.66.0, operator 2026-12-23): in a project whose jail is on, an
+		# 0663 (0.68.0, operator 2026-12-23): the card over the conversation leaves while the column beside
+		# it shows the same containers. On 0572 and 0573.
+		PATCHES+=( "${FILESDIR}/0663-agent-ui-the-containers-card-gives-way-to-the-column-with-the-same-containers.patch" )
+		# 0664 (0.68.0): `podman-compose` reads the compose file for every command and refused without one,
+		# so Podman itself is asked for what it made. Found with a real Podman. On 0489 and 0571.
+		PATCHES+=( "${FILESDIR}/0664-containers-panel-start-all-and-stop-all-work-for-what-podman-compose-made.patch" )
+		# 0665 (0.68.0): a container that a restart policy brings back every few seconds is yellow, with how
+		# often it fell. Found with a real Podman. On 0489.
+		PATCHES+=( "${FILESDIR}/0665-containers-panel-a-container-that-falls-again-and-again-does-not-read-as-running.patch" )
+	fi
+
+	# The jail since 0.66.0: agents Zeo cannot jail, exposed projects and their review, private
+	# hosts, denied files, and the Secrets page over azukari. Up to 0.67.0 these sat in the block
+	# above by mistake, so USE=-containers built a jail without them.
+	if use kekkai; then
+		# 0548 (0.66.0, operator 2026-12-23): in a project whose jail is on, an
 		# external agent Zeo cannot jail (Codex today) asks before it starts, background starts included;
 		# the yes is per agent and project and can be taken back on the jail page. On 0057, 0158 and 0211.
 		PATCHES+=( "${FILESDIR}/0548-agent-sandbox-agent-ui-an-agent-zeo-cannot-jail-asks-before-it-starts-in-a-jailed-project.patch" )
@@ -3714,7 +3753,9 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0549-agent-sandbox-agent-ui-a-project-an-agent-ran-in-outside-its-jail-stays-marked-until-reviewed.patch" )
 		# 0550 (0.66.0, operator 2026-12-23): Allowed Private Hosts on the project's jail page, kekkai's
 		# --allow-private-host (3.10.0). Only programs that use the jail's proxy get there.
-		PATCHES+=( "${FILESDIR}/0550-agent-sandbox-settings-ui-a-project-s-jail-can-reach-the-private-hosts-its-page-lists.patch" )
+		PATCHES+=(
+			"${FILESDIR}/0550-agent-sandbox-settings-ui-a-project-s-jail-can-reach-the-private-hosts-its-page-lists.patch"
+		)
 		# 0551 (0.66.0, operator 2026-12-23): Files Denied to the Agent on the project's jail page, names,
 		# patterns and paths that Zeo looks up as the agent starts, for kekkai's --deny-path.
 		PATCHES+=( "${FILESDIR}/0551-agent-sandbox-settings-ui-a-project-s-jail-hides-the-files-its-page-denies-to-the-agent.patch" )
@@ -3723,7 +3764,9 @@ src_prepare() {
 		PATCHES+=( "${FILESDIR}/0552-agent-servers-zeo-does-not-read-write-or-run-on-the-host-for-a-jailed-agent.patch" )
 		# 0553 (0.66.0): the .env masks of 0297 reach a folder named like a pattern (`apps/[tenant]`). On
 		# 0297 and 0551, whose spelling it uses.
-		PATCHES+=( "${FILESDIR}/0553-agent-sandbox-a-env-file-is-hidden-also-where-a-folder-s-name-looks-like-a-pattern.patch" )
+		PATCHES+=(
+			"${FILESDIR}/0553-agent-sandbox-a-env-file-is-hidden-also-where-a-folder-s-name-looks-like-a-pattern.patch"
+		)
 		# 0595 (0.67.0): 0407's warning about a root .git stands in the section of its repository (0592),
 		# and under the header of a closed one. On 0407 and 0592.
 		PATCHES+=( "${FILESDIR}/0595-git-ui-the-warning-about-an-untrusted-root-git-stands-in-the-section-of-its-repository.patch" )
@@ -3733,6 +3776,8 @@ src_prepare() {
 		# 0647 (0.67.0): two cloud metadata addresses over IPv6 that 0550's list of refused ones did not
 		# have.
 		PATCHES+=( "${FILESDIR}/0647-agent-sandbox-the-metadata-addresses-of-oracle-cloud-and-akamai-are-refused-as-private-hosts-too.patch" )
+		# 0667 (0.68.0): three more addresses in 0647's list. On 0647.
+		PATCHES+=( "${FILESDIR}/0667-agent-sandbox-three-more-addresses-that-no-private-host-may-name.patch" )
 		# 0632 (0.67.0, operator 2026-12-23): the files of a project that start a program are recorded
 		# before an agent runs outside the jail, and the alert of 0549 lists those that changed. On 0548
 		# and 0549.
@@ -3743,7 +3788,9 @@ src_prepare() {
 		# 0634 (0.67.0, operator 2026-12-23): a task, a debug session, a dev container or another command
 		# of an exposed project asks once before it runs, with what changed. `project::zeo_review_pause`
 		# says which folders wait. On 0633.
-		PATCHES+=( "${FILESDIR}/0634-agent-sandbox-workspace-debugger-ui-an-unreviewed-project-asks-before-it-runs-a-task.patch" )
+		PATCHES+=(
+			"${FILESDIR}/0634-agent-sandbox-workspace-debugger-ui-an-unreviewed-project-asks-before-it-runs-a-task.patch"
+		)
 		# 0635 (0.67.0, operator 2026-12-23): the MCP servers a project's own settings define do not start
 		# before its review, and stop when the agent's run ends. On 0634.
 		PATCHES+=( "${FILESDIR}/0635-project-settings-ui-agent-sandbox-an-exposed-project-s-own-mcp-servers-wait-for-its-review.patch" )
@@ -3772,6 +3819,34 @@ src_prepare() {
 		# 0654 (0.67.0): 0652 for the jail's pages in Settings and the warning about an unreviewed run
 		# (0549). On 0652.
 		PATCHES+=( "${FILESDIR}/0654-settings-ui-agent-ui-the-folders-projects-and-agents-of-the-jail-s-pages-are-shown-as-named.patch" )
+		# 0677 (0.68.0): the Secrets page (0162), a jail's secrets (0207) and an extension's (0303) are
+		# azukari's; the crate secret_vault is gone (oo7 stays, GPUI uses it). Last of this group: it
+		# changes what many of its patches wrote. On 0675.
+		PATCHES+=( "${FILESDIR}/0677-settings-ui-agent-sandbox-extension-host-the-secrets-page-and-the-jail-s-secrets-are-azukari-s.patch" )
+	fi
+	# The Secrets page's part about plain text, which needs both. After every other group: 0677
+	# writes the page of kekkai's group again, and these are on it.
+	if use azukari && use kekkai; then
+		PATCHES+=(
+			"${FILESDIR}/0271-settings-ui-the-secrets-page-finds-keys-left-in-plain-text-and-moves-them-to-the-vault.patch"
+			# 0299 (0.50.0): a key saved in plain text in an MCP server's env goes to the vault at once.
+			# -r1: it sat outside the array in -r0 and was never applied (a bare string, run as a
+			# command that fails), so USE azukari built 0.50.0 without it.
+			"${FILESDIR}/0299-settings-ui-a-key-saved-in-plain-text-in-an-mcp-server-s-env-goes-to-the-vault-at-once.patch"
+			# 0302 (0.51.0): 0299's interception also runs once at start.
+			"${FILESDIR}/0302-settings-ui-a-key-already-in-plain-text-when-zeo-starts-goes-to-the-vault-too.patch"
+			# 0304 (0.51.0): the interception also covers the key fields of an extension server's settings.
+			"${FILESDIR}/0304-settings-ui-a-key-left-in-plain-text-in-an-extension-server-s-settings-goes-to-the-vault-too.patch"
+			# 0480 (0.64.1): a key moves to the vault beside others, and its file is opened checked.
+			"${FILESDIR}/0480-settings-ui-secret-vault-a-key-moves-to-the-vault-beside-others-and-files-are-opened-checked.patch"
+			# 0567: the look for plain keys (0299, 0302) asks for the file system only when there is one
+			# to move: tests of other crates that start the settings pages have none, and all of Vim's
+			# failed. On 0480.
+			"${FILESDIR}/0567-settings-ui-with-no-key-to-move-to-the-vault-starting-the-settings-pages-needs-no-file-system.patch"
+			# 0678 (0.68.0): a key in plain text moves into azukari's safe, which asks first; the files that
+			# still have `secret://` are listed. On 0480 and 0677.
+			"${FILESDIR}/0678-settings-ui-a-key-in-plain-text-moves-into-azukari-s-safe-which-asks-first.patch"
+		)
 	fi
 
 	# The Zeo mark cannot ride in the series: GNU patch refuses a git binary
@@ -4097,6 +4172,21 @@ pkg_postinst() {
 			break
 		fi
 	done
+
+	# 0.68.0 works with azukari 0.4, which reads neither secret:// nor a keyring (0675-0678).
+	if use azukari; then
+		for v in ${REPLACING_VERSIONS}; do
+			if ver_test "${v}" -lt 0.68.0; then
+				elog ""
+				elog "Secrets are azukari's now, in encrypted KeePass files instead of the system"
+				elog "keyring, and secret:// references no longer work. Settings -> Secrets lists"
+				elog "the files that still have one; for each, run"
+				elog "    azukari import --apply FILE"
+				elog "which finds the old value and writes the new reference."
+				break
+			fi
+		done
+	fi
 
 	if use claude-agent-acp-plus; then
 		elog ""

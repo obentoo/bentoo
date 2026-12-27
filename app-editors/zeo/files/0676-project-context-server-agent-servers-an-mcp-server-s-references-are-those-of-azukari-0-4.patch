@@ -1,0 +1,1044 @@
+From 93262c48a0bdf42cbec686f3d5d428e8632a3786 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Sat, 26 Dec 2026 23:05:05 -0300
+Subject: [PATCH] project, context_server, agent_servers: an MCP server's
+ references are those of azukari 0.4
+
+0270 looks for `[azukari:VARIABLE:id]` in a local server's env. An entry that still has `secret://` does not
+start and says what to do, where the server would have taken the text for its key.
+
+The first answer of such a server may take four minutes more than any other, because azukari waits for the
+operator: two for the password, two for the yes.
+
+And one question instead of two. Zeo starts its servers before the window knows the project's folder, and
+again in it; an approval is for one folder, so azukari asked twice. A server that needs a secret waits up to
+two seconds for the folder. A window without one starts it after that.
+
+A server azukari did not start says which secret and why (the operator said no, no secret with that ID on this
+computer, or azukari's own words). All it said was "cancelled". `context_server` keeps the first 16 KiB of the error
+output until the server answers, and reads it only for a server started through azukari.
+
+Tests: secret_refs_tests; context_server's start_output_tests (3); tests/integration/context_server_secrets
+(3: the wait, no wait without a secret, the end of the wait without a folder); the wire test of 0488 with the
+new reference. On 0270, 0307, 0311, 0488 and 0675.
+---
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ee4e58a..db0cbd2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3811,6 +3811,7 @@ dependencies = [
+  "tempfile",
+  "url",
+  "util",
++ "zeo_azukari",
+ ]
+ 
+ [[package]]
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index e0f9acd..8b96cbb 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -7710,7 +7710,7 @@ done
+         );
+     }
+ 
+-    /// The operator's settings of 2026-12-21: `npx` with a `secret://` key refused every ACP v2
++    /// The operator's settings of 2026-12-21: `npx` with a reference as its key refused every ACP v2
+     /// session, and would have reached the agent with the reference as its key. A new, a reopened
+     /// and a forked session each build their own request.
+     #[cfg(unix)]
+@@ -7734,7 +7734,7 @@ done
+         let servers = [
+             ("bare", "sh", None),
+             ("missing", "zeo-no-such-program", None),
+-            ("secret", "sh", Some("secret://example/key")),
++            ("secret", "sh", Some("[azukari:KEY:k7m2q9x4]")),
+         ];
+         cx.update(|cx| {
+             cx.set_global(AzukariForTests("/opt/azukari".into()));
+@@ -7842,7 +7842,7 @@ done
+         assert_eq!(secret.args, ["--env", "KEY", "--", "sh"], "{request}");
+         assert_eq!(
+             secret.env,
+-            [acp::EnvVariable::new("KEY", "secret://example/key")],
++            [acp::EnvVariable::new("KEY", "[azukari:KEY:k7m2q9x4]")],
+             "{request}"
+         );
+     }
+diff --git a/crates/context_server/Cargo.toml b/crates/context_server/Cargo.toml
+index 3ed8c34..6b66adc 100644
+--- a/crates/context_server/Cargo.toml
++++ b/crates/context_server/Cargo.toml
+@@ -40,6 +40,7 @@ slotmap.workspace = true
+ tempfile.workspace = true
+ url = { workspace = true, features = ["serde"] }
+ util.workspace = true
++zeo_azukari.workspace = true
+ 
+ [dev-dependencies]
+ gpui = { workspace = true, features = ["test-support"] }
+diff --git a/crates/context_server/src/client.rs b/crates/context_server/src/client.rs
+index 91087d5..64e4c54 100644
+--- a/crates/context_server/src/client.rs
++++ b/crates/context_server/src/client.rs
+@@ -22,6 +22,7 @@ use util::{ResultExt, TryFutureExt};
+ 
+ use crate::{
+     oauth::WwwAuthenticate,
++    start_output::{StartOutput, StartOutputWriter, start_output},
+     transport::{StdioTransport, Transport},
+     types::{
+         CancelledParams, ClientNotification, Notification as _, Request as _,
+@@ -77,6 +78,8 @@ pub(crate) struct Client {
+     /// authentication challenges are observed via [`Self::wait_for_shutdown`]
+     /// and [`Transport::auth_challenge`], which do not involve requests.
+     last_transport_error: Arc<Mutex<Option<anyhow::Error>>>,
++    /// Zeo: the error output, until the server answers.
++    start_output: StartOutput,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+@@ -245,9 +248,14 @@ impl Client {
+                 .await
+             }
+         });
++        let (start_output_writer, start_output) = start_output();
+         let receive_err_task = cx.spawn({
+             let transport = transport.clone();
+-            async move |_| Self::handle_err(transport).log_err().await
++            async move |_| {
++                Self::handle_err(transport, start_output_writer)
++                    .log_err()
++                    .await
++            }
+         });
+         let input_task = cx.spawn(async move |_| {
+             let (input, err) = futures::join!(receive_input_task, receive_err_task);
+@@ -280,6 +288,7 @@ impl Client {
+             transport,
+             request_timeout,
+             last_transport_error,
++            start_output,
+         })
+     }
+ 
+@@ -338,9 +347,13 @@ impl Client {
+ 
+     /// Handles the stderr output from the context server.
+     /// Continuously reads and logs any error messages from the server.
+-    async fn handle_err(transport: Arc<dyn Transport>) -> anyhow::Result<()> {
++    async fn handle_err(
++        transport: Arc<dyn Transport>,
++        start_output: StartOutputWriter,
++    ) -> anyhow::Result<()> {
+         while let Some(err) = transport.receive_err().next().await {
+             log::debug!("context server stderr: {}", err.trim());
++            start_output.keep(&err);
+         }
+ 
+         Ok(())
+@@ -396,6 +409,23 @@ impl Client {
+         )
+     }
+ 
++    pub(crate) fn request_timeout(&self) -> Duration {
++        self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT)
++    }
++
++    /// Zeo: the server answered.
++    pub(crate) fn started(&self) {
++        self.start_output.forget();
++    }
++
++    /// Zeo: `error`, or why azukari did not start the server.
++    pub(crate) async fn start_error(&self, error: anyhow::Error) -> anyhow::Error {
++        match self.start_output.refusal(&self.executor).await {
++            Some(refusal) => refusal.into(),
++            None => error,
++        }
++    }
++
+     /// Sends a JSON-RPC request to the context server and waits for a response.
+     /// This function handles serialization, deserialization, timeout, and error handling.
+     pub async fn request<T: DeserializeOwned>(
+diff --git a/crates/context_server/src/context_server.rs b/crates/context_server/src/context_server.rs
+index a3bae6a..311c3d8 100644
+--- a/crates/context_server/src/context_server.rs
++++ b/crates/context_server/src/context_server.rs
+@@ -2,6 +2,7 @@ pub mod client;
+ pub mod listener;
+ pub mod oauth;
+ pub mod protocol;
++mod start_output;
+ #[cfg(any(test, feature = "test-support"))]
+ pub mod test;
+ pub mod transport;
+@@ -43,6 +44,7 @@ pub struct ContextServer {
+     client: RwLock<Option<Arc<crate::protocol::InitializedContextServerProtocol>>>,
+     configuration: ContextServerTransport,
+     request_timeout: Option<Duration>,
++    start_patience: Option<Duration>,
+ }
+ 
+ impl ContextServer {
+@@ -61,6 +63,7 @@ impl ContextServer {
+                 stdin_prefix,
+             ),
+             request_timeout: None,
++            start_patience: None,
+         }
+     }
+ 
+@@ -98,9 +101,17 @@ impl ContextServer {
+             client: RwLock::new(None),
+             configuration: ContextServerTransport::Custom(transport),
+             request_timeout,
++            start_patience: None,
+         }
+     }
+ 
++    /// Zeo: this much longer than any other request for the answer to the first one, for a server
++    /// that starts only after the operator allowed it.
++    pub fn with_start_patience(mut self, patience: Option<Duration>) -> Self {
++        self.start_patience = patience;
++        self
++    }
++
+     pub fn id(&self) -> ContextServerId {
+         self.id.clone()
+     }
+@@ -158,7 +169,9 @@ impl ContextServer {
+             version: env!("CARGO_PKG_VERSION").to_string(),
+             description: None,
+         };
+-        let initialized_protocol = protocol.initialize(client_info).await?;
++        let initialized_protocol = protocol
++            .initialize_with_patience(client_info, self.start_patience)
++            .await?;
+ 
+         log::debug!(
+             "context server {} initialized: {:?}",
+diff --git a/crates/context_server/src/protocol.rs b/crates/context_server/src/protocol.rs
+index 0395b68..4d78414 100644
+--- a/crates/context_server/src/protocol.rs
++++ b/crates/context_server/src/protocol.rs
+@@ -37,6 +37,14 @@ impl ModelContextProtocol {
+     pub async fn initialize(
+         self,
+         client_info: types::Implementation,
++    ) -> Result<InitializedContextServerProtocol> {
++        self.initialize_with_patience(client_info, None).await
++    }
++
++    pub(crate) async fn initialize_with_patience(
++        self,
++        client_info: types::Implementation,
++        patience: Option<Duration>,
+     ) -> Result<InitializedContextServerProtocol> {
+         let params = types::InitializeParams {
+             protocol_version: types::ProtocolVersion(types::LATEST_PROTOCOL_VERSION.to_string()),
+@@ -49,10 +57,21 @@ impl ModelContextProtocol {
+             client_info,
+         };
+ 
+-        let response: types::InitializeResponse = self
++        let response: Result<types::InitializeResponse> = self
+             .inner
+-            .request(types::requests::Initialize::METHOD, params)
+-            .await?;
++            .request_with(
++                types::requests::Initialize::METHOD,
++                params,
++                None,
++                Some(self.inner.request_timeout() + patience.unwrap_or_default()),
++            )
++            .await;
++        let response = match response {
++            Ok(response) => response,
++            Err(error) if patience.is_some() => return Err(self.inner.start_error(error).await),
++            Err(error) => return Err(error),
++        };
++        self.inner.started();
+ 
+         anyhow::ensure!(
+             Self::supported_protocols().contains(&response.protocol_version),
+diff --git a/crates/context_server/src/start_output.rs b/crates/context_server/src/start_output.rs
+new file mode 100644
+index 0000000..f1b8242
+--- /dev/null
++++ b/crates/context_server/src/start_output.rs
+@@ -0,0 +1,73 @@
++//! Zeo: what a server writes to its error output while it starts, kept until it answers. A server
++//! started through azukari ends there when the operator says no, and all a request that waits
++//! learns from it is "cancelled".
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use futures::{FutureExt as _, select_biased};
++use gpui::BackgroundExecutor;
++use parking_lot::Mutex;
++use zeo_azukari::Refusal;
++
++/// azukari writes a few lines and ends, before the server itself could write any.
++const KEPT: usize = 16 * 1024;
++/// The error output ends with the process, moments after the answers do.
++const LAST_LINES: Duration = Duration::from_secs(1);
++
++/// `None` once the server answered.
++type Text = Arc<Mutex<Option<String>>>;
++
++pub(crate) struct StartOutput {
++    text: Text,
++    ended: async_channel::Receiver<()>,
++}
++
++pub(crate) struct StartOutputWriter {
++    text: Text,
++    /// Goes with the writer, which is how the reader knows that nothing more comes.
++    _ended: async_channel::Sender<()>,
++}
++
++pub(crate) fn start_output() -> (StartOutputWriter, StartOutput) {
++    let text = Text::new(Mutex::new(Some(String::new())));
++    let (sender, ended) = async_channel::bounded(1);
++    let writer = StartOutputWriter {
++        text: text.clone(),
++        _ended: sender,
++    };
++    (writer, StartOutput { text, ended })
++}
++
++impl StartOutputWriter {
++    pub(crate) fn keep(&self, line: &str) {
++        if let Some(text) = self.text.lock().as_mut()
++            && text.len() + line.len() <= KEPT
++        {
++            text.push_str(line);
++            if !line.ends_with('\n') {
++                text.push('\n');
++            }
++        }
++    }
++}
++
++impl StartOutput {
++    /// The server runs: its error output is its own from here on.
++    pub(crate) fn forget(&self) {
++        *self.text.lock() = None;
++    }
++
++    /// Why azukari did not start the server, when that is what happened.
++    pub(crate) async fn refusal(&self, executor: &BackgroundExecutor) -> Option<Refusal> {
++        select_biased! {
++            _ = self.ended.recv().fuse() => {}
++            _ = executor.timer(LAST_LINES).fuse() => {}
++        }
++        Refusal::in_output(self.text.lock().as_deref()?)
++    }
++}
++
++#[cfg(test)]
++#[path = "start_output_tests.rs"]
++mod tests;
+diff --git a/crates/context_server/src/start_output_tests.rs b/crates/context_server/src/start_output_tests.rs
+new file mode 100644
+index 0000000..d3f663b
+--- /dev/null
++++ b/crates/context_server/src/start_output_tests.rs
+@@ -0,0 +1,88 @@
++//! A server that ends before it answers, as a local process does: its output closes, and what it
++//! wrote to the error output comes a moment later.
++
++use std::pin::Pin;
++use std::sync::Arc;
++use std::time::Duration;
++
++use futures::Stream;
++use gpui::{AppContext as _, TestAppContext};
++use zeo_azukari::{Refusal, RefusalReason};
++
++use crate::transport::Transport;
++use crate::{ContextServer, ContextServerId};
++
++const REFUSED: &str = r#"{"detail":"azukari asked, and it was not released","event":"unresolved","level":"error","reason":"denied","ref":"[azukari:TOKEN:a1b2…]","ts_ms":1,"var":"TOKEN"}"#;
++
++struct EndsAtOnce {
++    errors: async_channel::Receiver<String>,
++}
++
++#[async_trait::async_trait]
++impl Transport for EndsAtOnce {
++    async fn send(&self, _message: String) -> anyhow::Result<()> {
++        Ok(())
++    }
++
++    fn receive(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
++        Box::pin(futures::stream::empty())
++    }
++
++    fn receive_err(&self) -> Pin<Box<dyn Stream<Item = String> + Send>> {
++        Box::pin(self.errors.clone())
++    }
++
++    fn output_ends_at_exit(&self) -> bool {
++        true
++    }
++}
++
++/// The error of a server that ends at once, after writing `line` to its error output.
++async fn error_of_start(
++    line: &'static str,
++    patience: Option<Duration>,
++    cx: &mut TestAppContext,
++) -> anyhow::Error {
++    let (sender, errors) = async_channel::unbounded();
++    let executor = cx.executor();
++    cx.background_spawn(async move {
++        executor.timer(Duration::from_millis(200)).await;
++        sender.send(line.to_string()).await.ok();
++    })
++    .detach();
++    let server = ContextServer::new(
++        ContextServerId("deploy".into()),
++        Arc::new(EndsAtOnce { errors }),
++    )
++    .with_start_patience(patience);
++    let start = cx.spawn(async move |cx| server.start(&cx).await);
++    cx.executor().advance_clock(Duration::from_secs(2));
++    start.await.expect_err("the server ended")
++}
++
++const PATIENCE: Option<Duration> = Some(Duration::from_secs(240));
++
++#[gpui::test]
++async fn test_a_no_of_the_operator_is_the_error_of_the_start(cx: &mut TestAppContext) {
++    let error = error_of_start(REFUSED, PATIENCE, cx).await;
++    assert_eq!(
++        error.downcast_ref::<Refusal>(),
++        Some(&Refusal {
++            names: vec!["TOKEN".into()],
++            reason: RefusalReason::NotAllowed,
++        }),
++        "{error:#}"
++    );
++}
++
++#[gpui::test]
++async fn test_what_a_server_writes_itself_is_not_taken_for_a_refusal(cx: &mut TestAppContext) {
++    let error = error_of_start("Error: cannot find module 'x'", PATIENCE, cx).await;
++    assert!(error.downcast_ref::<Refusal>().is_none(), "{error:#}");
++}
++
++#[gpui::test]
++async fn test_only_a_server_started_through_azukari_is_asked(cx: &mut TestAppContext) {
++    let error = error_of_start(REFUSED, None, cx).await;
++    assert!(error.downcast_ref::<Refusal>().is_none(), "{error:#}");
++}
+diff --git a/crates/project/src/context_server_store/secret_refs.rs b/crates/project/src/context_server_store/secret_refs.rs
+index 1aa02a5..346ddaa 100644
+--- a/crates/project/src/context_server_store/secret_refs.rs
++++ b/crates/project/src/context_server_store/secret_refs.rs
+@@ -1,34 +1,62 @@
+-//! An MCP server whose `env` holds `secret://SERVICE/ACCOUNT` references is started through
+-//! azukari (operator's ask, 2026-12-04): azukari resolves exactly the variables it is told to
+-//! from the Secret Service and execs the server, so the value lives only in that process's
+-//! environment and never in settings.json. Until now the operator had to write the wrapper by
+-//! hand (`azukari --env NAME -- <server>`), the line the Secrets page (0162) offered to copy.
++//! An MCP server whose `env` holds `[azukari:VARIABLE:ID]` references is started through azukari
++//! (operator's ask, 2026-12-04): azukari asks the operator, resolves exactly the variables it is
++//! told to and execs the server, so the value lives only in that process's environment and never
++//! in settings.json. Until then the operator had to write the wrapper by hand
++//! (`azukari --env NAME -- <server>`).
++//!
++//! `secret://SERVICE/ACCOUNT`, the references of azukari 0.3, resolve nowhere any more
++//! (2026-12-24): an entry that still holds one does not start, and says what to do.
+ 
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+-use context_server::ContextServerCommand;
+-use gpui::App;
++use context_server::{ContextServerCommand, ContextServerId};
++use gpui::{App, AppContext as _, AsyncApp, WeakEntity};
+ 
+-use super::ContextServerConfiguration;
++use super::{ContextServerConfiguration, ContextServerStore};
++use crate::project_settings::ContextServerSettings;
+ 
+-/// The prefix azukari resolves (its README: `secret://SERVICE/ACCOUNT`).
+-pub(crate) const SECRET_SCHEME: &str = "secret://";
++/// What a server is given on top of its own time to answer for the first time: azukari waits up
++/// to two minutes for the password and as long for the yes, and ends by itself after that.
++pub(crate) const OPERATOR_PATIENCE: Duration = Duration::from_secs(240);
+ 
+ /// The names of the variables that hold a reference, sorted, so the wrapper's argument list is
+-/// stable from one start to the next.
++/// stable from one start to the next. One that is badly written counts: azukari says so, where
++/// the server would take the text for its key.
+ pub(crate) fn secret_reference_names(command: &ContextServerCommand) -> Vec<String> {
++    names_holding(command, zeo_azukari::is_reference)
++}
++
++fn names_holding(command: &ContextServerCommand, is_one: fn(&str) -> bool) -> Vec<String> {
+     let mut names: Vec<String> = command
+         .env
+         .iter()
+         .flatten()
+-        .filter(|(_, value)| value.trim_start().starts_with(SECRET_SCHEME))
++        .filter(|(_, value)| is_one(value))
+         .map(|(name, _)| name.clone())
+         .collect();
+     names.sort();
+     names
+ }
+ 
++/// Refuses an entry that still holds a reference of azukari 0.3: the server would take the text
++/// for its key.
++pub(crate) fn refuse_old_references(
++    server: &str,
++    command: &ContextServerCommand,
++) -> anyhow::Result<()> {
++    let names = names_holding(command, zeo_azukari::is_old_reference);
++    if names.is_empty() {
++        return Ok(());
++    }
++    let error = super::ZeoServerError::OldReferences {
++        server: server.to_string(),
++        names,
++    };
++    anyhow::bail!("{}", error.english())
++}
++
+ /// `azukari --env NAME... -- <command> <args...>`, the environment unchanged: azukari reads each
+ /// named reference from it and replaces it with the value. Naming the variables matters --
+ /// azukari resolves only those, so a reference exported in a shell profile is not handed to
+@@ -38,13 +66,16 @@ pub(crate) fn secret_reference_names(command: &ContextServerCommand) -> Vec<Stri
+ /// refused: the names come from settings (a project's own included), and one such as `--help`
+ /// or `-e` would be read by azukari as an option instead of a variable (audit 2026-12-05).
+ /// Refusing, rather than dropping the name, fails closed -- the server would otherwise see the
+-/// literal `secret://` text where its key should be.
++/// reference's text where its key should be.
+ pub(crate) fn wrap_with_azukari(
+     command: &ContextServerCommand,
+     names: &[String],
+     azukari: &Path,
+ ) -> anyhow::Result<ContextServerCommand> {
+-    if let Some(name) = names.iter().find(|name| !is_portable_env_name(name)) {
++    if let Some(name) = names
++        .iter()
++        .find(|name| !zeo_azukari::is_variable_name(name))
++    {
+         anyhow::bail!(
+             "{}",
+             super::ZeoServerError::InvalidEnvName { name: name.clone() }.english()
+@@ -72,7 +103,7 @@ pub(crate) fn wrap_with_azukari(
+ /// reference and refused the start (`not_a_reference`, exit 2; measured on the operator's
+ /// `figma` entry). Such an entry is started as written. The list holds the references its own
+ /// `--env` arguments (before `--`) leave out: azukari passes those through unresolved, so the
+-/// server would see `secret://` text where its key should be.
++/// server would see the reference's text where its key should be.
+ pub(crate) fn hand_wrapped_unnamed(
+     command: &ContextServerCommand,
+     names: &[String],
+@@ -104,21 +135,59 @@ pub(crate) fn hand_wrapped_unnamed(
+     )
+ }
+ 
+-/// POSIX's portable environment variable name, the only shape `azukari --env` is given.
+-fn is_portable_env_name(name: &str) -> bool {
+-    let mut chars = name.chars();
+-    chars
+-        .next()
+-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
++/// The azukari installed here; never in a test, where it is the operator's own.
++pub(crate) fn installed_azukari() -> Option<PathBuf> {
++    zeo_azukari::Vault::installed().map(|vault| vault.program().to_path_buf())
+ }
+ 
+-/// The azukari on `PATH`; never in a test, where it is the operator's and reads their vault.
+-pub(crate) fn azukari_on_path() -> Option<PathBuf> {
+-    if settings::ZEO_TEST_BUILD {
+-        return None;
++/// How long a server that needs a secret waits for the project's folder, which opens moments
++/// after the window does. A window without a folder never has one.
++const FOLDER_PATIENCE: Duration = Duration::from_secs(2);
++
++/// Without this a server is started in the home folder and again in the project's: azukari asked
++/// for the first, and asked again for the second, because an approval is for one folder.
++pub(super) async fn wait_for_folder(this: &WeakEntity<ContextServerStore>, cx: &mut AsyncApp) {
++    let step = Duration::from_millis(50);
++    let mut waited = Duration::ZERO;
++    while waited < FOLDER_PATIENCE {
++        let waits = this.read_with(cx, |this, cx| {
++            !this.is_remote_project()
++                && this.resolve_root_path(cx).is_none()
++                && this
++                    .context_server_settings
++                    .values()
++                    .any(|entry| needs_secret(&entry.settings))
++        });
++        if !waits.unwrap_or(false) {
++            return;
++        }
++        cx.background_executor().timer(step).await;
++        waited += step;
++    }
++}
++
++fn needs_secret(settings: &ContextServerSettings) -> bool {
++    settings.enabled()
++        && match settings {
++            ContextServerSettings::Stdio { command, .. } => {
++                !secret_reference_names(command).is_empty()
++            }
++            // Where an extension keeps it is its own affair.
++            ContextServerSettings::Extension { settings, .. } => {
++                settings.to_string().contains("[azukari:")
++            }
++            ContextServerSettings::Http { .. } => false,
++        }
++}
++
++/// Before a server that needs a secret is started here: its question comes in Zeo's window.
++pub(crate) async fn offer_to_ask(configuration: &ContextServerConfiguration) {
++    if let Some(command) = configuration.command()
++        && !secret_reference_names(command).is_empty()
++        && let Some(vault) = zeo_azukari::Vault::installed()
++    {
++        zeo_azukari::offer_to_ask(&vault).await;
+     }
+-    which::which("azukari").ok()
+ }
+ 
+ /// The azukari a test pretends is installed; without it a test finds none.
+@@ -130,13 +199,13 @@ impl gpui::Global for AzukariForTests {}
+ 
+ /// `configuration` as an external agent on this machine is handed it (2026-12-21). The agent
+ /// starts its own copy of the server, so 0270's wrapper around Zeo's copy does not cover it, and
+-/// the server saw the literal `secret://` text where its key should be. The agent is given the
++/// the server saw the reference's text where its key should be. The agent is given the
+ /// azukari command line instead: the references stay references, in the agent too, and azukari
+ /// resolves them when the agent starts the server.
+ ///
+-/// When azukari is missing, or a variable name is refused, the configuration is handed over as
+-/// written with a warning: a reference is not a secret, and the MCP Servers page already says
+-/// why Zeo's own copy did not start.
++/// When azukari is missing, a variable name is refused or a reference is one of azukari 0.3's,
++/// the configuration is handed over as written with a warning: a reference is not a secret, and
++/// the MCP Servers page already says why Zeo's own copy did not start.
+ pub fn for_agent(
+     server: &str,
+     configuration: Arc<ContextServerConfiguration>,
+@@ -147,12 +216,16 @@ pub fn for_agent(
+         .try_global::<AzukariForTests>()
+         .map(|azukari| azukari.0.clone());
+     #[cfg(not(any(test, feature = "test-support")))]
+-    let azukari = {
+-        let _ = cx;
+-        azukari_on_path()
+-    };
++    let azukari = installed_azukari();
+     match wrapped_for_agent(server, &configuration, azukari) {
+-        Ok(Some(wrapped)) => Arc::new(wrapped),
++        Ok(Some(wrapped)) => {
++            // Not waited for: the agent takes longer to start its servers.
++            if let Some(vault) = zeo_azukari::Vault::installed() {
++                cx.background_spawn(async move { zeo_azukari::offer_to_ask(&vault).await })
++                    .detach();
++            }
++            Arc::new(wrapped)
++        }
+         Ok(None) => configuration,
+         Err(error) => {
+             log::warn!("{server}: handed to the agent with its references unresolved: {error}");
+@@ -169,6 +242,7 @@ fn wrapped_for_agent(
+     azukari: Option<PathBuf>,
+ ) -> anyhow::Result<Option<ContextServerConfiguration>> {
+     let wrap = |command: &ContextServerCommand| {
++        refuse_old_references(server, command)?;
+         let names = secret_reference_names(command);
+         if names.is_empty() || hand_wrapped_unnamed(command, &names).is_some() {
+             return Ok(None);
+@@ -200,8 +274,8 @@ fn wrapped_for_agent(
+ }
+ 
+ /// Where azukari is, or why the server cannot start. Fail closed: without azukari the server
+-/// would see the literal `secret://…` text where its key should be, and fail later and less
+-/// clearly than this message.
++/// would see the reference's text where its key should be, and fail later and less clearly than
++/// this message.
+ pub(crate) fn locate_azukari(
+     server: &str,
+     names: &[String],
+@@ -219,6 +293,17 @@ pub(crate) fn locate_azukari(
+     })
+ }
+ 
++/// The error of a start that failed, in Zeo's words when azukari is why.
++pub(crate) fn start_error(server: &ContextServerId, error: anyhow::Error) -> anyhow::Error {
++    match error.downcast::<zeo_azukari::Refusal>() {
++        Ok(refusal) => anyhow::anyhow!(
++            "{}",
++            super::ZeoServerError::not_released(server.to_string(), refusal).english()
++        ),
++        Err(error) => error,
++    }
++}
++
+ #[cfg(test)]
+ #[path = "secret_refs_tests.rs"]
+ mod tests;
+diff --git a/crates/project/src/context_server_store/secret_refs_tests.rs b/crates/project/src/context_server_store/secret_refs_tests.rs
+index 80294ad..7e4bf53 100644
+--- a/crates/project/src/context_server_store/secret_refs_tests.rs
++++ b/crates/project/src/context_server_store/secret_refs_tests.rs
+@@ -1,4 +1,4 @@
+-// An MCP server with secret:// references is started through azukari (operator, 2026-12-04).
++// An MCP server with references to secrets is started through azukari (operator, 2026-12-04).
+ // Filter: `secret_refs`.
+ 
+ use collections::HashMap;
+@@ -9,7 +9,7 @@ use super::*;
+ /// Red without the guard wherever azukari is installed.
+ #[test]
+ fn a_test_never_finds_the_azukari_installed_here() {
+-    assert_eq!(super::azukari_on_path(), None);
++    assert_eq!(super::installed_azukari(), None);
+ }
+ 
+ fn command(env: &[(&str, &str)]) -> ContextServerCommand {
+@@ -28,9 +28,9 @@ fn command(env: &[(&str, &str)]) -> ContextServerCommand {
+ #[test]
+ fn only_variables_holding_a_reference_are_named_in_order() {
+     let command = command(&[
+-        ("FIGMA_API_KEY", "secret://figma/api-key"),
++        ("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]"),
+         ("LOG_LEVEL", "debug"),
+-        ("A_TOKEN", "secret://github/pat"),
++        ("A_TOKEN", "[azukari:A_TOKEN:b1b2c3d4]"),
+     ]);
+     assert_eq!(
+         secret_reference_names(&command),
+@@ -48,7 +48,7 @@ fn a_server_without_references_names_none() {
+ 
+ #[test]
+ fn the_wrapper_names_each_variable_then_runs_the_server_unchanged() {
+-    let command = command(&[("FIGMA_API_KEY", "secret://figma/api-key")]);
++    let command = command(&[("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]")]);
+     let names = secret_reference_names(&command);
+     let wrapped = wrap_with_azukari(&command, &names, Path::new("/usr/bin/azukari")).unwrap();
+     assert_eq!(wrapped.path, PathBuf::from("/usr/bin/azukari"));
+@@ -89,7 +89,7 @@ fn without_azukari_the_start_is_refused_naming_the_variables() {
+ #[test]
+ fn a_variable_name_azukari_would_read_as_an_option_refuses_the_start() {
+     for bad in ["--help", "-e", "1ST_KEY", "A-B", "A B", "", "KEY\nX"] {
+-        let command = command(&[(bad, "secret://figma/api-key")]);
++        let command = command(&[(bad, "[azukari:FIGMA_API_KEY:a1b2c3d4]")]);
+         let names = secret_reference_names(&command);
+         let error = wrap_with_azukari(&command, &names, Path::new("/usr/bin/azukari"))
+             .expect_err(bad)
+@@ -101,7 +101,7 @@ fn a_variable_name_azukari_would_read_as_an_option_refuses_the_start() {
+         );
+     }
+     for good in ["_KEY", "a1", "FIGMA_API_KEY"] {
+-        let command = command(&[(good, "secret://figma/api-key")]);
++        let command = command(&[(good, "[azukari:FIGMA_API_KEY:a1b2c3d4]")]);
+         let names = secret_reference_names(&command);
+         assert!(
+             wrap_with_azukari(&command, &names, Path::new("/usr/bin/azukari")).is_ok(),
+@@ -120,7 +120,7 @@ fn hand_wrapped(args: &[&str], env: &[(&str, &str)]) -> ContextServerCommand {
+ 
+ #[test]
+ fn a_command_that_is_not_azukari_is_not_hand_wrapped() {
+-    let command = command(&[("FIGMA_API_KEY", "secret://figma/api-key")]);
++    let command = command(&[("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]")]);
+     let names = secret_reference_names(&command);
+     assert_eq!(hand_wrapped_unnamed(&command, &names), None);
+ }
+@@ -135,7 +135,7 @@ fn a_hand_wrapped_entry_that_names_every_reference_is_started_as_written() {
+             "/usr/bin/npx",
+             "figma-developer-mcp",
+         ],
+-        &[("FIGMA_API_KEY", "secret://figma/api-key")],
++        &[("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]")],
+     );
+     let names = secret_reference_names(&command);
+     assert_eq!(hand_wrapped_unnamed(&command, &names), Some(Vec::new()));
+@@ -154,9 +154,9 @@ fn a_hand_wrapped_entry_reports_the_references_it_leaves_out() {
+             "C_SECRET",
+         ],
+         &[
+-            ("A_TOKEN", "secret://github/pat"),
+-            ("B_KEY", "secret://b/key"),
+-            ("C_SECRET", "secret://c/secret"),
++            ("A_TOKEN", "[azukari:A_TOKEN:b1b2c3d4]"),
++            ("B_KEY", "[azukari:b1b2c3d5]"),
++            ("C_SECRET", "[azukari:c1b2c3d4]"),
+         ],
+     );
+     let names = secret_reference_names(&command);
+@@ -177,7 +177,7 @@ fn custom(command: ContextServerCommand) -> ContextServerConfiguration {
+ 
+ #[test]
+ fn an_agent_is_handed_the_azukari_command_line_and_never_a_value() {
+-    let written = command(&[("FIGMA_API_KEY", "secret://figma/api-key")]);
++    let written = command(&[("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]")]);
+     let azukari = Some(PathBuf::from("/usr/bin/azukari"));
+     let wrapped = wrapped_for_agent("figma", &custom(written.clone()), azukari.clone())
+         .unwrap()
+@@ -211,13 +211,47 @@ fn an_agent_is_handed_as_written_what_azukari_has_no_part_in() {
+         wrapped_for_agent("plain", &plain, azukari.clone()).unwrap(),
+         None
+     );
+-    let mut by_hand = command(&[("FIGMA_API_KEY", "secret://figma/api-key")]);
++    let mut by_hand = command(&[("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]")]);
+     by_hand.path = PathBuf::from("/usr/bin/azukari");
+     by_hand.args = vec!["--env".into(), "FIGMA_API_KEY".into(), "--".into()];
+     assert_eq!(
+         wrapped_for_agent("by-hand", &custom(by_hand), azukari).unwrap(),
+         None
+     );
+-    let reference = custom(command(&[("FIGMA_API_KEY", "secret://figma/api-key")]));
++    let reference = custom(command(&[(
++        "FIGMA_API_KEY",
++        "[azukari:FIGMA_API_KEY:a1b2c3d4]",
++    )]));
+     assert!(wrapped_for_agent("figma", &reference, None).is_err());
+ }
++
++#[test]
++fn a_reference_nothing_resolves_any_more_refuses_the_start_and_says_what_to_do() {
++    let old = command(&[
++        ("B_TOKEN", "secret://github/pat"),
++        ("FIGMA_API_KEY", "[azukari:FIGMA_API_KEY:a1b2c3d4]"),
++        ("A_TOKEN", " Secret://github/other"),
++    ]);
++    let error = refuse_old_references("figma", &old)
++        .expect_err("refused")
++        .to_string();
++    assert_eq!(
++        crate::context_server_store::ZeoServerError::recognize(&error),
++        Some(crate::context_server_store::ZeoServerError::OldReferences {
++            server: "figma".to_string(),
++            names: vec!["A_TOKEN".to_string(), "B_TOKEN".to_string()],
++        }),
++        "{error}"
++    );
++    let azukari = Some(PathBuf::from("/usr/bin/azukari"));
++    assert!(wrapped_for_agent("figma", &custom(old), azukari).is_err());
++    let new = command(&[("FIGMA_API_KEY", "[azukari:a1b2c3d4]")]);
++    assert!(refuse_old_references("figma", &new).is_ok());
++}
++
++/// azukari refuses it with its reason; the server would have sent the text as its key.
++#[test]
++fn a_badly_written_reference_still_goes_to_azukari() {
++    let command = command(&[("FIGMA_API_KEY", "[azukari:figma]")]);
++    assert_eq!(secret_reference_names(&command), ["FIGMA_API_KEY"]);
++}
+diff --git a/crates/project/src/context_server_store.rs b/crates/project/src/context_server_store.rs
+index 0d9117c..edc324e 100644
+--- a/crates/project/src/context_server_store.rs
++++ b/crates/project/src/context_server_store.rs
+@@ -1125,6 +1125,10 @@ impl ContextServerStore {
+             None
+         };
+ 
++        if is_local_stdio {
++            secret_refs::offer_to_ask(&configuration).await;
++        }
++
+         let server: Arc<ContextServer> = this.update(cx, |this, cx| {
+             let global_timeout = this.timeout_for_server(&id, cx);
+ 
+@@ -1174,10 +1178,12 @@ impl ContextServerStore {
+                             .min(MAX_TIMEOUT_SECS),
+                     );
+ 
+-                    // Zeo (operator, 2026-12-04): secret:// references in a local server's env
++                    // Zeo (operator, 2026-12-04): references to secrets in a local server's env
+                     // are resolved by azukari, which execs the server. A remote server (it has a
+                     // launcher) is left alone: the vault is this machine's, not the remote's.
++                    let mut start_patience = None;
+                     if stdin_prefix.is_none() {
++                        secret_refs::refuse_old_references(&id.to_string(), &command)?;
+                         let names = secret_refs::secret_reference_names(&command);
+                         let hand_wrapped = secret_refs::hand_wrapped_unnamed(&command, &names);
+                         if let Some(unnamed) = &hand_wrapped
+@@ -1189,11 +1195,14 @@ impl ContextServerStore {
+                                 unnamed.join(", ")
+                             );
+                         }
++                        if !names.is_empty() {
++                            start_patience = Some(secret_refs::OPERATOR_PATIENCE);
++                        }
+                         if !names.is_empty() && hand_wrapped.is_none() {
+                             let azukari = secret_refs::locate_azukari(
+                                 &id.to_string(),
+                                 &names,
+-                                secret_refs::azukari_on_path(),
++                                secret_refs::installed_azukari(),
+                             )?;
+                             log::info!(
+                                 "{id}: starting through azukari, which resolves {}",
+@@ -1225,12 +1234,8 @@ impl ContextServerStore {
+ 
+                     // Don't pass remote paths as working directory for locally-spawned processes
+                     let working_directory = if is_remote_project { None } else { root_path };
+-                    anyhow::Ok(Arc::new(ContextServer::stdio(
+-                        id,
+-                        command,
+-                        working_directory,
+-                        stdin_prefix,
+-                    )))
++                    let server = ContextServer::stdio(id, command, working_directory, stdin_prefix);
++                    anyhow::Ok(Arc::new(server.with_start_patience(start_patience)))
+                 }
+             }
+         })??;
+@@ -1896,6 +1901,7 @@ impl ContextServerStore {
+         } else {
+             self.needs_server_update = false;
+             self.update_servers_task = Some(cx.spawn(async move |this, cx| {
++                secret_refs::wait_for_folder(&this, cx).await;
+                 if let Err(err) = Self::maintain_servers(this.clone(), cx).await {
+                     log::error!("Error maintaining context servers: {}", err);
+                 }
+@@ -2096,6 +2102,7 @@ async fn resolve_start_failure(
+                 url.clone()
+             }
+             _ => {
++                let err = secret_refs::start_error(id, err);
+                 log::error!("{id} context server failed to start: {err}");
+                 return ContextServerState::Error {
+                     configuration,
+diff --git a/crates/project/tests/integration/context_server_secrets.rs b/crates/project/tests/integration/context_server_secrets.rs
+new file mode 100644
+index 0000000..56fa2f0
+--- /dev/null
++++ b/crates/project/tests/integration/context_server_secrets.rs
+@@ -0,0 +1,106 @@
++//! A server that needs a secret starts once, in the project's folder. Zeo started it in the home
++//! folder first, moments before the project's opened, and azukari asked twice (2026-12-24).
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
++
++use context_server::ContextServer;
++use context_server::test::create_fake_transport;
++use gpui::{Entity, TestAppContext, UpdateGlobal as _};
++use project::{FakeFs, Project};
++use serde_json::json;
++use settings::{ContextServerCommand, SettingsStore};
++use util::path;
++
++/// An empty window with one configured server, and how often that server was started.
++async fn window_with_server(
++    value: &str,
++    cx: &mut TestAppContext,
++) -> (Entity<Project>, Arc<AtomicUsize>) {
++    cx.update(|cx| {
++        let store = SettingsStore::test(cx);
++        cx.set_global(store);
++    });
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(path!("/shop"), json!({"code.rs": ""})).await;
++    let project = Project::test(fs, std::iter::empty::<&std::path::Path>(), cx).await;
++    let starts = Arc::new(AtomicUsize::new(0));
++    let (counted, executor) = (starts.clone(), cx.executor());
++    project
++        .read_with(cx, |project, _| project.context_server_store())
++        .update(cx, |store, _| {
++            store.set_context_server_factory(Box::new(move |id, _| {
++                counted.fetch_add(1, Ordering::SeqCst);
++                Arc::new(ContextServer::new(
++                    id.clone(),
++                    Arc::new(create_fake_transport(id.0.to_string(), executor.clone())),
++                ))
++            }));
++        });
++    let server = settings::ContextServerSettingsContent::Stdio {
++        enabled: true,
++        remote: false,
++        command: ContextServerCommand {
++            path: "deploy".into(),
++            args: Vec::new(),
++            env: Some(
++                [("DEPLOY_TOKEN".to_string(), value.to_string())]
++                    .into_iter()
++                    .collect(),
++            ),
++            timeout: None,
++        },
++    };
++    cx.update(|cx| {
++        SettingsStore::update_global(cx, |store, cx| {
++            store.update_user_settings(cx, |content| {
++                content
++                    .project
++                    .context_servers
++                    .insert("deploy".into(), server);
++            });
++        });
++    });
++    cx.run_until_parked();
++    (project, starts)
++}
++
++const REFERENCE: &str = "[azukari:DEPLOY_TOKEN:a1b2c3d4]";
++
++#[gpui::test]
++async fn test_a_server_that_needs_a_secret_starts_once_in_the_project(cx: &mut TestAppContext) {
++    let (project, starts) = window_with_server(REFERENCE, cx).await;
++    assert_eq!(
++        starts.load(Ordering::SeqCst),
++        0,
++        "the folder is not known yet"
++    );
++
++    project
++        .update(cx, |project, cx| {
++            project.find_or_create_worktree(path!("/shop"), true, cx)
++        })
++        .await
++        .expect("the folder opens");
++    cx.executor().advance_clock(Duration::from_secs(5));
++    cx.run_until_parked();
++    assert_eq!(starts.load(Ordering::SeqCst), 1);
++}
++
++#[gpui::test]
++async fn test_a_window_without_a_folder_starts_it_all_the_same(cx: &mut TestAppContext) {
++    let (_project, starts) = window_with_server(REFERENCE, cx).await;
++    cx.executor().advance_clock(Duration::from_secs(1));
++    cx.run_until_parked();
++    assert_eq!(starts.load(Ordering::SeqCst), 0);
++    cx.executor().advance_clock(Duration::from_secs(5));
++    cx.run_until_parked();
++    assert_eq!(starts.load(Ordering::SeqCst), 1);
++}
++
++#[gpui::test]
++async fn test_a_server_without_a_secret_does_not_wait(cx: &mut TestAppContext) {
++    let (_project, starts) = window_with_server("production", cx).await;
++    assert_eq!(starts.load(Ordering::SeqCst), 1);
++}
+diff --git a/crates/project/tests/integration/project_tests.rs b/crates/project/tests/integration/project_tests.rs
+index 15c0819..118d8a5 100644
+--- a/crates/project/tests/integration/project_tests.rs
++++ b/crates/project/tests/integration/project_tests.rs
+@@ -22,6 +22,9 @@ mod task_inventory;
+ mod trusted_worktrees;
+ mod yarn;
+ 
++// Apart from the others: the patches of azukari bring it, and not every build has them.
++mod context_server_secrets;
++
+ use anyhow::Result;
+ use async_trait::async_trait;
+ use buffer_diff::{

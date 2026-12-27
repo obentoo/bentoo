@@ -1,0 +1,206 @@
+From 2f7d422d2846d8c6b35bd2c304c2a2a9edab31bc Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 19:42:09 -0300
+Subject: [PATCH] containers_panel: Start All and Stop All work for what
+ podman-compose made
+
+Both asked Compose for a project by its name alone, from a folder without a compose file. Docker's
+Compose finds the containers by their labels. `podman-compose`, which `podman compose` runs where
+Docker's is not installed, reads the compose file again for every command and refused: "no
+compose.yaml, docker-compose.yml or container-compose.yml file found". The refusal was shown and
+nothing changed. Seen on 2026-12-23 with a real Podman 6.2.1 and podman-compose 1.6.0; the header of
+0489 already said that Podman had not been tried.
+
+What podman-compose made has a label of its own, `io.podman.compose.project`. For a project with such
+containers Podman itself is asked, with the ids that the panel lists: `podman start` for those that do
+not run, `podman stop` for those that do. What one container needs is written on it (`--requires`), and
+Podman starts that first.
+
+The file is not looked for on purpose. It may have changed since the project was brought up, by an
+agent too, and Start All must not read it: it starts what is there.
+
+Not covered: Podman stops them side by side, while Compose stops what depends on another before that
+other.
+
+Tests: what_podman_compose_made_is_asked_for_by_its_ids, knows_what_podman_compose_made,
+a_projects_name_never_reads_as_an_option.
+---
+
+diff --git a/crates/containers_panel/src/container.rs b/crates/containers_panel/src/container.rs
+index c1e79ed..2412635 100644
+--- a/crates/containers_panel/src/container.rs
++++ b/crates/containers_panel/src/container.rs
+@@ -15,6 +15,8 @@ const NUMBER_LABEL: &str = "com.docker.compose.container-number";
+ const ONE_OFF_LABEL: &str = "com.docker.compose.oneoff";
+ const WORKING_DIR_LABEL: &str = "com.docker.compose.project.working_dir";
+ const CONFIG_FILES_LABEL: &str = "com.docker.compose.project.config_files";
++/// Only `podman-compose` writes this one, beside those above.
++const PODMAN_COMPOSE_LABEL: &str = "io.podman.compose.project";
+ 
+ /// Exit codes of a container that was asked to stop: 130 is SIGINT, 137 SIGKILL (what `stop`
+ /// sends after its grace period) and 143 SIGTERM. 137 is also what a container killed for memory
+@@ -77,6 +79,7 @@ pub(crate) struct Container {
+     pub out_of_memory: bool,
+     /// Why the engine could not start it, when it could not.
+     pub start_error: Option<String>,
++    pub by_podman_compose: bool,
+     pub restarts: u64,
+     pub started_at: Option<OffsetDateTime>,
+     pub finished_at: Option<OffsetDateTime>,
+@@ -321,6 +324,7 @@ impl Inspected {
+ }
+ 
+ /// The engine's own words without what surrounds the reason. A busy port, for one, comes as
++            by_podman_compose: labels.contains_key(PODMAN_COMPOSE_LABEL),
+ /// "Error response from daemon: failed to set up container networking: driver failed programming
+ /// external connectivity on endpoint shop-web-1 (<64 digits>): failed to bind host port …".
+ pub(crate) fn short_reason(text: &str) -> &str {
+diff --git a/crates/containers_panel/src/engine.rs b/crates/containers_panel/src/engine.rs
+index 3d91230..8a0ee26 100644
+--- a/crates/containers_panel/src/engine.rs
++++ b/crates/containers_panel/src/engine.rs
+@@ -28,6 +28,9 @@ pub(crate) enum Action {
+     /// By Compose project: Compose starts them in the order their dependencies ask for.
+     StartAll(String),
+     StopAll(String),
++    /// What the two above are for the containers of `podman-compose`, each by its id.
++    StartEach(Vec<String>),
++    StopEach(Vec<String>),
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -185,6 +188,7 @@ fn arguments(action: &Action) -> Vec<String> {
+     // One argument with its value: a project's name comes from a label anyone can write, and
+     // must not read as an option.
+     let all = |verb: &str, project: &String| {
++    let each = |verb: &str, ids: &[String]| [&[verb.to_string()], ids].concat();
+         vec![
+             "compose".to_string(),
+             format!("--project-name={project}"),
+@@ -200,6 +204,8 @@ fn arguments(action: &Action) -> Vec<String> {
+     }
+ }
+ 
++        Action::StartEach(ids) => each("start", ids),
++        Action::StopEach(ids) => each("stop", ids),
+ fn log_arguments(id: &str, since: Option<OffsetDateTime>) -> Vec<String> {
+     let mut args = vec![
+         "logs".to_string(),
+diff --git a/crates/containers_panel/src/engine_tests.rs b/crates/containers_panel/src/engine_tests.rs
+index 5d09b19..846d185 100644
+--- a/crates/containers_panel/src/engine_tests.rs
++++ b/crates/containers_panel/src/engine_tests.rs
+@@ -15,6 +15,12 @@ fn a_projects_name_never_reads_as_an_option() {
+         arguments(&Action::Restart("4aac".to_string())),
+         ["restart", "4aac"]
+     );
++    let ids = vec!["4aac".to_string(), "5bbd".to_string()];
++    assert_eq!(
++        arguments(&Action::StartEach(ids.clone())),
++        ["start", "4aac", "5bbd"]
++    );
++    assert_eq!(arguments(&Action::StopEach(ids)), ["stop", "4aac", "5bbd"]);
+ }
+ 
+ #[test]
+diff --git a/crates/containers_panel/src/project_containers.rs b/crates/containers_panel/src/project_containers.rs
+index 604fd93..868bf12 100644
+--- a/crates/containers_panel/src/project_containers.rs
++++ b/crates/containers_panel/src/project_containers.rs
+@@ -355,11 +355,12 @@ impl ProjectContainers {
+         }
+         cx.notify();
+         let engine = self.engine(cx);
++        let request = self.request(action, &targets);
+         let started = std::time::Instant::now();
+         cx.spawn(async move |this, cx| {
+-            let answer = cx.background_spawn(engine.run(action.clone())).await;
++            let answer = cx.background_spawn(engine.run(request.clone())).await;
+             log::info!(
+-                "containers_panel event=action engine={} action={action:?} ok={} duration_ms={}",
++                "containers_panel event=action engine={} action={request:?} ok={} duration_ms={}",
+                 engine.program(),
+                 answer.is_ok(),
+                 started.elapsed().as_millis()
+@@ -396,6 +397,21 @@ impl ProjectContainers {
+                 .filter(|one| !one.one_off && one.is_up() == matches!(action, Action::StopAll(_)))
+                 .map(|one| one.id.clone())
+                 .collect(),
++            Action::StartEach(ids) | Action::StopEach(ids) => ids.clone(),
++        }
++    }
++
++    /// What the engine is asked for `action`. `podman-compose` does nothing for a project by its
++    /// name alone: it reads the files the project was brought up with again. What it made knows
++    /// what it depends on, so Podman is asked for the containers, and starts what one needs first.
++    fn request(&self, action: Action, targets: &[String]) -> Action {
++        let by_podman_compose = self
++            .all()
++            .any(|one| one.by_podman_compose && targets.contains(&one.id));
++        match action {
++            Action::StartAll(_) if by_podman_compose => Action::StartEach(targets.to_vec()),
++            Action::StopAll(_) if by_podman_compose => Action::StopEach(targets.to_vec()),
++            action => action,
+         }
+     }
+ 
+diff --git a/crates/containers_panel/src/project_containers_tests.rs b/crates/containers_panel/src/project_containers_tests.rs
+index 89bfebe..3248df2 100644
+--- a/crates/containers_panel/src/project_containers_tests.rs
++++ b/crates/containers_panel/src/project_containers_tests.rs
+@@ -167,6 +167,36 @@ fn count(rig: &Rig, cx: &mut TestAppContext) -> Option<ContainerCount> {
+     count
+ }
+ 
++/// `podman-compose` answers for no project by its name alone.
++#[gpui::test]
++async fn what_podman_compose_made_is_asked_for_by_its_ids(cx: &mut TestAppContext) {
++    let rig = rig(cx).await;
++    let made = |id: &str, service: &str, status: &str| {
++        let mut one = container(id, service, status, "/work/shop");
++        one.by_podman_compose = true;
++        one
++    };
++    *rig.engine.containers.lock().unwrap() = vec![
++        made("a1", "db", "running"),
++        made("b2", "job", "exited"),
++        made("c3", "web", "running"),
++    ];
++    rig.place(Some(Shown::List), cx);
++    for action in [Action::StopAll, Action::StartAll] {
++        rig.containers.update(cx, |containers, cx| {
++            containers.run(action("shop".to_string()), cx)
++        });
++        cx.run_until_parked();
++    }
++    assert_eq!(
++        *rig.engine.actions.lock().unwrap(),
++        [
++            Action::StopEach(vec!["a1".to_string(), "c3".to_string()]),
++            Action::StartEach(vec!["b2".to_string()]),
++        ]
++    );
++}
++
+ #[gpui::test]
+ async fn an_engine_that_hangs_is_reported(cx: &mut TestAppContext) {
+     let rig = rig(cx).await;
+diff --git a/crates/containers_panel/src/state_text.rs b/crates/containers_panel/src/state_text.rs
+index 3b35fe2..201e44b 100644
+--- a/crates/containers_panel/src/state_text.rs
++++ b/crates/containers_panel/src/state_text.rs
+@@ -19,8 +19,12 @@ pub(crate) fn state_color(one: &Container) -> Color {
+ 
+ pub(crate) fn pending_text(action: &Action) -> String {
+     match action {
+-        Action::Start(_) | Action::StartAll(_) => t!("containers-panel-pending-start"),
+-        Action::Stop(_) | Action::StopAll(_) => t!("containers-panel-pending-stop"),
++        Action::Start(_) | Action::StartAll(_) | Action::StartEach(_) => {
++            t!("containers-panel-pending-start")
++        }
++        Action::Stop(_) | Action::StopAll(_) | Action::StopEach(_) => {
++            t!("containers-panel-pending-stop")
++        }
+         Action::Restart(_) => t!("containers-panel-pending-restart"),
+     }
+ }

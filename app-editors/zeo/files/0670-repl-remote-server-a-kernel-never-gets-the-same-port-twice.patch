@@ -1,0 +1,175 @@
+From c564fcf368c9bc2a5cecdfb9dfdbc2157275fe70 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 23 Dec 2026 22:28:49 -0300
+Subject: [PATCH] repl, remote_server: a kernel never gets the same port twice
+
+A kernel talks over five ports, and the side that starts it picks them. Zed bound one, let go of it and
+asked for the next. What it let go of was free again, and Linux gave it out a second time in one start of
+some 700 (397 of 285671, Linux 6.18). No kernel can bind one port for two of its channels: it ends with
+"Address already in use", and the notebook has no kernel. The comment above that function says that the
+ports are let go of at the end, which is what was meant.
+
+All five are bound now before the first is let go of. This goes for a kernel of this machine, for one in
+WSL, for the five ports of the tunnel to one over SSH, and for the ports that the remote server picks
+there. The first three share one function.
+
+Not covered: another program can still take one between that moment and the start of the kernel. That is
+how Jupyter works.
+
+Found by a test of 0662 that failed once in a run of 2971, on 2026-12-23.
+
+Test: test_zeo_the_five_ports_of_a_kernel_are_never_the_same, 5000 starts; without the correction some
+seven of them have a port twice.
+---
+
+diff --git a/crates/remote_server/src/headless_project.rs b/crates/remote_server/src/headless_project.rs
+index dabc30c..7a6dfc8 100644
+--- a/crates/remote_server/src/headless_project.rs
++++ b/crates/remote_server/src/headless_project.rs
+@@ -1141,11 +1141,15 @@ impl HeadlessProject {
+     ) -> Result<proto::SpawnKernelResponse> {
+         let fs = this.update(&mut cx.clone(), |this, _| this.fs.clone());
+ 
+-        let mut ports = Vec::new();
++        // Zeo: all five are bound before the first is let go of, or the system can give one port
++        // twice (`peek_ports` of the local kernels).
++        let mut listeners = Vec::new();
+         for _ in 0..5 {
+-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+-            let port = listener.local_addr()?.port();
+-            ports.push(port);
++            listeners.push(std::net::TcpListener::bind("127.0.0.1:0")?);
++        }
++        let mut ports = Vec::new();
++        for listener in listeners {
++            ports.push(listener.local_addr()?.port());
+         }
+ 
+         let connection_info = serde_json::json!({
+diff --git a/crates/repl/src/kernels/native_kernel.rs b/crates/repl/src/kernels/native_kernel.rs
+index 97e125c..5d8e7fa 100644
+--- a/crates/repl/src/kernels/native_kernel.rs
++++ b/crates/repl/src/kernels/native_kernel.rs
+@@ -208,14 +208,18 @@ pub(crate) fn python_module_argv_without_cwd(argv: &[String]) -> Option<Vec<Stri
+ 
+ // Find a set of open ports. This creates a listener with port set to 0. The listener will be closed at the end when it goes out of scope.
+ // There's a race condition between closing the ports and usage by a kernel, but it's inherent to the Jupyter protocol.
+-async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
++// Zeo: all five are held until the last one is known. Each was let go of before the next was asked for, and Linux
++// gave one port twice in one start of some 700: no kernel can bind it for two of its channels.
++pub(super) async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
+     let mut addr_zeroport: SocketAddr = SocketAddr::new(ip, 0);
+     addr_zeroport.set_port(0);
+     let mut ports: [u16; 5] = [0; 5];
++    let mut listeners = Vec::with_capacity(ports.len());
+     for i in 0..5 {
+         let listener = TcpListener::bind(addr_zeroport).await?;
+         let addr = listener.local_addr()?;
+         ports[i] = addr.port();
++        listeners.push(listener);
+     }
+     Ok(ports)
+ }
+@@ -791,6 +795,18 @@ mod test {
+         )
+     }
+ 
++    /// Two of the five were the same in 397 of 285671 starts (Linux 6.18, 2026-12-23), so in about seven of these.
++    #[test]
++    fn test_zeo_the_five_ports_of_a_kernel_are_never_the_same() {
++        smol::block_on(async {
++            for _ in 0..5000 {
++                let mut ports = peek_ports(IpAddr::V4(Ipv4Addr::LOCALHOST)).await.unwrap();
++                ports.sort();
++                assert!(ports.is_sorted_by(|a, b| a < b), "{ports:?}");
++            }
++        });
++    }
++
+     #[test]
+     fn test_zeo_python_module_argv_drops_the_working_directory() {
+         let argv = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+diff --git a/crates/repl/src/kernels/ssh_kernel.rs b/crates/repl/src/kernels/ssh_kernel.rs
+index ef3a405..2b52d84 100644
+--- a/crates/repl/src/kernels/ssh_kernel.rs
++++ b/crates/repl/src/kernels/ssh_kernel.rs
+@@ -1,4 +1,7 @@
+-use super::{KernelSession, RunningKernel, SshRemoteKernelSpecification, start_kernel_tasks};
++use super::{
++    KernelSession, RunningKernel, SshRemoteKernelSpecification, native_kernel::peek_ports,
++    start_kernel_tasks,
++};
+ use anyhow::{Context as _, Result};
+ use client::proto;
+ 
+@@ -10,7 +13,10 @@ use futures::{
+ use gpui::{App, Entity, Task, WeakEntity, Window};
+ use jupyter_protocol::{ExecutionState, JupyterMessage, KernelInfoReply};
+ use project::Project;
+-use std::path::PathBuf;
++use std::{
++    net::{IpAddr, Ipv4Addr},
++    path::PathBuf,
++};
+ use util::ResultExt;
+ 
+ /// The program and arguments a remote kernel is spawned with (`proto::SpawnKernel`): the
+@@ -81,13 +87,7 @@ impl SshRunningKernel {
+                 serde_json::from_str(&response.connection_file)?;
+ 
+             // Setup SSH Tunneling - allocate local ports
+-            let mut local_ports = Vec::new();
+-            for _ in 0..5 {
+-                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+-                let port = listener.local_addr()?.port();
+-                drop(listener);
+-                local_ports.push(port);
+-            }
++            let local_ports = peek_ports(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+ 
+             let remote_shell_port = connection_info["shell_port"]
+                 .as_u64()
+diff --git a/crates/repl/src/kernels/wsl_kernel.rs b/crates/repl/src/kernels/wsl_kernel.rs
+index ad16a9f..eb18098 100644
+--- a/crates/repl/src/kernels/wsl_kernel.rs
++++ b/crates/repl/src/kernels/wsl_kernel.rs
+@@ -1,6 +1,6 @@
+ use super::{
+     KernelSession, KernelSpecification, RunningKernel, WslKernelSpecification,
+-    build_python_exec_shell_script, start_kernel_tasks,
++    build_python_exec_shell_script, native_kernel::peek_ports, start_kernel_tasks,
+ };
+ use anyhow::{Context as _, Result};
+ use futures::{
+@@ -15,30 +15,15 @@ use jupyter_protocol::{
+ };
+ use jupyter_zmq_client::dirs;
+ use project::Fs;
+-use smol::net::TcpListener;
+ use std::{
+     fmt::Debug,
+-    net::{IpAddr, Ipv4Addr, SocketAddr},
++    net::{IpAddr, Ipv4Addr},
+     path::PathBuf,
+     sync::Arc,
+ };
+ 
+ use uuid::Uuid;
+ 
+-// Find a set of open ports. This creates a listener with port set to 0. The listener will be closed at the end when it goes out of scope.
+-// There's a race condition between closing the ports and usage by a kernel, but it's inherent to the Jupyter protocol.
+-async fn peek_ports(ip: IpAddr) -> Result<[u16; 5]> {
+-    let mut addr_zeroport: SocketAddr = SocketAddr::new(ip, 0);
+-    addr_zeroport.set_port(0);
+-    let mut ports: [u16; 5] = [0; 5];
+-    for i in 0..5 {
+-        let listener = TcpListener::bind(addr_zeroport).await?;
+-        let addr = listener.local_addr()?;
+-        ports[i] = addr.port();
+-    }
+-    Ok(ports)
+-}
+-
+ pub struct WslRunningKernel {
+     pub process: util::command::Child,
+     connection_path: PathBuf,
