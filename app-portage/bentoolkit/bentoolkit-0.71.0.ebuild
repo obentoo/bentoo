@@ -21,7 +21,7 @@ KEYWORDS="~amd64"
 # The languages the release translates, as L10N names; po/ spells them with
 # an underscore (pt-BR -> po/pt_BR.po).
 L10N_LOCALES=( es pt-BR ru zh-CN )
-IUSE="+secure kde +browser +system-snapshot systemd ${L10N_LOCALES[*]/#/l10n_}"
+IUSE="+secure kde +browser +cargo +system-snapshot systemd ${L10N_LOCALES[*]/#/l10n_}"
 # go.mod declares go 1.27.0 with toolchain go1.27.5, but the Go that builds
 # this package decides the standard library it links: 1.27.4 carries
 # GO-2026-7038, -7049, -7051 and -7052 (net/http, encoding/json), fixed in 1.27.5.
@@ -49,6 +49,12 @@ RDEPEND="
 			www-client/google-chrome
 		)
 	)
+"
+
+# cargo? lets overlay autoupdate rewrite the CRATES of a Rust bump. Without
+# pycargoebuild such a bump stops for a person, as it did before 0.71.0.
+RDEPEND+="
+	cargo? ( app-portage/pycargoebuild )
 "
 
 # Optional runtime backends for the `bentoo snapshot` manager. A single
