@@ -30,14 +30,14 @@ if [[ ${PV} == 9999 ]]; then
 else
 	GIT_COMMIT="6bdce2d3e53f35b3bed209688bffe83c0757b272"
 	S="${WORKDIR}/mesa-${GIT_COMMIT}"
-	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> mesa-${MY_PV}.tar.gz"
+	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> mesa-${MY_PV}-${GIT_COMMIT:0:10}.tar.gz"
 	# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
 	# name is asked for, so this file comes back wrong at times (2026-12-27). The
-	# mirror holds the one the Manifest describes. Tied to this version on
-	# purpose: the mirror remembers a 404 for a year, so it must not be asked for
-	# a file that nobody uploaded yet.
-	[[ ${PV} == 27.0.0_pre20261227 ]] &&
-		SRC_URI+=" https://distfiles.obentoo.org/mesa-27.0.0-pre20261227.tar.gz"
+	# second address holds the one the Manifest describes; `mirror_distfile` in
+	# .autoupdate/packages.toml uploads it on every bump. A bump by hand must
+	# upload it BEFORE anything asks for it: that host remembers a 404 for a year.
+	# The commit is in the name because two snapshots of one day share a version.
+	SRC_URI+=" https://distfiles.obentoo.org/mesa-${MY_PV}-${GIT_COMMIT:0:10}.tar.gz"
 	KEYWORDS="~amd64"
 fi
 
