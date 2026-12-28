@@ -215,7 +215,7 @@ CRATES="
 	zerocopy@0.7.35
 "
 
-RUST_MIN_VER="1.71.1"
+RUST_MIN_VER="1.86.0"
 
 inherit cargo
 

@@ -108,6 +108,8 @@ CRATES="
 	zmij@1.0.21
 "
 
+RUST_MIN_VER="1.91.0"
+
 inherit cargo
 
 DESCRIPTION="Cargo subcommand for fuzzing a crate with libFuzzer"

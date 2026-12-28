@@ -647,8 +647,8 @@ CRATES="
 	zstd-sys@2.2.0+zstd.1.6.0
 	zstd@0.14.5
 "
-# edition 2024
-RUST_MIN_VER="1.88.0"
+# opendal and parking_lot in CRATES declare rust-version 1.95
+RUST_MIN_VER="1.95.0"
 
 # The pypi eclass derives SRC_URI from ${PN}/${PV}; cargo.eclass only
 # *computes* CARGO_CRATE_URIS, so the crate tarballs are appended below.

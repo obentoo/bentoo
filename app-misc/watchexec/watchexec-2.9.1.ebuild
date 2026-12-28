@@ -448,7 +448,7 @@ CRATES="
 	zruntime@0.2.4
 "
 
-RUST_MIN_VER="1.89.0"
+RUST_MIN_VER="1.95.0"
 
 inherit cargo shell-completion
 
