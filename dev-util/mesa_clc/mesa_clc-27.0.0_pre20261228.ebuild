@@ -28,7 +28,7 @@ if [[ ${PV} == 9999 ]]; then
 	EGIT_REPO_URI="https://gitlab.freedesktop.org/mesa/mesa.git"
 	inherit git-r3
 else
-	GIT_COMMIT="6bdce2d3e53f35b3bed209688bffe83c0757b272"
+	GIT_COMMIT="8e3d04e2f43534626f4da7ebb71e363e4bc3071c"
 	S="${WORKDIR}/mesa-${GIT_COMMIT}"
 	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> mesa-${MY_PV}-${GIT_COMMIT:0:10}.tar.gz"
 	# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
@@ -64,7 +64,11 @@ DEPEND="${RDEPEND}
 	>=virtual/zlib-1.2.8:=
 	x11-libs/libdrm
 "
+# Without a lexer and a parser generator meson disables, without an error, every
+# target that would use them, and the build ends with no mesa_clc to install.
 BDEPEND="
+	app-alternatives/lex
+	app-alternatives/yacc
 	${PYTHON_DEPS}
 	$(python_gen_any_dep "
 		>=dev-python/mako-0.8.0[\${PYTHON_USEDEP}]

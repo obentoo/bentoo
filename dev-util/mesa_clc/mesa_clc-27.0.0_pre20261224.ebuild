@@ -57,7 +57,11 @@ DEPEND="${RDEPEND}
 	>=virtual/zlib-1.2.8:=
 	x11-libs/libdrm
 "
+# Without a lexer and a parser generator meson disables, without an error, every
+# target that would use them, and the build ends with no mesa_clc to install.
 BDEPEND="
+	app-alternatives/lex
+	app-alternatives/yacc
 	${PYTHON_DEPS}
 	$(python_gen_any_dep "
 		>=dev-python/mako-0.8.0[\${PYTHON_USEDEP}]

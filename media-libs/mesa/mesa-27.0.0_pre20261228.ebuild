@@ -47,7 +47,7 @@ if [[ ${PV} == 9999 ]]; then
 	EGIT_REPO_URI="https://gitlab.freedesktop.org/mesa/mesa.git"
 	inherit git-r3
 else
-	GIT_COMMIT="6bdce2d3e53f35b3bed209688bffe83c0757b272"
+	GIT_COMMIT="8e3d04e2f43534626f4da7ebb71e363e4bc3071c"
 	SRC_URI="https://gitlab.freedesktop.org/${PN}/${PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> ${MY_P}-${GIT_COMMIT:0:10}.tar.gz"
 	# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
 	# name is asked for, so this file comes back wrong at times (2026-12-27). The
