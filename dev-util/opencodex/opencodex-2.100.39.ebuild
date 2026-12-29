@@ -17,16 +17,20 @@ EAPI=8
 # layout, at which point it REFUSES to self-update instead of writing an npm
 # tree into /usr.  That refusal is upstream behaviour, not a patch:
 #
-#   opencodex v2.100.38 (installed via source, tag latest)
+#   opencodex v2.100.39 (installed via source, tag latest)
 #   Running from a source checkout -- update with: ...
 #
 # src_prepare only rewrites the ADVICE in that message to name Portage.
 #
 # bin/ is still installed even though it is not an entry point: src/update/
 # stats <pkg-root>/bin/ocx.mjs (job.ts, transactional-install.mjs), so deleting
-# the directory would change code paths for no gain.  What is NOT installed is
-# assets/ -- README screenshots with no runtime reader -- and native/, the Rust
-# source of two optional helpers that upstream builds separately.
+# the directory would change code paths for no gain.  Since 2.100.39 three more
+# paths outside src/ are read at run time: data/providers/ (imported by
+# src/providers/registry, so nothing starts without it), update-contract.json,
+# and native/ocx_core.wasm with the native-set.json that lists its hash.  What
+# is NOT installed is assets/ -- README screenshots with no runtime reader --
+# and the rest of native/, the Rust source of optional helpers that upstream
+# builds separately.  On a bump, compare package.json's "files" with src_install.
 
 # The @napi-rs/keyring native package version, which is NOT ${PV} and must not
 # be made to follow it on a bump.  It comes from upstream's package.json
@@ -73,7 +77,7 @@ KEYRING_PV="1.3.0"
 #
 # NODE_MODULES_PV is the release the tarball was made from, not always ${PV}: when
 # bun.lock is the same as that release's, the tree is too and nothing is uploaded.
-# 2.100.38: regenerated, byte for byte the 2.100.30 tarball.
+# 2.100.39 has the bun.lock of 2.100.30, byte for byte.
 NODE_MODULES_PV="2.100.30"
 NODE_MODULES_TARBALL="${PN}-node_modules-${NODE_MODULES_PV}.tar.xz"
 
@@ -96,11 +100,12 @@ S="${WORKDIR}/package"
 # opencodex itself is MIT, and so is @napi-rs/keyring.
 #
 # VENDORED SURVEY -- redone across all 96 packages in the node_modules tarball
-# for 2.100.30, the same tree in 2.100.38: 85 MIT, 7 ISC, 2 BSD-3-Clause, 1 BSD-2-Clause, 1 declared
+# for 2.100.30, the same tree in 2.100.39: 85 MIT, 7 ISC, 2 BSD-3-Clause, 1 BSD-2-Clause, 1 declared
 # "(Apache-2.0 AND BSD-3-Clause)".  gui/dist bundles React 19, react-dom,
 # @tanstack/react-virtual, motion, clsx, tailwind-merge and the hugeicons and
 # tabler icon sets -- all MIT -- plus the Geist and Wanted Sans fonts, which
-# are OFL-1.1.
+# are OFL-1.1.  native/ocx_core.wasm links Rust crates that are all MIT, or MIT
+# as one of two choices (serde, sha2 and their dependencies).
 #
 # REDO THIS ON EVERY BUMP.  The autoupdate machinery bumps ${PV} and the
 # vendored set changes underneath it with nothing here going red; this overlay
@@ -122,7 +127,8 @@ RDEPEND=">=net-libs/bun-bin-1.5.0"
 
 # The only native object in the image is the keyring .node blob, and it exists
 # only under USE=keyring -- which is precisely the point of the flag: with
-# -keyring this package ships zero prebuilt binaries and both variables below
+# -keyring this package ships zero prebuilt ELF files (the .wasm module is not
+# one, and neither strip nor the QA checks look at it) and both variables below
 # describe an empty set.  That is why they are unconditional rather than gated
 # in pkg_setup: QA_PREBUILT is a path WHITELIST, so a glob matching nothing is
 # silently fine, and gating it would trade a harmless no-op for a whole extra
@@ -169,8 +175,10 @@ src_install() {
 	# node_modules/.bin holds relative SYMLINKS (node-which -> ../which/bin/
 	# node-which) which doins dereferences, and the tree carries executable
 	# bits that doins would flatten to 0644.
-	cp -a "${S}"/src "${S}"/bin "${S}"/gui "${S}"/skills "${S}"/package.json \
+	cp -a "${S}"/{bin,data,gui,skills,src} "${S}"/{package,update-contract}.json \
 		"${ED}${dest}"/ || die
+	insinto "${dest}"/native
+	doins native/native-set.json native/ocx_core.wasm
 	cp -a "${WORKDIR}"/node_modules "${ED}${dest}"/ || die
 
 	if use keyring; then
