@@ -193,7 +193,9 @@ is_native() {
 }
 
 if ! is_crosscompile; then
-	PDEPEND="!ghcbootstrap? ( >=app-admin/haskell-updater-1.2 )"
+	# BENTOO-DIVERGENCE: PDEPEND - 1.5.1.0 is the first haskell-updater that
+	# accepts the Cabal and containers of ghc 9.14.
+	PDEPEND="!ghcbootstrap? ( >=app-admin/haskell-updater-1.5.1.0 )"
 fi
 
 # returns tool prefix for crosscompiler.
