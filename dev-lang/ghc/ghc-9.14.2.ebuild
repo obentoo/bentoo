@@ -27,11 +27,15 @@ HOMEPAGE="https://www.haskell.org/ghc/"
 VERIFY_SIG_OPENPGP_KEY_PATH=/usr/share/openpgp-keys/ghc.asc
 
 GHC_BINARY_PV="9.10.1"
+# Upstream uses one file name for the hadrian sources of every release, with
+# other contents, so the local name carries the version.
+HADRIAN_SOURCES="${P}-hadrian-bootstrap-sources-${GHC_BINARY_PV}.tar.gz"
 SRC_URI="
 	https://downloads.haskell.org/~ghc/${PV}/${P}-src.tar.xz
 	verify-sig? ( https://downloads.haskell.org/~ghc/${PV}/${P}-src.tar.xz.sig )
 	!ghcbootstrap? (
 		https://downloads.haskell.org/~ghc/${PV}/hadrian-bootstrap-sources/hadrian-bootstrap-sources-${GHC_BINARY_PV}.tar.gz
+			-> ${HADRIAN_SOURCES}
 		amd64? ( https://downloads.haskell.org/~ghc/${GHC_BINARY_PV}/ghc-${GHC_BINARY_PV}-x86_64-alpine3_12-linux-static-int_native.tar.xz )
 		arm64? (
 			elibc_glibc? ( https://downloads.haskell.org/~ghc/${GHC_BINARY_PV}/ghc-${GHC_BINARY_PV}-aarch64-deb11-linux.tar.xz )
@@ -801,7 +805,7 @@ src_configure() {
 		( cd "${S}/hadrian/bootstrap" || die
 			./bootstrap.py \
 				-w "${WORKDIR}/ghc-bin/$(get_libdir)/ghc-${GHC_BINARY_PV}/bin/ghc" \
-				-s "${DISTDIR}/hadrian-bootstrap-sources-${GHC_BINARY_PV}.tar.gz" || die "Hadrian bootstrap failed"
+				-s "${DISTDIR}/${HADRIAN_SOURCES}" || die "Hadrian bootstrap failed"
 		)
 	fi
 
