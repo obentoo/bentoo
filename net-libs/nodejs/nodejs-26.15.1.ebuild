@@ -26,7 +26,9 @@ inherit ninja-utils pax-utils python-any-r1 rust toolchain-funcs xdg-utils
 
 DESCRIPTION="A JavaScript runtime built on Chrome's V8 JavaScript engine"
 HOMEPAGE="https://nodejs.org/"
-LICENSE="Apache-1.1 Apache-2.0 BlueOak-1.0.0 BSD BSD-2 MIT npm? ( Artistic-2 )"
+# BENTOO-DIVERGENCE: LICENSE - prebuilt? names what upstream's binary bundles.
+LICENSE="Apache-1.1 Apache-2.0 BlueOak-1.0.0 BSD BSD-2 MIT npm? ( Artistic-2 )
+	prebuilt? ( ISC Unicode-3.0 ZLIB public-domain )"
 
 # The slot is this ebuild's major version. It is spelt as an unindented literal
 # at column 0, not as $(ver_cut 1), because the overlay's autoupdate engine
@@ -50,7 +52,15 @@ if [[ ${PV} == *9999 ]]; then
 	# slot on the release branch.
 	SLOT="0"
 else
-	SRC_URI="https://nodejs.org/dist/v${PV}/node-v${PV}.tar.xz"
+	# BENTOO-DIVERGENCE: SRC_URI - USE=prebuilt fetches upstream's own release
+	# build instead of the source, one tarball per libc.
+	SRC_URI="
+		!prebuilt? ( https://nodejs.org/dist/v${PV}/node-v${PV}.tar.xz )
+		prebuilt? ( amd64? (
+			elibc_glibc? ( https://nodejs.org/dist/v${PV}/node-v${PV}-linux-x64.tar.xz )
+			elibc_musl? ( https://nodejs.org/dist/v${PV}/node-v${PV}-linux-x64-musl.tar.xz )
+		) )
+	"
 	KEYWORDS="~amd64"
 	S="${WORKDIR}/node-v${PV}"
 fi
@@ -70,15 +80,30 @@ fi
 # object, built from Rust) requires the bundled ICU, upstream issue
 # nodejs/node#62676. So out of the box Temporal is off here, exactly as it is
 # off by default in ::gentoo; turning it on means USE="temporal -system-icu".
-IUSE="cpu_flags_x86_sse2 debug doc +icu +inspector lto +npm pax-kernel pnpm quic +snapshot +ssl +system-icu +system-ssl temporal test"
+#
+# BENTOO-DIVERGENCE: IUSE - "prebuilt", which ::gentoo does not have. It installs
+# the binary nodejs.org publishes instead of compiling one. It is a flag and not
+# a separate nodejs-bin package because every consumer, here and in ::gentoo,
+# depends on net-libs/nodejs by name, many of them with USE deps ([npm],
+# [icu,ssl]) that no other package name could satisfy.
+#
+# BENTOO-DIVERGENCE: REQUIRED_USE - the prebuilt? block states how upstream
+# configured that binary, so a USE dep never reads a feature it does not have.
+# Re-check it on a bump: node -p process.config.variables, process.features.
+IUSE="cpu_flags_x86_sse2 debug doc +icu +inspector lto +npm pax-kernel pnpm prebuilt quic +snapshot +ssl +system-icu +system-ssl temporal test"
 REQUIRED_USE="inspector? ( icu ssl )
 	npm? ( ssl )
+	prebuilt? (
+		amd64 icu inspector snapshot ssl temporal
+		!debug !doc !lto !quic !system-icu !system-ssl
+	)
 	system-icu? ( icu )
 	system-ssl? ( ssl )
 	temporal? ( icu !system-icu )
 	x86? ( cpu_flags_x86_sse2 )"
 
-RESTRICT="!test? ( test )"
+# BENTOO-DIVERGENCE: RESTRICT - upstream's binary is installed as published.
+RESTRICT="!test? ( test ) prebuilt? ( strip )"
 
 # BENTOO-DIVERGENCE: DEPEND - see the measurement below.
 # BENTOO-DIVERGENCE: RDEPEND - same floors, same reason.
@@ -164,14 +189,16 @@ COMMON_DEPEND=">=app-arch/brotli-1.2.1:=
 		sys-devel/gcc:*
 		llvm-runtimes/libatomic-stub
 	)"
-BDEPEND="${PYTHON_DEPS}
-	app-alternatives/ninja
-	sys-apps/coreutils
-	virtual/pkgconfig
-	temporal? ( ${RUST_DEPEND} )
-	test? ( net-misc/curl app-arch/unzip )
+BDEPEND="!prebuilt? (
+		${PYTHON_DEPS}
+		app-alternatives/ninja
+		sys-apps/coreutils
+		virtual/pkgconfig
+		temporal? ( ${RUST_DEPEND} )
+		test? ( net-misc/curl app-arch/unzip )
+	)
 	pax-kernel? ( sys-apps/elfix )"
-DEPEND="${COMMON_DEPEND}"
+DEPEND="!prebuilt? ( ${COMMON_DEPEND} )"
 # app-eselect/eselect-nodejs is a *runtime* dependency, not a build one: no
 # src_* phase touches it, but pkg_postinst and pkg_postrm run `eselect nodejs`.
 # It owns every unversioned path -- /usr/bin/{node,npm,npx}, /usr/include/node,
@@ -202,7 +229,14 @@ DEPEND="${COMMON_DEPEND}"
 # www-client/chromium does exactly that in src_prepare. Version 2 writes an exec
 # wrapper, which resolves to itself. Pinning the floor here keeps a downgrade of
 # the module from silently reintroducing that failure in every such consumer.
-RDEPEND="${COMMON_DEPEND}
+#
+# USE=prebuilt bundles every library but the C library and the GCC runtime
+# (libstdc++, libgcc_s, libatomic), which it takes from the system.
+RDEPEND="!prebuilt? ( ${COMMON_DEPEND} )
+	prebuilt? (
+		sys-devel/gcc:*
+		elibc_glibc? ( >=sys-libs/glibc-2.28 )
+	)
 	>=app-eselect/eselect-nodejs-2
 	!!net-libs/nodejs:0"
 PDEPEND="pnpm? ( sys-apps/pnpm )"
@@ -218,7 +252,7 @@ CHECKREQS_MEMORY="8G"
 CHECKREQS_DISK_BUILD="22G"
 
 pkg_pretend() {
-	if [[ ${MERGE_TYPE} != "binary" ]]; then
+	if [[ ${MERGE_TYPE} != "binary" ]] && ! use prebuilt; then
 		if is-flagq "-g*" && ! is-flagq "-g*0" ; then
 			einfo "Checking for sufficient disk space and memory to build ${PN} with debugging CFLAGS"
 			check-reqs_pkg_pretend
@@ -227,7 +261,7 @@ pkg_pretend() {
 }
 
 pkg_setup() {
-	python-any-r1_pkg_setup
+	use prebuilt || python-any-r1_pkg_setup
 	linux-info_pkg_setup
 	# https://github.com/nodejs/node/issues/62676 - Can't build Temporal with system ICU.
 	if use system-icu; then
@@ -236,7 +270,7 @@ pkg_setup() {
 		ewarn "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal"
 	fi
 
-	use temporal && rust_pkg_setup
+	use temporal && ! use prebuilt && rust_pkg_setup
 
 	# tools/install.py derives *every* destination from the prefix configure.py
 	# was given -- bin/node, include/node/, lib/node_modules/npm/ and
@@ -255,7 +289,26 @@ pkg_setup() {
 	NODE_SLOT_DIR="/usr/$(get_libdir)/node-${SLOT}"
 }
 
+src_unpack() {
+	if [[ ${PV} == *9999 ]]; then
+		git-r3_src_unpack
+		return
+	fi
+
+	default
+	# The binary tarballs carry the platform in their top directory.
+	if use prebuilt; then
+		mv "${WORKDIR}"/node-v${PV}-linux-x64* "${S}" || die
+	fi
+}
+
 src_prepare() {
+	# PATCHES are for the source; only the user's own apply to the binary.
+	if use prebuilt; then
+		eapply_user
+		return
+	fi
+
 	tc-export AR CC CXX PKG_CONFIG
 	export V=1
 	export BUILDTYPE=Release
@@ -372,6 +425,8 @@ src_prepare() {
 }
 
 src_configure() {
+	use prebuilt && return
+
 	xdg_environment_reset
 
 	# LTO compiler flags are handled by configure.py itself
@@ -444,6 +499,8 @@ src_configure() {
 }
 
 src_compile() {
+	use prebuilt && return
+
 	eninja -C out/Release
 	# There's just a plain make target for the FFI tests, and it doesn't support ninja.
 	use test && emake build-ffi-tests
@@ -456,7 +513,27 @@ src_install() {
 	# src_prepare no longer rewrites either (see the note there before
 	# "correcting" this to $(get_libdir) -- the two must move together).
 	local LIBDIR="${ED}${NODE_SLOT_DIR}/lib"
-	default
+	if use prebuilt; then
+		# Set here, not globally: a source build must keep these QA checks.
+		QA_PREBUILT="${NODE_SLOT_DIR#/}/bin/node"
+
+		# Upstream's tarball already has the layout tools/install.py writes, so
+		# everything below this block serves both kinds of build.
+		dodir "${NODE_SLOT_DIR}"
+		cp -R --preserve=mode,timestamps bin include lib share \
+			"${ED}${NODE_SLOT_DIR}"/ || die
+		einstalldocs
+
+		# corepack is not exposed on any slot, and upstream bundles it up to 24.
+		rm -rf "${ED}${NODE_SLOT_DIR}"/bin/corepack \
+			"${LIBDIR}"/node_modules/corepack || die
+		if ! use npm; then
+			rm -r "${ED}${NODE_SLOT_DIR}"/bin/{npm,npx} \
+				"${LIBDIR}"/node_modules/npm || die
+		fi
+	else
+		default
+	fi
 
 	pax-mark -m "${ED}${NODE_SLOT_DIR}"/bin/node
 
@@ -666,6 +743,20 @@ src_install() {
 }
 
 src_test() {
+	# The binary tarballs carry no test suite: check that the binary starts here
+	# and has the features REQUIRED_USE promises.
+	if use prebuilt; then
+		"${S}"/bin/node -e '
+			const assert = require("node:assert");
+			assert.strictEqual(process.versions.node, process.argv[1]);
+			assert(process.features.inspector);
+			require("node:crypto").createHash("sha256").update("x").digest();
+			assert.strictEqual(new Intl.NumberFormat("de").format(1234.5), "1.234,5");
+			assert.strictEqual(typeof Temporal, "object");
+		' "${PV}" || die "the prebuilt node does not work here"
+		return
+	fi
+
 	local drop_tests=(
 		test/parallel/test-blocklist.js
 		test/parallel/test-dns.js
