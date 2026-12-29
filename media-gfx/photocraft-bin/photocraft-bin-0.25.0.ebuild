@@ -8,17 +8,16 @@ inherit optfeature xdg
 MY_PN="${PN%-bin}"
 MY_P="${MY_PN}-${PV}"
 
-DESCRIPTION="Clean-room Illustrator-style vector graphics editor (binary package)"
-HOMEPAGE="https://github.com/storytold/vectorcraft"
+DESCRIPTION="Clean-room Photoshop-style image editor (binary package)"
+HOMEPAGE="https://github.com/storytold/photocraft"
 SRC_URI="https://github.com/storytold/${MY_PN}/releases/download/v${PV}/${MY_P}-linux-x86_64.tar.gz"
 S="${WORKDIR}/${MY_P}-linux-x86_64"
 
 # Fonts compiled into the binary: egui's defaults (Ubuntu Light, Hack, Noto
 # Emoji) and the suite's own OFL families.
-# Also bundled (hayro, PDF import): PDFium's standard-14 fonts and Adobe's
-# CMaps (BSD) and a CC0-1.0 CMYK colour profile.
-LICENSE="|| ( Apache-2.0 MIT ) BitstreamVera OFL-1.1 UbuntuFontLicense-1.0 BSD CC0-1.0"
-# Dependent crate licenses, surveyed for 0.14.0 with `cargo tree -e normal
+# Also bundled: the SCOWL spelling word list (as app-dicts/aspell-en).
+LICENSE="|| ( Apache-2.0 MIT ) BitstreamVera OFL-1.1 UbuntuFontLicense-1.0 Ispell myspell-en_CA-KevinAtkinson Princeton public-domain"
+# Dependent crate licenses, surveyed for 0.7.0 with `cargo tree -e normal
 # --target x86_64-unknown-linux-gnu --format {l}` over the two shipped
 # binaries. Only licenses that are not an "OR" alternative to one already
 # listed are named. Redo the survey on every bump: the version moves, this
@@ -30,7 +29,7 @@ RESTRICT="strip"
 
 # Both binaries link only glibc; everything below is dlopen()ed at
 # runtime (winit, wgpu, rfd), so no tool would derive it. Measured with
-# LD_DEBUG=files on 0.9.0, on both the X11 and the Wayland backend; wgpu
+# LD_DEBUG=files on 0.7.0, on both the X11 and the Wayland backend; wgpu
 # tries Vulkan first and falls back to EGL.
 RDEPEND="
 	dev-libs/wayland
@@ -48,8 +47,7 @@ QA_PREBUILT="usr/bin/${MY_PN} usr/bin/${MY_PN}-cli"
 
 src_install() {
 	dobin bin/${MY_PN} bin/${MY_PN}-cli
-	dodoc share/doc/${MY_PN}/{README.md,NOTICE,ASSETS.md}
-	dodoc -r share/doc/${MY_PN}/licenses
+	dodoc share/doc/${MY_PN}/README.md
 
 	# The doc tree went through dodoc; the icons' provenance sidecars would
 	# otherwise land inside the hicolor theme.
