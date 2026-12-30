@@ -10,7 +10,7 @@ EAPI=8
 PYTHON_COMPAT=( python3_{12..15} )
 MESON_MIN_VER="1.3.0"
 
-inherit flag-o-matic gnome.org gnome2-utils meson optfeature python-single-r1 xdg
+inherit gnome.org gnome2-utils meson optfeature python-single-r1 xdg
 
 DESCRIPTION="Provides core UI functions for the GNOME desktop"
 HOMEPAGE="https://gitlab.gnome.org/GNOME/gnome-shell"
@@ -34,7 +34,7 @@ DEPEND="
 	>=x11-wm/mutter-51.0:0/51[introspection,test?,xwayland?]
 	>=sys-auth/polkit-0.120_p20220509[introspection]
 	>=gnome-base/gsettings-desktop-schemas-50_alpha[introspection]
-	>=media-libs/glycin-2.0
+	>=media-libs/glycin-2.0:2
 	xwayland? (
 		x11-libs/libX11
 		x11-libs/libXext
@@ -42,17 +42,14 @@ DEPEND="
 	)
 	>=app-i18n/ibus-1.5.19
 	dev-python/docutils
-	>=gnome-base/gnome-desktop-51.0:4=
+	>=gnome-base/gnome-desktop-51.0:4=[systemd?]
 	networkmanager? (
 		>=net-misc/networkmanager-1.24[introspection]
 		net-libs/libnma[introspection]
 		>=app-crypt/libsecret-0.18
 	)
 	pipewire? ( >=media-video/pipewire-0.3.49:= )
-	systemd? (
-		>=sys-apps/systemd-246:=
-		>=gnome-base/gnome-desktop-3.34.2:4=[systemd]
-	)
+	systemd? ( >=sys-apps/systemd-246:= )
 	elogind? ( >=sys-auth/elogind-237 )
 
 	app-arch/gnome-autoar
@@ -97,6 +94,7 @@ RDEPEND="${DEPEND}
 	>=sys-apps/accountsservice-0.6.14[introspection]
 	app-accessibility/at-spi2-core:2[introspection]
 	app-misc/geoclue:2.0[introspection]
+	>=media-libs/glycin-2.0:2[introspection]
 	media-libs/graphene[introspection]
 	>=x11-libs/pango-1.46.0[introspection]
 	net-libs/libsoup:3.0[introspection]
@@ -105,7 +103,7 @@ RDEPEND="${DEPEND}
 	gui-libs/libadwaita:1[introspection]
 	dev-libs/libgudev[introspection]
 
-	>=gnome-base/gnome-session-50
+	>=gnome-base/gnome-session-51
 	>=gnome-base/gnome-settings-daemon-3.8.3
 
 	x11-misc/xdg-utils
@@ -132,11 +130,7 @@ BDEPEND="
 	dev-libs/libxslt
 	>=dev-util/gdbus-codegen-2.80.5-r1
 	dev-util/glib-utils
-	gtk-doc? (
-		>=dev-util/gtk-doc-1.17
-		>=dev-util/gi-docgen-2021.1
-		app-text/docbook-xml-dtd:4.5
-	)
+	gtk-doc? ( >=dev-util/gi-docgen-2021.1 )
 	>=sys-devel/gettext-0.19.8
 	virtual/pkgconfig
 	test? (
@@ -161,8 +155,6 @@ src_prepare() {
 }
 
 src_configure() {
-	append-cppflags -DGENTOO_GTK_HIDE_WAYLAND
-
 	local emesonargs=(
 		$(meson_use pipewire camera_monitor)
 		-Dextensions_tool=true

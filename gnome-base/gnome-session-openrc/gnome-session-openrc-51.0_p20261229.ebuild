@@ -11,7 +11,7 @@ EAPI=8
 
 inherit meson
 
-COMMIT="2075a0290f625ebfd9304cb5fd02cfd38ac83c93"
+COMMIT="a26d7c6a556c835612997b2a60f3483401d95e6d"
 
 DESCRIPTION="Gnome session leader for OpenRC"
 HOMEPAGE="https://github.com/swagtoy/gnome-session-openrc"
