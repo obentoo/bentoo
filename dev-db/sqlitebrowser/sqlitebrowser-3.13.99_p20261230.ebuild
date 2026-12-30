@@ -3,7 +3,7 @@
 
 EAPI=8
 
-COMMIT=c3f20ae677bec11873450fe567d003d0644ba9db
+COMMIT=b3ee90cc00769c7c22113bda281ab816f975fb39
 inherit cmake flag-o-matic xdg
 
 DESCRIPTION="Light GUI editor for SQLite databases"

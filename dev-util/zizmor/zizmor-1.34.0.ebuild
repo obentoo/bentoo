@@ -1,0 +1,425 @@
+# Copyright 2026 Gentoo Authors
+# Distributed under the terms of the GNU General Public License v2
+
+EAPI=8
+
+CRATES="
+	addr2line@0.27.1
+	adler2@2.0.1
+	ahash@0.8.12
+	aho-corasick@1.1.3
+	allocator-api2@0.2.21
+	annotate-snippets@0.12.18
+	anstream@1.0.1
+	anstyle-parse@1.0.0
+	anstyle-query@1.1.5
+	anstyle-wincon@3.0.11
+	anstyle@1.0.14
+	anyhow@1.0.105
+	archive-trait@0.0.21
+	arrayvec@0.7.6
+	assert_cmd@2.2.2
+	async-compression@0.4.54
+	async-lock@3.4.2
+	async-trait@0.1.92
+	atomic-waker@1.1.2
+	autocfg@1.5.0
+	aws-lc-rs@1.18.2
+	aws-lc-sys@0.46.0
+	backtrace@0.3.77
+	base64@0.23.1
+	bit-set@0.8.0
+	bit-vec@0.8.0
+	bitflags@2.13.2
+	bitflip@0.1.0
+	borrow-or-share@0.2.4
+	bstr@1.12.0
+	bumpalo@3.19.0
+	bytecount@0.6.9
+	bytes@1.12.2
+	camino@1.2.6
+	cc@1.4.6
+	cfg-if@1.0.4
+	cfg_aliases@0.2.1
+	chacha20@0.10.1
+	clap-verbosity-flag@3.0.4
+	clap@4.6.10
+	clap_builder@4.6.10
+	clap_complete@4.6.12
+	clap_complete_nushell@4.6.3
+	clap_derive@4.6.9
+	clap_lex@1.0.0
+	cmake@0.1.54
+	colorchoice@1.0.4
+	combine@4.6.7
+	compression-codecs@0.4.49
+	compression-core@0.4.34
+	console@0.16.4
+	core-foundation-sys@0.8.7
+	core-foundation@0.10.1
+	core-foundation@0.9.4
+	cpufeatures@0.3.0
+	crc32fast@1.5.6
+	crossbeam-channel@0.5.16
+	crossbeam-deque@0.8.6
+	crossbeam-epoch@0.9.21
+	crossbeam-utils@0.8.21
+	csv-core@0.1.13
+	csv@1.4.0
+	dashmap@6.1.0
+	data-encoding@2.9.0
+	difflib@0.4.0
+	displaydoc@0.2.5
+	dunce@1.0.5
+	dyn-clone@1.0.20
+	either@1.16.0
+	email_address@0.2.9
+	encode_unicode@1.0.0
+	encoding_rs@0.8.35
+	equivalent@1.0.2
+	errno@0.3.14
+	event-listener-strategy@0.5.4
+	event-listener@5.4.2
+	fancy-regex@0.20.2
+	fastrand@2.3.0
+	find-msvc-tools@0.1.12
+	flate2@1.1.11
+	fluent-uri@0.4.1
+	fnv@1.0.7
+	foldhash@0.2.0
+	form_urlencoded@1.2.3
+	fraction@0.17.0
+	fs_extra@1.3.0
+	fst@0.4.7
+	futures-channel@0.3.34
+	futures-core@0.3.34
+	futures-io@0.3.34
+	futures-macro@0.3.34
+	futures-sink@0.3.34
+	futures-task@0.3.34
+	futures-util@0.3.34
+	futures@0.3.34
+	getrandom@0.2.16
+	getrandom@0.3.4
+	getrandom@0.4.3
+	gimli@0.34.0
+	globset@0.4.22
+	h2@0.4.21
+	hashbrown@0.14.5
+	hashbrown@0.17.0
+	heck@0.5.0
+	http-body-util@0.1.3
+	http-body@1.0.1
+	http@1.6.0
+	httparse@1.10.1
+	human-panic@2.0.8
+	hyper-rustls@0.27.7
+	hyper-util@0.1.21
+	hyper@1.13.0
+	icu_collections@2.0.0
+	icu_locale_core@2.0.0
+	icu_normalizer@2.0.0
+	icu_normalizer_data@2.0.0
+	icu_properties@2.0.1
+	icu_properties_data@2.0.1
+	icu_provider@2.0.0
+	idna@1.1.0
+	idna_adapter@1.2.1
+	ignore@0.4.35
+	indexmap@2.15.0
+	indicatif@0.18.6
+	indoc@2.0.9
+	insta@1.49.0
+	ipnet@2.11.0
+	iri-string@0.7.8
+	is_terminal_polyfill@1.70.2
+	itertools@0.14.0
+	itertools@0.16.0
+	itoa@1.0.15
+	jni-macros@0.22.4
+	jni-sys-macros@0.4.1
+	jni-sys@0.4.1
+	jni@0.22.4
+	jobserver@0.1.34
+	js-sys@0.3.85
+	jsonschema-regex@0.61.2
+	jsonschema-value@0.61.2
+	jsonschema@0.61.2
+	lazy_static@1.5.0
+	libc@0.2.192
+	libyaml-rs@0.3.0
+	line-index@0.1.2
+	linux-raw-sys@0.12.1
+	litemap@0.8.0
+	lock_api@0.4.14
+	log@0.4.28
+	lru-slab@0.1.2
+	ls-types@0.0.6
+	matchers@0.2.0
+	memchr@2.8.4
+	micromap@0.3.0
+	mime@0.3.17
+	miniz_oxide@0.9.1
+	mio@1.2.6
+	moka@0.12.16
+	nohash-hasher@0.2.0
+	ntapi@0.4.2
+	nu-ansi-term@0.50.3
+	num-bigint@0.4.8
+	num-cmp@0.1.0
+	num-complex@0.4.6
+	num-integer@0.1.46
+	num-iter@0.1.45
+	num-rational@0.4.2
+	num-traits@0.2.19
+	num@0.4.3
+	objc2-core-foundation@0.3.2
+	objc2-io-kit@0.3.2
+	object@0.40.0
+	once_cell@1.21.3
+	once_cell_polyfill@1.70.2
+	openssl-probe@0.2.2
+	outref@0.5.2
+	owo-colors@4.4.2
+	parking@2.2.1
+	parking_lot@0.12.5
+	parking_lot_core@0.9.12
+	percent-encoding@2.3.2
+	pin-project-lite@0.2.16
+	pkg-config@0.3.34
+	portable-atomic@1.13.1
+	potential_utf@0.1.3
+	predicates-core@1.0.9
+	predicates-tree@1.0.12
+	predicates@3.1.3
+	proc-macro2@1.0.107
+	quinn-proto@0.11.16
+	quinn-udp@0.5.16
+	quinn@0.11.9
+	quote@1.0.47
+	r-efi@5.3.0
+	r-efi@6.0.0
+	rand@0.10.2
+	rand_core@0.10.1
+	rand_pcg@0.10.2
+	redox_syscall@0.5.18
+	ref-cast-impl@1.0.25
+	ref-cast@1.0.25
+	referencing@0.61.2
+	regex-automata@0.4.19
+	regex-syntax@0.8.12
+	regex@1.13.2
+	reqwest-middleware@0.5.2
+	reqwest@0.13.5
+	ring@0.17.14
+	rustc-demangle@0.1.28
+	rustc-hash@2.1.1
+	rustc_version@0.4.1
+	rustix@1.1.4
+	rustls-native-certs@0.8.5
+	rustls-pki-types@1.12.0
+	rustls-platform-verifier-android@0.2.0
+	rustls-platform-verifier@0.7.1
+	rustls-webpki@0.103.16
+	rustls@0.23.46
+	rustversion@1.0.22
+	ryu@1.0.20
+	same-file@1.0.6
+	schannel@0.1.30
+	schemars@1.2.3
+	schemars_derive@1.2.3
+	scopeguard@1.2.0
+	security-framework-sys@2.17.0
+	security-framework@3.7.0
+	self_cell@1.3.0
+	semver@1.0.27
+	serde@1.0.230
+	serde_core@1.0.230
+	serde_derive@1.0.230
+	serde_derive_internals@0.30.0
+	serde_json@1.0.157
+	serde_spanned@1.1.1
+	serde_urlencoded@0.7.1
+	sharded-slab@0.1.7
+	shlex@2.0.1
+	simd-adler32@0.3.10
+	simd_cesu8@1.2.0
+	simdutf8@0.1.5
+	similar@2.7.0
+	similar@3.3.0
+	slab@0.4.11
+	smallvec@1.15.1
+	socket2@0.6.3
+	stable_deref_trait@1.2.1
+	streaming-iterator@0.1.9
+	strsim@0.11.1
+	strum@0.28.0
+	strum_macros@0.28.0
+	subtle@2.6.1
+	syn@2.0.117
+	syn@3.0.10
+	sync_wrapper@1.0.2
+	synstructure@0.13.2
+	sysinfo@0.38.4
+	system-configuration-sys@0.6.0
+	system-configuration@0.7.0
+	tagptr@0.2.0
+	tar-codec@0.0.21
+	tar-framing@0.0.21
+	tempfile@3.27.0
+	terminal-link@0.1.0
+	termtree@0.5.1
+	text-size@1.1.1
+	thiserror-impl@2.0.21
+	thiserror@2.0.21
+	thread_local@1.1.9
+	tikv-jemalloc-sys@0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72
+	tikv-jemallocator@0.8.0
+	tinystr@0.8.1
+	tinyvec@1.10.0
+	tinyvec_macros@0.1.1
+	tokio-macros@2.7.2
+	tokio-rustls@0.26.4
+	tokio-util@0.7.20
+	tokio@1.55.0
+	toml@1.1.1+spec-1.1.0
+	toml_datetime@1.1.1+spec-1.1.0
+	toml_writer@1.1.1+spec-1.1.0
+	tower-http@0.6.8
+	tower-layer@0.3.3
+	tower-lsp-server@0.23.0
+	tower-service@0.3.3
+	tower@0.5.2
+	tracing-attributes@0.1.32
+	tracing-core@0.1.36
+	tracing-indicatif@0.3.14
+	tracing-log@0.2.0
+	tracing-subscriber@0.3.24
+	tracing@0.1.45
+	tree-sitter-bash@0.25.1
+	tree-sitter-language@0.1.9
+	tree-sitter-yaml@0.7.2
+	tree-sitter@0.27.3
+	try-lock@0.2.5
+	typomania@0.2.0
+	unicode-general-category@1.1.0
+	unicode-ident@1.0.20
+	unicode-width@0.2.2
+	unit-prefix@0.5.1
+	untrusted@0.9.0
+	url@2.5.9
+	utf8_iter@1.0.4
+	utf8parse@0.2.2
+	uuid-simd@0.8.0
+	uuid@1.23.0
+	valuable@0.1.1
+	version_check@0.9.5
+	vsimd@0.8.0
+	vt100@0.16.2
+	vte@0.15.0
+	wait-timeout@0.2.1
+	walkdir@2.5.1
+	walkdir@3.1.1
+	want@0.3.2
+	wasi@0.11.1+wasi-snapshot-preview1
+	wasip2@1.0.1+wasi-0.2.4
+	wasm-bindgen-futures@0.4.58
+	wasm-bindgen-macro-support@0.2.108
+	wasm-bindgen-macro@0.2.108
+	wasm-bindgen-shared@0.2.108
+	wasm-bindgen@0.2.108
+	wasm-streams@0.5.0
+	web-sys@0.3.85
+	web-time@1.1.0
+	webpki-root-certs@1.0.10
+	winapi-i686-pc-windows-gnu@0.4.0
+	winapi-util@0.1.11
+	winapi-x86_64-pc-windows-gnu@0.4.0
+	winapi@0.3.9
+	windows-collections@0.3.2
+	windows-core@0.62.2
+	windows-future@0.3.2
+	windows-implement@0.60.2
+	windows-interface@0.59.3
+	windows-link@0.101.0
+	windows-link@0.2.1
+	windows-numerics@0.3.1
+	windows-registry@0.6.1
+	windows-result@0.4.1
+	windows-strings@0.5.1
+	windows-sys@0.52.0
+	windows-sys@0.61.2
+	windows-targets@0.52.6
+	windows-threading@0.2.1
+	windows@0.62.2
+	windows_aarch64_gnullvm@0.52.6
+	windows_aarch64_msvc@0.52.6
+	windows_i686_gnu@0.52.6
+	windows_i686_gnullvm@0.52.6
+	windows_i686_msvc@0.52.6
+	windows_x86_64_gnu@0.52.6
+	windows_x86_64_gnullvm@0.52.6
+	windows_x86_64_msvc@0.52.6
+	wit-bindgen@0.46.0
+	woodruffw-trough-tree-sitter-powershell@0.1.6
+	writeable@0.6.1
+	yaml_serde@0.10.7
+	yoke-derive@0.8.0
+	yoke@0.8.0
+	zerocopy-derive@0.8.27
+	zerocopy@0.8.27
+	zerofrom-derive@0.1.6
+	zerofrom@0.1.6
+	zeroize@1.8.2
+	zerotrie@0.2.2
+	zerovec-derive@0.11.1
+	zerovec@0.11.4
+	zlib-rs@0.6.7
+	zmij@1.0.23
+"
+
+RUST_MIN_VER="1.97.0"
+
+inherit cargo shell-completion
+
+DESCRIPTION="Static analysis tool for GitHub Actions"
+HOMEPAGE="https://docs.zizmor.sh https://github.com/zizmorcore/zizmor"
+SRC_URI="
+	https://github.com/zizmorcore/zizmor/archive/v${PV}.tar.gz -> ${P}.tar.gz
+	${CARGO_CRATE_URIS}
+"
+
+LICENSE="MIT"
+# Dependent crate licenses
+LICENSE+="
+	Apache-2.0 BSD CDLA-Permissive-2.0 ISC MIT MIT-0 Unicode-3.0 ZLIB
+"
+SLOT="0"
+KEYWORDS="~amd64"
+
+# Some tests reach the GitHub API; the online ones are feature-gated off.
+PROPERTIES="test_network"
+RESTRICT="test"
+
+# rust does not use *FLAGS from make.conf, silence portage warning
+QA_FLAGS_IGNORED="usr/bin/${PN}"
+
+src_compile() {
+	cargo_src_compile --package zizmor
+
+	# --completions is clap-exclusive, and clap counts an argument set
+	# through its env var (GH_TOKEN, GITHUB_TOKEN, GH_HOST, ZIZMOR_*) as
+	# given: any of those in the build environment fails the run.
+	local sh
+	for sh in bash fish zsh; do
+		env -i PATH="${PATH}" "$(cargo_target_dir)"/${PN} --completions ${sh} > ${PN}.${sh} || die
+	done
+}
+
+src_install() {
+	dobin "$(cargo_target_dir)/${PN}"
+	newbashcomp ${PN}.bash ${PN}
+	dofishcomp ${PN}.fish
+	newzshcomp ${PN}.zsh _${PN}
+	dodoc README.md
+}

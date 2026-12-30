@@ -11,7 +11,7 @@ inherit chromium-2 desktop pax-utils unpacker xdg
 
 # Internally the app is "sand": Cursor's download API answers for that name.
 # curl -s https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand | jq -r .commitSha
-BUILD_ID="8b9b7c38bb27eb38f9da586a5eadc449e23b2b12"
+BUILD_ID="c779265d5cc6d38948f9e019df942422b2553b4f"
 DESCRIPTION="Grok Bot, xAI's desktop agent that uses your apps and accounts to finish tasks"
 HOMEPAGE="https://grok.com/bot"
 SRC_URI="

@@ -28,7 +28,7 @@ if [[ ${PV} == 9999 ]]; then
 	EGIT_REPO_URI="https://gitlab.freedesktop.org/mesa/mesa.git"
 	inherit git-r3
 else
-	GIT_COMMIT="3b9f4532754ad88f503366a751c3b43d6891dbd1"
+	GIT_COMMIT="466b755bf3dfa5470c7de5b6abd4579567d7ff31"
 	S="${WORKDIR}/mesa-${GIT_COMMIT}"
 	SRC_URI="https://gitlab.freedesktop.org/${MY_PN}/${MY_PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> mesa-${MY_PV}-${GIT_COMMIT:0:10}.tar.gz"
 	# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
