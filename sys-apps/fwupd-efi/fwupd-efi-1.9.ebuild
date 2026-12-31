@@ -7,7 +7,7 @@ EAPI=8
 # for it. Drop this copy once ::gentoo lists python3_15.
 # BENTOO-DIVERGENCE: BDEPEND - python3_15 added to PYTHON_COMPAT, nothing else.
 PYTHON_COMPAT=( python3_{12..15} )
-inherit meson python-any-r1 secureboot
+inherit meson python-any-r1 secureboot toolchain-funcs
 
 DESCRIPTION="EFI executable for fwupd"
 HOMEPAGE="https://fwupd.org"
@@ -24,7 +24,7 @@ else
 		verify-sig? ( https://github.com/fwupd/fwupd-efi/releases/download/${PV}/${P}.tar.xz.asc )
 	"
 
-	KEYWORDS="~amd64 ~arm ~arm64 ~loong ~riscv ~x86"
+	KEYWORDS="amd64 ~arm arm64 ~loong ~riscv x86"
 
 	BDEPEND="verify-sig? ( sec-keys/openpgp-keys-hughsie )"
 fi
@@ -58,6 +58,11 @@ src_prepare() {
 }
 
 src_configure() {
+	# mold rejects OUTPUT_ARCH in the EFI linker script (bug #965314).
+	if tc-ld-is-mold; then
+		tc-ld-force-bfd
+	fi
+
 	local emesonargs=(
 		-Defi-libdir="${EPREFIX}"/usr/$(get_libdir)
 		-Defi_sbat_distro_id="gentoo"
