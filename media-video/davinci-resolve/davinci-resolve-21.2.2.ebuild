@@ -71,7 +71,13 @@ BDEPEND="
 # reason those deletions exist: bin/sqlite3 was the sole consumer of ncurses 5
 # and readline 6, and "DaVinci Control Panels Setup/libk5crypto.so.3" the sole
 # consumer of OpenSSL 1.1.  Neither version exists in the tree any more.
+#
+# 21.2 brought an embedded Chromium (bin/Plugins/ChromiumEmbeddedFramework, for
+# OGraf graphics).  Its libcef.so is the only consumer of at-spi2-core, cups,
+# libgbm (media-libs/mesa), cairo, pango, libXcomposite, libXdamage, libXfixes
+# and libXrandr.
 RDEPEND="
+	app-accessibility/at-spi2-core:2
 	app-arch/bzip2
 	app-arch/xz-utils
 	app-crypt/mit-krb5
@@ -85,6 +91,8 @@ RDEPEND="
 	media-libs/freetype
 	media-libs/glu
 	media-libs/libglvnd
+	media-libs/mesa
+	net-print/cups
 	sys-apps/dbus
 	sys-apps/util-linux
 	sys-devel/gcc:*[openmp]
@@ -97,19 +105,25 @@ RDEPEND="
 	video_cards_amdgpu? ( dev-libs/rocm-opencl-runtime )
 	video_cards_intel? ( dev-libs/intel-compute-runtime )
 	video_cards_nvidia? ( x11-drivers/nvidia-drivers )
+	x11-libs/cairo
 	x11-libs/libdrm
 	x11-libs/libICE
 	x11-libs/libSM
 	x11-libs/libX11
 	x11-libs/libxcb
+	x11-libs/libXcomposite
+	x11-libs/libXdamage
 	x11-libs/libXext
+	x11-libs/libXfixes
 	x11-libs/libXi
+	x11-libs/libXrandr
 	x11-libs/libXrender
 	x11-libs/libXt
 	x11-libs/libXtst
 	x11-libs/libXxf86vm
 	x11-libs/libxkbcommon[X]
 	x11-libs/libxkbfile
+	x11-libs/pango
 	x11-libs/xcb-util
 	x11-libs/xcb-util-cursor
 	x11-libs/xcb-util-image

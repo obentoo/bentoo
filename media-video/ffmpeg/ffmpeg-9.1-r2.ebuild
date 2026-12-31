@@ -10,9 +10,9 @@ FFMPEG_SUBSLOT=61.63.63 # avutil.avcodec.avformat SONAME
 
 # BENTOO-DIVERGENCE from ::gentoo's 9.1: the hardening that Telegram Desktop
 # applies to its bundled FFmpeg (malformed MOV/HEIF, HEVC, H.264, MPEG, Opus,
-# AC-3...), at the commit telegram-desktop 7.5.4 pins. Many are upstream on
-# master, none is in 9.1 or in release/9.1 (2026-12-26). See src_prepare.
-TG_PATCHES_COMMIT=cd9c2782daac50d674a02c696dae4d257a1ea4b2
+# AC-3, AAC, Matroska...), at the commit telegram-desktop 7.6.0 pins. Many are
+# upstream on master, none is in 9.1 or in release/9.1. See src_prepare.
+TG_PATCHES_COMMIT=0d3c64f3fc7703e7f54379b178bf8568ba6dda77
 
 if [[ ${PV} == 9999 ]]; then
 	inherit git-r3
