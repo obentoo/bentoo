@@ -1,0 +1,900 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 30 Dec 2026 13:00:00 -0300
+Subject: [PATCH] agent_servers: a thread left in bypass reopens in bypass only
+ in the jail
+
+0036 records the mode a thread was left in and sends it again when the thread
+is reopened, bypass included, wherever the agent runs. After a restart that is
+an agent that asks for no tool, with nothing around it and nobody looking.
+The operator's rule (2026-12-30, parity report item 310): bypass comes back
+only in the jail. 0324 has the same rule for the mode a new thread starts in.
+
+- Outside the jail the recorded bypass is not applied, neither as the config
+  option (Claude Agent's `mode`) nor as a session mode: both ways take their
+  values from one record, and bypass is taken out of it before they see it.
+  The rest of the record, the model among it, is restored as before.
+- The thread then has the mode the agent opened it in. If that is bypass, as
+  with an adapter that restores it from its transcript, Zeo asks for
+  `default`.
+- What counts is the running agent: whether its launch started in the jail,
+  not what the project's switch says now. This patch knows no jail (USE
+  kekkai is another group), so here the answer is always no; 0324 gives it.
+- A fork opens the way a reopen does (0070), so it follows the same rule.
+- Each agent has its own word for the mode, matched by the agent's id
+  (operator, 2026-12-30: Codex and Gemini too). Claude: `bypassPermissions`,
+  also for a custom entry, whose name is the user's. Codex (`codex-acp`):
+  `agent-full-access`, its option `mode`, read in @agentclientprotocol/codex-acp
+  2.5.0 and 2.18.0. Gemini (`gemini`): the session mode `yolo`, read in
+  @google/gemini-cli 0.74.1. Zeo's jail runs Claude's adapters only, so for
+  these two the answer is no everywhere.
+- Codex restores the permissions of its transcript by itself. It is asked for
+  `agent`, its default, or for `workspace-write` or `read-only` where an
+  administrator's rules leave that out.
+- Claude's `dontAsk` is not bypass. It asks nothing either, but it
+  refuses what was not approved before: it is stricter than the default, and
+  comes back like any other mode.
+- The record is not rewritten to the default: every change of any option
+  records all of them, so without care the first change of the model would
+  have lost the bypass. It stays in the record until another mode is chosen,
+  and the thread has it back once it runs in the jail. Going to another mode
+  and back to the default is a choice too, and is recorded.
+
+No new text: the mode selector shows the mode the thread has. The log says
+`zeo_thread_config event=bypass_not_restored`.
+
+Tests (agent_servers): `recorded_bypass_tests` for the rule and what the
+record keeps, `restore_bypass_tests` over the real connection with 0036's
+scripted agent, one in `fork_config_tests`. On 0036, 0070 and 0528.
+---
+
+diff --git a/crates/agent_servers/src/acp.rs b/crates/agent_servers/src/acp.rs
+index bda1c50..8635fd1 100644
+--- a/crates/agent_servers/src/acp.rs
++++ b/crates/agent_servers/src/acp.rs
+@@ -56,6 +56,7 @@ use thiserror::Error;
+ use util::ResultExt as _;
+ use util::path_list::PathList;
+ 
++use crate::recorded_bypass::HeldBypass;
+ use crate::thread_config_store;
+ 
+ const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+@@ -566,6 +567,8 @@ impl ConfigRecorder {
+         // record): the first snapshot waits for it, so that write never lands
+         // over a newer snapshot.
+         pending_write: Option<futures::channel::oneshot::Receiver<()>>,
++        // The recorded bypass this session reopened without (Zeo 0680).
++        mut held_bypass: Option<HeldBypass>,
+         cx: &App,
+     ) -> Self {
+         // Taken from the sender, the receiver starts at the current version:
+@@ -578,7 +581,7 @@ impl ConfigRecorder {
+             while either_changed(&mut options_rx, &mut mode_rx).await {
+                 // The watch coalesces wakes, so the cells are read as they are
+                 // now rather than per signal.
+-                let recorded = {
++                let mut recorded = {
+                     let options = options.as_ref().map(|options| options.borrow());
+                     let mode = modes
+                         .as_ref()
+@@ -588,6 +591,9 @@ impl ConfigRecorder {
+                         mode.as_ref(),
+                     )
+                 };
++                if let Some(held) = held_bypass.as_mut() {
++                    held.keep_in(&mut recorded);
++                }
+ 
+                 // Detached, so closing the session right after a change does
+                 // not cancel its write. Each write waits for the previous one,
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index c111d6d..b82b8e2 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -57,6 +57,7 @@ use acp_thread::{
+ use terminal::TerminalBuilder;
+ use terminal::terminal_settings::{AlternateScroll, CursorShape};
+ 
++use crate::recorded_bypass::HeldBypass;
+ use crate::thread_config_store::{self, RecordedConfig, RecordedValue};
+ use crate::{CURSOR_ID, GEMINI_ID};
+ 
+@@ -1640,10 +1641,21 @@ impl AcpConnection {
+         cx: &mut AsyncApp,
+     ) -> Result<Entity<AcpThread>> {
+         let (modes, config_options) = config_state(modes, config_options)?;
++        let (recorded, held_bypass) = inherited
++            .as_ref()
++            .map(|inherited| {
++                self.reopened_config(
++                    &acp_v2::SessionId::new(session_id.0.clone()),
++                    &inherited.record,
++                    modes.as_ref(),
++                    config_options.as_ref(),
++                )
++            })
++            .unzip();
+         // Created before the session is registered, so the mode default's
+         // request can signal it once the agent answers.
+         let mode_trigger = ModeTrigger::new();
+-        let recorded = inherited.as_ref().map(|inherited| &inherited.record);
++        let recorded = recorded.as_ref();
+ 
+         // The entry's mode default is new-session only, as on reopen: over a
+         // record it would replace the mode the parent's thread chose.
+@@ -1729,7 +1741,7 @@ impl AcpConnection {
+             );
+             let inherited_write =
+                 inherited.map(|inherited| self.record_inherited_config(&session_id, inherited, cx));
+-            self.start_config_recorder(&session_id, inherited_write, cx);
++            self.start_config_recorder(&session_id, inherited_write, held_bypass.flatten(), cx);
+         });
+         Ok(thread)
+     }
+@@ -1772,6 +1784,7 @@ impl AcpConnection {
+         &self,
+         session_id: &acp_v2::SessionId,
+         pending_write: Option<futures::channel::oneshot::Receiver<()>>,
++        held_bypass: Option<HeldBypass>,
+         cx: &App,
+     ) {
+         let mut sessions = self.sessions.borrow_mut();
+@@ -1786,6 +1799,7 @@ impl AcpConnection {
+             session.session_modes.clone(),
+             mode_rx,
+             pending_write,
++            held_bypass,
+             cx,
+         ));
+     }
+@@ -2092,6 +2106,16 @@ impl AcpConnection {
+                             return Err(Arc::new(error));
+                         }
+                     };
++                    let (recorded, held_bypass) = recorded
++                        .map(|recorded| {
++                            connection_state.reopened_config(
++                                &session_id,
++                                &recorded,
++                                modes.as_ref(),
++                                config_options.as_ref(),
++                            )
++                        })
++                        .unzip();
+                     // Loaded: from here the fork closes as any open session does.
+                     connection_state
+                         .unloaded_rewind_forks
+@@ -2146,7 +2170,12 @@ impl AcpConnection {
+                             replay.borrow_mut().finished = true;
+                         }
+                         cx.update(|cx| {
+-                            connection_state.start_config_recorder(&session_id, None, cx)
++                            connection_state.start_config_recorder(
++                                &session_id,
++                                None,
++                                held_bypass.flatten(),
++                                cx,
++                            )
+                         });
+                         connection_state.remove_pending_session(&session_id, thread.entity_id());
+                         return Ok(());
+@@ -2489,6 +2518,8 @@ fn recorded_value_label(recorded: &RecordedValue) -> String {
+ 
+ mod session_rewind;
+ 
++mod reopened_config;
++
+ #[cfg(test)]
+ mod choose_value_tests;
+ 
+@@ -2498,6 +2529,9 @@ mod thread_config_test_support;
+ #[cfg(test)]
+ mod restore_options_tests;
+ 
++#[cfg(test)]
++mod restore_bypass_tests;
++
+ #[cfg(test)]
+ mod restore_mode_tests;
+ 
+@@ -3231,7 +3265,7 @@ impl AgentConnection for AcpConnection {
+                     cx,
+                 );
+                 // A fork registered here is a live session, as a new one is: record it.
+-                self.start_config_recorder(&fork_id, None, cx);
++                self.start_config_recorder(&fork_id, None, None, cx);
+                 thread
+             });
+             Ok(ExistingSession::Active(thread))
+diff --git a/crates/agent_servers/src/acp/v1/fork_config_tests.rs b/crates/agent_servers/src/acp/v1/fork_config_tests.rs
+index 5eb899c..2794daa 100644
+--- a/crates/agent_servers/src/acp/v1/fork_config_tests.rs
++++ b/crates/agent_servers/src/acp/v1/fork_config_tests.rs
+@@ -486,6 +486,37 @@ async fn fork_config_entry_defaults_never_override_the_parents_record(
+     );
+ }
+ 
++// Zeo 0680: a fork opens the way a reopen does, so outside the jail it does not get the parent's
++// recorded bypass; its own record keeps it, for when it runs in the jail.
++#[gpui::test]
++async fn fork_config_outside_the_jail_leaves_the_parents_bypass_out(cx: &mut gpui::TestAppContext) {
++    const BYPASS: &str = crate::recorded_bypass::BYPASS_MODE_ID;
++    let project = init(cx).await;
++    let script = ForkScript {
++        config_options: Some(vec![
++            select("model", "sonnet", &["sonnet", "opus"]),
++            select("mode", "default", &["default", BYPASS]),
++        ]),
++        modes: None,
++    };
++    let agent = ForkConfigAgent::connect(script, project, cx).await;
++    let parent = vec![
++        ("model", RecordedValue::Id("opus".into())),
++        ("mode", RecordedValue::Id(BYPASS.into())),
++    ];
++    record(PLUS, PARENT, recorded_config(None, parent), cx).await;
++    let _parent = agent.open_parent(cx).await;
++
++    let _forked = agent.fork(cx).await.expect("the agent forks");
++
++    assert_eq!(
++        agent.fork_config_requests(),
++        vec![wire("model", serde_json::json!("opus"))]
++    );
++    let config = recorded(PLUS, FORKED, cx).expect("the fork's own record");
++    assert_eq!(recorded_id(&config, "mode").as_deref(), Some(BYPASS));
++}
++
+ // R6.5, legacy shape — an agent with session modes and no config options: the parent recorded
+ // `plan`, the entry's default mode is `acceptEdits`, the agent reports `default`. The fork gets one
+ // `session/set_mode` with `plan`, and never the default.
+diff --git a/crates/agent_servers/src/acp/v1/reopened_config.rs b/crates/agent_servers/src/acp/v1/reopened_config.rs
+new file mode 100644
+index 0000000..734589e
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v1/reopened_config.rs
+@@ -0,0 +1,40 @@
++//! Zeo 0680: the part of a thread's record that is applied as it reopens, given where it runs now.
++
++use super::*;
++use crate::recorded_bypass::{BypassMode, HeldBypass, hold_bypass};
++
++impl AcpConnection {
++    /// Whether this connection's agent was started in the jail.
++    fn runs_in_jail(&self) -> bool {
++        // Only the jail's patches (USE kekkai) start one there; 0324 answers for its launch.
++        false
++    }
++
++    /// What of `recorded` to apply to a session the agent just opened, and the bypass left out
++    /// outside the jail, for the recorder to keep.
++    pub(super) fn reopened_config(
++        &self,
++        session_id: &acp_v2::SessionId,
++        recorded: &RecordedConfig,
++        modes: Option<&Rc<RefCell<acp::SessionModeState>>>,
++        config_options: Option<&ConfigOptions>,
++    ) -> (RecordedConfig, Option<HeldBypass>) {
++        if self.runs_in_jail() {
++            return (recorded.clone(), None);
++        }
++        let options = config_options.map(|options| options.config_options.borrow());
++        let modes = modes.map(|modes| modes.borrow());
++        let options = options.as_deref().map_or(&[][..], Vec::as_slice);
++        let bypass = BypassMode::of(&self.id);
++        let Some((applied, held)) = hold_bypass(bypass, recorded, options, modes.as_deref()) else {
++            return (recorded.clone(), None);
++        };
++        log::info!(
++            "zeo_thread_config event=bypass_not_restored agent={} session={session_id} jailed=false \
++             asks_for_default={}",
++            self.id,
++            held.asks_for_default()
++        );
++        (applied, Some(held))
++    }
++}
+diff --git a/crates/agent_servers/src/acp/v1/restore_bypass_tests.rs b/crates/agent_servers/src/acp/v1/restore_bypass_tests.rs
+new file mode 100644
+index 0000000..2b2e351
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v1/restore_bypass_tests.rs
+@@ -0,0 +1,163 @@
++//! Zeo 0680: a thread recorded in bypass, reopened by an agent that does not run in the jail. The
++//! mode travels as the config option `mode` (Claude Agent) or as a session mode; neither brings
++//! bypass back. In the jail both do: `restore_bypass_jail_tests`. Filter: `restore_bypass`.
++
++use super::thread_config_test_support::*;
++use super::*;
++use crate::recorded_bypass::BYPASS_MODE_ID;
++
++const PLUS: &str = "Claude Agent (Plus)";
++const MODES: &[&str] = &["default", "plan", "dontAsk", BYPASS_MODE_ID];
++
++/// Claude Agent's shape: the mode is a config option.
++pub(super) fn option_script(mode: &str) -> AgentScript {
++    AgentScript {
++        agent_id: PLUS,
++        config_options: Some(vec![
++            select("mode", mode, MODES),
++            select("model", "sonnet", &["sonnet", "opus"]),
++        ]),
++        ..Default::default()
++    }
++}
++
++/// The shape of an agent without config options.
++pub(super) fn mode_script(mode: &str) -> AgentScript {
++    AgentScript {
++        agent_id: PLUS,
++        modes: Some(modes(mode, MODES)),
++        ..Default::default()
++    }
++}
++
++/// `mode` recorded in both places, so one record serves both shapes.
++pub(super) async fn record_mode(session_id: &str, mode: &str, cx: &mut gpui::TestAppContext) {
++    let config = recorded_config(Some(mode), vec![("mode", RecordedValue::Id(mode.into()))]);
++    record(PLUS, session_id, config, cx).await;
++}
++
++fn recorded_mode(session_id: &str, cx: &mut gpui::TestAppContext) -> Option<String> {
++    recorded_id(&recorded(PLUS, session_id, cx)?, "mode")
++}
++
++#[gpui::test]
++async fn restore_bypass_outside_the_jail_sends_no_mode(cx: &mut gpui::TestAppContext) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(option_script("default"), project.clone(), cx).await;
++    record_mode("s-bypass", BYPASS_MODE_ID, cx).await;
++    let _loaded = agent.load("s-bypass", cx).await;
++    assert_eq!(agent.config_requests(), Vec::new());
++    assert_eq!(
++        agent.option_value("s-bypass", "mode"),
++        Some(serde_json::json!("default"))
++    );
++
++    let agent = ConfigAgent::connect(mode_script("default"), project, cx).await;
++    record_mode("s-bypass", BYPASS_MODE_ID, cx).await;
++    let _resumed = agent.resume("s-bypass", cx).await;
++    assert_eq!(agent.mode_requests(), Vec::<String>::new());
++    assert_eq!(agent.current_mode("s-bypass").as_deref(), Some("default"));
++}
++
++/// Hostile: `dontAsk` is stricter than the default, so it comes back as `plan` does.
++#[gpui::test]
++async fn restore_bypass_other_modes_still_come_back(cx: &mut gpui::TestAppContext) {
++    let project = init(cx).await;
++    for mode in ["plan", "dontAsk"] {
++        let agent = ConfigAgent::connect(option_script("default"), project.clone(), cx).await;
++        record_mode("s-other", mode, cx).await;
++        let _thread = agent.load("s-other", cx).await;
++        assert_eq!(
++            agent.config_requests(),
++            [wire("mode", serde_json::json!(mode))]
++        );
++    }
++}
++
++/// An adapter from before the change restores the mode from its transcript by itself.
++#[gpui::test]
++async fn restore_bypass_an_agent_that_did_it_by_itself_is_asked_for_the_default(
++    cx: &mut gpui::TestAppContext,
++) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(option_script(BYPASS_MODE_ID), project.clone(), cx).await;
++    record_mode("s-itself", BYPASS_MODE_ID, cx).await;
++    let _thread = agent.load("s-itself", cx).await;
++    assert_eq!(
++        agent.config_requests(),
++        [wire("mode", serde_json::json!("default"))]
++    );
++    assert_eq!(
++        recorded_mode("s-itself", cx).as_deref(),
++        Some(BYPASS_MODE_ID)
++    );
++
++    let agent = ConfigAgent::connect(mode_script(BYPASS_MODE_ID), project, cx).await;
++    record_mode("s-itself", BYPASS_MODE_ID, cx).await;
++    let _thread = agent.load("s-itself", cx).await;
++    assert_eq!(agent.mode_requests(), ["default"]);
++}
++
++#[gpui::test]
++async fn restore_bypass_the_record_keeps_it_until_a_mode_is_chosen(cx: &mut gpui::TestAppContext) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(option_script("default"), project, cx).await;
++    record_mode("s-keep", BYPASS_MODE_ID, cx).await;
++    let _thread = agent.load("s-keep", cx).await;
++
++    agent
++        .pick("s-keep", "model", id_value("opus"), cx)
++        .await
++        .expect("the model is accepted");
++    let config = recorded(PLUS, "s-keep", cx).expect("a record");
++    assert_eq!(recorded_id(&config, "model").as_deref(), Some("opus"));
++    assert_eq!(
++        recorded_id(&config, "mode").as_deref(),
++        Some(BYPASS_MODE_ID)
++    );
++
++    for mode in ["plan", "default"] {
++        agent
++            .pick("s-keep", "mode", id_value(mode), cx)
++            .await
++            .expect("the mode is accepted");
++        assert_eq!(recorded_mode("s-keep", cx).as_deref(), Some(mode));
++    }
++}
++
++/// Codex has the mode as an option, Gemini as a session mode, each under its own name.
++#[gpui::test]
++async fn restore_bypass_codex_and_gemini_outside_the_jail(cx: &mut gpui::TestAppContext) {
++    const FULL_ACCESS: &str = "agent-full-access";
++    let project = init(cx).await;
++    let codex = AgentScript {
++        agent_id: crate::CODEX_ID,
++        config_options: Some(vec![select(
++            "mode",
++            FULL_ACCESS,
++            &["read-only", "agent", FULL_ACCESS],
++        )]),
++        ..Default::default()
++    };
++    let agent = ConfigAgent::connect(codex, project.clone(), cx).await;
++    let config = recorded_config(None, vec![("mode", RecordedValue::Id(FULL_ACCESS.into()))]);
++    record(crate::CODEX_ID, "s-codex", config.clone(), cx).await;
++    let _thread = agent.load("s-codex", cx).await;
++    assert_eq!(
++        agent.config_requests(),
++        [wire("mode", serde_json::json!("agent"))]
++    );
++    assert_eq!(recorded(crate::CODEX_ID, "s-codex", cx), Some(config));
++
++    let gemini = AgentScript {
++        agent_id: crate::GEMINI_ID,
++        modes: Some(modes("default", &["default", "autoEdit", "yolo"])),
++        ..Default::default()
++    };
++    let agent = ConfigAgent::connect(gemini, project, cx).await;
++    let config = recorded_config(Some("yolo"), Vec::new());
++    record(crate::GEMINI_ID, "s-gemini", config, cx).await;
++    let _thread = agent.load("s-gemini", cx).await;
++    assert_eq!(agent.mode_requests(), Vec::<String>::new());
++    assert_eq!(agent.current_mode("s-gemini").as_deref(), Some("default"));
++}
+diff --git a/crates/agent_servers/src/agent_servers.rs b/crates/agent_servers/src/agent_servers.rs
+index e4fe705..206b669 100644
+--- a/crates/agent_servers/src/agent_servers.rs
++++ b/crates/agent_servers/src/agent_servers.rs
+@@ -5,6 +5,9 @@ mod test_log_capture;
+ pub mod thread_config_store;
+ pub mod zeo_skills_plugin;
+ 
++// Zeo 0680: bypass comes back on reopen only in the jail.
++mod recorded_bypass;
++
+ #[cfg(any(test, feature = "test-support"))]
+ pub mod e2e_tests;
+ 
+diff --git a/crates/agent_servers/src/recorded_bypass.rs b/crates/agent_servers/src/recorded_bypass.rs
+new file mode 100644
+index 0000000..40ef46c
+--- /dev/null
++++ b/crates/agent_servers/src/recorded_bypass.rs
+@@ -0,0 +1,228 @@
++//! Zeo 0680: bypass is given back to a reopened thread only in the jail (operator, 2026-12-30).
++//!
++//! 0036 records the mode a thread was left in and sends it again on reopen. A thread left in bypass,
++//! which asks for no tool, came back so wherever it ran, after a restart nobody was looking at.
++//! Outside the jail nothing contains what it does then, so it reopens in the agent's own mode, and in
++//! its default one when the agent brings bypass back by itself.
++//!
++//! Which mode that is, each agent names in its own way (`BypassMode`). Claude's `dontAsk` asks nothing
++//! either, but it denies what was not approved before: it is stricter than the default, and is given
++//! back as any other mode.
++//!
++//! The record keeps the bypass until another mode is chosen, by the user or by the agent: a change of
++//! the model must not lose what the thread gets back once it runs in the jail again.
++
++use std::collections::BTreeMap;
++
++use agent_client_protocol::{v1::schema as acp, v2::schema as acp_v2};
++use project::AgentId;
++
++use crate::thread_config_store::{RecordedConfig, RecordedValue};
++use crate::{CODEX_ID, GEMINI_ID};
++
++/// Claude Code's mode id for "skip permission prompts" (Plus and tui).
++pub(crate) const BYPASS_MODE_ID: &str = "bypassPermissions";
++
++/// An agent's mode that asks for no tool, and what it is asked for in its place.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct BypassMode {
++    pub(crate) id: &'static str,
++    /// The mode the agent itself starts in.
++    default: &'static str,
++    /// Where an administrator's rules leave the default out, the first of these that is offered.
++    fallbacks: &'static [&'static str],
++}
++
++/// Plus and tui. Also any agent not named below: a custom entry has the name its user gave it, and
++/// neither Codex nor Gemini has a mode with this id.
++static CLAUDE: BypassMode = BypassMode {
++    id: BYPASS_MODE_ID,
++    default: "default",
++    fallbacks: &[],
++};
++
++/// `src/AgentMode.ts` of @agentclientprotocol/codex-acp, 2.5.0 and 2.18.0: "Full access" never asks,
++/// and has no sandbox of its own. The other two ask, or have an agent review.
++static CODEX: BypassMode = BypassMode {
++    id: "agent-full-access",
++    default: "agent",
++    fallbacks: &["workspace-write", "read-only"],
++};
++
++/// `ApprovalMode` of @google/gemini-cli 0.74.1: "Auto-approves all tools".
++static GEMINI: BypassMode = BypassMode {
++    id: "yolo",
++    default: "default",
++    fallbacks: &[],
++};
++
++impl BypassMode {
++    pub(crate) fn of(agent_id: &AgentId) -> &'static Self {
++        match agent_id.as_ref() {
++            CODEX_ID => &CODEX,
++            GEMINI_ID => &GEMINI,
++            _ => &CLAUDE,
++        }
++    }
++
++    fn is_recorded(&self, value: &RecordedValue) -> bool {
++        matches!(value, RecordedValue::Id(id) if id == self.id)
++    }
++
++    /// What to ask an agent for that reports this mode, given what it offers.
++    fn instead(&self, offers: impl Fn(&str) -> bool) -> &'static str {
++        std::iter::once(self.default)
++            .chain(self.fallbacks.iter().copied())
++            .find(|mode| offers(mode))
++            .unwrap_or(self.default)
++    }
++}
++
++/// The bypass a reopened thread was not given, by where the record has it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct HeldBypass {
++    bypass: &'static BypassMode,
++    mode: Option<Held>,
++    options: BTreeMap<String, Held>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct Held {
++    /// The mode the thread reopens in instead.
++    instead: String,
++    /// Whether the agent has reported it. Until then a bypass it still reports is not a choice.
++    reached: bool,
++}
++
++impl Held {
++    /// What stands in for `bypass` where the agent reports `current`.
++    fn new(bypass: &BypassMode, current: &str, offers: impl Fn(&str) -> bool) -> Self {
++        let reached = current != bypass.id;
++        let instead = if reached {
++            current
++        } else {
++            bypass.instead(offers)
++        };
++        Self {
++            instead: instead.to_string(),
++            reached,
++        }
++    }
++
++    /// Whether `value` is still what the thread reopened with, and not a later choice.
++    fn holds(&mut self, bypass: &BypassMode, value: &str) -> bool {
++        self.reached |= value == self.instead;
++        value == self.instead || (!self.reached && value == bypass.id)
++    }
++}
++
++/// `recorded` as it may be applied outside the jail, and the bypass left out of it. `None` when it
++/// has no bypass. `options` and `modes` are what the agent reports as the thread opens.
++pub(crate) fn hold_bypass(
++    bypass: &'static BypassMode,
++    recorded: &RecordedConfig,
++    options: &[acp_v2::SessionConfigOption],
++    modes: Option<&acp::SessionModeState>,
++) -> Option<(RecordedConfig, HeldBypass)> {
++    let is_bypass = |value: &RecordedValue| bypass.is_recorded(value);
++    let mode_is_bypass = recorded.mode.as_deref() == Some(bypass.id);
++    if !mode_is_bypass && !recorded.options.values().any(is_bypass) {
++        return None;
++    }
++
++    let mut applied = recorded.clone();
++    let mut held = HeldBypass {
++        bypass,
++        mode: None,
++        options: BTreeMap::new(),
++    };
++    applied.options.retain(|_, value| !is_bypass(value));
++    for option in options {
++        let acp_v2::SessionConfigKind::Select(select) = &option.kind else {
++            continue;
++        };
++        let id = option.config_id.0.as_ref();
++        let current = select.current_value.0.as_ref();
++        if current != bypass.id && !recorded.options.get(id).is_some_and(is_bypass) {
++            continue;
++        }
++        let here = Held::new(bypass, current, |mode| offers(select, mode));
++        if !here.reached {
++            let instead = RecordedValue::Id(here.instead.clone());
++            applied.options.insert(id.to_string(), instead);
++        }
++        held.options.insert(id.to_string(), here);
++    }
++
++    applied.mode = applied.mode.filter(|mode| mode != bypass.id);
++    if let Some(modes) = modes
++        && (modes.current_mode_id.0.as_ref() == bypass.id || mode_is_bypass)
++    {
++        let here = Held::new(bypass, modes.current_mode_id.0.as_ref(), |mode| {
++            modes
++                .available_modes
++                .iter()
++                .any(|offered| offered.id.0.as_ref() == mode)
++        });
++        if !here.reached {
++            applied.mode = Some(here.instead.clone());
++        }
++        held.mode = Some(here);
++    }
++    Some((applied, held))
++}
++
++fn offers(select: &acp_v2::SessionConfigSelect, value: &str) -> bool {
++    match &select.options {
++        acp_v2::SessionConfigSelectOptions::Ungrouped(options) => options
++            .iter()
++            .any(|option| option.value.0.as_ref() == value),
++        // Codex groups its modes when the user's config has permission profiles.
++        acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups
++            .iter()
++            .flat_map(|group| &group.options)
++            .any(|option| option.value.0.as_ref() == value),
++        _ => false,
++    }
++}
++
++impl HeldBypass {
++    /// Whether the agent brought bypass back by itself, so that Zeo asks for the default mode.
++    pub(crate) fn asks_for_default(&self) -> bool {
++        self.mode
++            .iter()
++            .chain(self.options.values())
++            .any(|held| !held.reached)
++    }
++
++    /// Puts the bypass back into a snapshot about to be recorded, where no other mode was chosen
++    /// since the thread reopened. Where one was, the hold ends for good.
++    pub(crate) fn keep_in(&mut self, snapshot: &mut RecordedConfig) {
++        let bypass = self.bypass;
++        if let Some(mode) = snapshot.mode.as_mut() {
++            if self
++                .mode
++                .as_mut()
++                .is_some_and(|held| held.holds(bypass, mode))
++            {
++                *mode = bypass.id.to_string();
++            } else {
++                self.mode = None;
++            }
++        }
++        self.options
++            .retain(|id, held| match snapshot.options.get_mut(id) {
++                Some(RecordedValue::Id(value)) if held.holds(bypass, value) => {
++                    *value = bypass.id.to_string();
++                    true
++                }
++                Some(_) => false,
++                // Not offered at the moment: nothing was chosen.
++                None => true,
++            });
++    }
++}
++
++#[cfg(test)]
++#[path = "recorded_bypass_tests.rs"]
++mod recorded_bypass_tests;
+diff --git a/crates/agent_servers/src/recorded_bypass_tests.rs b/crates/agent_servers/src/recorded_bypass_tests.rs
+new file mode 100644
+index 0000000..3d896f1
+--- /dev/null
++++ b/crates/agent_servers/src/recorded_bypass_tests.rs
+@@ -0,0 +1,180 @@
++// Zeo 0680: what of a record with bypass is applied outside the jail, and what of it is kept.
++// Filter: `recorded_bypass_tests`.
++
++use agent_client_protocol::{v1::schema as acp, v2::schema as acp_v2};
++
++use super::{BYPASS_MODE_ID, BypassMode, CLAUDE, CODEX, GEMINI, HeldBypass, hold_bypass};
++use crate::thread_config_store::{RecordedConfig, RecordedValue};
++
++fn option(id: &str, current: &str) -> acp_v2::SessionConfigOption {
++    let values = ["default", "plan", "dontAsk", BYPASS_MODE_ID, "opus"]
++        .map(|value| acp_v2::SessionConfigSelectOption::new(value, value));
++    acp_v2::SessionConfigOption::select(id.to_string(), id, current.to_string(), values.to_vec())
++}
++
++fn record(mode: Option<&str>, options: &[(&str, &str)]) -> RecordedConfig {
++    RecordedConfig {
++        mode: mode.map(str::to_string),
++        options: options
++            .iter()
++            .map(|(id, value)| (id.to_string(), RecordedValue::Id(value.to_string())))
++            .collect(),
++    }
++}
++
++fn modes(current: &str, offered: &[&str]) -> acp::SessionModeState {
++    let offered = offered
++        .iter()
++        .map(|mode| acp::SessionMode::new(mode.to_string(), mode.to_string()))
++        .collect::<Vec<_>>();
++    acp::SessionModeState::new(acp::SessionModeId::new(current.to_string()), offered)
++}
++
++/// The hold of a thread recorded in bypass whose agent reports `current`.
++fn held(current: &str) -> HeldBypass {
++    let recorded = record(None, &[("mode", BYPASS_MODE_ID)]);
++    let (_, held) =
++        hold_bypass(&CLAUDE, &recorded, &[option("mode", current)], None).expect("a hold");
++    held
++}
++
++fn kept(held: &mut HeldBypass, mode: &str) -> RecordedConfig {
++    let mut snapshot = record(None, &[("mode", mode), ("model", "opus")]);
++    held.keep_in(&mut snapshot);
++    snapshot
++}
++
++#[test]
++fn recorded_bypass_only_a_record_with_bypass_is_held() {
++    // Hostile: `dontAsk` asks nothing either, but refuses instead; it is not bypass.
++    for mode in ["default", "plan", "dontAsk"] {
++        let recorded = record(Some(mode), &[("mode", mode)]);
++        assert_eq!(
++            hold_bypass(&CLAUDE, &recorded, &[option("mode", mode)], None),
++            None
++        );
++    }
++}
++
++#[test]
++fn recorded_bypass_is_left_out_and_the_rest_is_applied() {
++    let recorded = record(None, &[("mode", BYPASS_MODE_ID), ("model", "opus")]);
++    let options = [option("mode", "plan"), option("model", "default")];
++    let (applied, held) = hold_bypass(&CLAUDE, &recorded, &options, None).expect("a hold");
++    assert_eq!(applied, record(None, &[("model", "opus")]));
++    assert!(!held.asks_for_default(), "the agent's own mode stands");
++
++    let modes = modes("plan", &["default", "plan"]);
++    let recorded = record(Some(BYPASS_MODE_ID), &[]);
++    let (applied, _) = hold_bypass(&CLAUDE, &recorded, &[], Some(&modes)).expect("a hold");
++    assert_eq!(applied, record(None, &[]));
++}
++
++#[test]
++fn recorded_bypass_an_agent_that_brings_it_back_is_asked_for_the_default() {
++    let recorded = record(None, &[("mode", BYPASS_MODE_ID)]);
++    let options = [option("mode", BYPASS_MODE_ID)];
++    let (applied, held) = hold_bypass(&CLAUDE, &recorded, &options, None).expect("a hold");
++    assert_eq!(applied, record(None, &[("mode", "default")]));
++    assert!(held.asks_for_default());
++
++    let modes = modes(BYPASS_MODE_ID, &["default", BYPASS_MODE_ID]);
++    let recorded = record(Some(BYPASS_MODE_ID), &[]);
++    let (applied, _) = hold_bypass(&CLAUDE, &recorded, &[], Some(&modes)).expect("a hold");
++    assert_eq!(applied, record(Some("default"), &[]));
++}
++
++#[test]
++fn recorded_bypass_stays_in_the_record_until_another_mode_is_chosen() {
++    let mut held = held("default");
++    let bypass = record(None, &[("mode", BYPASS_MODE_ID), ("model", "opus")]);
++    assert_eq!(kept(&mut held, "default"), bypass);
++    assert_eq!(kept(&mut held, "default"), bypass);
++
++    // A choice ends it, and going back to the default is a choice as well.
++    assert_eq!(
++        kept(&mut held, "plan"),
++        record(None, &[("mode", "plan"), ("model", "opus")])
++    );
++    assert_eq!(
++        kept(&mut held, "default"),
++        record(None, &[("mode", "default"), ("model", "opus")])
++    );
++}
++
++#[test]
++fn recorded_bypass_chosen_by_hand_and_left_again_is_not_kept() {
++    let mut held = held("default");
++    kept(&mut held, BYPASS_MODE_ID);
++    assert_eq!(
++        kept(&mut held, "default"),
++        record(None, &[("mode", "default"), ("model", "opus")])
++    );
++}
++
++/// Another option may be answered before the default mode is: the bypass seen then is the agent's.
++#[test]
++fn recorded_bypass_seen_before_the_default_is_reached_does_not_end_the_hold() {
++    let mut held = held(BYPASS_MODE_ID);
++    let bypass = record(None, &[("mode", BYPASS_MODE_ID), ("model", "opus")]);
++    assert_eq!(kept(&mut held, BYPASS_MODE_ID), bypass);
++    assert_eq!(kept(&mut held, "default"), bypass);
++    assert!(!held.asks_for_default());
++}
++
++/// Hostile: one agent's word for bypass is only a string in another agent's record.
++#[test]
++fn recorded_bypass_is_each_agents_own_mode() {
++    let of = |agent: &str| BypassMode::of(&project::AgentId::new(agent.to_string()));
++    assert_eq!(of("codex-acp"), &CODEX);
++    assert_eq!(of("gemini"), &GEMINI);
++    for claude in ["claude-agent-acp-plus", "claude-acp", "My Claude"] {
++        assert_eq!(of(claude), &CLAUDE);
++    }
++
++    for bypass in [&CLAUDE, &CODEX, &GEMINI] {
++        for mode in [BYPASS_MODE_ID, "agent-full-access", "yolo"] {
++            let recorded = record(Some(mode), &[("mode", mode)]);
++            let held = hold_bypass(bypass, &recorded, &[], None).is_some();
++            assert_eq!(held, mode == bypass.id, "{mode} of {}", bypass.id);
++        }
++    }
++}
++
++/// Codex restores the permissions of its transcript by itself, and an administrator can take
++/// modes away from it.
++#[test]
++fn recorded_bypass_codex_is_asked_for_a_mode_it_offers() {
++    let recorded = record(None, &[("mode", CODEX.id)]);
++    for (offered, asked) in [
++        (["read-only", "agent", CODEX.id], "agent"),
++        (
++            ["read-only", "workspace-write", CODEX.id],
++            "workspace-write",
++        ),
++        (
++            ["read-only", "permission-profile:own", CODEX.id],
++            "read-only",
++        ),
++    ] {
++        let values = offered.map(|mode| acp_v2::SessionConfigSelectOption::new(mode, mode));
++        let option = acp_v2::SessionConfigOption::select("mode", "Mode", CODEX.id, values.to_vec());
++        let (applied, _) = hold_bypass(&CODEX, &recorded, &[option], None).expect("a hold");
++        assert_eq!(applied, record(None, &[("mode", asked)]));
++    }
++}
++
++#[test]
++fn recorded_bypass_gemini_keeps_it_as_a_session_mode() {
++    let recorded = record(Some(GEMINI.id), &[]);
++    let modes = modes("default", &["default", "autoEdit", GEMINI.id]);
++    let (applied, mut held) = hold_bypass(&GEMINI, &recorded, &[], Some(&modes)).expect("a hold");
++    assert_eq!(applied, record(None, &[]));
++
++    let mut snapshot = record(Some("default"), &[]);
++    held.keep_in(&mut snapshot);
++    assert_eq!(snapshot, recorded);
++    let mut snapshot = record(Some("autoEdit"), &[]);
++    held.keep_in(&mut snapshot);
++    assert_eq!(snapshot, record(Some("autoEdit"), &[]));
++}

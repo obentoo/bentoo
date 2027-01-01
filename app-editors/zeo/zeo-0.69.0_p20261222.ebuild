@@ -600,7 +600,7 @@ CRATES="
 	leb128fmt@0.1.0
 	lebe@0.5.3
 	libbz2-rs-sys@0.2.2
-	libc@0.2.186
+	libc@0.2.191
 	libdbus-sys@0.2.6
 	libflate@2.3.1
 	libflate_lz77@2.3.0
@@ -1407,6 +1407,8 @@ CRATES="
 	windows@0.58.0
 	windows@0.61.3
 	windows@0.62.2
+	windows-link@0.101.0
+	windows-sys@0.101.0
 	windows_aarch64_gnullvm@0.42.2
 	windows_aarch64_gnullvm@0.48.5
 	windows_aarch64_gnullvm@0.52.6
@@ -1492,12 +1494,12 @@ CRATES="
 	yoke@0.8.4
 	zbus-lockstep-macros@0.5.2
 	zbus-lockstep@0.5.2
-	zbus@5.19.0
-	zbus@6.6.0
-	zbus_macros@5.19.0
-	zbus_macros@6.6.0
+	zbus@5.19.2
+	zbus@6.10.0
+	zbus_macros@5.19.2
+	zbus_macros@6.10.0
 	zbus_names@4.3.5
-	zbus_utils@6.2.0
+	zbus_utils@6.2.1
 	zbus_xml@5.1.1
 	zcheapstr@1.4.0
 	zed_extension_api@0.1.0
@@ -1518,16 +1520,18 @@ CRATES="
 	zip@9.1.3
 	zlib-rs@0.5.5
 	zmij@1.0.23
-	zruntime@0.2.4
+	zocket@0.2.3
+	zoter@0.3.0
+	zruntime@0.3.0
 	zstd-safe@7.3.0
 	zstd-sys@2.0.16+zstd.1.5.7
 	zstd@0.13.3
 	zune-core@0.5.1
 	zune-inflate@0.2.54
 	zune-jpeg@0.5.15
-	zvariant@5.15.1
+	zvariant@5.15.2
 	zvariant_derive@5.15.1
-	zvariant_utils@4.2.0
+	zvariant_utils@4.2.1
 "
 
 # Regenerate CRATES and GIT_CRATES with pycargoebuild on the PATCHED tree
@@ -2235,6 +2239,8 @@ src_prepare() {
 		"${FILESDIR}/0470-project-which-files-a-jailed-agent-writes-is-asked-without-the-jail.patch"
 		# 0481 (0.64.1): serde_json and wasmtime at the patch releases that fix published advisories.
 		"${FILESDIR}/0481-cargo-serde-json-1-0-157-and-wasmtime-48-0-12-carry-their-published-fixes.patch"
+		# 0682 (0.69.0): zbus and zvariant at the releases that fix RUSTSEC-2026-0724, -0740 and -0741.
+		"${FILESDIR}/0682-cargo-zbus-5-19-2-and-6-10-0-and-zvariant-5-15-2-carry-their-published-fixes.patch"
 		# 0482-0483 (zeo#1): hooks.json, hooks only the native agent runs, and a switch for Claude Code's.
 		"${FILESDIR}/0482-agent-hooks-json-the-hooks-only-zeo-s-own-agent-runs-and-a-switch-for-claude-code-s.patch"
 		"${FILESDIR}/0483-zeo-i18n-the-catalog-follows-the-hooks-file-s-notice-and-action-in-sixteen-languages.patch"
@@ -3217,6 +3223,15 @@ src_prepare() {
 			# into a message. In this group because the crates are used by the azukari and the kekkai
 			# groups, each without the other. Needs app-crypt/azukari 0.4.0.
 			"${FILESDIR}/0675-zeo-azukari-secret-questions-agent-ui-zeo-asks-azukari-s-questions-and-asks-before-a-secret-is-pasted.patch"
+			# 0679 (0.69.0): one window for the projects that ask azukari at the same time. With azukari
+			# older than 0.5.0 each project keeps its own, so the floor stays. On 0675.
+			"${FILESDIR}/0679-secret-questions-zeo-azukari-projects-that-ask-at-the-same-time-share-one-question.patch"
+			# 0680 (0.69.0, operator 2026-12-30): a thread left in bypass reopens in bypass only in the jail.
+			"${FILESDIR}/0680-agent-servers-a-thread-left-in-bypass-reopens-in-bypass-only-in-the-jail.patch"
+			# 0681 (0.69.0): a thread's first prompt waits, ten seconds at most, for its mode and options.
+			"${FILESDIR}/0681-agent-servers-a-thread-s-first-prompt-waits-for-the-configuration-zeo-gives-it.patch"
+			# 0683 (0.69.0): a forked thread's agent gets the MCP servers and skills of a new one, no others.
+			"${FILESDIR}/0683-agent-servers-a-fork-carries-the-same-meta-as-a-new-session.patch"
 		)
 	fi
 
@@ -3659,6 +3674,8 @@ src_prepare() {
 			# not start and says why; one question for a project's servers. On 0270, 0307, 0311, 0488,
 			# 0649 and 0675.
 			"${FILESDIR}/0676-project-context-server-agent-servers-an-mcp-server-s-references-are-those-of-azukari-0-4.patch"
+			# 0684 (0.69.0, operator 2027-01-01): a running server starts again when its secret has a new value.
+			"${FILESDIR}/0684-project-an-mcp-server-starts-again-when-azukari-has-another-value-for-its-secret.patch"
 		)
 	fi
 

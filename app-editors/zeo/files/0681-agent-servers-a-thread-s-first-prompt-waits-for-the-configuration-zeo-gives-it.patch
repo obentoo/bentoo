@@ -1,0 +1,608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucascouts <lucascs@protonmail.com>
+Date: Wed, 30 Dec 2026 14:00:00 -0300
+Subject: [PATCH] agent_servers: a thread's first prompt waits for the
+ configuration Zeo gives it
+
+Zeo sends a thread its mode and options after the agent has answered
+session/new, session/load or session/resume, one option after the answer to
+the other: the entry's defaults to a new thread, the record of 0036 to a
+reopened one. The thread can be written in from that answer on, and nothing
+held the prompt back: sent quickly, or from a queue, it could overtake every
+option after the first. The turn then ran in the mode the agent opened the
+thread in. With the tui the rest was lost as well: it refuses a change of mode
+as "busy" once a turn starts claude, and since it opens a reopened thread in
+the default mode (parity report item 310) a jailed thread would not get its
+bypass back.
+
+- The prompt waits until every option and the mode were answered, accepted or
+  refused. This holds for a reopened thread, for a fork with its parent's
+  record (0070), and for a new thread with the entry's defaults, 0324's Start
+  in Bypass among them (operator, 2026-12-30).
+- Ten seconds at most: an agent that never answers still gets the message, and
+  the log says `zeo_thread_config event=config_not_answered`.
+- A prompt stopped while it waits is not sent, and ends as cancelled. The
+  cancel reaches the agent before any turn exists, so without this the turn
+  would have started after the user stopped it.
+- With nothing recorded and no default there is nothing to wait for.
+
+ACP v1 only: the v2 connection applies a new thread's defaults before it hands
+the thread over.
+
+Tests (agent_servers): `config_before_prompt_tests`, with the scripted agent
+of 0036, which can now hold its answers and take a prompt. The bypass in the
+jail is in 0324's `restore_bypass_jail_tests`. On 0036, 0070 and 0680.
+---
+
+diff --git a/crates/agent_servers/src/acp.rs b/crates/agent_servers/src/acp.rs
+index 8635fd1..961aeb2 100644
+--- a/crates/agent_servers/src/acp.rs
++++ b/crates/agent_servers/src/acp.rs
+@@ -4,6 +4,7 @@ mod mcp_over_acp;
+ mod runtime;
+ mod session_meta;
+ mod session_updates;
++mod settling_config;
+ mod terminal_updates;
+ mod transport;
+ mod v1;
+@@ -668,6 +669,8 @@ pub struct AcpSession {
+     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
+     config_options: Option<ConfigOptions>,
+     default_config_task: Option<Task<()>>,
++    /// Zeo 0681: what the session is still being given; its first prompt waits for it.
++    settling_config: settling_config::SettlingConfig,
+     mode_trigger: ModeTrigger,
+     /// `None` until the session's config cells are attached and their
+     /// restoration has been dispatched.
+@@ -1109,6 +1112,7 @@ fn apply_subagent_update(
+             session_modes: None,
+             config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
+             default_config_task: None,
++            settling_config: Default::default(),
+             // A subagent's config is read-only and owned by its parent, so
+             // there is nothing of its own to record or restore on reopen.
+             mode_trigger: ModeTrigger::new(),
+diff --git a/crates/agent_servers/src/acp/settling_config.rs b/crates/agent_servers/src/acp/settling_config.rs
+new file mode 100644
+index 0000000..40deea2
+--- /dev/null
++++ b/crates/agent_servers/src/acp/settling_config.rs
+@@ -0,0 +1,53 @@
++//! Zeo 0681: a thread's first prompt waits until the configuration Zeo gives it is applied.
++//!
++//! A new thread gets the entry's default mode and options, a reopened or forked one what its record
++//! has (0036), one after the answer to the other, while the user can already write. A prompt sent in
++//! between ran in the mode the agent opened the thread in, and the tui, which refuses a change once a
++//! turn starts, never took the rest.
++
++use std::{cell::RefCell, rc::Rc, time::Duration};
++
++use futures::{FutureExt as _, channel::oneshot, future::Shared};
++use gpui::{AsyncApp, BackgroundExecutor, Task};
++
++/// An agent that does not answer must not keep the user's message for good.
++pub(super) const SETTLE_WAIT: Duration = Duration::from_secs(10);
++
++/// The changes a session that just opened is still being given.
++#[derive(Clone, Default)]
++pub(super) struct SettlingConfig(Rc<RefCell<Vec<Shared<oneshot::Receiver<()>>>>>);
++
++impl SettlingConfig {
++    /// One change more to wait for, until the returned sender is dropped.
++    pub(super) fn hold(&self) -> oneshot::Sender<()> {
++        let (hold, released) = oneshot::channel();
++        self.0.borrow_mut().push(released.shared());
++        hold
++    }
++
++    /// `task` as one of the changes. Dropping it, as a closing session does, ends the wait too.
++    pub(super) fn track(&self, task: Task<()>, cx: &AsyncApp) -> Task<()> {
++        let hold = self.hold();
++        cx.spawn(async move |_| {
++            task.await;
++            drop(hold);
++        })
++    }
++
++    pub(super) fn is_done(&self) -> bool {
++        let mut pending = self.0.borrow_mut();
++        pending.retain(|released| released.clone().now_or_never().is_none());
++        pending.is_empty()
++    }
++
++    /// Resolves once every change was answered, or after `SETTLE_WAIT`; false in that case.
++    pub(super) async fn done(&self, executor: &BackgroundExecutor) -> bool {
++        let pending = self.0.borrow().clone();
++        let mut answered = futures::future::join_all(pending).fuse();
++        let mut timeout = executor.timer(SETTLE_WAIT).fuse();
++        futures::select_biased! {
++            _ = answered => true,
++            _ = timeout => false,
++        }
++    }
++}
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index b82b8e2..754a8b7 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -517,6 +517,10 @@ impl AcpConnectionDefaults {
+         self.config_options.borrow().get(config_id).cloned()
+     }
+ 
++    fn has_config_options(&self) -> bool {
++        !self.config_options.borrow().is_empty()
++    }
++
+     fn initial_config_options(&self) -> Vec<acp::InitialSessionConfigOption> {
+         let config_options = self.config_options.borrow();
+         let mut entries = config_options.iter().collect::<Vec<_>>();
+@@ -1615,6 +1619,7 @@ impl AcpConnection {
+                 session_modes,
+                 config_options,
+                 default_config_task,
++                settling_config: Default::default(),
+                 mode_trigger,
+                 _config_recorder: None,
+                 _release_subscription: release_subscription,
+@@ -1656,6 +1661,8 @@ impl AcpConnection {
+         // request can signal it once the agent answers.
+         let mode_trigger = ModeTrigger::new();
+         let recorded = recorded.as_ref();
++        // Zeo 0681: the first prompt waits for what is sent below, defaults or record.
++        let settling = super::settling_config::SettlingConfig::default();
+ 
+         // The entry's mode default is new-session only, as on reopen: over a
+         // record it would replace the mode the parent's thread chose.
+@@ -1678,6 +1685,7 @@ impl AcpConnection {
+                         let modes = modes.clone();
+                         let mode_trigger = mode_trigger.clone();
+                         let conn = self.connection.clone();
++                        let hold = settling.hold();
+                         async move |_| {
+                             let result = conn
+                                 .send_request(acp::SetSessionModeRequest::new(
+@@ -1687,6 +1695,7 @@ impl AcpConnection {
+                                 .block_task()
+                                 .await
+                                 .log_err();
++                            drop(hold);
+ 
+                             if result.is_none() {
+                                 modes.borrow_mut().current_mode_id = initial_mode_id;
+@@ -1719,6 +1728,14 @@ impl AcpConnection {
+         let default_config_task = config_options
+             .as_ref()
+             .map(|options| self.apply_session_config_options(&session_id, options, recorded, cx));
++        let sends_options = recorded.is_some() || self.defaults.has_config_options();
++        let default_config_task = default_config_task.map(|task| {
++            if sends_options {
++                settling.track(task, cx)
++            } else {
++                task
++            }
++        });
+ 
+         let thread = cx.update(|cx| {
+             self.create_session_thread(session_id.clone(), project, work_dirs, None, cx)
+@@ -1726,7 +1743,14 @@ impl AcpConnection {
+ 
+         let recorded_mode = recorded.and_then(|recorded| recorded.mode.as_deref());
+         if let (Some(modes), Some(recorded_mode)) = (modes.as_ref(), recorded_mode) {
+-            self.apply_recorded_mode(&session_id, modes, recorded_mode, &mode_trigger, cx);
++            self.apply_recorded_mode(
++                &session_id,
++                modes,
++                recorded_mode,
++                &mode_trigger,
++                settling.hold(),
++                cx,
++            );
+         }
+ 
+         cx.update(|cx| {
+@@ -1739,6 +1763,9 @@ impl AcpConnection {
+                 mode_trigger,
+                 cx,
+             );
++            if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
++                session.settling_config = settling;
++            }
+             let inherited_write =
+                 inherited.map(|inherited| self.record_inherited_config(&session_id, inherited, cx));
+             self.start_config_recorder(&session_id, inherited_write, held_bypass.flatten(), cx);
+@@ -2123,7 +2150,7 @@ impl AcpConnection {
+                         .remove(&session_id);
+ 
+                     if thread.upgrade().is_some() {
+-                        let mode_trigger = {
++                        let (mode_trigger, settling) = {
+                             let mut sessions = connection_state.sessions.borrow_mut();
+                             let Some(session) = sessions
+                                 .get_mut(&session_id)
+@@ -2144,14 +2171,18 @@ impl AcpConnection {
+                                 .as_ref()
+                                 .zip(recorded.as_ref())
+                                 .map(|(options, recorded)| {
+-                                    connection_state.apply_session_config_options(
++                                    let restored = connection_state.apply_session_config_options(
+                                         &session_id,
+                                         options,
+                                         Some(recorded),
+                                         cx,
+-                                    )
++                                    );
++                                    session.settling_config.track(restored, cx)
+                                 });
+-                            session.mode_trigger.clone()
++                            (
++                                session.mode_trigger.clone(),
++                                session.settling_config.clone(),
++                            )
+                         };
+                         let recorded_mode = recorded
+                             .as_ref()
+@@ -2163,6 +2194,7 @@ impl AcpConnection {
+                                 modes,
+                                 recorded_mode,
+                                 &mode_trigger,
++                                settling.hold(),
+                                 cx,
+                             );
+                         }
+@@ -2314,6 +2346,16 @@ impl AcpConnection {
+         })
+     }
+ 
++    /// The changes a session that just opened still waits for, if any (Zeo 0681).
++    fn settling_config(
++        &self,
++        session_id: &acp_v2::SessionId,
++    ) -> Option<super::settling_config::SettlingConfig> {
++        let sessions = self.sessions.borrow();
++        let settling = &sessions.get(session_id)?.settling_config;
++        (!settling.is_done()).then(|| settling.clone())
++    }
++
+     /// Restores a loaded thread's recorded mode when the agent offers it and
+     /// reports another. The entry's mode default is never applied here: it
+     /// stays new-session only, as upstream has it. The request is detached,
+@@ -2324,6 +2366,7 @@ impl AcpConnection {
+         modes: &Rc<RefCell<acp::SessionModeState>>,
+         recorded_mode: &str,
+         mode_trigger: &ModeTrigger,
++        hold: futures::channel::oneshot::Sender<()>,
+         cx: &mut AsyncApp,
+     ) {
+         let recorded_mode = acp::SessionModeId::new(recorded_mode.to_string());
+@@ -2362,6 +2405,7 @@ impl AcpConnection {
+                     ))
+                     .block_task()
+                     .await;
++                drop(hold);
+                 let Err(error) = result else {
+                     return;
+                 };
+@@ -2535,6 +2579,9 @@ mod restore_bypass_tests;
+ #[cfg(test)]
+ mod restore_mode_tests;
+ 
++#[cfg(test)]
++mod config_before_prompt_tests;
++
+ #[cfg(test)]
+ mod recorder_tests;
+ 
+@@ -3381,7 +3428,27 @@ impl AgentConnection for AcpConnection {
+             }
+             session.suppress_abort_err = false;
+         }
++        let settling = self.settling_config(&session_id);
++        let agent_id = self.id.clone();
++        let executor = cx.background_executor().clone();
+         cx.foreground_executor().spawn(async move {
++            // Zeo 0681: the turn runs in the mode the thread is given, not in the one before it.
++            if let Some(settling) = settling {
++                if !settling.done(&executor).await {
++                    log::warn!(
++                        "zeo_thread_config event=config_not_answered agent={agent_id} \
++                         session={session_id}"
++                    );
++                }
++                // The agent had no turn to stop while the prompt was here.
++                if sessions
++                    .borrow()
++                    .get(&session_id)
++                    .is_none_or(|session| session.suppress_abort_err)
++                {
++                    return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
++                }
++            }
+             let result = conn.send_request(params).block_task().await;
+ 
+             let mut suppress_abort_err = false;
+@@ -10592,6 +10659,7 @@ exit 7
+                 session_modes: None,
+                 config_options: None,
+                 default_config_task: None,
++                settling_config: Default::default(),
+                 mode_trigger: ModeTrigger::new(),
+                 _config_recorder: None,
+                 _release_subscription: Subscription::new(|| {}),
+diff --git a/crates/agent_servers/src/acp/v1/config_before_prompt_tests.rs b/crates/agent_servers/src/acp/v1/config_before_prompt_tests.rs
+new file mode 100644
+index 0000000..b6f45c5
+--- /dev/null
++++ b/crates/agent_servers/src/acp/v1/config_before_prompt_tests.rs
+@@ -0,0 +1,164 @@
++//! Zeo 0681: a thread's first prompt is sent after the answers to the configuration Zeo gives it, the
++//! record of a reopened thread or the defaults of a new one, whichever way the mode travels.
++//! Filter: `config_before_prompt`.
++
++use super::super::settling_config::SETTLE_WAIT;
++use super::thread_config_test_support::*;
++use super::*;
++
++const PLUS: &str = "Claude Agent (Plus)";
++
++/// `model` is listed first, so `mode` is sent only after its answer.
++fn held_options() -> AgentScript {
++    AgentScript {
++        agent_id: PLUS,
++        new_session_id: "s-new",
++        config_options: Some(vec![
++            select("model", "sonnet", &["sonnet", "opus"]),
++            select("mode", "default", &["default", "plan"]),
++        ]),
++        hold_accepted: true,
++        ..Default::default()
++    }
++}
++
++/// An agent without config options, which refuses the mode it is given, and only later.
++fn held_mode() -> AgentScript {
++    AgentScript {
++        agent_id: PLUS,
++        new_session_id: "s-new",
++        modes: Some(modes("default", &["default", "plan"])),
++        rejected_modes: vec!["plan"],
++        gated: true,
++        ..Default::default()
++    }
++}
++
++async fn reopened(
++    script: AgentScript,
++    session_id: &str,
++    cx: &mut gpui::TestAppContext,
++) -> (ConfigAgent, Entity<AcpThread>) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(script, project, cx).await;
++    let config = recorded_config(
++        Some("plan"),
++        vec![
++            ("mode", RecordedValue::Id("plan".into())),
++            ("model", RecordedValue::Id("opus".into())),
++        ],
++    );
++    record(PLUS, session_id, config, cx).await;
++    let thread = agent.load(session_id, cx).await;
++    (agent, thread)
++}
++
++#[gpui::test]
++async fn config_before_prompt_every_option_first(cx: &mut gpui::TestAppContext) {
++    let (agent, _thread) = reopened(held_options(), "s-first", cx).await;
++    let prompt = agent.prompt("s-first", cx);
++    cx.run_until_parked();
++    agent.open_gate(cx);
++    let response = prompt.await.expect("the prompt is answered");
++    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
++    assert_eq!(agent.changes_and_prompts(), ["model", "mode", PROMPT]);
++
++    // Nothing is left to wait for.
++    agent.prompt("s-first", cx).await.expect("a second prompt");
++    assert_eq!(
++        agent.changes_and_prompts(),
++        ["model", "mode", PROMPT, PROMPT]
++    );
++}
++
++/// Hostile: stopped while it waits, the message must not start a turn afterwards.
++#[gpui::test]
++async fn config_before_prompt_a_stopped_prompt_is_not_sent(cx: &mut gpui::TestAppContext) {
++    let (agent, _thread) = reopened(held_mode(), "s-stop", cx).await;
++    let prompt = agent.prompt("s-stop", cx);
++    cx.run_until_parked();
++    cx.update(|cx| {
++        agent
++            .connection
++            .cancel(&acp_v2::SessionId::new("s-stop"), cx)
++    })
++    .expect("the session is open");
++    agent.open_gate(cx);
++    let response = prompt.await.expect("a stopped prompt is no error");
++    assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
++    assert_eq!(agent.changes_and_prompts(), ["session/set_mode"]);
++}
++
++/// Hostile: an agent that never answers the change still gets the message.
++#[gpui::test]
++async fn config_before_prompt_waits_only_so_long(cx: &mut gpui::TestAppContext) {
++    let (agent, _thread) = reopened(held_mode(), "s-mute", cx).await;
++    let settling = agent
++        .connection
++        .settling_config(&acp_v2::SessionId::new("s-mute"))
++        .expect("the mode is not answered yet");
++    let executor = cx.executor();
++    let waited = cx.foreground_executor().spawn({
++        let executor = executor.clone();
++        async move { settling.done(&executor).await }
++    });
++    cx.run_until_parked();
++    assert!(!waited.is_ready());
++    executor.advance_clock(SETTLE_WAIT);
++    assert!(!waited.await);
++}
++
++/// A new thread has no record: what it waits for are the entry's defaults.
++#[gpui::test]
++async fn config_before_prompt_a_new_threads_defaults_first(cx: &mut gpui::TestAppContext) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(held_options(), project, cx).await;
++    agent.set_defaults(
++        None,
++        vec![("mode", "plan".into()), ("model", "opus".into())],
++    );
++    let _thread = agent.new_session(cx).await;
++    let prompt = agent.prompt("s-new", cx);
++    cx.run_until_parked();
++    agent.open_gate(cx);
++    let response = prompt.await.expect("the prompt is answered");
++    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
++    assert_eq!(agent.changes_and_prompts(), ["model", "mode", PROMPT]);
++}
++
++#[gpui::test]
++async fn config_before_prompt_a_new_threads_default_mode_first(cx: &mut gpui::TestAppContext) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(held_mode(), project, cx).await;
++    agent.set_defaults(Some("plan"), Vec::new());
++    let _thread = agent.new_session(cx).await;
++    let prompt = agent.prompt("s-new", cx);
++    cx.run_until_parked();
++    cx.update(|cx| {
++        agent
++            .connection
++            .cancel(&acp_v2::SessionId::new("s-new"), cx)
++    })
++    .expect("the session is open");
++    agent.open_gate(cx);
++    // Only a prompt that was still waiting ends so: the agent answers one it got with `EndTurn`.
++    let response = prompt.await.expect("a stopped prompt is no error");
++    assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
++    assert_eq!(agent.changes_and_prompts(), ["session/set_mode"]);
++}
++
++/// Without defaults nothing is sent, so there is nothing to wait for, answers held or not.
++#[gpui::test]
++async fn config_before_prompt_no_defaults_no_wait(cx: &mut gpui::TestAppContext) {
++    let project = init(cx).await;
++    let agent = ConfigAgent::connect(held_options(), project, cx).await;
++    let _thread = agent.new_session(cx).await;
++    assert!(
++        agent
++            .connection
++            .settling_config(&acp_v2::SessionId::new("s-new"))
++            .is_none()
++    );
++    agent.prompt("s-new", cx).await.expect("a prompt");
++    assert_eq!(agent.changes_and_prompts(), [PROMPT]);
++}
+diff --git a/crates/agent_servers/src/acp/v1/thread_config_test_support.rs b/crates/agent_servers/src/acp/v1/thread_config_test_support.rs
+index 03e26cd..354f599 100644
+--- a/crates/agent_servers/src/acp/v1/thread_config_test_support.rs
++++ b/crates/agent_servers/src/acp/v1/thread_config_test_support.rs
+@@ -31,6 +31,8 @@ pub(super) struct AgentScript {
+     /// Hold every rejection until `open_gate`, so an accepted answer sent
+     /// later reaches Zeo first.
+     pub(super) gated: bool,
++    /// Hold the answer to every accepted change until `open_gate` (0681).
++    pub(super) hold_accepted: bool,
+ }
+ 
+ pub(super) struct ConfigAgent {
+@@ -57,6 +59,7 @@ pub(super) async fn init(cx: &mut gpui::TestAppContext) -> Entity<Project> {
+ 
+ const SET_CONFIG: &str = "session/set_config_option";
+ const SET_MODE: &str = "session/set_mode";
++pub(super) const PROMPT: &str = "session/prompt";
+ 
+ impl ConfigAgent {
+     pub(super) async fn connect(
+@@ -70,7 +73,7 @@ impl ConfigAgent {
+         let modes = Arc::new(Mutex::new(script.modes.clone()));
+         let agent_id = script.agent_id;
+         let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+-        let gate_rx = script.gated.then_some(gate_rx);
++        let gate_rx = (script.gated || script.hold_accepted).then_some(gate_rx);
+         let script = Arc::new(script);
+ 
+         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+@@ -186,6 +189,11 @@ impl ConfigAgent {
+                             return responder
+                                 .respond_with_error(agent_client_protocol::Error::internal_error());
+                         }
++                        if script.hold_accepted
++                            && let Some(gate) = gate_rx.as_ref()
++                        {
++                            gate.recv().await.ok();
++                        }
+                         let list = {
+                             let mut guard = options.lock().expect("agent options");
+                             let list = guard.get_or_insert_with(Vec::new);
+@@ -254,6 +262,19 @@ impl ConfigAgent {
+                 },
+                 agent_client_protocol::on_receive_request!(),
+             )
++            .on_receive_request(
++                {
++                    let requests = requests.clone();
++                    async move |req: acp::PromptRequest, responder, _cx| {
++                        requests.lock().expect("requests").push((
++                            PROMPT.to_string(),
++                            serde_json::to_value(&req).expect("prompt params"),
++                        ));
++                        responder.respond(acp::PromptResponse::new(acp::StopReason::EndTurn))
++                    }
++                },
++                agent_client_protocol::on_receive_request!(),
++            )
+             .on_receive_request(
+                 async move |_req: acp::CloseSessionRequest, responder, _cx| {
+                     responder.respond(acp::CloseSessionResponse::new())
+@@ -543,6 +564,32 @@ impl ConfigAgent {
+             .collect()
+     }
+ 
++    /// The changes and the prompts, in the order the agent got them.
++    pub(super) fn changes_and_prompts(&self) -> Vec<String> {
++        let requests = self.requests.lock().expect("requests");
++        let name = |(method, params): &(String, serde_json::Value)| match method.as_str() {
++            SET_CONFIG => params["configId"].as_str().map(str::to_string),
++            SET_MODE | PROMPT => Some(method.clone()),
++            _ => None,
++        };
++        requests.iter().filter_map(name).collect()
++    }
++
++    /// Sends a prompt without letting anything settle first.
++    pub(super) fn prompt(
++        &self,
++        session_id: &str,
++        cx: &mut gpui::TestAppContext,
++    ) -> Task<Result<acp::PromptResponse>> {
++        let prompt = vec![acp_v2::ContentBlock::from("go on")];
++        cx.update(|cx| {
++            self.connection.prompt(
++                acp_v2::PromptRequest::new(acp_v2::SessionId::new(session_id.to_string()), prompt),
++                cx,
++            )
++        })
++    }
++
+     /// Mode ids of every `session/set_mode`, in order.
+     pub(super) fn mode_requests(&self) -> Vec<String> {
+         self.requests
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index d7ffab4..3c09c0c 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -815,6 +815,7 @@ impl AcpV2Connection {
+                 session_modes: None,
+                 config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
+                 default_config_task: None,
++                settling_config: Default::default(),
+                 _release_subscription: release_subscription,
+                 mode_trigger: ModeTrigger::new(),
+                 _config_recorder: None,
